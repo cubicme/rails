@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { AgentInvocation, AppConfig } from '../interfaces';
+import { extractClaudeResult } from './claude';
+import { createAgentRegistry, createScriptRunner, renderCommand } from './index';
+
+let tmp: string;
+let inv: AgentInvocation;
+
+beforeEach(async () => {
+  tmp = await mkdtemp(path.join(os.tmpdir(), 'rails-agents-'));
+  const stepDir = path.join(tmp, 'runs', 'r1', 'steps', '0');
+  await mkdir(stepDir, { recursive: true });
+  inv = {
+    promptFile: path.join(stepDir, 'prompt.md'),
+    logFile: path.join(stepDir, 'log.txt'),
+    lastMessageFile: path.join(stepDir, 'last.md'),
+    cwd: path.join(tmp, 'repo'),
+  };
+});
+
+afterEach(async () => {
+  await rm(tmp, { recursive: true, force: true });
+});
+
+function config(claude: string, codex: string): AppConfig {
+  return {
+    port: 3001,
+    tickMs: 2000,
+    maxStepsPerRun: 30,
+    agents: { claude: { command: claude, weeklyQuota: 10 }, codex: { command: codex, weeklyQuota: 10 } },
+    fallback: { claude: 'codex', codex: 'claude' },
+  };
+}
+
+const repoConfig: AppConfig = JSON.parse(
+  readFileSync(fileURLToPath(new URL('../../config.json', import.meta.url)), 'utf8'),
+);
+
+// Shape of `claude -p --output-format stream-json --verbose` output, cut off mid-line at the end.
+const CLAUDE_LOG = [
+  JSON.stringify({ type: 'system', subtype: 'init', cwd: '/repo', session_id: 'sess-1', tools: ['Bash', 'Edit', 'Read'], model: 'claude-opus-5-5', permissionMode: 'default' }),
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'I will run the tests first.' }, { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'npm test' } }], stop_reason: null, usage: { input_tokens: 10, output_tokens: 20 } }, parent_tool_use_id: null, session_id: 'sess-1' }),
+  JSON.stringify({ type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_1', type: 'tool_result', content: '{"type":"result","result":"fake result inside tool output"}', is_error: false }] }, parent_tool_use_id: null, session_id: 'sess-1' }),
+  'npm WARN some non-JSON noise on stdout',
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_2', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}' }], stop_reason: 'end_turn', usage: { input_tokens: 30, output_tokens: 15 } }, parent_tool_use_id: null, session_id: 'sess-1' }),
+  JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 18234, duration_api_ms: 15001, num_turns: 3, result: 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}', session_id: 'sess-1', total_cost_usd: 0.0421, usage: { input_tokens: 40, output_tokens: 35 }, permission_denials: [] }),
+  '{"type":"assistant","message":{"id":"msg_3","content":[{"type":"text","text":"tru',
+].join('\n');
+
+describe('renderCommand', () => {
+  it('replaces every occurrence of every placeholder', () => {
+    const out = renderCommand(
+      'run < "{prompt_file}" | tee "{log_file}" -o "{last_message_file}" --cd "{cwd}" && cat "{log_file}" {cwd}',
+      inv,
+    );
+    assert.equal(
+      out,
+      `run < "${inv.promptFile}" | tee "${inv.logFile}" -o "${inv.lastMessageFile}" --cd "${inv.cwd}" && cat "${inv.logFile}" ${inv.cwd}`,
+    );
+  });
+
+  it('inserts values verbatim, without $-pattern or recursive expansion', () => {
+    const odd: AgentInvocation = { promptFile: "/p/$&'s", logFile: '/l/{cwd}', lastMessageFile: "/m/$1$$", cwd: '/c' };
+    assert.equal(renderCommand('{prompt_file} {log_file} {last_message_file} {cwd}', odd), "/p/$&'s /l/{cwd} /m/$1$$ /c");
+  });
+
+  it('leaves unknown braces alone', () => {
+    assert.equal(renderCommand('echo {other} ${HOME} {cwd}', inv), `echo {other} \${HOME} ${inv.cwd}`);
+  });
+});
+
+describe('agent registry', () => {
+  it('exposes claude and codex and rejects unknown ids', () => {
+    const registry = createAgentRegistry(repoConfig);
+    assert.deepEqual(registry.ids(), ['claude', 'codex']);
+    assert.equal(registry.get('claude').id, 'claude');
+    assert.equal(registry.get('codex').id, 'codex');
+    assert.throws(() => registry.get('gemini' as never), /Unknown agent/);
+  });
+
+  it('renders the configured command templates', () => {
+    const registry = createAgentRegistry(config('c {prompt_file} {cwd}', 'x {last_message_file} {log_file}'));
+    assert.equal(registry.get('claude').command(inv), `c ${inv.promptFile} ${inv.cwd}`);
+    assert.equal(registry.get('codex').command(inv), `x ${inv.lastMessageFile} ${inv.logFile}`);
+  });
+
+  it('renders the shipped config.json templates with no placeholders left over', () => {
+    const registry = createAgentRegistry(repoConfig);
+    const claude = registry.get('claude').command(inv);
+    const codex = registry.get('codex').command(inv);
+    assert.equal(
+      claude,
+      `claude -p --output-format stream-json --verbose < "${inv.promptFile}" | tee "${inv.logFile}"`,
+    );
+    assert.ok(codex.includes(`-o "${inv.lastMessageFile}"`));
+    assert.ok(codex.includes(`< "${inv.promptFile}"`));
+    assert.ok(codex.includes(`tee "${inv.logFile}"`));
+    for (const cmd of [claude, codex]) {
+      assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd)\}/);
+      assert.doesNotMatch(cmd, /(^|[;&|]\s*)cd\s/);
+    }
+  });
+});
+
+describe('claude adapter', () => {
+  it('extracts the result of the last result event, skipping noise and a partial trailing line', async () => {
+    const expected = 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}';
+    assert.equal(extractClaudeResult(CLAUDE_LOG), expected);
+
+    await writeFile(inv.logFile, CLAUDE_LOG);
+    const claude = createAgentRegistry(repoConfig).get('claude');
+    assert.equal(await claude.readLastMessage(inv), expected);
+  });
+
+  it('uses the last result event when there are several, and tolerates CRLF', () => {
+    const log = [
+      JSON.stringify({ type: 'result', subtype: 'success', result: 'first' }),
+      JSON.stringify({ type: 'result', subtype: 'success', result: 'second' }),
+      '',
+    ].join('\r\n');
+    assert.equal(extractClaudeResult(log), 'second');
+  });
+
+  it('falls back to the last top-level assistant text when there is no usable result event', () => {
+    const killed = CLAUDE_LOG.split('\n').filter((l) => !l.startsWith('{"type":"result"')).join('\n');
+    assert.equal(extractClaudeResult(killed), 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}');
+
+    const errored = [
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Partial work.' }] }, parent_tool_use_id: null }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'subagent chatter' }] }, parent_tool_use_id: 'toolu_9' }),
+      JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 50 }),
+    ].join('\n');
+    assert.equal(extractClaudeResult(errored), 'Partial work.');
+  });
+
+  it('returns undefined for a missing, empty or message-less log', async () => {
+    const claude = createAgentRegistry(repoConfig).get('claude');
+    assert.equal(await claude.readLastMessage(inv), undefined);
+    await writeFile(inv.logFile, '');
+    assert.equal(await claude.readLastMessage(inv), undefined);
+    assert.equal(extractClaudeResult('Error: not logged in\n{"type":"system","subtype":"init"}\n{"type":"res'), undefined);
+  });
+});
+
+describe('codex adapter', () => {
+  it('reads the last message file written by `codex exec -o`', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    await writeFile(inv.lastMessageFile, 'Done.\nOUTCOME: approved\n');
+    await writeFile(inv.logFile, 'lots of codex output that is not the message');
+    assert.equal(await codex.readLastMessage(inv), 'Done.\nOUTCOME: approved');
+  });
+
+  it('returns undefined when the last message file is missing or empty', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    await writeFile(inv.logFile, 'codex crashed');
+    assert.equal(await codex.readLastMessage(inv), undefined);
+    await writeFile(inv.lastMessageFile, '  \n');
+    assert.equal(await codex.readLastMessage(inv), undefined);
+  });
+});
+
+describe('script runner', () => {
+  it('writes an executable script.sh next to the prompt file and returns a tee command', async () => {
+    const runner = createScriptRunner();
+    const cmd = await runner.command(inv, 'echo hello');
+    const scriptPath = path.join(path.dirname(inv.promptFile), 'script.sh');
+    assert.equal(cmd, `bash "${scriptPath}" 2>&1 | tee "${inv.logFile}"`);
+    assert.equal(await readFile(scriptPath, 'utf8'), 'echo hello\n');
+    assert.equal(statSync(scriptPath).mode & 0o777, 0o755);
+  });
+
+  it('overwrites an existing script and keeps it executable', async () => {
+    const runner = createScriptRunner();
+    const scriptPath = path.join(path.dirname(inv.promptFile), 'script.sh');
+    await writeFile(scriptPath, 'old', { mode: 0o600 });
+    await runner.command(inv, 'echo new\r\necho line2\n');
+    assert.equal(await readFile(scriptPath, 'utf8'), 'echo new\necho line2\n');
+    assert.equal(statSync(scriptPath).mode & 0o777, 0o755);
+  });
+
+  it('runs the script, tees stdout+stderr to the log and keeps its exit code (with pipefail)', async () => {
+    const runner = createScriptRunner();
+    await mkdir(inv.cwd, { recursive: true });
+    const cmd = await runner.command(
+      inv,
+      'echo "out in $(basename "$PWD")"\necho "err" >&2\necho "OUTCOME: retry"\nexit 3',
+    );
+    const res = spawnSync('bash', ['-c', `set -o pipefail\n${cmd}`], { cwd: inv.cwd, encoding: 'utf8' });
+    assert.equal(res.status, 3);
+    assert.equal(await readFile(inv.logFile, 'utf8'), 'out in repo\nerr\nOUTCOME: retry\n');
+    assert.equal(await runner.readLastMessage(inv), 'out in repo\nerr\nOUTCOME: retry');
+  });
+
+  it('quotes paths containing shell-special characters', async () => {
+    const runner = createScriptRunner();
+    const weird = path.join(tmp, 'we"ird $dir `x`');
+    const weirdInv = { ...inv, promptFile: path.join(weird, 'prompt.md'), logFile: path.join(weird, 'log.txt') };
+    const cmd = await runner.command(weirdInv, 'echo ok');
+    const res = spawnSync('bash', ['-c', `set -o pipefail\n${cmd}`], { cwd: tmp, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await runner.readLastMessage(weirdInv), 'ok');
+  });
+
+  it('readLastMessage returns undefined when no log exists', async () => {
+    assert.equal(await createScriptRunner().readLastMessage(inv), undefined);
+  });
+});

@@ -1,0 +1,96 @@
+import {
+  createBrowserRouter,
+  isRouteErrorResponse,
+  Link,
+  NavLink,
+  Outlet,
+  RouterProvider,
+  useLocation,
+  useRouteError,
+} from 'react-router-dom';
+import ContextsPage from './pages/ContextsPage';
+import RunDetailPage from './pages/RunDetailPage';
+import RunsPage from './pages/RunsPage';
+import WorkflowEditorPage from './pages/WorkflowEditorPage';
+import WorkflowsPage from './pages/WorkflowsPage';
+
+function Layout() {
+  const { pathname } = useLocation();
+  const workflowsActive = pathname === '/' || pathname.startsWith('/workflows');
+  return (
+    <div className="app">
+      <header className="topbar">
+        <Link to="/" className="brand">
+          Rails
+        </Link>
+        <nav>
+          <NavLink to="/" className={() => (workflowsActive ? 'active' : '')}>
+            Workflows
+          </NavLink>
+          <NavLink to="/contexts">Contexts</NavLink>
+          <NavLink to="/runs">Runs</NavLink>
+        </nav>
+      </header>
+      <main className="main">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+function RouteError() {
+  const error = useRouteError();
+  const message = isRouteErrorResponse(error)
+    ? `${error.status} ${error.statusText}`
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  return (
+    <div className="page">
+      <h1>Something went wrong</h1>
+      <div className="error-banner">{message}</div>
+      <Link to="/">Back to workflows</Link>
+    </div>
+  );
+}
+
+function NotFound() {
+  return (
+    <div className="page">
+      <h1>Not found</h1>
+      <Link to="/">Back to workflows</Link>
+    </div>
+  );
+}
+
+// A data router is required for useBlocker (unsaved-changes guard in the workflow editor).
+const router = createBrowserRouter(
+  [
+    {
+      path: '/',
+      element: <Layout />,
+      errorElement: <RouteError />,
+      children: [
+        { index: true, element: <WorkflowsPage /> },
+        { path: 'workflows/:id', element: <WorkflowEditorPage /> },
+        { path: 'contexts', element: <ContextsPage /> },
+        { path: 'runs', element: <RunsPage /> },
+        { path: 'runs/:id', element: <RunDetailPage /> },
+        { path: '*', element: <NotFound /> },
+      ],
+    },
+  ],
+  {
+    future: {
+      v7_relativeSplatPath: true,
+      v7_fetcherPersist: true,
+      v7_normalizeFormMethod: true,
+      v7_partialHydration: true,
+      v7_skipActionErrorRevalidation: true,
+    },
+  },
+);
+
+export default function App() {
+  return <RouterProvider router={router} future={{ v7_startTransition: true }} />;
+}

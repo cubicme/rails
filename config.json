@@ -1,0 +1,19 @@
+{
+  "port": 3001,
+  "tickMs": 2000,
+  "maxStepsPerRun": 30,
+  "agents": {
+    "claude": {
+      "command": "claude -p --output-format stream-json --verbose < \"{prompt_file}\" | tee \"{log_file}\"",
+      "weeklyQuota": 1000
+    },
+    "codex": {
+      "command": "codex --no-daemon exec --skip-git-repo-check -o \"{last_message_file}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\"",
+      "weeklyQuota": 1000
+    }
+  },
+  "fallback": {
+    "claude": "codex",
+    "codex": "claude"
+  }
+}
