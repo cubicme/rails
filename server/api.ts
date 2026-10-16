@@ -7,15 +7,18 @@ import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } f
 import type { ContextInput, RunSummary, StartRunInput, StepLog, WorkflowInput } from '../shared/api';
 import {
   AGENT_IDS,
+  EFFORTS,
   type AgentId,
   type Context,
   type Edge,
+  type Effort,
   type Run,
   type Step,
   type StepKind,
   type Workflow,
 } from '../shared/types';
 import type { AgentAllocator, Collection, RunService, Store } from './interfaces';
+import { isModelName } from './modelSettings';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -96,6 +99,13 @@ function isAgentId(value: unknown): value is AgentId {
   return typeof value === 'string' && (AGENT_IDS as string[]).includes(value);
 }
 
+/** Blank or absent means "agent default"; returns undefined for that. */
+function blankToUndefined(value: unknown): unknown {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  return typeof value === 'string' ? value.trim() : value;
+}
+
 function requireObjectBody(body: unknown): Json {
   if (!isObject(body)) throw new HttpError(400, 'Request body must be a JSON object');
   return body;
@@ -134,6 +144,14 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (!isAgentId(raw.agent)) problems.push(`${at}.agent must be one of: ${AGENT_IDS.join(', ')}`);
   if (typeof raw.dispatch !== 'string') problems.push(`${at}.dispatch must be a string`);
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
+  const model = blankToUndefined(raw.model);
+  if (model !== undefined && (typeof model !== 'string' || !isModelName(model))) {
+    problems.push(`${at}.model must be a model name such as opus or gpt-5.5 (letters, digits, . _ - : / [ ])`);
+  }
+  const effort = blankToUndefined(raw.effort);
+  if (effort !== undefined && !EFFORTS.includes(effort as Effort)) {
+    problems.push(`${at}.effort must be one of: ${EFFORTS.join(', ')}`);
+  }
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
     problems.push(`${at}.position must be an object with numeric x and y`);
@@ -146,6 +164,8 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     kind: raw.kind as StepKind,
     agent: raw.agent as AgentId,
     dispatch: raw.dispatch as string,
+    ...(model !== undefined && { model: model as string }),
+    ...(effort !== undefined && { effort: effort as Effort }),
     script: raw.script as string,
     position: { x: pos.x, y: pos.y },
   };

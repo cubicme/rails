@@ -284,6 +284,9 @@ test('workflows: rejects invalid definitions with 400', async (t) => {
     ['duplicate step id', { ...base, steps: [step0, { ...base.steps[1], id: step0.id }] }, /used by more than one step/],
     ['edge to unknown step', { ...base, edges: [{ id: 'e1', from: 'implement', to: 'ghost', outcome: '' }] }, /edges\[0\]\.to references unknown step "ghost"/],
     ['edge missing outcome', { ...base, edges: [{ id: 'e1', from: 'implement', to: 'review' }] }, /edges\[0\]\.outcome/],
+    ['model not a string', { ...base, steps: [{ ...step0, model: 5 }, base.steps[1]] }, /steps\[0\]\.model must be a model name/],
+    ['model with shell syntax', { ...base, steps: [{ ...step0, model: 'opus; rm -rf ~' }, base.steps[1]] }, /steps\[0\]\.model must be a model name/],
+    ['unknown effort', { ...base, steps: [{ ...step0, effort: 'extreme' }, base.steps[1]] }, /steps\[0\]\.effort must be one of: low, medium, high, xhigh, max/],
     ['unknown initial step', { ...base, initialStepId: 'ghost' }, /initialStepId references unknown step "ghost"/],
     ['initial step wrong type', { ...base, initialStepId: 4 }, /initialStepId must be null or a step id/],
   ];
@@ -321,6 +324,20 @@ test('workflows: POST starts at version 1, PUT bumps version and preserves creat
   assertError(await call('PUT', '/workflows/missing', input), 404);
   assert.equal((await call('DELETE', `/workflows/${created.body.id}`)).status, 204);
   assert.deepEqual((await call('GET', '/workflows')).body, []);
+});
+
+test('workflows: keeps a step model and effort, and treats blank ones as the agent default', async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...input,
+    steps: [{ ...implement, model: ' opus ', effort: 'max' }, { ...review, model: '', effort: '' }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.steps[0].model, 'opus');
+  assert.equal(created.body.steps[0].effort, 'max');
+  assert.ok(!('model' in created.body.steps[1]) && !('effort' in created.body.steps[1]));
 });
 
 // ---------------------------------------------------------------------------
