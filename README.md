@@ -47,6 +47,19 @@ VARS: {"pr": "431"}       # variables for later steps
 runs with your own defaults (`~/.claude/settings.json`, `~/.codex/config.toml`).
 Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
 
+### Model and effort per step
+
+An agent step can set a **model** (for example `opus` or `gpt-5.5`) and an **effort**
+(`low`, `medium`, `high`, `xhigh`, `max`). Blank means the agent's own default.
+
+- The adapter puts the flags into the `{model_args}` placeholder of the agent's command:
+  claude gets `--model` and `--effort`; codex gets `-m` and `-c model_reasoning_effort=...` (max runs as xhigh).
+- The model belongs to the preferred agent. When the allocator substitutes a fallback agent,
+  that agent runs its own default model but keeps the effort.
+- If a step sets a model or an effort and the command has no `{model_args}`, the step fails with an error.
+  It does not run on the default model without telling you.
+- The run history shows the model and effort that each step used.
+
 ## Layout
 
 ```
