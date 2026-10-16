@@ -15,6 +15,16 @@ export interface Context {
   updatedAt: string;
 }
 
+/** How hard the agent thinks. Each agent maps a level it does not support to its nearest one. */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Model and effort an agent runs with. An absent field means the agent's own default. */
+export interface ModelSettings {
+  model?: string;
+  effort?: Effort;
+}
+
 export type StepKind = 'agent' | 'script';
 
 /**
@@ -30,6 +40,13 @@ export interface Step {
   agent: AgentId;
   /** Plain-text instructions for the agent. Not a template. Ignored for script steps. */
   dispatch: string;
+  /**
+   * Model name or alias for the preferred agent, e.g. `opus` or `gpt-5.5`. Absent means
+   * the agent's default. Not passed to a fallback agent. Ignored for script steps.
+   */
+  model?: string;
+  /** Effort level, passed to whichever agent serves the step. Ignored for script steps. */
+  effort?: Effort;
   /**
    * Bash source for script steps. Ignored for agent steps. Runs in the step's cwd with
    * env WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_VARS_JSON and WF_VAR_<KEY>
@@ -89,6 +106,10 @@ export interface StepRecord {
   /** Agent actually used after allocation. */
   agent: AgentId;
   allocationReason: string;
+  /** Model the agent was told to use; absent when it ran its default. */
+  model?: string;
+  /** Effort the agent was told to use; absent when it ran its default. */
+  effort?: Effort;
   startedAt: string;
   finishedAt?: string;
   exitCode?: number;
