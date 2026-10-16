@@ -12,6 +12,7 @@ import type {
   AgentId,
   AgentUsage,
   Context,
+  ModelSettings,
   Run,
   Step,
   Vars,
@@ -91,9 +92,11 @@ export interface AgentAdapter {
   /**
    * A bash command line that runs the agent non-interactively on the prompt,
    * writes raw output to logFile, and exits with the agent's exit code.
-   * Must not contain `cd`; the executor sets cwd.
+   * Must not contain `cd`; the executor sets cwd. `settings` become agent-specific
+   * flags in the template's {model_args}; throws when settings are given but the
+   * template has no {model_args}, rather than silently running the default model.
    */
-  command(inv: AgentInvocation): string;
+  command(inv: AgentInvocation, settings: ModelSettings): string;
   /**
    * Extracts the agent's final assistant message after the command finished.
    * Returns undefined when no message can be found.
@@ -266,7 +269,8 @@ export interface RunService {
 
 export interface AgentConfig {
   /**
-   * Bash command template. Placeholders: {prompt_file} {log_file} {last_message_file} {cwd}.
+   * Bash command template. Placeholders: {prompt_file} {log_file} {last_message_file} {cwd},
+   * and {model_args} for the step's model and effort flags (empty when the step has none).
    * Used by the CLI adapters so the user can change flags without code changes.
    */
   command: string;

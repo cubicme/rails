@@ -3,7 +3,9 @@
 // and tees the JSON-lines stream to the log file.
 
 import { readFile } from 'node:fs/promises';
-import type { AgentAdapter, AgentInvocation } from '../interfaces';
+import type { ModelSettings } from '../../shared/types';
+import type { AgentAdapter } from '../interfaces';
+import { singleQuote } from './shell';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,8 +55,16 @@ export function extractClaudeResult(log: string): string | undefined {
   return undefined;
 }
 
+/** `--model` and `--effort` flags. Claude supports every effort level. */
+export function claudeModelArgs(settings: ModelSettings): string {
+  const args: string[] = [];
+  if (settings.model) args.push('--model', singleQuote(settings.model));
+  if (settings.effort) args.push('--effort', settings.effort);
+  return args.join(' ');
+}
+
 /** `command` renders the configured template (see createAgentRegistry). */
-export function createClaudeAdapter(command: (inv: AgentInvocation) => string): AgentAdapter {
+export function createClaudeAdapter(command: AgentAdapter['command']): AgentAdapter {
   return {
     id: 'claude',
     command,

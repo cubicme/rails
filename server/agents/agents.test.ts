@@ -87,25 +87,74 @@ describe('agent registry', () => {
 
   it('renders the configured command templates', () => {
     const registry = createAgentRegistry(config('c {prompt_file} {cwd}', 'x {last_message_file} {log_file}'));
-    assert.equal(registry.get('claude').command(inv), `c ${inv.promptFile} ${inv.cwd}`);
-    assert.equal(registry.get('codex').command(inv), `x ${inv.lastMessageFile} ${inv.logFile}`);
+    assert.equal(registry.get('claude').command(inv, {}), `c ${inv.promptFile} ${inv.cwd}`);
+    assert.equal(registry.get('codex').command(inv, {}), `x ${inv.lastMessageFile} ${inv.logFile}`);
   });
 
   it('renders the shipped config.json templates with no placeholders left over', () => {
     const registry = createAgentRegistry(repoConfig);
-    const claude = registry.get('claude').command(inv);
-    const codex = registry.get('codex').command(inv);
+    const claude = registry.get('claude').command(inv, {});
+    const codex = registry.get('codex').command(inv, {});
     assert.equal(
       claude,
-      `claude -p --output-format stream-json --verbose < "${inv.promptFile}" | tee "${inv.logFile}"`,
+      `claude -p --output-format stream-json --verbose  < "${inv.promptFile}" | tee "${inv.logFile}"`,
     );
     assert.ok(codex.includes(`-o "${inv.lastMessageFile}"`));
     assert.ok(codex.includes(`< "${inv.promptFile}"`));
     assert.ok(codex.includes(`tee "${inv.logFile}"`));
     for (const cmd of [claude, codex]) {
-      assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd)\}/);
+      assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd|model_args)\}/);
       assert.doesNotMatch(cmd, /(^|[;&|]\s*)cd\s/);
     }
+  });
+});
+
+describe('model settings', () => {
+  const templates = config('claude -p {model_args} < "{prompt_file}"', 'codex exec {model_args} - < "{prompt_file}"');
+
+  it('renders {model_args} empty when the step uses the agent defaults', () => {
+    const registry = createAgentRegistry(templates);
+    assert.equal(registry.get('claude').command(inv, {}), `claude -p  < "${inv.promptFile}"`);
+    assert.equal(registry.get('codex').command(inv, {}), `codex exec  - < "${inv.promptFile}"`);
+  });
+
+  it('passes model and effort to claude as --model and --effort', () => {
+    const claude = createAgentRegistry(templates).get('claude');
+    assert.equal(
+      claude.command(inv, { model: 'claude-opus-5-5[1m]', effort: 'max' }),
+      `claude -p --model 'claude-opus-5-5[1m]' --effort max < "${inv.promptFile}"`,
+    );
+    assert.equal(claude.command(inv, { effort: 'low' }), `claude -p --effort low < "${inv.promptFile}"`);
+  });
+
+  it('passes model and effort to codex as -m and model_reasoning_effort, capping max at xhigh', () => {
+    const codex = createAgentRegistry(templates).get('codex');
+    assert.equal(
+      codex.command(inv, { model: 'gpt-5.5', effort: 'high' }),
+      `codex exec -m 'gpt-5.5' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`,
+    );
+    assert.equal(
+      codex.command(inv, { effort: 'max' }),
+      `codex exec -c 'model_reasoning_effort="xhigh"' - < "${inv.promptFile}"`,
+    );
+  });
+
+  it('single-quotes the model so the shell never interprets it', () => {
+    const claude = createAgentRegistry(templates).get('claude');
+    assert.equal(claude.command(inv, { model: "it's" }), `claude -p --model 'it'\\''s' < "${inv.promptFile}"`);
+  });
+
+  it('refuses settings it cannot apply when the template has no {model_args} placeholder', () => {
+    const registry = createAgentRegistry(config('claude -p < "{prompt_file}"', 'codex exec - < "{prompt_file}"'));
+    assert.equal(registry.get('claude').command(inv, {}), `claude -p < "${inv.promptFile}"`);
+    assert.throws(() => registry.get('claude').command(inv, { model: 'opus' }), /agents\.claude\.command has no \{model_args\}/);
+    assert.throws(() => registry.get('codex').command(inv, { effort: 'low' }), /agents\.codex\.command has no \{model_args\}/);
+  });
+
+  it('the shipped config.json templates apply model settings', () => {
+    const registry = createAgentRegistry(repoConfig);
+    assert.match(registry.get('claude').command(inv, { model: 'opus', effort: 'high' }), /^claude -p --output-format stream-json --verbose --model 'opus' --effort high < /);
+    assert.match(registry.get('codex').command(inv, { model: 'gpt-5.5' }), /exec --skip-git-repo-check -m 'gpt-5.5' -o /);
   });
 });
 

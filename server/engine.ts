@@ -273,7 +273,7 @@ export function createEngine(deps: EngineDeps): RunService {
         allowedOutcomes: fsm.allowedOutcomes(run.workflow, step.id),
       });
       await writeFile(inv.promptFile, prompt);
-      command = adapter.command(inv);
+      command = adapter.command(inv, {});
       await allocator.recordUsage(agent, run.id);
     }
 
