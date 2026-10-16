@@ -1,4 +1,4 @@
-import { AGENT_IDS, type AgentId, type StepKind } from '../../../shared/types';
+import { AGENT_IDS, EFFORTS, type AgentId, type Effort, type StepKind } from '../../../shared/types';
 import type { StepNode, StepNodeData } from '../flow/convert';
 
 interface Props {
@@ -38,6 +38,28 @@ export function StepPanel({ node, isInitial, onChange, onSetInitial, onDelete }:
               ))}
             </select>
             <small className="help">Preferred agent; the allocator may substitute a fallback.</small>
+          </label>
+          <label className="field">
+            <span>Model</span>
+            <input
+              value={data.model}
+              onChange={(e) => onChange({ model: e.target.value })}
+              placeholder={data.agent === 'claude' ? 'default, e.g. opus' : 'default, e.g. gpt-5.5'}
+              spellCheck={false}
+            />
+            <small className="help">Only for {data.agent}; a fallback agent runs its own default model.</small>
+          </label>
+          <label className="field">
+            <span>Effort</span>
+            <select value={data.effort} onChange={(e) => onChange({ effort: e.target.value as Effort | '' })}>
+              <option value="">default</option>
+              {EFFORTS.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
+            </select>
+            <small className="help">Codex runs max as xhigh.</small>
           </label>
           <label className="field">
             <span>Dispatch</span>

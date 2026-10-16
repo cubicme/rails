@@ -1,3 +1,5 @@
+import type { ModelSettings } from '../../shared/types';
+
 export function formatDateTime(iso: string | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -20,4 +22,10 @@ export function elapsed(startIso: string, endIso?: string): string {
   const start = Date.parse(startIso);
   const end = endIso ? Date.parse(endIso) : Date.now();
   return formatDuration(end - start);
+}
+
+/** e.g. "opus · max effort"; undefined when the agent runs its defaults. */
+export function modelSettingsLabel({ model, effort }: ModelSettings): string | undefined {
+  const parts = [model, effort && `${effort} effort`].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : undefined;
 }

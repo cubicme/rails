@@ -2,16 +2,21 @@
 // No React or runtime @xyflow imports here, so the module is unit-testable under plain Node.
 import type { Connection, Edge as FlowEdge, Node as FlowNode, XYPosition } from '@xyflow/react';
 import type { WorkflowInput } from '../../../shared/api';
-import type { AgentId, Edge, Run, Step, StepKind, Workflow } from '../../../shared/types';
+import type { AgentId, Edge, Effort, Run, Step, StepKind, Workflow } from '../../../shared/types';
 
 export const STEP_NODE_TYPE = 'step';
 
-/** Everything of a Step except id and position, which live on the React Flow node. */
+/**
+ * Everything of a Step except id and position, which live on the React Flow node.
+ * Model and effort are form values: '' means the agent's default.
+ */
 export type StepNodeData = {
   name: string;
   kind: StepKind;
   agent: AgentId;
   dispatch: string;
+  model: string;
+  effort: Effort | '';
   script: string;
 };
 export type StepNode = FlowNode<StepNodeData, typeof STEP_NODE_TYPE>;
@@ -38,6 +43,8 @@ export function stepToNode(step: Step): StepNode {
       kind: step.kind,
       agent: step.agent,
       dispatch: step.dispatch,
+      model: step.model ?? '',
+      effort: step.effort ?? '',
       script: step.script,
     },
   };
@@ -78,12 +85,16 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // ---------------------------------------------------------------------------
 
 export function nodeToStep(node: StepNode): Step {
+  const model = node.data.model.trim();
+  const { effort } = node.data;
   return {
     id: node.id,
     name: node.data.name,
     kind: node.data.kind,
     agent: node.data.agent,
     dispatch: node.data.dispatch,
+    ...(model && { model }),
+    ...(effort && { effort }),
     script: node.data.script,
     position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
   };

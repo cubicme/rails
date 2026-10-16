@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { StepRecord } from '../../../shared/types';
-import { elapsed, formatDateTime } from '../format';
+import { elapsed, formatDateTime, modelSettingsLabel } from '../format';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
 import { VarsTable } from './VarsTable';
@@ -32,6 +32,8 @@ export function HistoryItem({ runId, record, onAttachCommand }: Props) {
       <dl className="history-facts">
         <dt>Allocation</dt>
         <dd>{record.allocationReason || '-'}</dd>
+        <dt>Model</dt>
+        <dd>{modelSettingsLabel(record) ?? 'default'}</dd>
         <dt>Exit code</dt>
         <dd>{record.exitCode ?? '-'}</dd>
         <dt>Outcome</dt>

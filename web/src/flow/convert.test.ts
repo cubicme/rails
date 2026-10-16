@@ -10,6 +10,7 @@ import {
   removeSteps,
   runStepStates,
   setEdgeOutcome,
+  updateNodeData,
   workflowToFlow,
   workflowWarnings,
 } from './convert';
@@ -20,7 +21,7 @@ const workflow: Workflow = {
   version: 2,
   initialStepId: 'a',
   steps: [
-    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', script: '', position: { x: 0, y: 0 } },
+    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', script: '', position: { x: 0, y: 0 } },
     { id: 'b', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
     { id: 'c', name: 'Test', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
@@ -48,6 +49,24 @@ test('round-trips a workflow through React Flow', () => {
     input.steps.map(({ position: _p, ...rest }) => rest),
     workflow.steps.map(({ position: _p, ...rest }) => rest),
   );
+});
+
+test('a step model and effort are edited as text, and blank means the agent default', () => {
+  const { nodes, edges } = workflowToFlow(workflow);
+  assert.equal(nodes[0].data.model, 'opus');
+  assert.equal(nodes[0].data.effort, 'max');
+  assert.equal(nodes[1].data.model, '');
+  assert.equal(nodes[1].data.effort, '');
+
+  const edited = updateNodeData(nodes, 'b', { model: '  gpt-5.5 ', effort: 'high' });
+  const cleared = updateNodeData(edited, 'a', { model: ' ', effort: '' });
+  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', nodes: cleared, edges }).steps;
+  assert.ok(!('model' in a) && !('effort' in a));
+  assert.equal(b.model, 'gpt-5.5');
+  assert.equal(b.effort, 'high');
+
+  const fresh = newStepNode('n', { x: 0, y: 0 }, []);
+  assert.deepEqual([fresh.data.model, fresh.data.effort], ['', '']);
 });
 
 test('drops dangling edges and a missing initial step', () => {

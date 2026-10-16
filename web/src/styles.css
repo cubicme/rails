@@ -424,6 +424,15 @@ textarea:focus {
   color: var(--text);
 }
 
+.badge.model {
+  background: #fff;
+  border-color: var(--border);
+  color: var(--muted);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .badge.reserved {
   font-family: inherit;
   font-weight: 400;
