@@ -180,6 +180,58 @@ describe('engine start', () => {
   });
 });
 
+describe('engine model settings', () => {
+  test('dispatches an agent step with its model and effort and records them', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a', { model: 'opus', effort: 'high' })], []);
+    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    await h.engine.tick();
+
+    assert.deepEqual(h.agents.adapters.claude.settings, [{ model: 'opus', effort: 'high' }]);
+    const rec = (await h.getRun(run.id)).history[0];
+    assert.equal(rec.model, 'opus');
+    assert.equal(rec.effort, 'high');
+  });
+
+  test('a fallback agent keeps the effort but runs its own default model', async () => {
+    const h = await harness();
+    h.allocator.exhausted.add('claude');
+    const wf = await h.addWorkflow([agentStep('a', { model: 'opus', effort: 'max' })], []);
+    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    await h.engine.tick();
+
+    assert.deepEqual(h.agents.adapters.codex.settings, [{ effort: 'max' }]);
+    const rec = (await h.getRun(run.id)).history[0];
+    assert.equal(rec.agent, 'codex');
+    assert.equal(rec.model, undefined);
+    assert.equal(rec.effort, 'max');
+  });
+
+  test('a step without settings leaves the agent on its defaults', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    await h.engine.tick();
+
+    assert.deepEqual(h.agents.adapters.claude.settings, [{}]);
+    const rec = (await h.getRun(run.id)).history[0];
+    assert.ok(!('model' in rec) && !('effort' in rec));
+  });
+
+  test('fails the run with the adapter error when settings cannot be applied', async () => {
+    const h = await harness();
+    h.agents.adapters.claude.rejectSettings = 'agents.claude.command has no {model_args} placeholder';
+    const wf = await h.addWorkflow([agentStep('a', { effort: 'low' })], []);
+    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.match(r.error ?? '', /\{model_args\} placeholder/);
+    assert.equal(h.executor.steps.length, 0);
+  });
+});
+
 describe('engine transitions', () => {
   test('OUTCOME selects the matching edge and the next prompt sees the previous step', async () => {
     const h = await harness();

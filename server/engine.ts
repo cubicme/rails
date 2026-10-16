@@ -7,7 +7,7 @@ import { mkdir, open, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { RESERVED_VARS } from '../shared/types';
-import type { Run, Step, StepRecord, Vars } from '../shared/types';
+import type { ModelSettings, Run, Step, StepRecord, Vars } from '../shared/types';
 import type {
   AgentAllocator,
   AgentInvocation,
@@ -20,6 +20,7 @@ import type {
   StartRunOptions,
   Store,
 } from './interfaces';
+import { settingsForAgent } from './modelSettings';
 
 export interface EngineDeps {
   store: Store;
@@ -251,6 +252,7 @@ export function createEngine(deps: EngineDeps): RunService {
 
     let agent = step.agent;
     let allocationReason = 'script';
+    let settings: ModelSettings = {};
     let command: string;
     if (step.kind === 'script') {
       command = await scripts.command(inv, step.script);
@@ -273,7 +275,8 @@ export function createEngine(deps: EngineDeps): RunService {
         allowedOutcomes: fsm.allowedOutcomes(run.workflow, step.id),
       });
       await writeFile(inv.promptFile, prompt);
-      command = adapter.command(inv, {});
+      settings = settingsForAgent(step, agent);
+      command = adapter.command(inv, settings);
       await allocator.recordUsage(agent, run.id);
     }
 
@@ -286,6 +289,7 @@ export function createEngine(deps: EngineDeps): RunService {
       preferredAgent: step.agent,
       agent,
       allocationReason,
+      ...settings,
       startedAt: nowIso(),
       status: 'running',
     };

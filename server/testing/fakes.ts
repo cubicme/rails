@@ -5,7 +5,7 @@
 import { mkdirSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentId, AgentUsage, Context, Run, Workflow } from '../../shared/types';
+import type { AgentId, AgentUsage, Context, ModelSettings, Run, Workflow } from '../../shared/types';
 import type {
   AgentAdapter,
   AgentAllocator,
@@ -97,9 +97,14 @@ export class FakeAllocator implements AgentAllocator {
 /** Adapter whose "agent" leaves its final message in lastMessageFile (written by the test). */
 export class FakeAdapter implements AgentAdapter {
   readonly commands: AgentInvocation[] = [];
+  readonly settings: ModelSettings[] = [];
+  /** When set, `command` throws this message for any non-empty settings. */
+  rejectSettings?: string;
   constructor(readonly id: AgentId) {}
-  command(inv: AgentInvocation): string {
+  command(inv: AgentInvocation, settings: ModelSettings): string {
+    if (this.rejectSettings && Object.keys(settings).length > 0) throw new Error(this.rejectSettings);
     this.commands.push(inv);
+    this.settings.push(settings);
     return `fake-${this.id} < "${inv.promptFile}" | tee "${inv.logFile}"`;
   }
   async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
