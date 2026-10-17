@@ -1,7 +1,9 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { Run } from '../../../shared/types';
 import { api, errorMessage } from '../api';
+import { ArtifactsTable } from '../components/ArtifactsTable';
+import { ArtifactText } from '../components/ArtifactText';
 import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
@@ -16,11 +18,35 @@ export default function RunDetailPage() {
   const poll = usePoll(() => api.getRun(id), 2000, [id]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
-  const [attachFromLog, setAttachFromLog] = useState<{ runId: string; command: string }>();
-  const onAttachCommand = useCallback((command: string) => setAttachFromLog({ runId: id, command }), [id]);
+  const [attach, setAttach] = useState<{ runId: string; command: string }>();
+  const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
+  const [viewing, setViewing] = useState<{ runId: string; name: string }>();
+  const viewerRef = useRef<HTMLDivElement>(null);
 
   // Ignore data left over from a previously viewed run until the new one loads.
   const run = poll.data?.id === id ? poll.data : undefined;
+  const hasSteps = (run?.history.length ?? 0) > 0;
+  const attachCommand = attach?.runId === id ? attach.command : undefined;
+  const viewingName = viewing?.runId === id ? viewing.name : undefined;
+
+  // The executor owns the session name; any step log of the run reports how to attach to it.
+  useEffect(() => {
+    if (!hasSteps || attachCommand) return;
+    let cancelled = false;
+    api.stepLog(id, 0, 1).then(
+      (log) => !cancelled && log.attachCommand && setAttach({ runId: id, command: log.attachCommand }),
+      () => undefined, // informational only; opening a log retries
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [id, hasSteps, attachCommand]);
+
+  useEffect(() => {
+    if (viewingName) viewerRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [viewingName]);
+
+  const viewArtifact = useCallback((name: string) => setViewing({ runId: id, name }), [id]);
 
   if (!run) {
     return (
@@ -49,9 +75,9 @@ export default function RunDetailPage() {
   const canPause = status === 'running' && !pauseRequested;
   const canResume = status === 'paused' || (status === 'running' && pauseRequested);
   const canCancel = status === 'running' || status === 'paused';
-  const attachCommand =
-    attachFromLog?.runId === run.id ? attachFromLog.command : `tmux attach -t ${run.tmuxSession}`;
   const current = currentStep(run);
+  const { artifacts } = run.current;
+  const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
 
   return (
     <div className="page run-page">
@@ -76,7 +102,7 @@ export default function RunDetailPage() {
             type="button"
             className="danger"
             disabled={busy || !canCancel}
-            onClick={() => act(api.cancelRun, 'Cancel this run? Its tmux session will be killed.')}
+            onClick={() => act(api.cancelRun, 'Cancel this run? A running step is stopped.')}
           >
             Cancel
           </button>
@@ -94,15 +120,13 @@ export default function RunDetailPage() {
           <dd>{formatDateTime(run.updatedAt)}</dd>
           <dt>Attach</dt>
           <dd>
-            <CopyText text={attachCommand} />
+            {attachCommand ? (
+              <CopyText text={attachCommand} />
+            ) : (
+              <span className="muted">{hasSteps ? 'Open a step log to see it.' : 'Available once a step has started.'}</span>
+            )}
           </dd>
         </dl>
-        {run.initialDispatch && (
-          <details>
-            <summary>Initial dispatch</summary>
-            <pre className="message">{run.initialDispatch}</pre>
-          </details>
-        )}
       </div>
 
       {run.error && (
@@ -135,15 +159,36 @@ export default function RunDetailPage() {
                   key={record.index}
                   runId={run.id}
                   record={record}
+                  artifacts={artifacts}
+                  onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
                 />
               ))}
             </ol>
           )}
         </section>
-        <section>
-          <h2>Variables</h2>
-          <VarsTable vars={run.vars} />
+        <section className="run-context">
+          <h2>Run context</h2>
+          <h3>Request</h3>
+          {run.request.trim() ? (
+            <pre className="message request">{run.request}</pre>
+          ) : (
+            <p className="muted">No request.</p>
+          )}
+          <h3>Variables</h3>
+          <VarsTable vars={run.current.vars} />
+          <h3>Artifacts</h3>
+          <ArtifactsTable artifacts={artifacts} selected={viewingName} onSelect={viewArtifact} />
+          {viewingName && (
+            <div className="artifact-viewer card" ref={viewerRef}>
+              <ArtifactText key={viewingName} runId={run.id} name={viewingName} bytes={viewed?.bytes} />
+              <div className="panel-actions">
+                <button type="button" className="small" onClick={() => setViewing(undefined)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       </div>
     </div>

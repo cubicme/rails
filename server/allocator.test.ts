@@ -26,8 +26,8 @@ function config(
     tickMs: 2000,
     maxStepsPerRun: 30,
     agents: {
-      claude: { command: 'claude', weeklyQuota: quotas.claude },
-      codex: { command: 'codex', weeklyQuota: quotas.codex },
+      claude: { label: 'Claude', command: 'claude', efforts: ['low'], models: ['opus'], weeklyQuota: quotas.claude },
+      codex: { label: 'Codex', command: 'codex', efforts: ['low'], models: ['gpt-6-astra'], weeklyQuota: quotas.codex },
     },
     fallback,
   };

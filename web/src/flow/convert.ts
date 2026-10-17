@@ -2,7 +2,18 @@
 // No React or runtime @xyflow imports here, so the module is unit-testable under plain Node.
 import type { Connection, Edge as FlowEdge, Node as FlowNode, XYPosition } from '@xyflow/react';
 import type { WorkflowInput } from '../../../shared/api';
-import type { AgentId, Edge, Effort, Run, Step, StepKind, Workflow } from '../../../shared/types';
+import type {
+  Agent,
+  AgentId,
+  Edge,
+  EdgeRule,
+  Effort,
+  Run,
+  Step,
+  StepKind,
+  StepRecord,
+  Workflow,
+} from '../../../shared/types';
 
 export const STEP_NODE_TYPE = 'step';
 
@@ -21,12 +32,43 @@ export type StepNodeData = {
 };
 export type StepNode = FlowNode<StepNodeData, typeof STEP_NODE_TYPE>;
 
-export type OutcomeEdgeData = { outcome: string };
-export type OutcomeEdge = FlowEdge<OutcomeEdgeData>;
+/** The rule as edited; an outcome label is kept untrimmed until save. */
+export type TransitionEdgeData = { rule: EdgeRule };
+export type TransitionEdge = FlowEdge<TransitionEdgeData>;
 
 export interface FlowGraph {
   nodes: StepNode[];
-  edges: OutcomeEdge[];
+  edges: TransitionEdge[];
+}
+
+// ---------------------------------------------------------------------------
+// Edge rules
+// ---------------------------------------------------------------------------
+
+export type RuleKind = EdgeRule['kind'];
+
+/** In the order the edge panel offers them. */
+export const RULE_KINDS: RuleKind[] = ['always', 'outcome', 'fallback', 'error'];
+
+/** Builds a rule from the edge panel's kind select and label input. The label only counts for outcome. */
+export function makeRule(kind: RuleKind, label = ''): EdgeRule {
+  return kind === 'outcome' ? { kind, label } : { kind };
+}
+
+/** The outcome label of a rule, '' for the other kinds. */
+export function ruleOutcome(rule: EdgeRule): string {
+  return rule.kind === 'outcome' ? rule.label : '';
+}
+
+/** Text drawn on the edge: the outcome label, or the rule kind for always / fallback / error. */
+export function ruleLabel(rule: EdgeRule): string {
+  if (rule.kind !== 'outcome') return rule.kind;
+  return rule.label.trim() || '(no label)';
+}
+
+/** CSS class per rule kind, e.g. edge-error. */
+export function ruleClass(rule: EdgeRule): string {
+  return `edge-${rule.kind}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -50,26 +92,14 @@ export function stepToNode(step: Step): StepNode {
   };
 }
 
-/** Text drawn on the edge. The empty "always" label draws nothing. */
-export function outcomeLabel(outcome: string): string | undefined {
-  return outcome === '' ? undefined : outcome;
-}
-
-/** CSS class distinguishing the reserved labels '*' and 'error'. */
-export function outcomeClass(outcome: string): string | undefined {
-  if (outcome === '*') return 'edge-fallback';
-  if (outcome === 'error') return 'edge-error';
-  return undefined;
-}
-
-export function edgeToFlow(edge: Edge): OutcomeEdge {
+export function edgeToFlow(edge: Edge): TransitionEdge {
   return {
     id: edge.id,
     source: edge.from,
     target: edge.to,
-    label: outcomeLabel(edge.outcome),
-    className: outcomeClass(edge.outcome),
-    data: { outcome: edge.outcome },
+    label: ruleLabel(edge.rule),
+    className: ruleClass(edge.rule),
+    data: { rule: edge.rule },
   };
 }
 
@@ -100,12 +130,14 @@ export function nodeToStep(node: StepNode): Step {
   };
 }
 
-export function flowEdgeToEdge(edge: OutcomeEdge): Edge {
+/** The saved edge; an outcome label is trimmed, other kinds carry no label. */
+export function flowEdgeToEdge(edge: TransitionEdge): Edge {
+  const rule = edge.data?.rule ?? makeRule('always');
   return {
     id: edge.id,
     from: edge.source,
     to: edge.target,
-    outcome: edge.data?.outcome ?? '',
+    rule: makeRule(rule.kind, ruleOutcome(rule).trim()),
   };
 }
 
@@ -117,7 +149,7 @@ export function flowToWorkflowInput(args: {
   name: string;
   initialStepId: string | null;
   nodes: StepNode[];
-  edges: OutcomeEdge[];
+  edges: TransitionEdge[];
 }): WorkflowInput {
   const ids = new Set(args.nodes.map((n) => n.id));
   return {
@@ -163,18 +195,44 @@ export function updateNodeData(
   return nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n));
 }
 
-/** A new edge for a completed connection, with an empty outcome. Null for incomplete connections. */
-export function connectionToEdge(connection: Connection, id: string): OutcomeEdge | null {
-  if (!connection.source || !connection.target) return null;
-  return edgeToFlow({ id, from: connection.source, to: connection.target, outcome: '' });
+/**
+ * Patch for choosing another preferred agent. The model and effort are kept only when the new
+ * agent lists them (a model belongs to one agent); otherwise they go back to the agent's default.
+ */
+export function changeAgent(data: StepNodeData, agentId: AgentId, agents: Agent[]): Partial<StepNodeData> {
+  const agent = agents.find((a) => a.id === agentId);
+  const keepModel = !!agent && agent.models.some((m) => m.id === data.model);
+  const keepEffort = !!agent && data.effort !== '' && agent.efforts.includes(data.effort);
+  return {
+    agent: agentId,
+    model: keepModel ? data.model : '',
+    effort: keepEffort ? data.effort : '',
+  };
 }
 
-export function setEdgeOutcome(edge: OutcomeEdge, outcome: string): OutcomeEdge {
+/**
+ * A new edge for a completed connection. A step's first non-error edge is `always`; a further
+ * one starts as an outcome edge waiting for its label. Null for incomplete connections.
+ */
+export function connectionToEdge(
+  connection: Connection,
+  id: string,
+  existing: TransitionEdge[] = [],
+): TransitionEdge | null {
+  if (!connection.source || !connection.target) return null;
+  const siblings = existing.filter(
+    (e) => e.source === connection.source && e.data?.rule.kind !== 'error',
+  );
+  const rule = siblings.length === 0 ? makeRule('always') : makeRule('outcome');
+  return edgeToFlow({ id, from: connection.source, to: connection.target, rule });
+}
+
+export function setEdgeRule(edge: TransitionEdge, rule: EdgeRule): TransitionEdge {
   return {
     ...edge,
-    label: outcomeLabel(outcome),
-    className: outcomeClass(outcome),
-    data: { ...edge.data, outcome },
+    label: ruleLabel(rule),
+    className: ruleClass(rule),
+    data: { ...edge.data, rule },
   };
 }
 
@@ -185,35 +243,6 @@ export function removeSteps(graph: FlowGraph, stepIds: Iterable<string>): FlowGr
     nodes: graph.nodes.filter((n) => !remove.has(n.id)),
     edges: graph.edges.filter((e) => !remove.has(e.source) && !remove.has(e.target)),
   };
-}
-
-/**
- * Problems that would make a run fail or behave unexpectedly, following the FSM rules
- * documented on Edge in shared/types.ts. Advisory only; the server decides what it accepts.
- */
-export function workflowWarnings(input: WorkflowInput): string[] {
-  const warnings: string[] = [];
-  if (input.steps.length === 0) return ['The workflow has no steps.'];
-  if (!input.initialStepId) warnings.push('No initial step is set.');
-  const names = new Map(input.steps.map((s) => [s.id, s.name || '(unnamed)']));
-  for (const step of input.steps) {
-    const label = `"${names.get(step.id)}"`;
-    if (!step.name.trim()) warnings.push('A step has no name.');
-    if (step.kind === 'agent' && !step.dispatch.trim()) warnings.push(`${label} has no dispatch.`);
-    if (step.kind === 'script' && !step.script.trim()) warnings.push(`${label} has no script.`);
-    const outgoing = input.edges.filter((e) => e.from === step.id);
-    if (outgoing.length >= 2 && outgoing.some((e) => e.outcome === '')) {
-      warnings.push(`${label} has several outgoing edges, so none of them may have an empty outcome.`);
-    }
-    const seen = new Set<string>();
-    for (const e of outgoing) {
-      const key = e.outcome.trim().toLowerCase();
-      if (key === '') continue;
-      if (seen.has(key)) warnings.push(`${label} has duplicate outcome "${e.outcome}".`);
-      seen.add(key);
-    }
-  }
-  return warnings;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,9 +260,10 @@ export interface StepRunState {
   failed: boolean;
 }
 
-export function runStepStates(
-  run: Pick<Run, 'history' | 'pendingStepId'>,
-): Record<string, StepRunState> {
+export function runStepStates(run: {
+  history: Pick<StepRecord, 'stepId' | 'status'>[];
+  pendingStepId: Run['pendingStepId'];
+}): Record<string, StepRunState> {
   const states: Record<string, StepRunState> = {};
   const get = (id: string) =>
     (states[id] ??= { visits: 0, running: false, pending: false, failed: false });

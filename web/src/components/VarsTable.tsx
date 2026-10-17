@@ -1,7 +1,9 @@
 import { RESERVED_VARS, type Vars } from '../../../shared/types';
+import { sortVars } from '../format';
 
+/** Variables by key, with the reserved `cwd` first and labelled as the working directory. */
 export function VarsTable({ vars, empty = 'No variables.' }: { vars: Vars | undefined; empty?: string }) {
-  const entries = Object.entries(vars ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const entries = sortVars(vars ?? {});
   if (entries.length === 0) return <p className="muted">{empty}</p>;
   return (
     <table className="vars-table">
@@ -11,8 +13,8 @@ export function VarsTable({ vars, empty = 'No variables.' }: { vars: Vars | unde
             <th>
               {key}
               {key === RESERVED_VARS.cwd && (
-                <span className="badge reserved" title="Later steps run in this directory">
-                  reserved
+                <span className="badge reserved" title="Reserved: the next step runs in this directory">
+                  working directory
                 </span>
               )}
             </th>

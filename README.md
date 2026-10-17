@@ -1,9 +1,9 @@
 # rails workflows
 
 Local runner for agent workflows. A workflow is a finite state machine drawn in a
-React Flow editor. Each step is either an agent step (a plain-text dispatch given to
-Claude Code or Codex) or a script step (bash). A run walks the machine inside its own
-tmux session, one window per step, so you can attach and watch.
+React Flow editor. Each step is either an agent step (a plain-text dispatch given to an
+agent such as Claude Code or Codex) or a script step (bash). A run walks the machine inside
+its own tmux session, one window per step, so you can attach and watch.
 
 ## Run
 
@@ -12,11 +12,12 @@ npm install
 npm run dev        # API on :3001, UI on :5173
 ```
 
-Open http://localhost:5173.
+Open http://localhost:5173. To run a second checkout beside the first one:
+`PORT=3191 npm run dev:api` and `API_PORT=3191 WEB_PORT=5191 npm run dev:web`.
 
 1. **Contexts**: name, working directory, and free text about the project.
 2. **Workflows**: draw steps and edges, pick the initial step, save.
-3. **Runs**: choose workflow + context, add an optional run dispatch, start.
+3. **Runs**: choose workflow + context, write the request, start.
 
 Inspect a live run with the attach command shown on the run page:
 
@@ -24,56 +25,68 @@ Inspect a live run with the attach command shown on the run page:
 tmux attach -t wf-<run id>
 ```
 
+## Domain
+
+- **Agent**: a harness that runs steps (claude, codex). Each agent lists the efforts and the
+  models it provides in `config.json`. A model belongs to exactly one agent.
+- **Context**: the stored seed of a run: a working directory and project text.
+- **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
+  `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
+  non-zero. Saving validates the workflow against the agent catalog, so a step cannot name a
+  model or effort its agent does not provide.
+- **Run**: snapshots of the workflow and context, the request, and the live run context:
+  variables and artifacts. Each step record keeps the context it was dispatched with, the
+  protocol it was given, the prompt (agent steps) and the report it answered with.
+
 ## How steps talk to each other
 
-Every step ends its output with up to two lines:
+Every step gets the project text, the working directory, the run request, the previous step's
+name, outcome and message, the variables, the artifacts so far, and the reporting rules. Agent
+steps get all of this as a prompt; script steps get it as environment variables
+(`WF_REQUEST`, `WF_CWD`, `WF_VAR_<KEY>`, `WF_VARS_JSON`, `WF_ARTIFACTS_DIR`, `WF_ARTIFACTS_JSON`).
+
+A step answers with up to two lines at the very end of its output:
 
 ```
-OUTCOME: <label>          # which edge to take; required when a step has 2+ labelled edges
+OUTCOME: <label>          # which outcome edge to take; required when a step has 2+ outcome edges
 VARS: {"pr": "431"}       # variables for later steps
 ```
 
-- Edge labels are the outcomes. One outgoing edge is always followed. No outgoing edge ends the run.
-- Reserved labels: `*` fallback when nothing matches, `error` taken when the process exits non-zero.
-- Variables are listed in every later prompt and exported to scripts as `WF_VAR_<KEY>` and `WF_VARS_JSON`.
 - The reserved variable `cwd` moves all later steps into that directory, for example a worktree.
-- A re-entered step sees the previous step's name, outcome and last message in its prompt.
+- **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
+  are registered and listed for every later step. Each step's final message is saved there too,
+  as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary. Cancel kills the tmux session.
 - `maxStepsPerRun` in config.json stops runaway loops.
 
-## Agents
+## Agents and models
 
-`config.json` holds the command line per agent. No permission flags are passed, so each CLI
-runs with your own defaults (`~/.claude/settings.json`, `~/.codex/config.toml`).
-Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
+`config.json` holds, per agent, the command template, the label, the efforts it accepts and the
+models it provides. No permission flags are passed, so each CLI runs with your own defaults
+(`~/.claude/settings.json`, `~/.codex/config.toml`).
 
-### Model and effort per step
-
-An agent step can set a **model** (for example `opus` or `gpt-5.5`) and an **effort**
-(`low`, `medium`, `high`, `xhigh`, `max`). Blank means the agent's own default.
-
-- The adapter puts the flags into the `{model_args}` placeholder of the agent's command:
-  claude gets `--model` and `--effort`; codex gets `-m` and `-c model_reasoning_effort=...` (max runs as xhigh).
-- The model belongs to the preferred agent. When the allocator substitutes a fallback agent,
-  that agent runs its own default model but keeps the effort.
-- If a step sets a model or an effort and the command has no `{model_args}`, the step fails with an error.
-  It does not run on the default model without telling you.
-- The run history shows the model and effort that each step used.
+- A step picks a model and an effort from its agent's lists, or leaves them on the agent's default.
+- The adapter renders them into the `{model_args}` placeholder: claude gets `--model` and
+  `--effort`; codex gets `-m` and `-c model_reasoning_effort=...`.
+- When the allocator substitutes a fallback agent, the model is dropped (it belongs to the other
+  agent) and the effort is kept only if the fallback lists it.
+- Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
 
 ## Layout
 
 ```
 shared/types.ts        domain model
 shared/api.ts          HTTP contract
+shared/validate.ts     workflow and context validation, used by API, engine and UI
 server/interfaces.ts   module contracts
-server/store.ts        JSON files under data/
+server/store.ts        JSON files under data/, with read-time migration of old shapes
 server/allocator.ts    agent quota + fallback
-server/agents/         claude, codex, script adapters
+server/agents/         catalog, claude, codex, script adapters
 server/executor.ts     tmux
-server/fsm.ts          prompt composition, result parsing, transitions
-server/engine.ts       run lifecycle and tick
+server/fsm.ts          prompt, protocol, report parsing, transitions
+server/engine.ts       run lifecycle, artifacts, tick
 server/api.ts          Express routes
 web/                   React + React Flow UI
 ```
 
-Tests: `npm test`. Typecheck: `npm run typecheck`.
+Tests: `npm test`. Typecheck: `npm run typecheck`. Module plan and ownership: `PLAN.md`.

@@ -6,13 +6,17 @@ import { defineConfig } from 'vite';
 const webDir = fileURLToPath(new URL('.', import.meta.url));
 const repoDir = fileURLToPath(new URL('..', import.meta.url));
 
+// WEB_PORT and API_PORT let a second checkout run beside the main one.
+const webPort = Number(process.env.WEB_PORT) || 5173;
+const apiPort = Number(process.env.API_PORT) || 3001;
+
 export default defineConfig({
   root: webDir,
   plugins: [react()],
   server: {
-    port: 5173,
+    port: webPort,
     proxy: {
-      '/api': 'http://localhost:3001',
+      '/api': `http://localhost:${apiPort}`,
     },
     // The web app imports ../shared, which lives outside the Vite root.
     fs: { allow: [repoDir] },

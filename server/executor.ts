@@ -1,4 +1,6 @@
 // Executor: runs step commands inside tmux and reports completion via an `exit` file.
+// The executor owns tmux naming: a run's session is `wf-<runId>` and a step's window is
+// `step-<stepIndex>`; callers only ever pass the run id and the step index.
 // All tmux calls go through execFile with an argv array, so no user data is ever
 // interpolated by a shell on the Node side. The only shell involved is the bash
 // that runs run.sh, whose dynamic parts are escaped below.
@@ -18,8 +20,28 @@ export interface ExecutorOptions {
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** Session and window names are engine-generated (wf-<uuid>, step-<n>); keep them tmux-safe. */
-const TMUX_NAME = /^[A-Za-z0-9_-]+$/;
+/**
+ * Run ids become part of tmux targets (`=wf-<runId>:`) and of the attach command the user
+ * copies into a shell, so they must not carry tmux or shell syntax (`:`, `.`, `=`, spaces,
+ * quotes, ...). Engine run ids are UUIDs, which always match.
+ */
+const RUN_ID = /^[A-Za-z0-9_-]+$/;
+
+function isValidRunId(runId: string): boolean {
+  return typeof runId === 'string' && RUN_ID.test(runId);
+}
+
+/** The run's tmux session name, `wf-<runId>`. Throws for a run id that is not tmux-safe. */
+export function sessionName(runId: string): string {
+  if (!isValidRunId(runId)) throw new Error(`invalid run id for a tmux session name: ${JSON.stringify(runId)}`);
+  return `wf-${runId}`;
+}
+
+/** The step's tmux window name, `step-<stepIndex>`. Throws unless the index is a non-negative integer. */
+export function windowName(stepIndex: number): string {
+  if (!Number.isSafeInteger(stepIndex) || stepIndex < 0) throw new Error(`invalid step index: ${String(stepIndex)}`);
+  return `step-${stepIndex}`;
+}
 
 /**
  * tmux treats an argv element ending in `;` as a command separator; `\;` keeps it literal.
@@ -32,10 +54,6 @@ export function tmuxLiteral(arg: string): string {
 /** `-c start-directory` is expanded as a tmux format (`#S`, `#{..}`, `#(..)`); `##` is a literal `#`. */
 export function tmuxStartDir(dir: string): string {
   return tmuxLiteral(dir.replace(/#/g, '##'));
-}
-
-function assertTmuxName(kind: string, name: string): void {
-  if (!TMUX_NAME.test(name)) throw new Error(`invalid tmux ${kind} name: ${JSON.stringify(name)}`);
 }
 
 /** Wraps a value in single quotes for bash; embedded single quotes become '\''. */
@@ -51,7 +69,15 @@ export function escapeDoubleQuoted(value: string): string {
   return value.replace(/[\\"$`]/g, (c) => `\\${c}`);
 }
 
-/** Builds the exact run.sh content described in PLAN.md. */
+/**
+ * Builds run.sh, line by line:
+ *   #!/bin/bash
+ *   set -o pipefail
+ *   cd "<cwd>"
+ *   export KEY='value'          (one line per env entry; value single-quote escaped)
+ *   <command>
+ *   echo $? > "<stepDir>/exit"
+ */
 export function buildRunScript(opts: Pick<RunStepOptions, 'cwd' | 'command' | 'env' | 'stepDir'>): string {
   const lines = ['#!/bin/bash', 'set -o pipefail', `cd "${escapeDoubleQuoted(opts.cwd)}"`];
   for (const [key, value] of Object.entries(opts.env ?? {})) {
@@ -98,7 +124,8 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
     });
   }
 
-  async function isSessionAlive(session: string): Promise<boolean> {
+  /** By validated session name. Any tmux failure, including a missing binary, reads as absent. */
+  async function hasSession(session: string): Promise<boolean> {
     try {
       // '=' forces an exact session-name match instead of a prefix match.
       await tmux(['has-session', '-t', `=${session}`]);
@@ -109,14 +136,14 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
   }
 
   return {
-    async ensureSession(session, cwd) {
-      assertTmuxName('session', session);
-      if (!(await isSessionAlive(session))) {
+    async ensureSession(runId, cwd) {
+      const session = sessionName(runId);
+      if (!(await hasSession(session))) {
         try {
           await tmux(['new-session', '-d', '-s', session, '-c', tmuxStartDir(cwd)]);
         } catch (err) {
           // Lost a race with a concurrent creator: fine as long as it exists now.
-          if (!(await isSessionAlive(session))) throw err;
+          if (!(await hasSession(session))) throw err;
         }
       }
       // remain-on-exit is a window option: this covers the session's first window, and
@@ -125,17 +152,18 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
     },
 
     async runStep(opts) {
-      assertTmuxName('session', opts.session);
-      assertTmuxName('window', opts.windowName);
+      // Both names are validated before anything is written to the step directory.
+      const session = sessionName(opts.runId);
+      const window = windowName(opts.stepIndex);
       const script = await writeRunScript(opts);
       // One tmux invocation, two commands: the option is set in the same command queue as
       // the window is created, before tmux can reap even an instantly exiting command.
       // The command is given as separate argv entries, so tmux execs it without `sh -c`.
       await tmux([
-        'new-window', '-d', '-t', `=${opts.session}:`, '-n', opts.windowName, '-c', tmuxStartDir(opts.cwd),
+        'new-window', '-d', '-t', `=${session}:`, '-n', window, '-c', tmuxStartDir(opts.cwd),
         'bash', tmuxLiteral(script),
         ';',
-        'set-option', '-w', '-t', `=${opts.session}:=${opts.windowName}`, 'remain-on-exit', 'on',
+        'set-option', '-w', '-t', `=${session}:=${window}`, 'remain-on-exit', 'on',
       ]);
     },
 
@@ -148,19 +176,24 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
       }
     },
 
-    isSessionAlive,
+    async isSessionAlive(runId) {
+      // ensureSession refuses such a run id, so no session can exist for it. Never throws.
+      if (!isValidRunId(runId)) return false;
+      return hasSession(sessionName(runId));
+    },
 
-    async killSession(session) {
-      assertTmuxName('session', session);
-      if (!(await isSessionAlive(session))) return;
+    async killSession(runId) {
+      const session = sessionName(runId);
+      if (!(await hasSession(session))) return;
       try {
         await tmux(['kill-session', '-t', `=${session}`]);
       } catch (err) {
-        if (await isSessionAlive(session)) throw err;
+        if (await hasSession(session)) throw err;
       }
     },
 
-    attachCommand(session) {
+    attachCommand(runId) {
+      const session = sessionName(runId);
       return options.socketName
         ? `tmux -L ${options.socketName} attach -t ${session}`
         : `tmux attach -t ${session}`;

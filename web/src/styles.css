@@ -424,13 +424,18 @@ textarea:focus {
   color: var(--text);
 }
 
-.badge.model {
+.badge.model,
+.badge.effort {
   background: #fff;
   border-color: var(--border);
   color: var(--muted);
   max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.badge.effort {
+  border-style: dashed;
 }
 
 .badge.reserved {
@@ -569,6 +574,14 @@ textarea:focus {
   color: var(--muted);
 }
 
+.help-list dt.current {
+  color: var(--accent);
+}
+
+.help-list dd.current {
+  color: var(--text);
+}
+
 /* Step nodes ------------------------------------------------------------- */
 
 .step-node {
@@ -649,7 +662,7 @@ textarea:focus {
   }
 }
 
-/* Edges with reserved labels */
+/* Edges by rule kind: outcome edges show their label; the others show the kind, in italics. */
 .react-flow__edge.edge-error .react-flow__edge-path {
   stroke: var(--danger);
   stroke-dasharray: 5 3;
@@ -666,6 +679,17 @@ textarea:focus {
 .react-flow__edge-text {
   font-family: var(--mono);
   font-size: 11px;
+}
+
+.react-flow__edge.edge-always .react-flow__edge-text,
+.react-flow__edge.edge-fallback .react-flow__edge-text,
+.react-flow__edge.edge-error .react-flow__edge-text {
+  font-style: italic;
+  fill: var(--muted);
+}
+
+.react-flow__edge.edge-error .react-flow__edge-text {
+  fill: var(--danger);
 }
 
 /* Run detail ------------------------------------------------------------- */
@@ -854,4 +878,84 @@ textarea:focus {
 .usage-line {
   font-size: 12px;
   margin-top: 8px;
+}
+
+/* Run context, artifacts, prompt ---------------------------------------- */
+
+.run-context h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.run-context h2 + h3 {
+  margin-top: 0;
+}
+
+.message.request {
+  max-height: 200px;
+}
+
+.artifacts-table thead th {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.artifacts-table td {
+  font-size: 12px;
+}
+
+.artifact-link {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+  text-align: left;
+  word-break: break-all;
+}
+
+.artifact-link:hover {
+  text-decoration: underline;
+}
+
+.artifact-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.artifact-viewer {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.artifact-text-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.history-panel {
+  margin-top: 6px;
+}
+
+.prompt-view {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prompt-section h4 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.prompt-section .message {
+  margin-top: 2px;
+  max-height: 240px;
 }

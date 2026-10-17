@@ -1,23 +1,45 @@
 // In-memory fakes of the engine's dependencies, for tests only.
-// Step directories are real (under a temp root) because the engine writes prompt files
-// and the fake executor signals completion through the same `exit` file as the real one.
+// Run, step and artifact directories are real (under a temp root) because the engine writes
+// prompt and message files there and the fake executor signals completion through the same
+// `exit` file as the real one.
 
-import { mkdirSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import type { AgentId, AgentUsage, Context, ModelSettings, Run, Workflow } from '../../shared/types';
+import { RESERVED_VARS } from '../../shared/types';
+import type {
+  Agent,
+  AgentId,
+  AgentUsage,
+  Context,
+  ModelSettings,
+  Prompt,
+  PromptSection,
+  Protocol,
+  Report,
+  Run,
+  RunContext,
+  Step,
+  Vars,
+  Workflow,
+} from '../../shared/types';
 import type {
   AgentAdapter,
   AgentAllocator,
+  AgentCatalog,
   AgentInvocation,
   AgentRegistry,
   Allocation,
   AllocationRequest,
   Collection,
   Executor,
+  Fsm,
+  PromptInput,
   RunStepOptions,
   ScriptRunner,
   Store,
+  Transition,
 } from '../interfaces';
 
 async function readIfExists(file: string): Promise<string | undefined> {
@@ -29,9 +51,13 @@ async function readIfExists(file: string): Promise<string | undefined> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
 export class MemoryCollection<T extends { id: string }> implements Collection<T> {
   readonly items = new Map<string, T>();
-  /** When set, `get`/`list` throw for this id (simulates a corrupt record). */
+  /** When set, `get` throws for this id (simulates a corrupt record). */
   failOn?: string;
 
   async list(): Promise<T[]> {
@@ -50,11 +76,16 @@ export class MemoryCollection<T extends { id: string }> implements Collection<T>
   }
 }
 
+/** Collections in memory; run, step and artifact directories on disk under `root` (a fresh temp dir by default). */
 export class MemoryStore implements Store {
   contexts = new MemoryCollection<Context>();
   workflows = new MemoryCollection<Workflow>();
   runs = new MemoryCollection<Run>();
-  constructor(readonly root: string) {}
+  readonly root: string;
+
+  constructor(root?: string) {
+    this.root = root ?? mkdtempSync(path.join(os.tmpdir(), 'rails-memory-store-'));
+  }
   runDir(runId: string): string {
     const dir = path.join(this.root, 'runs', runId);
     mkdirSync(dir, { recursive: true });
@@ -64,6 +95,55 @@ export class MemoryStore implements Store {
     const dir = path.join(this.runDir(runId), 'steps', String(index));
     mkdirSync(dir, { recursive: true });
     return dir;
+  }
+  artifactsDir(runId: string): string {
+    const dir = path.join(this.runDir(runId), 'artifacts');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  /** Removes `root` and everything under it. */
+  async dispose(): Promise<void> {
+    await rm(this.root, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agents: catalog, allocator, adapters, script runner
+// ---------------------------------------------------------------------------
+
+export const FAKE_AGENTS: Agent[] = [
+  {
+    id: 'claude',
+    label: 'Claude Code',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
+  },
+  {
+    id: 'codex',
+    label: 'Codex',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    models: [{ id: 'gpt-5' }, { id: 'gpt-5-mini' }],
+  },
+];
+
+export class FakeCatalog implements AgentCatalog {
+  readonly agents: Agent[];
+  constructor(agents: Agent[] = FAKE_AGENTS) {
+    this.agents = structuredClone(agents);
+  }
+  all(): Agent[] {
+    return structuredClone(this.agents);
+  }
+  get(id: AgentId): Agent | undefined {
+    const agent = this.agents.find((a) => a.id === id);
+    return agent && structuredClone(agent);
+  }
+  /** The model only for the preferred agent; the effort only when `agent` lists it. */
+  settingsFor(step: Step, agent: AgentId): ModelSettings {
+    const settings: ModelSettings = {};
+    if (step.model && agent === step.agent) settings.model = step.model;
+    if (step.effort && this.get(agent)?.efforts.includes(step.effort)) settings.effort = step.effort;
+    return settings;
   }
 }
 
@@ -138,21 +218,26 @@ export class FakeScriptRunner implements ScriptRunner {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Executor: sessions are a set of run ids; nothing is executed.
+// ---------------------------------------------------------------------------
+
 export class FakeExecutor implements Executor {
+  /** Run ids whose session is "alive". */
   readonly sessions = new Set<string>();
-  readonly ensured: { session: string; cwd: string }[] = [];
+  readonly ensured: { runId: string; cwd: string }[] = [];
   readonly steps: RunStepOptions[] = [];
   readonly killed: string[] = [];
   /** When set, runStep rejects with this message. */
   failRunStep?: string;
 
-  async ensureSession(session: string, cwd: string): Promise<void> {
-    this.ensured.push({ session, cwd });
-    this.sessions.add(session);
+  async ensureSession(runId: string, cwd: string): Promise<void> {
+    this.ensured.push({ runId, cwd });
+    this.sessions.add(runId);
   }
   async runStep(opts: RunStepOptions): Promise<void> {
     if (this.failRunStep) throw new Error(this.failRunStep);
-    if (!this.sessions.has(opts.session)) throw new Error(`no session ${opts.session}`);
+    if (!this.sessions.has(opts.runId)) throw new Error(`no session for run ${opts.runId}`);
     this.steps.push(structuredClone(opts));
   }
   async stepExit(stepDir: string): Promise<number | undefined> {
@@ -160,19 +245,148 @@ export class FakeExecutor implements Executor {
     if (raw === undefined || !/^\s*-?\d+\s*$/.test(raw)) return undefined;
     return Number.parseInt(raw, 10);
   }
-  async isSessionAlive(session: string): Promise<boolean> {
-    return this.sessions.has(session);
+  async isSessionAlive(runId: string): Promise<boolean> {
+    return this.sessions.has(runId);
   }
-  async killSession(session: string): Promise<void> {
-    this.killed.push(session);
-    this.sessions.delete(session);
+  async killSession(runId: string): Promise<void> {
+    this.killed.push(runId);
+    this.sessions.delete(runId);
   }
-  attachCommand(session: string): string {
-    return `tmux attach -t ${session}`;
+  attachCommand(runId: string): string {
+    return `tmux attach -t wf-${runId}`;
   }
 
+  /** The options the step with `index` of `runId` was launched with (latest launch wins). */
+  launched(runId: string, index: number): RunStepOptions | undefined {
+    return [...this.steps].reverse().find((s) => s.runId === runId && s.stepIndex === index);
+  }
   /** Test helper: simulates the step's run.sh finishing with `code`. */
   async finish(stepDir: string, code: number): Promise<void> {
     await writeFile(path.join(stepDir, 'exit'), `${code}\n`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fsm: a small, pure implementation of the contract in server/interfaces.ts, so
+// engine tests do not depend on server/fsm.ts. Records composePrompt inputs.
+// ---------------------------------------------------------------------------
+
+const HEADINGS: Record<PromptSection['kind'], string> = {
+  project: 'Project context',
+  request: 'Request',
+  task: 'Task',
+  previous: 'Previous step',
+  variables: 'Variables',
+  artifacts: 'Artifacts',
+  protocol: 'How to finish',
+};
+
+function renderSection(s: PromptSection): string {
+  switch (s.kind) {
+    case 'project':
+      return `${s.text}\n\nWorking directory: ${s.cwd}`;
+    case 'request':
+      return s.text;
+    case 'task':
+      return s.dispatch;
+    case 'previous':
+      return [`Step: ${s.stepName}`, ...(s.outcome ? [`Outcome: ${s.outcome}`] : []), `Message: ${s.messageArtifact}`].join('\n');
+    case 'variables':
+      return Object.entries(s.vars).map(([k, v]) => `${k}: ${v}`).join('\n');
+    case 'artifacts':
+      return [`Directory: ${s.dir}`, ...s.items.map((a) => `- ${a.name} (from ${a.producedBy.stepName})`)].join('\n');
+    case 'protocol': {
+      const p = s.protocol;
+      const lines = [`Write files for later steps to ${p.artifactsDir}.`];
+      if (p.outcomes.length) {
+        lines.push(`End with \`OUTCOME: <label>\` (${p.outcomeRequired ? 'required' : 'optional'}), one of: ${p.outcomes.join(', ')}`);
+      }
+      lines.push('Optionally `VARS: {"key": "value"}`; the `cwd` key moves later steps.');
+      return lines.join('\n');
+    }
+  }
+}
+
+const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
+
+export class FakeFsm implements Fsm {
+  readonly composed: PromptInput[] = [];
+
+  protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol {
+    const outcomes: string[] = [];
+    for (const e of workflow.edges) if (e.from === stepId && e.rule.kind === 'outcome') outcomes.push(e.rule.label);
+    return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir };
+  }
+
+  composePrompt(input: PromptInput): Prompt {
+    this.composed.push(structuredClone(input));
+    const { step, project, request, context, protocol, previous } = input;
+    const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
+    if (request.trim()) sections.push({ kind: 'request', text: request });
+    sections.push({ kind: 'task', dispatch: step.dispatch });
+    if (previous) sections.push({ kind: 'previous', ...previous });
+    if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
+    if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });
+    sections.push({ kind: 'protocol', protocol: structuredClone(protocol) });
+    return { sections };
+  }
+
+  renderPrompt(prompt: Prompt): string {
+    return prompt.sections.map((s) => `# ${HEADINGS[s.kind]}\n\n${renderSection(s)}\n`).join('\n');
+  }
+
+  parseReport(output: string | undefined): Report {
+    let outcome: string | undefined;
+    let vars: Vars = {};
+    for (const raw of (output ?? '').split('\n')) {
+      const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
+      if (!m) continue;
+      const value = m[2].trim();
+      if (m[1] === 'OUTCOME') {
+        outcome = value.replace(/\.$/, '').trim() || undefined;
+      } else {
+        vars = {};
+        try {
+          const parsed: unknown = JSON.parse(value);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) vars[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+          }
+        } catch {
+          vars = {};
+        }
+      }
+    }
+    return { ...(outcome !== undefined ? { outcome } : {}), vars };
+  }
+
+  applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {
+    const vars: Vars = { ...context.vars, ...report.vars };
+    const raw = report.vars[RESERVED_VARS.cwd]?.trim();
+    if (raw) {
+      const expanded = raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw;
+      vars[RESERVED_VARS.cwd] = path.resolve(stepCwd, expanded);
+    } else if (raw !== undefined) {
+      // A blank cwd keeps the previous directory.
+      if (context.vars[RESERVED_VARS.cwd] !== undefined) vars[RESERVED_VARS.cwd] = context.vars[RESERVED_VARS.cwd];
+      else delete vars[RESERVED_VARS.cwd];
+    }
+    return { vars, artifacts: [...context.artifacts] };
+  }
+
+  transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition {
+    const edges = workflow.edges.filter((e) => e.from === stepId);
+    const next = (e: (typeof edges)[number]): Transition => ({ kind: 'next', stepId: e.to, edgeId: e.id });
+    if (result.exitCode !== 0) {
+      const err = edges.find((e) => e.rule.kind === 'error');
+      return err ? next(err) : { kind: 'fail', reason: `step exited ${result.exitCode}` };
+    }
+    if (edges.length === 0) return { kind: 'done' };
+    if (edges.length === 1 && edges[0].rule.kind !== 'error') return next(edges[0]);
+    const outcome = result.report.outcome?.trim().toLowerCase();
+    const match = edges.find((e) => e.rule.kind === 'outcome' && e.rule.label.trim().toLowerCase() === outcome);
+    if (outcome && match) return next(match);
+    const fallback = edges.find((e) => e.rule.kind === 'fallback');
+    if (fallback) return next(fallback);
+    return { kind: 'fail', reason: `no edge for outcome ${result.report.outcome ?? '(none)'}` };
   }
 }

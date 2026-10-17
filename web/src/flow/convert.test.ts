@@ -1,18 +1,25 @@
 // Run with: node --import tsx --test web/src/flow/convert.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Run, Workflow } from '../../../shared/types';
+import type { Agent, EdgeRule, Workflow } from '../../../shared/types';
 import {
+  changeAgent,
   connectionToEdge,
+  edgeToFlow,
+  flowEdgeToEdge,
   flowToWorkflowInput,
+  makeRule,
   newStepNode,
   nextStepName,
   removeSteps,
+  RULE_KINDS,
+  ruleClass,
+  ruleLabel,
+  ruleOutcome,
   runStepStates,
-  setEdgeOutcome,
+  setEdgeRule,
   updateNodeData,
   workflowToFlow,
-  workflowWarnings,
 } from './convert';
 
 const workflow: Workflow = {
@@ -26,21 +33,25 @@ const workflow: Workflow = {
     { id: 'c', name: 'Test', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
   edges: [
-    { id: 'e1', from: 'a', to: 'b', outcome: '' },
-    { id: 'e2', from: 'b', to: 'a', outcome: 'changes' },
-    { id: 'e3', from: 'b', to: 'c', outcome: 'approved' },
-    { id: 'e4', from: 'c', to: 'a', outcome: 'error' },
+    { id: 'e1', from: 'a', to: 'b', rule: { kind: 'always' } },
+    { id: 'e2', from: 'b', to: 'a', rule: { kind: 'outcome', label: 'changes' } },
+    { id: 'e3', from: 'b', to: 'c', rule: { kind: 'outcome', label: 'approved' } },
+    { id: 'e4', from: 'c', to: 'a', rule: { kind: 'error' } },
+    { id: 'e5', from: 'b', to: 'a', rule: { kind: 'fallback' } },
   ],
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
+const agents: Agent[] = [
+  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }] },
+  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'gpt-6.1-sol' }] },
+];
+
 test('round-trips a workflow through React Flow', () => {
   const { nodes, edges } = workflowToFlow(workflow);
   assert.equal(nodes.length, 3);
-  assert.equal(edges[0].label, undefined);
-  assert.equal(edges[1].label, 'changes');
-  assert.equal(edges[3].className, 'edge-error');
+  assert.deepEqual(edges.map((e) => e.data?.rule), workflow.edges.map((e) => e.rule));
   const input = flowToWorkflowInput({ name: 'Build', initialStepId: 'a', nodes, edges });
   assert.deepEqual(input.edges, workflow.edges);
   assert.equal(input.initialStepId, 'a');
@@ -51,22 +62,86 @@ test('round-trips a workflow through React Flow', () => {
   );
 });
 
-test('a step model and effort are edited as text, and blank means the agent default', () => {
+test('edges draw the outcome label, or the rule kind for always, fallback and error', () => {
+  const { edges } = workflowToFlow(workflow);
+  assert.deepEqual(
+    edges.map((e) => e.label),
+    ['always', 'changes', 'approved', 'error', 'fallback'],
+  );
+  assert.deepEqual(
+    edges.map((e) => e.className),
+    ['edge-always', 'edge-outcome', 'edge-outcome', 'edge-error', 'edge-fallback'],
+  );
+  assert.equal(ruleLabel({ kind: 'outcome', label: '  needs work ' }), 'needs work');
+  assert.equal(ruleLabel({ kind: 'outcome', label: ' ' }), '(no label)');
+  assert.equal(ruleClass({ kind: 'fallback' }), 'edge-fallback');
+});
+
+test('the edge panel kind and label map to a rule and back', () => {
+  assert.deepEqual(RULE_KINDS, ['always', 'outcome', 'fallback', 'error']);
+  for (const kind of RULE_KINDS) {
+    const rule = makeRule(kind, 'approved');
+    assert.equal(rule.kind, kind);
+    // Only an outcome rule carries the label; the other kinds drop it.
+    assert.equal(ruleOutcome(rule), kind === 'outcome' ? 'approved' : '');
+    assert.equal(ruleLabel(rule), kind === 'outcome' ? 'approved' : kind);
+    assert.equal('label' in rule, kind === 'outcome');
+  }
+  assert.deepEqual(makeRule('outcome'), { kind: 'outcome', label: '' });
+});
+
+test('setEdgeRule relabels the edge and saving trims the outcome label', () => {
+  const [edge] = workflowToFlow(workflow).edges;
+  const outcome = setEdgeRule(edge, makeRule('outcome', ' Approved '));
+  assert.equal(outcome.label, 'Approved');
+  assert.equal(outcome.className, 'edge-outcome');
+  assert.deepEqual(outcome.data?.rule, { kind: 'outcome', label: ' Approved ' });
+  assert.deepEqual(flowEdgeToEdge(outcome).rule, { kind: 'outcome', label: 'Approved' });
+
+  const fallback = setEdgeRule(outcome, makeRule('fallback'));
+  assert.equal(fallback.label, 'fallback');
+  assert.deepEqual(flowEdgeToEdge(fallback).rule, { kind: 'fallback' });
+
+  // A rule object with a stray label is saved in its canonical shape.
+  const stray = edgeToFlow({ id: 'x', from: 'a', to: 'b', rule: { kind: 'error', label: 'oops' } as unknown as EdgeRule });
+  assert.deepEqual(flowEdgeToEdge(stray).rule, { kind: 'error' });
+});
+
+test('a new connection is always for the first edge of a step, then an outcome waiting for its label', () => {
+  const connect = (source: string, target: string) => ({ source, target, sourceHandle: null, targetHandle: null });
+  const { edges } = workflowToFlow(workflow);
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n1')?.data?.rule, { kind: 'always' });
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n2', edges)?.data?.rule, { kind: 'outcome', label: '' });
+  // An error edge does not count: c only has one, so its next edge is always.
+  assert.deepEqual(connectionToEdge(connect('c', 'b'), 'n3', edges)?.data?.rule, { kind: 'always' });
+  assert.equal(connectionToEdge({ ...connect('a', 'b'), target: '' }, 'n4'), null);
+});
+
+test('model and effort are form values, and blank means the agent default', () => {
   const { nodes, edges } = workflowToFlow(workflow);
   assert.equal(nodes[0].data.model, 'opus');
   assert.equal(nodes[0].data.effort, 'max');
   assert.equal(nodes[1].data.model, '');
   assert.equal(nodes[1].data.effort, '');
 
-  const edited = updateNodeData(nodes, 'b', { model: '  gpt-5.5 ', effort: 'high' });
-  const cleared = updateNodeData(edited, 'a', { model: ' ', effort: '' });
+  const edited = updateNodeData(nodes, 'b', { model: 'gpt-6.1-sol', effort: 'high' });
+  const cleared = updateNodeData(edited, 'a', { model: '', effort: '' });
   const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', nodes: cleared, edges }).steps;
   assert.ok(!('model' in a) && !('effort' in a));
-  assert.equal(b.model, 'gpt-5.5');
+  assert.equal(b.model, 'gpt-6.1-sol');
   assert.equal(b.effort, 'high');
 
   const fresh = newStepNode('n', { x: 0, y: 0 }, []);
   assert.deepEqual([fresh.data.model, fresh.data.effort], ['', '']);
+});
+
+test('changing the agent keeps only the model and effort the new agent lists', () => {
+  const { nodes } = workflowToFlow(workflow);
+  const opusMax = nodes[0].data;
+  assert.deepEqual(changeAgent(opusMax, 'codex', agents), { agent: 'codex', model: '', effort: '' });
+  assert.deepEqual(changeAgent({ ...opusMax, effort: 'high' }, 'codex', agents), { agent: 'codex', model: '', effort: 'high' });
+  assert.deepEqual(changeAgent(opusMax, 'claude', agents), { agent: 'claude', model: 'opus', effort: 'max' });
+  assert.deepEqual(changeAgent(opusMax, 'claude', []), { agent: 'claude', model: '', effort: '' });
 });
 
 test('drops dangling edges and a missing initial step', () => {
@@ -88,34 +163,17 @@ test('editing helpers', () => {
   assert.equal(nextStepName([]), 'Step 1');
   const node = newStepNode('n', { x: 1, y: 2 }, []);
   assert.equal(node.data.kind, 'agent');
-  assert.equal(connectionToEdge({ source: 'a', target: 'b', sourceHandle: null, targetHandle: null }, 'e')?.data?.outcome, '');
-  const edge = setEdgeOutcome(workflowToFlow(workflow).edges[0], '*');
-  assert.equal(edge.label, '*');
-  assert.equal(edge.className, 'edge-fallback');
-});
-
-test('warnings follow the FSM edge rules', () => {
-  const input = flowToWorkflowInput({ name: 'x', initialStepId: null, ...workflowToFlow(workflow) });
-  input.edges.push({ id: 'e5', from: 'b', to: 'c', outcome: 'Approved' });
-  input.edges.push({ id: 'e6', from: 'c', to: 'b', outcome: '' });
-  const warnings = workflowWarnings(input);
-  assert.ok(warnings.includes('No initial step is set.'));
-  assert.ok(warnings.some((w) => w.includes('duplicate outcome "Approved"')));
-  assert.ok(warnings.some((w) => w.startsWith('"Test" has several outgoing edges')));
-  assert.equal(workflowWarnings(flowToWorkflowInput({ name: 'x', initialStepId: 'a', ...workflowToFlow(workflow) })).length, 0);
 });
 
 test('runStepStates marks visited, running and pending steps', () => {
-  const record = { preferredAgent: 'claude', agent: 'claude', allocationReason: '', startedAt: '' } as const;
-  const run: Pick<Run, 'history' | 'pendingStepId'> = {
+  const states = runStepStates({
     pendingStepId: null,
     history: [
-      { ...record, index: 0, stepId: 'a', stepName: 'Implement', status: 'succeeded' },
-      { ...record, index: 1, stepId: 'b', stepName: 'Review', status: 'succeeded' },
-      { ...record, index: 2, stepId: 'a', stepName: 'Implement', status: 'running' },
+      { stepId: 'a', status: 'succeeded' },
+      { stepId: 'b', status: 'succeeded' },
+      { stepId: 'a', status: 'running' },
     ],
-  };
-  const states = runStepStates(run);
+  });
   assert.deepEqual(states.a, { visits: 2, running: true, pending: false, failed: false });
   assert.deepEqual(states.b, { visits: 1, running: false, pending: false, failed: false });
   assert.equal(states.c, undefined);

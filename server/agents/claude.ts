@@ -55,7 +55,7 @@ export function extractClaudeResult(log: string): string | undefined {
   return undefined;
 }
 
-/** `--model` and `--effort` flags. Claude supports every effort level. */
+/** `--model` and `--effort` flags. The effort is passed as given; the catalog only hands over levels claude lists. */
 export function claudeModelArgs(settings: ModelSettings): string {
   const args: string[] = [];
   if (settings.model) args.push('--model', singleQuote(settings.model));

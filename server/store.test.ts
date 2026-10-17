@@ -32,7 +32,7 @@ function workflow(id: string): Workflow {
       { id: 's1', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
       { id: 's2', name: 'Check', kind: 'script', agent: 'codex', dispatch: '', script: 'npm test', position: { x: 200, y: 0 } },
     ],
-    edges: [{ id: 'e1', from: 's1', to: 's2', outcome: '' }],
+    edges: [{ id: 'e1', from: 's1', to: 's2', rule: { kind: 'always' } }],
     createdAt: now,
     updatedAt: now,
   };
@@ -47,13 +47,12 @@ function run(id: string, createdAt = '2026-10-14T09:00:00.000Z'): Run {
     workflow: wf,
     contextId: ctx.id,
     context: ctx,
-    initialDispatch: 'Add a feature',
+    request: 'Add a feature',
+    current: { vars: { cwd: '/tmp/worktree' }, artifacts: [] },
     status: 'running',
-    vars: { cwd: '/tmp/worktree' },
     pendingStepId: 's1',
     pauseRequested: false,
     history: [],
-    tmuxSession: `wf-${id}`,
     createdAt,
     updatedAt: createdAt,
   };
@@ -181,6 +180,18 @@ describe('store collections', () => {
 });
 
 describe('store directories', () => {
+  it('artifactsDir is <runDir>/artifacts, absolute and created on demand', async () => {
+    const store = createStore(path.relative(process.cwd(), dataDir));
+    const dir = store.artifactsDir('r1');
+    assert.equal(dir, path.join(dataDir, 'runs', 'r1', 'artifacts'));
+    assert.ok(path.isAbsolute(dir));
+    assert.ok(statSync(dir).isDirectory());
+    assert.equal(store.artifactsDir('r1'), dir);
+    for (const bad of ['', '.', '..', '../x', 'a/b']) {
+      assert.throws(() => store.artifactsDir(bad), /Invalid id/);
+    }
+  });
+
   it('runDir and stepDir are absolute and created on demand', async () => {
     const store = createStore(path.relative(process.cwd(), dataDir));
     const runDir = store.runDir('r1');
@@ -210,5 +221,190 @@ describe('store directories', () => {
     await writeFile(path.join(step, 'prompt.md'), 'hi');
     await store.runs.put(run('r1'));
     assert.equal(await readFile(path.join(step, 'prompt.md'), 'utf8'), 'hi');
+  });
+});
+
+describe('store migration of v1 items', () => {
+  const t0 = '2026-10-10T09:00:00.000Z';
+
+  function v1Workflow(id: string) {
+    return {
+      id,
+      name: 'Review loop',
+      version: 3,
+      initialStepId: 's1',
+      steps: [
+        { id: 's1', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
+        { id: 's2', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'Review', script: '', position: { x: 200, y: 0 } },
+      ],
+      edges: [
+        { id: 'e1', from: 's1', to: 's2', outcome: '' },
+        { id: 'e2', from: 's2', to: 's1', outcome: 'needs_work' },
+        { id: 'e3', from: 's2', to: 's1', outcome: '*' },
+      ],
+      createdAt: t0,
+      updatedAt: t0,
+    };
+  }
+
+  function v1Run(id: string) {
+    return {
+      id,
+      workflowId: 'w1',
+      workflow: v1Workflow('w1'),
+      contextId: 'c1',
+      context: context('c1', t0),
+      initialDispatch: 'Add a feature',
+      status: 'running',
+      vars: { cwd: '/tmp/worktree', ticket: 'T-1' },
+      pendingStepId: null,
+      pauseRequested: false,
+      history: [
+        {
+          index: 0,
+          stepId: 's1',
+          stepName: 'Implement',
+          preferredAgent: 'claude',
+          agent: 'claude',
+          allocationReason: 'preferred agent claude has quota',
+          startedAt: t0,
+          finishedAt: '2026-10-10T09:05:00.000Z',
+          exitCode: 0,
+          status: 'succeeded',
+          lastMessage: 'Implemented.\nVARS: {"cwd": "/tmp/worktree", "ticket": "T-1"}',
+          varsOut: { cwd: '/tmp/worktree', ticket: 'T-1' },
+        },
+        {
+          index: 1,
+          stepId: 's2',
+          stepName: 'Review',
+          preferredAgent: 'codex',
+          agent: 'codex',
+          allocationReason: 'preferred agent codex has quota',
+          startedAt: '2026-10-10T09:06:00.000Z',
+          status: 'running',
+        },
+      ],
+      tmuxSession: `wf-${id}`,
+      createdAt: t0,
+      updatedAt: '2026-10-10T09:06:00.000Z',
+    };
+  }
+
+  async function writeRaw(file: string, value: unknown): Promise<void> {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(value, null, 2));
+  }
+
+  const workflowFile = (id: string) => path.join(dataDir, 'workflows', `${id}.json`);
+  const runFile = (id: string) => path.join(dataDir, 'runs', id, 'run.json');
+
+  it('get() migrates a v1 workflow and writes it back once', async () => {
+    const store = createStore(dataDir);
+    await writeRaw(workflowFile('w1'), v1Workflow('w1'));
+
+    const wf = await store.workflows.get('w1');
+    assert.deepEqual(wf?.edges, [
+      { id: 'e1', from: 's1', to: 's2', rule: { kind: 'always' } },
+      { id: 'e2', from: 's2', to: 's1', rule: { kind: 'outcome', label: 'needs_work' } },
+      { id: 'e3', from: 's2', to: 's1', rule: { kind: 'fallback' } },
+    ]);
+    assert.equal(wf?.version, 3, 'migration is not a save');
+    assert.deepEqual(JSON.parse(await readFile(workflowFile('w1'), 'utf8')), wf);
+
+    // The next read finds the new shape and does not write again.
+    const ino = statSync(workflowFile('w1')).ino;
+    assert.deepEqual(await store.workflows.get('w1'), wf);
+    assert.deepEqual(await store.workflows.list(), [wf]);
+    assert.equal(statSync(workflowFile('w1')).ino, ino);
+  });
+
+  it('list() migrates v1 workflows and runs', async () => {
+    const store = createStore(dataDir);
+    await writeRaw(workflowFile('w1'), v1Workflow('w1'));
+    await writeRaw(runFile('r1'), v1Run('r1'));
+
+    const [wf] = await store.workflows.list();
+    assert.deepEqual(wf.edges.map((e) => e.rule.kind), ['always', 'outcome', 'fallback']);
+    const [r] = await store.runs.list();
+    assert.equal(r.request, 'Add a feature');
+    assert.deepEqual(r.current.vars, { cwd: '/tmp/worktree', ticket: 'T-1' });
+    assert.ok(!('vars' in r) && !('initialDispatch' in r) && !('tmuxSession' in r));
+    assert.deepEqual(JSON.parse(await readFile(runFile('r1'), 'utf8')), r);
+  });
+
+  it('get() migrates a v1 run, writes its message artifact and writes the run back', async () => {
+    const store = createStore(dataDir);
+    await writeRaw(runFile('r1'), v1Run('r1'));
+
+    const r = await store.runs.get('r1');
+    assert.ok(r);
+    const artifacts = path.join(dataDir, 'runs', 'r1', 'artifacts');
+    assert.equal(r.history[0].messageArtifact, '0-implement.md');
+    assert.equal(
+      await readFile(path.join(artifacts, '0-implement.md'), 'utf8'),
+      v1Run('r1').history[0].lastMessage,
+    );
+    assert.deepEqual(r.current.artifacts.map((a) => a.name), ['0-implement.md']);
+    assert.equal(r.history[0].protocol.artifactsDir, artifacts);
+    assert.deepEqual(r.history[1].protocol.outcomes, ['needs_work']);
+    assert.equal(r.history[1].messageArtifact, undefined);
+    assert.deepEqual(JSON.parse(await readFile(runFile('r1'), 'utf8')), r);
+
+    const ino = statSync(runFile('r1')).ino;
+    assert.deepEqual(await store.runs.get('r1'), r);
+    assert.equal(statSync(runFile('r1')).ino, ino, 'already migrated: no second write');
+  });
+
+  it('reading new-shape items never writes', async () => {
+    const store = createStore(dataDir);
+    await store.workflows.put(workflow('w1'));
+    await store.runs.put(run('r1'));
+    const inoW = statSync(workflowFile('w1')).ino;
+    const inoR = statSync(runFile('r1')).ino;
+    await store.workflows.get('w1');
+    await store.workflows.list();
+    await store.runs.get('r1');
+    await store.runs.list();
+    assert.equal(statSync(workflowFile('w1')).ino, inoW);
+    assert.equal(statSync(runFile('r1')).ino, inoR);
+    assert.equal(existsSync(path.join(dataDir, 'runs', 'r1', 'artifacts')), false);
+  });
+
+  it('a put that lands while a v1 item is being migrated is not overwritten', async () => {
+    const store = createStore(dataDir);
+    for (let i = 0; i < 20; i++) {
+      await writeRaw(workflowFile('w1'), v1Workflow('w1'));
+      const newer = { ...workflow('w1'), name: `saved ${i}`, version: 4 };
+      const [, , got] = await Promise.all([store.workflows.get('w1'), store.workflows.put(newer), store.workflows.get('w1')]);
+      assert.ok(got);
+      assert.deepEqual(JSON.parse(await readFile(workflowFile('w1'), 'utf8')), newer);
+    }
+  });
+
+  it('a remove while a v1 run is being migrated is not undone', async () => {
+    const store = createStore(dataDir);
+    for (let i = 0; i < 20; i++) {
+      await writeRaw(runFile('r1'), v1Run('r1'));
+      await Promise.all([store.runs.get('r1'), store.runs.remove('r1')]);
+      assert.equal(existsSync(runFile('r1')), false);
+      assert.deepEqual(await store.runs.list(), []);
+    }
+  });
+
+  it('a v1 run that cannot be migrated is skipped by list() and throws from get()', async () => {
+    const store = createStore(dataDir);
+    await store.runs.put(run('good'));
+    // Its artifacts directory is a file, so the message artifact cannot be written.
+    await writeRaw(runFile('bad'), v1Run('bad'));
+    await writeFile(path.join(dataDir, 'runs', 'bad', 'artifacts'), 'not a directory');
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      assert.deepEqual((await store.runs.list()).map((r) => r.id), ['good']);
+      await assert.rejects(store.runs.get('bad'));
+    } finally {
+      console.warn = warn;
+    }
   });
 });

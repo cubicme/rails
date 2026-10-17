@@ -1,12 +1,14 @@
-// Fsm: pure functions over a workflow and an agent's final output. No I/O.
+// Fsm: pure domain rules over a workflow, a run context and a step's output. No I/O.
 
-import type { Edge, Vars, Workflow } from '../shared/types';
-import type { Fsm, ParsedResult, PromptInput, Transition } from './interfaces';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { RESERVED_VARS } from '../shared/types';
+import type { Artifact, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Workflow } from '../shared/types';
+import type { Fsm, PromptInput, Transition } from './interfaces';
 
-const ERROR_LABEL = 'error';
-const WILDCARD_LABEL = '*';
+const CWD = RESERVED_VARS.cwd;
 
-/** Edge labels compare trimmed and case-insensitively. */
+/** Edge labels and outcomes compare trimmed and case-insensitively. */
 function norm(label: string | undefined): string {
   return (label ?? '').trim().toLowerCase();
 }
@@ -15,71 +17,188 @@ function outgoing(workflow: Workflow, stepId: string): Edge[] {
   return workflow.edges.filter((e) => e.from === stepId);
 }
 
-function isReserved(label: string): boolean {
-  const l = norm(label);
-  return l === '' || l === WILDCARD_LABEL || l === ERROR_LABEL;
+// ---------------------------------------------------------------------------
+// Protocol
+// ---------------------------------------------------------------------------
+
+function protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol {
+  // Validation keeps labels non-empty and unique; stay defensive for unvalidated input.
+  const seen = new Set<string>();
+  const outcomes: string[] = [];
+  for (const e of outgoing(workflow, stepId)) {
+    if (e.rule.kind !== 'outcome') continue;
+    const label = e.rule.label.trim();
+    const key = norm(label);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    outcomes.push(label);
+  }
+  return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir };
 }
 
 // ---------------------------------------------------------------------------
-// Prompt
+// Prompt: structure
 // ---------------------------------------------------------------------------
 
-/** Script steps report their whole log; keep the previous message prompt-sized. */
-export const PREVIOUS_MESSAGE_LIMIT = 20_000;
-
-function clipTail(text: string): string {
-  if (text.length <= PREVIOUS_MESSAGE_LIMIT) return text;
-  return `(truncated, last ${PREVIOUS_MESSAGE_LIMIT} characters)\n${text.slice(-PREVIOUS_MESSAGE_LIMIT)}`;
+function composePrompt(input: PromptInput): Prompt {
+  const { step, project, request, context, protocol, previous } = input;
+  const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
+  if (request.trim()) sections.push({ kind: 'request', text: request });
+  sections.push({ kind: 'task', dispatch: step.dispatch });
+  if (previous) {
+    sections.push({
+      kind: 'previous',
+      stepName: previous.stepName,
+      ...(previous.outcome !== undefined ? { outcome: previous.outcome } : {}),
+      messageArtifact: previous.messageArtifact,
+    });
+  }
+  // The reserved cwd is the project section's working directory; list only the other vars.
+  const { [CWD]: _cwd, ...vars } = context.vars;
+  if (Object.keys(vars).length) sections.push({ kind: 'variables', vars });
+  if (context.artifacts.length) {
+    sections.push({
+      kind: 'artifacts',
+      dir: protocol.artifactsDir,
+      items: context.artifacts.map((a) => ({ ...a, producedBy: { ...a.producedBy } })),
+    });
+  }
+  sections.push({ kind: 'protocol', protocol: { ...protocol, outcomes: [...protocol.outcomes] } });
+  return { sections };
 }
 
-function composePrompt(input: PromptInput): string {
-  const sections: string[] = [];
+// ---------------------------------------------------------------------------
+// Prompt: text
+// ---------------------------------------------------------------------------
 
-  const contextLines: string[] = [];
-  if (input.context.text.trim()) contextLines.push(input.context.text.trim(), '');
-  contextLines.push(`Working directory: ${input.cwd}`);
-  sections.push(`# Project context\n\n${contextLines.join('\n')}`);
+/** Joins a file name onto a directory without touching the file system. */
+function inDir(dir: string, name: string): string {
+  return dir ? path.join(dir, name) : name;
+}
 
-  const task = [input.step.dispatch.trim(), input.runDispatch?.trim() ?? ''].filter(Boolean);
-  sections.push(`# Task\n\n${task.length ? task.join('\n\n') : '(no instructions given)'}`);
+function codeList(labels: string[]): string {
+  return labels.map((l) => `\`${l}\``).join(', ');
+}
 
-  if (input.previous) {
-    const p = input.previous;
-    const lines = [`Step: ${p.stepName}`, `Outcome: ${p.outcome?.trim() || '(none)'}`, '', 'Last message:', ''];
-    lines.push(clipTail(p.lastMessage?.trim() || '(none)'));
-    sections.push(`# Previous step\n\n${lines.join('\n')}`);
-  }
+/** Multi-line values are JSON-encoded so each variable stays on one line. */
+function varValue(value: string): string {
+  return /[\r\n]/.test(value) ? JSON.stringify(value) : value;
+}
 
-  const varEntries = Object.entries(input.vars);
-  if (varEntries.length) {
-    sections.push(`# Variables\n\n${varEntries.map(([k, v]) => `${k}: ${v}`).join('\n')}`);
-  }
+function producer(a: Artifact): string {
+  return `step ${a.producedBy.stepIndex} "${a.producedBy.stepName}"`;
+}
 
-  const finish: string[] = [
-    'When you are done, end your final message with the lines below, each on its own line and not inside a code block.',
+function renderProject(s: Extract<PromptSection, { kind: 'project' }>): string {
+  const lines: string[] = [];
+  if (s.text.trim()) lines.push(s.text.trim(), '');
+  lines.push(`Working directory: ${s.cwd}`);
+  return `# Project context\n\n${lines.join('\n')}`;
+}
+
+function renderRequest(s: Extract<PromptSection, { kind: 'request' }>): string {
+  return [
+    '# Request',
+    'What this whole run is for. Every step of the run sees it; your own part is described under Task.',
+    s.text.trim(),
+  ].join('\n\n');
+}
+
+function renderTask(s: Extract<PromptSection, { kind: 'task' }>): string {
+  return `# Task\n\n${s.dispatch.trim() || '(no instructions given)'}`;
+}
+
+function renderPrevious(s: Extract<PromptSection, { kind: 'previous' }>, artifactsDir: string): string {
+  const where = artifactsDir ? ` at ${inDir(artifactsDir, s.messageArtifact)}` : '';
+  return [
+    '# Previous step',
     '',
-  ];
-  const outcomes = input.allowedOutcomes;
-  if (outcomes.length >= 2) {
-    finish.push(
-      `Required: report how the step ended with a line \`OUTCOME: <label>\` where <label> is exactly one of: ${outcomes.join(', ')}.`,
-      `Example: OUTCOME: ${outcomes[0]}`,
-      '',
-    );
-  } else if (outcomes.length === 1) {
-    finish.push(`Optional: \`OUTCOME: ${outcomes[0]}\` if that describes how the step ended.`, '');
-  }
-  finish.push(
-    'Optional: pass variables to later steps with a single line `VARS: {"key": "value"}` holding a one-line JSON object of string values.',
-    'The reserved key `cwd` makes all later steps run in that directory instead of the current one (for example a git worktree you created); use an absolute path.',
-  );
-  sections.push(`# How to finish\n\n${finish.join('\n')}`);
+    `Step: ${s.stepName}`,
+    `Outcome: ${s.outcome?.trim() || '(none)'}`,
+    `Final message: artifact ${s.messageArtifact}${where}. Read it to see what that step did and found.`,
+  ].join('\n');
+}
 
-  return sections.join('\n\n') + '\n';
+function renderVariables(s: Extract<PromptSection, { kind: 'variables' }>): string {
+  const lines = Object.entries(s.vars).map(([k, v]) => `${k}: ${varValue(v)}`);
+  return `# Variables\n\nSet by earlier steps:\n\n${lines.join('\n')}`;
+}
+
+function renderArtifacts(s: Extract<PromptSection, { kind: 'artifacts' }>): string {
+  const intro = s.dir
+    ? `Files earlier steps saved in the artifacts directory ${s.dir}. Read the ones that matter for your task.`
+    : 'Files earlier steps saved in the artifacts directory. Read the ones that matter for your task.';
+  const items = s.items.length
+    ? s.items.map((a) => `- ${inDir(s.dir, a.name)} (from ${producer(a)}, ${a.bytes} bytes)`).join('\n')
+    : '(none)';
+  return `# Artifacts\n\n${intro}\n\n${items}`;
+}
+
+function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string {
+  const { outcomes, outcomeRequired, artifactsDir } = s.protocol;
+  const files = [
+    `Artifacts directory: ${artifactsDir}`,
+    'Save any file that later steps should have (a plan, notes, a report) in this directory: every file in it is passed on to the steps after you. Your final message is saved there automatically.',
+  ].join('\n');
+
+  const intro =
+    'When you are done, end your final message with the reporting lines below. ' +
+    'They go at the very end of the message, each on its own line, as plain text: not inside a code block. ' +
+    'Leave out an optional line when you have nothing for it.';
+
+  const lines: string[] = [];
+  if (outcomes.length) {
+    if (outcomeRequired) {
+      lines.push(`- OUTCOME (required): how the step ended. Use exactly one of: ${codeList(outcomes)}. Example: OUTCOME: ${outcomes[0]}`);
+    } else if (outcomes.length === 1) {
+      lines.push(`- OUTCOME (optional): \`${outcomes[0]}\`, when that describes how the step ended. Example: OUTCOME: ${outcomes[0]}`);
+    } else {
+      lines.push(`- OUTCOME (optional): how the step ended, one of: ${codeList(outcomes)}. Example: OUTCOME: ${outcomes[0]}`);
+    }
+  }
+  lines.push(
+    '- VARS (optional): variables for later steps, written as a JSON object on one line whose values are all strings. ' +
+      'Put every variable in a single VARS line; if you write several, only the last one counts. ' +
+      'A key replaces an earlier variable of the same name. Example: VARS: {"key": "value"}',
+    `- The reserved VARS key \`${CWD}\` sets the directory every later step runs in instead of your working directory, ` +
+      'for example a git worktree you created. Use an absolute path, or one relative to your working directory. ' +
+      `Example: VARS: {"${CWD}": "/absolute/path/to/worktree", "key": "value"}`,
+  );
+
+  return `# How to finish\n\n${files}\n\n${intro}\n\n${lines.join('\n')}`;
+}
+
+function renderPrompt(prompt: Prompt): string {
+  // The previous step's message lives in the artifacts directory; name its full path when known.
+  let artifactsDir = '';
+  for (const s of prompt.sections) {
+    if (s.kind === 'protocol') artifactsDir = s.protocol.artifactsDir;
+    else if (s.kind === 'artifacts' && !artifactsDir) artifactsDir = s.dir;
+  }
+
+  const parts = prompt.sections.map((s): string => {
+    switch (s.kind) {
+      case 'project':
+        return renderProject(s);
+      case 'request':
+        return renderRequest(s);
+      case 'task':
+        return renderTask(s);
+      case 'previous':
+        return renderPrevious(s, artifactsDir);
+      case 'variables':
+        return renderVariables(s);
+      case 'artifacts':
+        return renderArtifacts(s);
+      case 'protocol':
+        return renderProtocol(s);
+    }
+  });
+  return parts.join('\n\n') + '\n';
 }
 
 // ---------------------------------------------------------------------------
-// Result parsing
+// Report parsing
 // ---------------------------------------------------------------------------
 
 // Optional leading markdown (quotes, headings, list bullets, emphasis, backticks), the
@@ -103,28 +222,21 @@ function stripDecoration(value: string): string {
   }
 }
 
-function coerceVars(value: unknown): Vars | undefined {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const out: Vars = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v);
-  }
-  return out;
-}
-
-function tryParseObject(text: string): Vars | undefined {
+function tryParseObject(text: string): Record<string, unknown> | undefined {
   try {
-    return coerceVars(JSON.parse(text));
+    const value: unknown = JSON.parse(text);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    return value as Record<string, unknown>;
   } catch {
     return undefined;
   }
 }
 
-function parseVars(lines: string[], lineIndex: number, firstValue: string): Vars {
+/** The VARS object starting at `lineIndex`; a pretty-printed object may span lines. */
+function parseVarsObject(lines: string[], lineIndex: number, firstValue: string): Record<string, unknown> {
   const single = stripDecoration(firstValue);
   const parsed = tryParseObject(single);
   if (parsed) return parsed;
-  // Tolerate a pretty-printed object that starts on the VARS line.
   if (!single.startsWith('{')) return {};
   let acc = single;
   for (let i = lineIndex + 1; i < lines.length; i++) {
@@ -136,84 +248,102 @@ function parseVars(lines: string[], lineIndex: number, firstValue: string): Vars
   return {};
 }
 
-function parseResult(lastMessage: string | undefined): ParsedResult {
-  if (!lastMessage) return { vars: {} };
-  const lines = lastMessage.split(/\r?\n/);
-  let outcomeLine: { value: string } | undefined;
+function coerce(value: unknown): string {
+  return value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+function parseReport(output: string | undefined, _protocol: Protocol): Report {
+  const report: Report = { vars: {} };
+  if (!output) return report;
+
+  const lines = output.split(/\r?\n/);
+  let outcomeLine: string | undefined;
   let varsLine: { index: number; value: string } | undefined;
   lines.forEach((line, index) => {
     const m = KEYWORD_LINE.exec(line);
     if (!m) return;
-    if (m[1] === 'OUTCOME') outcomeLine = { value: m[2] };
+    if (m[1] === 'OUTCOME') outcomeLine = m[2];
     else varsLine = { index, value: m[2] };
   });
 
-  const result: ParsedResult = { vars: varsLine ? parseVars(lines, varsLine.index, varsLine.value) : {} };
-  if (outcomeLine) {
-    const outcome = stripDecoration(outcomeLine.value).replace(/\.+$/, '').trim();
-    if (outcome) result.outcome = outcome;
+  if (outcomeLine !== undefined) {
+    const outcome = stripDecoration(outcomeLine).replace(/\.+$/, '').trim();
+    if (outcome) report.outcome = outcome;
   }
-  return result;
+  if (varsLine) {
+    for (const [k, v] of Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value))) {
+      report.vars[k] = coerce(v);
+    }
+  }
+  return report;
+}
+
+// ---------------------------------------------------------------------------
+// Applying a report
+// ---------------------------------------------------------------------------
+
+/** Absolute form of a cwd a step reported; relative paths resolve against the step's own cwd. */
+function resolveCwd(target: string, stepCwd: string): string {
+  let p = target;
+  if (p === '~') p = homedir();
+  else if (p.startsWith('~/')) p = path.join(homedir(), p.slice(2));
+  // join + normalize rather than resolve, so process.cwd() never leaks in.
+  const resolved = path.isAbsolute(p) ? path.normalize(p) : path.join(stepCwd, p);
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+}
+
+function applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {
+  const vars = { ...context.vars, ...report.vars };
+  if (Object.hasOwn(report.vars, CWD)) {
+    const target = report.vars[CWD].trim();
+    if (target) vars[CWD] = resolveCwd(target, stepCwd);
+    else if (Object.hasOwn(context.vars, CWD)) vars[CWD] = context.vars[CWD];
+    else delete vars[CWD];
+  }
+  return { ...context, vars, artifacts: [...context.artifacts] };
 }
 
 // ---------------------------------------------------------------------------
 // Transitions
 // ---------------------------------------------------------------------------
 
-function allowedOutcomes(workflow: Workflow, stepId: string): string[] {
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const e of outgoing(workflow, stepId)) {
-    if (isReserved(e.outcome)) continue;
-    const key = norm(e.outcome);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    labels.push(e.outcome.trim());
-  }
-  return labels;
-}
-
 function next(edge: Edge): Transition {
   return { kind: 'next', stepId: edge.to, edgeId: edge.id };
 }
 
-function transition(
-  workflow: Workflow,
-  stepId: string,
-  result: { exitCode: number; parsed: ParsedResult },
-): Transition {
+function transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition {
   const edges = outgoing(workflow, stepId);
-  const errorEdge = edges.find((e) => norm(e.outcome) === ERROR_LABEL);
 
   // 1. non-zero exit
   if (result.exitCode !== 0) {
-    return errorEdge ? next(errorEdge) : { kind: 'fail', reason: `agent exited ${result.exitCode}` };
+    const errorEdge = edges.find((e) => e.rule.kind === 'error');
+    return errorEdge ? next(errorEdge) : { kind: 'fail', reason: `step exited ${result.exitCode}` };
   }
 
   // The 'error' edge is only for failures; rules 2 to 6 look at the remaining edges.
-  const candidates = edges.filter((e) => norm(e.outcome) !== ERROR_LABEL);
+  const candidates = edges.filter((e) => e.rule.kind !== 'error');
 
-  // 2. no outgoing edges
+  // 2. no outgoing edges (an error-only step that succeeded is done)
   if (candidates.length === 0) return { kind: 'done' };
 
-  // 3. exactly one edge: always taken
+  // 3. exactly one edge: taken whatever its rule
   if (candidates.length === 1) return next(candidates[0]);
 
-  // 4. labelled match
-  const outcome = norm(result.parsed.outcome);
+  // 4. outcome match
+  const outcome = norm(result.report.outcome);
   if (outcome) {
-    const match = candidates.find((e) => !isReserved(e.outcome) && norm(e.outcome) === outcome);
+    const match = candidates.find((e) => e.rule.kind === 'outcome' && norm(e.rule.label) === outcome);
     if (match) return next(match);
   }
 
-  // 5. wildcard
-  const wildcard = candidates.find((e) => norm(e.outcome) === WILDCARD_LABEL);
-  if (wildcard) return next(wildcard);
+  // 5. fallback
+  const fallback = candidates.find((e) => e.rule.kind === 'fallback');
+  if (fallback) return next(fallback);
 
   // 6. nothing fits
-  return { kind: 'fail', reason: `no edge for outcome ${result.parsed.outcome?.trim() || '(none)'}` };
+  return { kind: 'fail', reason: `no edge for outcome ${result.report.outcome?.trim() || '(none)'}` };
 }
 
 export function createFsm(): Fsm {
-  return { composePrompt, parseResult, allowedOutcomes, transition };
+  return { protocolFor, composePrompt, renderPrompt, parseReport, applyReport, transition };
 }

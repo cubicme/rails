@@ -233,10 +233,11 @@ export interface Fsm {
    */
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext;
   /**
-   * Rules, in order, over the step's outgoing edges:
+   * Rules, in order. Rule 1 looks at the 'error' edge; rules 2 to 6 look only at the
+   * step's other outgoing edges, so an error-only step that exits 0 is done:
    *  1. exitCode !== 0            -> 'error' edge if present, else fail("step exited <code>")
-   *  2. no outgoing edges         -> done
-   *  3. exactly one edge          -> next, whatever its rule (except 'error', which falls to 6)
+   *  2. no other edges            -> done
+   *  3. exactly one other edge    -> next, whatever its rule
    *  4. outcome edge whose label matches report.outcome (trimmed, case-insensitive) -> next
    *  5. 'fallback' edge present   -> next
    *  6. otherwise                 -> fail("no edge for outcome <x>")

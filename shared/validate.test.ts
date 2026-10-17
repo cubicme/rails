@@ -1,0 +1,317 @@
+import type { Agent, Edge, EdgeRule, Step } from './types';
+import type { ContextInput, WorkflowInput } from './api';
+import { validateContextInput, validateWorkflow } from './validate';
+
+// web/tsconfig.json includes ../shared without Node types, so a static `node:test`
+// import would fail the web typecheck. Loading by a non-literal specifier keeps this
+// file typecheckable there; the small types below cover what the tests use.
+type TestFn = (name: string, fn: () => void) => void;
+const load = (specifier: string): Promise<unknown> => import(specifier);
+const { describe, it } = (await load('node:test')) as { describe: TestFn; it: TestFn };
+const { default: assert } = (await load('node:assert/strict')) as {
+  default: { deepEqual(actual: unknown, expected: unknown): void };
+};
+
+const agents: Agent[] = [
+  {
+    id: 'claude',
+    label: 'Claude',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    models: [{ id: 'opus', label: 'Opus' }, { id: 'sonnet' }],
+  },
+  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }] },
+];
+
+function agentStep(id: string, name: string, over: Partial<Step> = {}): Step {
+  return {
+    id,
+    name,
+    kind: 'agent',
+    agent: 'claude',
+    dispatch: `Do the ${name.toLowerCase()} work.`,
+    script: '',
+    position: { x: 0, y: 0 },
+    ...over,
+  };
+}
+
+function scriptStep(id: string, name: string, over: Partial<Step> = {}): Step {
+  return { ...agentStep(id, name), kind: 'script', dispatch: '', script: 'echo ok', ...over };
+}
+
+const always: EdgeRule = { kind: 'always' };
+const fallback: EdgeRule = { kind: 'fallback' };
+const error: EdgeRule = { kind: 'error' };
+const outcome = (label: string): EdgeRule => ({ kind: 'outcome', label });
+
+let edgeSeq = 0;
+function edge(from: string, to: string, rule: EdgeRule, id = `e${++edgeSeq}`): Edge {
+  return { id, from, to, rule };
+}
+
+function workflow(steps: Step[], edges: Edge[] = [], over: Partial<WorkflowInput> = {}): WorkflowInput {
+  return { name: 'Ship a feature', initialStepId: steps[0]?.id ?? null, steps, edges, ...over };
+}
+
+/** plan -> implement -> review, with review looping back on "changes". */
+function validWorkflow(): WorkflowInput {
+  return workflow(
+    [
+      agentStep('plan', 'Plan', { model: 'opus', effort: 'max' }),
+      agentStep('impl', 'Implement', { agent: 'codex', model: 'gpt-5.5', effort: 'high' }),
+      agentStep('review', 'Review'),
+      scriptStep('notify', 'Notify'),
+      scriptStep('cleanup', 'Cleanup'),
+    ],
+    [
+      edge('plan', 'impl', always),
+      edge('plan', 'cleanup', error),
+      edge('impl', 'review', always),
+      edge('review', 'notify', outcome('approved')),
+      edge('review', 'impl', outcome('changes')),
+      edge('review', 'plan', fallback),
+      edge('review', 'cleanup', error),
+      edge('notify', 'cleanup', fallback),
+    ],
+  );
+}
+
+/** Runtime values the types forbid but a request body can still carry. */
+function loose<T>(value: unknown): T {
+  return value as T;
+}
+
+describe('validateWorkflow', () => {
+  it('returns [] for a valid workflow', () => {
+    assert.deepEqual(validateWorkflow(validWorkflow(), agents), []);
+  });
+
+  it('accepts a workflow without an initial step or edges', () => {
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'A')], [], { initialStepId: null }), agents), []);
+    assert.deepEqual(validateWorkflow(workflow([]), agents), []);
+  });
+
+  it('requires a workflow name', () => {
+    for (const name of ['', '   ']) {
+      assert.deepEqual(validateWorkflow({ ...validWorkflow(), name }, agents), ['The workflow needs a name.']);
+    }
+  });
+
+  it('requires unique step ids', () => {
+    const input = workflow([agentStep('a', 'Plan'), agentStep('a', 'Review'), agentStep('b', 'Ship')]);
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Plan" and "Review" share the step id "a"; step ids must be unique.',
+    ]);
+  });
+
+  it('requires step names and refers to unnamed steps by position', () => {
+    const input = workflow([agentStep('a', 'Plan'), agentStep('b', '  ', { dispatch: '' })]);
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'Step 2 has no name.',
+      'Step 2 has no dispatch; an agent step needs instructions.',
+    ]);
+  });
+
+  it('requires kind agent or script', () => {
+    const input = workflow([agentStep('a', 'Plan', { kind: loose<Step['kind']>('human') })]);
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Plan" has unknown kind "human"; it must be agent or script.',
+    ]);
+  });
+
+  it('requires the agent of an agent step to be configured', () => {
+    const input = workflow([agentStep('a', 'Plan', { agent: 'codex', model: 'anything' })]);
+    assert.deepEqual(validateWorkflow(input, agents.slice(0, 1)), [
+      '"Plan" uses agent "codex", which is not configured (available: claude).',
+    ]);
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Plan')]), []), [
+      '"Plan" uses agent "claude", which is not configured (available: none).',
+    ]);
+  });
+
+  it("requires the model to be one of the agent's models", () => {
+    const wrongAgent = workflow([agentStep('a', 'Plan', { model: 'gpt-5.5' })]);
+    assert.deepEqual(validateWorkflow(wrongAgent, agents), [
+      '"Plan" uses model "gpt-5.5", which Claude does not offer (available: opus, sonnet).',
+    ]);
+    const blank = workflow([agentStep('a', 'Plan', { model: ' ' })]);
+    assert.deepEqual(validateWorkflow(blank, agents), [
+      `"Plan" has a blank model; leave it unset to use Claude's default.`,
+    ]);
+  });
+
+  it("requires the effort to be one of the agent's efforts", () => {
+    const unlisted = workflow([agentStep('a', 'Implement', { agent: 'codex', effort: 'max' })]);
+    assert.deepEqual(validateWorkflow(unlisted, agents), [
+      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high).',
+    ]);
+    const unknown = workflow([agentStep('a', 'Plan', { effort: loose<Step['effort']>('ultra') })]);
+    assert.deepEqual(validateWorkflow(unknown, agents), [
+      '"Plan" uses effort "ultra", which Claude does not accept (available: low, medium, high, xhigh, max).',
+    ]);
+    const blank = workflow([agentStep('a', 'Plan', { effort: loose<Step['effort']>('') })]);
+    assert.deepEqual(validateWorkflow(blank, agents), [
+      `"Plan" has a blank effort; leave it unset to use Claude's default.`,
+    ]);
+  });
+
+  it('ignores agent, model and effort on script steps', () => {
+    const input = workflow([
+      scriptStep('a', 'Build', { agent: 'codex', model: 'opus', effort: loose<Step['effort']>('ultra') }),
+    ]);
+    assert.deepEqual(validateWorkflow(input, agents.slice(0, 1)), []);
+  });
+
+  it('requires a dispatch on agent steps', () => {
+    const input = workflow([agentStep('a', 'Plan', { dispatch: ' \n ', script: 'echo ignored' })]);
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Plan" has no dispatch; an agent step needs instructions.',
+    ]);
+  });
+
+  it('requires a script on script steps', () => {
+    const input = workflow([scriptStep('a', 'Build', { script: '', dispatch: 'ignored' })]);
+    assert.deepEqual(validateWorkflow(input, agents), ['"Build" has no script; a script step needs bash source.']);
+  });
+
+  it('requires edges to reference existing steps', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review')],
+      [edge('a', 'zz', always), edge('yy', 'b', always), edge('xx', 'ww', always)],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'An edge from "Plan" leads to unknown step "zz".',
+      'An edge to "Review" comes from unknown step "yy".',
+      'An edge from unknown step "xx" leads to unknown step "ww".',
+    ]);
+  });
+
+  it('requires unique edge ids', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
+      [edge('a', 'b', always, 'e'), edge('b', 'c', always, 'e')],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'The edge id "e" is used by 2 edges; edge ids must be unique.',
+    ]);
+  });
+
+  it('rejects an unknown edge rule', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review')],
+      [edge('a', 'b', loose<EdgeRule>({ kind: 'sometimes' })), { id: 'x', from: 'b', to: 'a', rule: loose<EdgeRule>(undefined) }],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'The edge from "Plan" to "Review" has unknown rule "sometimes"; it must be always, outcome, fallback or error.',
+      'The edge from "Review" to "Plan" has unknown rule "undefined"; it must be always, outcome, fallback or error.',
+    ]);
+  });
+
+  it('allows at most one always edge per step', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
+      [edge('a', 'b', always), edge('a', 'c', always)],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 2 "always" edges; a step may have at most one.']);
+  });
+
+  it('allows at most one fallback edge per step', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
+      [edge('a', 'b', outcome('ok')), edge('a', 'b', fallback), edge('a', 'c', fallback)],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 2 "fallback" edges; a step may have at most one.']);
+  });
+
+  it('allows at most one error edge per step', () => {
+    const input = workflow(
+      [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
+      [edge('a', 'b', always), edge('a', 'b', error), edge('a', 'c', error), edge('a', 'a', error)],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 3 "error" edges; a step may have at most one.']);
+  });
+
+  it('allows an always edge only as the step\'s only non-error edge', () => {
+    const steps = [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')];
+    const message =
+      '"Plan" has an "always" edge next to other edges; "always" must be the step\'s only edge apart from "error".';
+    const withOutcome = workflow(steps, [edge('a', 'b', always), edge('a', 'c', outcome('done'))]);
+    assert.deepEqual(validateWorkflow(withOutcome, agents), [message]);
+    const withFallback = workflow(steps, [edge('a', 'b', always), edge('a', 'c', fallback)]);
+    assert.deepEqual(validateWorkflow(withFallback, agents), [message]);
+    const withError = workflow(steps, [edge('a', 'b', always), edge('a', 'c', error)]);
+    assert.deepEqual(validateWorkflow(withError, agents), []);
+  });
+
+  it('requires outcome labels', () => {
+    const steps = [agentStep('a', 'Review'), agentStep('b', 'Ship'), agentStep('c', 'Fix')];
+    const one = workflow(steps, [edge('a', 'b', outcome('approved')), edge('a', 'c', outcome('  '))]);
+    assert.deepEqual(validateWorkflow(one, agents), ['"Review" has an outcome edge with no label.']);
+    const two = workflow(steps, [edge('a', 'b', outcome('')), edge('a', 'c', loose<EdgeRule>({ kind: 'outcome' }))]);
+    assert.deepEqual(validateWorkflow(two, agents), ['"Review" has 2 outcome edges with no label.']);
+  });
+
+  it('requires outcome labels to be unique per step, ignoring case and spaces', () => {
+    const steps = [agentStep('a', 'Review'), agentStep('b', 'Ship'), agentStep('c', 'Fix')];
+    const input = workflow(steps, [
+      edge('a', 'b', outcome('Approved')),
+      edge('a', 'c', outcome(' approved ')),
+      edge('b', 'c', outcome('approved')),
+      edge('b', 'a', outcome('rejected')),
+    ]);
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Review" has 2 outcome edges labelled "Approved"; outcome labels must be unique (ignoring case).',
+    ]);
+  });
+
+  it('requires the initial step to be null or an existing step', () => {
+    const steps = [agentStep('a', 'Plan')];
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'a' }), agents), []);
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: null }), agents), []);
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'gone' }), agents), [
+      'The initial step id "gone" does not match any step.',
+    ]);
+  });
+
+  it('reports every problem at once, grouped by step', () => {
+    const input: WorkflowInput = {
+      name: '',
+      initialStepId: 'nope',
+      steps: [agentStep('a', 'Plan', { dispatch: '', model: 'gpt-5.5' }), scriptStep('b', 'Build', { script: '' })],
+      edges: [edge('a', 'b', outcome('ok')), edge('a', 'b', outcome('OK'))],
+    };
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'The workflow needs a name.',
+      '"Plan" has no dispatch; an agent step needs instructions.',
+      '"Plan" uses model "gpt-5.5", which Claude does not offer (available: opus, sonnet).',
+      '"Build" has no script; a script step needs bash source.',
+      '"Plan" has 2 outcome edges labelled "ok"; outcome labels must be unique (ignoring case).',
+      'The initial step id "nope" does not match any step.',
+    ]);
+  });
+});
+
+describe('validateContextInput', () => {
+  const valid: ContextInput = { name: 'Rails repo', cwd: '/Users/me/rails', text: 'Monorepo. Use pnpm.' };
+
+  it('returns [] for a valid context, with or without text', () => {
+    assert.deepEqual(validateContextInput(valid), []);
+    assert.deepEqual(validateContextInput({ ...valid, text: '' }), []);
+  });
+
+  it('requires a name', () => {
+    assert.deepEqual(validateContextInput({ ...valid, name: '  ' }), ['The context needs a name.']);
+  });
+
+  it('requires a cwd', () => {
+    assert.deepEqual(validateContextInput({ ...valid, cwd: '' }), ['The context needs a working directory (cwd).']);
+  });
+
+  it('requires an absolute cwd', () => {
+    for (const cwd of ['repo', './repo', '~/repo']) {
+      assert.deepEqual(validateContextInput({ ...valid, cwd }), [
+        `The context's working directory (cwd) must be an absolute path such as /home/me/project, not "${cwd}".`,
+      ]);
+    }
+  });
+});

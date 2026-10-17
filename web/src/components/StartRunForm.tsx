@@ -10,7 +10,7 @@ export function StartRunForm() {
   const [contexts, setContexts] = useState<Context[]>();
   const [workflowId, setWorkflowId] = useState('');
   const [contextId, setContextId] = useState('');
-  const [initialDispatch, setInitialDispatch] = useState('');
+  const [request, setRequest] = useState('');
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -36,7 +36,7 @@ export function StartRunForm() {
     setStarting(true);
     setError(undefined);
     try {
-      const run = await api.startRun({ workflowId, contextId, initialDispatch });
+      const run = await api.startRun({ workflowId, contextId, request });
       navigate(`/runs/${run.id}`);
     } catch (err) {
       setError(errorMessage(err));
@@ -90,12 +90,12 @@ export function StartRunForm() {
         </select>
       </label>
       <label className="field">
-        <span>Initial dispatch</span>
+        <span>Request</span>
         <textarea
           rows={6}
-          value={initialDispatch}
-          placeholder="Appended to the initial step's dispatch for this run only."
-          onChange={(e) => setInitialDispatch(e.target.value)}
+          value={request}
+          placeholder="What this run should achieve. Every step sees it."
+          onChange={(e) => setRequest(e.target.value)}
         />
       </label>
       <div className="panel-actions">

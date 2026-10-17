@@ -13,7 +13,8 @@ import {
 } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { Workflow } from '../../../shared/types';
+import type { EdgeRule, Workflow } from '../../../shared/types';
+import { validateWorkflow } from '../../../shared/validate';
 import { api, errorMessage } from '../api';
 import { EdgePanel } from '../components/EdgePanel';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -23,16 +24,16 @@ import {
   flowToWorkflowInput,
   newStepNode,
   removeSteps,
-  setEdgeOutcome,
+  setEdgeRule,
   updateNodeData,
   workflowToFlow,
-  workflowWarnings,
-  type OutcomeEdge,
+  type TransitionEdge,
   type StepNode,
   type StepNodeData,
 } from '../flow/convert';
 import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes } from '../flow/flowConfig';
 import { FlowDisplayContext, type FlowDisplay } from '../flow/FlowDisplayContext';
+import { useAgents } from '../hooks/useAgents';
 import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
 import { newId } from '../ids';
 
@@ -55,7 +56,7 @@ export default function WorkflowEditorPage() {
 
 function WorkflowEditor({ routeId }: { routeId: string }) {
   const navigate = useNavigate();
-  const { screenToFlowPosition } = useReactFlow<StepNode, OutcomeEdge>();
+  const { screenToFlowPosition } = useReactFlow<StepNode, TransitionEdge>();
   const canvasRef = useRef<HTMLDivElement>(null);
   /** Set right after the first save of a new workflow, so the route change does not reload it. */
   const createdIdRef = useRef<string | null>(null);
@@ -67,10 +68,11 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   const [version, setVersion] = useState<number | null>(null);
   const [initialStepId, setInitialStepId] = useState<string | null>(null);
   const [nodes, setNodes, applyNodeChanges] = useNodesState<StepNode>([]);
-  const [edges, setEdges, applyEdgeChanges] = useEdgesState<OutcomeEdge>([]);
+  const [edges, setEdges, applyEdgeChanges] = useEdgesState<TransitionEdge>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  const { agents, error: agentsError } = useAgents();
 
   // Edit revisions: the editor is dirty while it holds edits the last successful save did not include.
   const revRef = useRef(0);
@@ -145,7 +147,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   );
 
   const onEdgesChange = useCallback(
-    (changes: EdgeChange<OutcomeEdge>[]) => {
+    (changes: EdgeChange<TransitionEdge>[]) => {
       applyEdgeChanges(changes);
       if (changes.some((c) => EDITING_EDGE_CHANGES.has(c.type))) markDirty();
     },
@@ -154,12 +156,16 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
 
   const onConnect = useCallback(
     (connection: Connection) => {
-      const edge = connectionToEdge(connection, newId());
-      if (!edge) return;
-      setEdges((es) => [...es.map((e) => (e.selected ? { ...e, selected: false } : e)), edge]);
+      // Select the new transition so its rule can be set right away.
+      setEdges((es) => {
+        const edge = connectionToEdge(connection, newId(), es);
+        if (!edge) return es;
+        return [...es.map((e) => (e.selected ? { ...e, selected: false } : e)), { ...edge, selected: true }];
+      });
+      setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
       markDirty();
     },
-    [setEdges, markDirty],
+    [setEdges, setNodes, markDirty],
   );
 
   // --- Toolbar and panel actions ------------------------------------------
@@ -199,8 +205,8 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
     markDirty();
   };
 
-  const updateOutcome = (id: string, outcome: string) => {
-    setEdges((es) => es.map((e) => (e.id === id ? setEdgeOutcome(e, outcome) : e)));
+  const updateRule = (id: string, rule: EdgeRule) => {
+    setEdges((es) => es.map((e) => (e.id === id ? setEdgeRule(e, rule) : e)));
     markDirty();
   };
 
@@ -242,9 +248,12 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   // --- Derived view state --------------------------------------------------
 
   const display = useMemo<FlowDisplay>(() => ({ initialStepId }), [initialStepId]);
+  // The same rules the server applies on save. Without the catalog every agent would look unknown,
+  // so there are no warnings until it has loaded.
   const warnings = useMemo(
-    () => workflowWarnings(flowToWorkflowInput({ name, initialStepId, nodes, edges })),
-    [name, initialStepId, nodes, edges],
+    () =>
+      agents ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, nodes, edges }), agents) : [],
+    [agents, name, initialStepId, nodes, edges],
   );
   const selectedNode = nodes.find((n) => n.selected);
   const selectedEdge = selectedNode ? undefined : edges.find((e) => e.selected);
@@ -286,6 +295,9 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
         </button>
       </div>
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
+      <ErrorBanner
+        error={agentsError && `Could not load the agents, so steps cannot be checked: ${agentsError}`}
+      />
       {!loading && warnings.length > 0 && (
         <details className="warnings">
           <summary>
@@ -328,6 +340,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
           <StepPanel
             key={selectedNode.id}
             node={selectedNode}
+            agents={agents}
             isInitial={selectedNode.id === initialStepId}
             onChange={(patch) => updateStep(selectedNode.id, patch)}
             onSetInitial={() => setInitial(selectedNode.id)}
@@ -339,7 +352,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             edge={selectedEdge}
             fromName={stepName(selectedEdge.source)}
             toName={stepName(selectedEdge.target)}
-            onChange={(outcome) => updateOutcome(selectedEdge.id, outcome)}
+            onChange={(rule) => updateRule(selectedEdge.id, rule)}
             onDelete={() => deleteEdge(selectedEdge.id)}
           />
         ) : (

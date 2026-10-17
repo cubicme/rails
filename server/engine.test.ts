@@ -4,16 +4,29 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import type { Context, Edge, Run, Step, Workflow } from '../shared/types';
-import { createEngine, EngineError } from './engine';
-import { createFsm } from './fsm';
-import type { AppConfig } from './interfaces';
-import { FakeAgentRegistry, FakeAllocator, FakeExecutor, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import type { Context, Edge, EdgeRule, Run, Step, Workflow } from '../shared/types';
+import { createEngine, EngineError, messageArtifactName, slug } from './engine';
+import type { AgentConfig, AppConfig } from './interfaces';
+import {
+  FAKE_AGENTS,
+  FakeAgentRegistry,
+  FakeAllocator,
+  FakeCatalog,
+  FakeExecutor,
+  FakeFsm,
+  FakeScriptRunner,
+  MemoryStore,
+} from './testing/fakes';
 
 const roots: string[] = [];
 after(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })));
 });
+
+function agentConfig(id: 'claude' | 'codex'): AgentConfig {
+  const agent = FAKE_AGENTS.find((a) => a.id === id)!;
+  return { label: agent.label, command: '', efforts: [...agent.efforts], models: agent.models.map((m) => m.id), weeklyQuota: 10 };
+}
 
 async function harness(opts: { maxStepsPerRun?: number } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
@@ -22,18 +35,19 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
   await mkdir(projectDir);
   const store = new MemoryStore(path.join(root, 'data'));
   const allocator = new FakeAllocator();
+  const catalog = new FakeCatalog();
   const agents = new FakeAgentRegistry();
   const scripts = new FakeScriptRunner();
   const executor = new FakeExecutor();
-  const fsm = createFsm();
+  const fsm = new FakeFsm();
   const config: AppConfig = {
     port: 0,
     tickMs: 1000,
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
-    agents: { claude: { command: '', weeklyQuota: 10 }, codex: { command: '', weeklyQuota: 10 } },
+    agents: { claude: agentConfig('claude'), codex: agentConfig('codex') },
     fallback: { claude: 'codex', codex: 'claude' },
   };
-  const deps = { store, allocator, agents, scripts, executor, fsm, config };
+  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config };
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
@@ -44,6 +58,10 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
     const wf: Workflow = { id: `wf-${steps.map((s) => s.id).join('-')}`, name: 'wf', version: 1, initialStepId, steps, edges, createdAt: now, updatedAt: now };
     await store.workflows.put(wf);
     return wf;
+  }
+
+  function start(wf: Workflow, request = '') {
+    return engine.start({ workflowId: wf.id, contextId: 'ctx1', request });
   }
 
   async function getRun(id: string): Promise<Run> {
@@ -58,13 +76,16 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
     const rec = run.history.at(-1);
     assert.ok(rec && rec.status === 'running', 'a step is running');
     const dir = store.stepDir(runId, rec.index);
-    const step = run.workflow.steps.find((s) => s.id === rec.stepId)!;
-    if (output !== undefined) await writeFile(path.join(dir, step.kind === 'script' ? 'log.txt' : 'last.md'), output);
+    if (output !== undefined) await writeFile(path.join(dir, rec.kind === 'script' ? 'log.txt' : 'last.md'), output);
     await executor.finish(dir, code);
     return dir;
   }
 
-  return { root, projectDir, store, allocator, agents, scripts, executor, fsm, config, deps, engine, context, addWorkflow, getRun, finishCurrent };
+  function promptOf(runId: string, index: number): Promise<string> {
+    return readFile(path.join(store.stepDir(runId, index), 'prompt.md'), 'utf8');
+  }
+
+  return { root, projectDir, store, allocator, catalog, agents, scripts, executor, fsm, config, deps, engine, context, addWorkflow, start, getRun, finishCurrent, promptOf };
 }
 
 function agentStep(id: string, extra: Partial<Step> = {}): Step {
@@ -75,9 +96,13 @@ function scriptStep(id: string, script: string, extra: Partial<Step> = {}): Step
   return { id, name: id.toUpperCase(), kind: 'script', agent: 'codex', dispatch: '', script, position: { x: 0, y: 0 }, ...extra };
 }
 
-function edge(from: string, to: string, outcome = ''): Edge {
-  return { id: `${from}->${to}:${outcome}`, from, to, outcome };
+function edge(from: string, to: string, rule: EdgeRule = { kind: 'always' }): Edge {
+  return { id: `${from}->${to}:${rule.kind}${rule.kind === 'outcome' ? `:${rule.label}` : ''}`, from, to, rule };
 }
+
+const on = (label: string): EdgeRule => ({ kind: 'outcome', label });
+const onError: EdgeRule = { kind: 'error' };
+const fallback: EdgeRule = { kind: 'fallback' };
 
 async function rejectsWithStatus(p: Promise<unknown>, status: number) {
   await assert.rejects(p, (err: unknown) => {
@@ -88,16 +113,20 @@ async function rejectsWithStatus(p: Promise<unknown>, status: number) {
 }
 
 describe('engine start', () => {
-  test('start snapshots and does not dispatch; tick dispatches the initial step', async () => {
+  test('start seeds current from the context and the request and does not dispatch; tick dispatches the initial step', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b', { agent: 'codex' })], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: 'Fix bug #12' });
+    const run = await h.start(wf, 'Fix bug #12');
 
     assert.equal(run.status, 'running');
     assert.equal(run.pendingStepId, 'a');
-    assert.equal(run.tmuxSession, `wf-${run.id}`);
+    assert.equal(run.pauseRequested, false);
     assert.deepEqual(run.workflow, wf);
+    assert.deepEqual(run.context, h.context);
+    assert.equal(run.request, 'Fix bug #12');
+    assert.deepEqual(run.current, { vars: { cwd: h.projectDir }, artifacts: [] });
     assert.deepEqual(run.history, []);
+    assert.deepEqual(await h.getRun(run.id), run);
     assert.equal(h.executor.steps.length, 0);
 
     // The snapshot does not follow later edits of the workflow.
@@ -108,42 +137,62 @@ describe('engine start', () => {
     assert.equal(r.pendingStepId, null);
     assert.equal(r.history.length, 1);
     const rec = r.history[0];
+    const stepDir = h.store.stepDir(run.id, 0);
+    const artifactsDir = h.store.artifactsDir(run.id);
     assert.equal(rec.index, 0);
     assert.equal(rec.stepId, 'a');
     assert.equal(rec.stepName, 'A');
+    assert.equal(rec.kind, 'agent');
     assert.equal(rec.status, 'running');
     assert.equal(rec.agent, 'claude');
     assert.equal(rec.preferredAgent, 'claude');
     assert.equal(rec.allocationReason, 'preferred');
+    assert.deepEqual(rec.context, run.current);
+    assert.deepEqual(rec.protocol, { outcomes: [], outcomeRequired: false, artifactsDir });
+    assert.deepEqual(rec.artifactsOut, []);
+    assert.ok(rec.prompt);
+    assert.equal(rec.report, undefined);
+    assert.equal(rec.messageArtifact, undefined);
 
-    const stepDir = h.store.stepDir(run.id, 0);
-    assert.deepEqual(h.executor.ensured, [{ session: `wf-${run.id}`, cwd: h.projectDir }]);
+    assert.deepEqual(h.executor.ensured, [{ runId: run.id, cwd: h.projectDir }]);
     assert.equal(h.executor.steps.length, 1);
-    const call = h.executor.steps[0];
-    assert.equal(call.session, `wf-${run.id}`);
-    assert.equal(call.windowName, 'step-0');
-    assert.equal(call.cwd, h.projectDir);
-    assert.equal(call.stepDir, stepDir);
-    assert.equal(call.command, `fake-claude < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`);
-    assert.deepEqual(call.env, {
-      WF_RUN_ID: run.id,
-      WF_STEP_INDEX: '0',
-      WF_STEP_DIR: stepDir,
-      WF_CWD: h.projectDir,
-      WF_VARS_JSON: '{}',
+    assert.deepEqual(h.executor.steps[0], {
+      runId: run.id,
+      stepIndex: 0,
+      cwd: h.projectDir,
+      command: `fake-claude < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`,
+      env: {
+        WF_RUN_ID: run.id,
+        WF_STEP_INDEX: '0',
+        WF_STEP_DIR: stepDir,
+        WF_CWD: h.projectDir,
+        WF_REQUEST: 'Fix bug #12',
+        WF_ARTIFACTS_DIR: artifactsDir,
+        WF_ARTIFACTS_JSON: '[]',
+        WF_VARS_JSON: JSON.stringify({ cwd: h.projectDir }),
+        WF_VAR_CWD: h.projectDir,
+      },
+      stepDir,
     });
 
-    const inv = h.agents.adapters.claude.commands[0];
-    assert.deepEqual(inv, {
+    assert.deepEqual(h.agents.adapters.claude.commands[0], {
       promptFile: path.join(stepDir, 'prompt.md'),
       logFile: path.join(stepDir, 'log.txt'),
       lastMessageFile: path.join(stepDir, 'last.md'),
       cwd: h.projectDir,
     });
-    const prompt = await readFile(inv.promptFile, 'utf8');
-    assert.match(prompt, /# Project context\n\nA TypeScript project\./);
-    assert.match(prompt, /# Task\n\ndo a\n\nFix bug #12/);
-    assert.ok(!prompt.includes('# Previous step'));
+    // The prompt file is the stored prompt, rendered by the fsm; the first step has no previous step.
+    const prompt = await h.promptOf(run.id, 0);
+    assert.equal(prompt, h.fsm.renderPrompt(rec.prompt));
+    assert.ok(prompt.includes('Fix bug #12'));
+    assert.ok(prompt.includes('do a'));
+    assert.equal(h.fsm.composed.length, 1);
+    assert.equal(h.fsm.composed[0].previous, undefined);
+    assert.equal(h.fsm.composed[0].step.id, 'a');
+    assert.deepEqual(h.fsm.composed[0].project, { text: 'A TypeScript project.', cwd: h.projectDir });
+    assert.equal(h.fsm.composed[0].request, 'Fix bug #12');
+    assert.deepEqual(h.fsm.composed[0].context, run.current);
+    assert.deepEqual(h.fsm.composed[0].protocol, rec.protocol);
 
     assert.deepEqual(h.allocator.requests, [{ preferred: 'claude', runId: run.id, stepId: 'a' }]);
     assert.deepEqual(h.allocator.recorded, [{ agent: 'claude', runId: run.id }]);
@@ -151,16 +200,34 @@ describe('engine start', () => {
     // Ticking again while the step runs changes nothing.
     await h.engine.tick();
     assert.equal(h.executor.steps.length, 1);
-    assert.deepEqual((await h.getRun(run.id)).history, r.history);
+    assert.deepEqual(await h.getRun(run.id), r);
   });
 
-  test('start rejects unknown workflow/context with 404 and a workflow without initial step with 409', async () => {
+  test('start rejects an unknown workflow or context with 404', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    await rejectsWithStatus(h.engine.start({ workflowId: 'nope', contextId: 'ctx1', initialDispatch: '' }), 404);
-    await rejectsWithStatus(h.engine.start({ workflowId: wf.id, contextId: 'nope', initialDispatch: '' }), 404);
-    const empty = await h.addWorkflow([agentStep('x')], [], null);
-    await rejectsWithStatus(h.engine.start({ workflowId: empty.id, contextId: 'ctx1', initialDispatch: '' }), 409);
+    await rejectsWithStatus(h.engine.start({ workflowId: 'nope', contextId: 'ctx1', request: '' }), 404);
+    await rejectsWithStatus(h.engine.start({ workflowId: wf.id, contextId: 'nope', request: '' }), 404);
+    assert.equal((await h.store.runs.list()).length, 0);
+  });
+
+  test('start rejects an invalid workflow with 409 and its problems, and one without an initial step', async () => {
+    const h = await harness();
+    const badModel = await h.addWorkflow([agentStep('a', { model: 'gpt-5' })], []);
+    await assert.rejects(h.start(badModel), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 409);
+      assert.ok(err.problems && err.problems.length > 0, 'problems are attached');
+      assert.ok(err.message.includes(err.problems[0]), 'the message carries the problems');
+      return true;
+    });
+
+    const noDispatch = await h.addWorkflow([agentStep('x', { dispatch: '  ' })], []);
+    await rejectsWithStatus(h.start(noDispatch), 409);
+
+    const noInitial = await h.addWorkflow([agentStep('y')], [], null);
+    await rejectsWithStatus(h.start(noInitial), 409);
+
     assert.equal((await h.store.runs.list()).length, 0);
   });
 
@@ -168,7 +235,7 @@ describe('engine start', () => {
     const h = await harness();
     h.allocator.exhausted.add('claude');
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     const rec = (await h.getRun(run.id)).history[0];
     assert.equal(rec.preferredAgent, 'claude');
@@ -184,7 +251,7 @@ describe('engine model settings', () => {
   test('dispatches an agent step with its model and effort and records them', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a', { model: 'opus', effort: 'high' })], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
 
     assert.deepEqual(h.agents.adapters.claude.settings, [{ model: 'opus', effort: 'high' }]);
@@ -193,24 +260,30 @@ describe('engine model settings', () => {
     assert.equal(rec.effort, 'high');
   });
 
-  test('a fallback agent keeps the effort but runs its own default model', async () => {
+  test('a fallback agent drops the model and keeps only an effort it lists', async () => {
     const h = await harness();
     h.allocator.exhausted.add('claude');
-    const wf = await h.addWorkflow([agentStep('a', { model: 'opus', effort: 'max' })], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const wf = await h.addWorkflow(
+      [agentStep('a', { model: 'opus', effort: 'max' }), agentStep('b', { model: 'opus', effort: 'high' })],
+      [edge('a', 'b')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ok');
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.codex.settings, [{ effort: 'max' }]);
-    const rec = (await h.getRun(run.id)).history[0];
-    assert.equal(rec.agent, 'codex');
-    assert.equal(rec.model, undefined);
-    assert.equal(rec.effort, 'max');
+    assert.deepEqual(h.agents.adapters.codex.settings, [{}, { effort: 'high' }]);
+    const [a, b] = (await h.getRun(run.id)).history;
+    assert.equal(a.agent, 'codex');
+    assert.ok(!('model' in a) && !('effort' in a));
+    assert.equal(b.model, undefined);
+    assert.equal(b.effort, 'high');
   });
 
   test('a step without settings leaves the agent on its defaults', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
 
     assert.deepEqual(h.agents.adapters.claude.settings, [{}]);
@@ -222,7 +295,7 @@ describe('engine model settings', () => {
     const h = await harness();
     h.agents.adapters.claude.rejectSettings = 'agents.claude.command has no {model_args} placeholder';
     const wf = await h.addWorkflow([agentStep('a', { effort: 'low' })], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
 
     const r = await h.getRun(run.id);
@@ -232,38 +305,240 @@ describe('engine model settings', () => {
   });
 });
 
+describe('engine run context', () => {
+  test('the request reaches every step: later prompts and script environments', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow(
+      [agentStep('plan'), scriptStep('check', 'npm test'), agentStep('review', { agent: 'codex' })],
+      [edge('plan', 'check'), edge('check', 'review')],
+    );
+    const run = await h.start(wf, 'Add a login page');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'planned');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'green');
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => x.stepId), ['plan', 'check', 'review']);
+    assert.ok((await h.promptOf(run.id, 0)).includes('Add a login page'));
+    assert.ok((await h.promptOf(run.id, 2)).includes('Add a login page'), 'a later step sees the request');
+    assert.deepEqual(h.fsm.composed.map((c) => c.request), ['Add a login page', 'Add a login page']);
+    assert.deepEqual(h.executor.steps.map((s) => s.env?.WF_REQUEST), ['Add a login page', 'Add a login page', 'Add a login page']);
+    assert.equal(r.request, 'Add a login page');
+  });
+
+  test('the step message is written to <index>-<slug>.md, registered, and named to the next step', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow(
+      [agentStep('review', { name: 'Review Code!' }), agentStep('fix'), agentStep('merge')],
+      [edge('review', 'fix', on('changes')), edge('review', 'merge', on('approved'))],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const output = 'Two issues found.\n**OUTCOME:** changes';
+    await h.finishCurrent(run.id, 0, output);
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    const rec = r.history[0];
+    const artifactsDir = h.store.artifactsDir(run.id);
+    assert.equal(rec.messageArtifact, '0-review-code.md');
+    assert.deepEqual(rec.artifactsOut, [], 'the message is not counted as an extra artifact');
+    assert.equal(await readFile(path.join(artifactsDir, '0-review-code.md'), 'utf8'), output);
+    assert.equal(r.current.artifacts.length, 1);
+    const [message] = r.current.artifacts;
+    assert.equal(message.name, '0-review-code.md');
+    assert.deepEqual(message.producedBy, { stepIndex: 0, stepName: 'Review Code!' });
+    assert.equal(message.bytes, Buffer.byteLength(output));
+    assert.ok(!Number.isNaN(Date.parse(message.createdAt)));
+
+    // The next step is told about the previous step and its message artifact.
+    assert.equal(r.history[1].stepId, 'fix');
+    assert.deepEqual(h.fsm.composed[1].previous, { stepName: 'Review Code!', outcome: 'changes', messageArtifact: '0-review-code.md' });
+    assert.deepEqual(r.history[1].context.artifacts, r.current.artifacts);
+    assert.ok((await h.promptOf(run.id, 1)).includes('0-review-code.md'));
+
+    // The artifact route serves registered names only.
+    assert.equal(await h.engine.artifact(run.id, '0-review-code.md'), output);
+    assert.equal(await h.engine.artifact(run.id, '0-review-code.md', 7), 'changes');
+    await rejectsWithStatus(h.engine.artifact(run.id, 'nope.md'), 404);
+    await rejectsWithStatus(h.engine.artifact(run.id, '../steps/0/prompt.md'), 404);
+    await rejectsWithStatus(h.engine.artifact('missing', '0-review-code.md'), 404);
+  });
+
+  test('a script that writes files into WF_ARTIFACTS_DIR gets them registered with producedBy', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow(
+      [scriptStep('plan', 'echo plan > "$WF_ARTIFACTS_DIR/plan.md"'), agentStep('implement')],
+      [edge('plan', 'implement')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+
+    // The "script" writes into the directory it was given.
+    const dir = h.executor.steps[0].env?.WF_ARTIFACTS_DIR;
+    assert.equal(dir, h.store.artifactsDir(run.id));
+    assert.equal(h.executor.steps[0].env?.WF_ARTIFACTS_JSON, '[]');
+    await writeFile(path.join(dir!, 'plan.md'), '# Plan\n1. login form\n');
+    await writeFile(path.join(dir!, 'notes.txt'), 'n');
+    await mkdir(path.join(dir!, 'scratch')); // directories are not artifacts
+    await h.finishCurrent(run.id, 0, 'planned');
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    const rec = r.history[0];
+    assert.equal(rec.messageArtifact, '0-plan.md');
+    assert.deepEqual(rec.artifactsOut, ['notes.txt', 'plan.md']);
+    assert.deepEqual(r.current.artifacts.map((a) => a.name), ['0-plan.md', 'notes.txt', 'plan.md']);
+    const plan = r.current.artifacts.find((a) => a.name === 'plan.md')!;
+    assert.deepEqual(plan.producedBy, { stepIndex: 0, stepName: 'PLAN' });
+    assert.equal(plan.bytes, Buffer.byteLength('# Plan\n1. login form\n'));
+
+    // The next step sees them in its environment and its prompt.
+    assert.deepEqual(JSON.parse(h.executor.steps[1].env!.WF_ARTIFACTS_JSON), r.current.artifacts);
+    assert.deepEqual(h.fsm.composed[0].context.artifacts, r.current.artifacts);
+    const prompt = await h.promptOf(run.id, 1);
+    assert.ok(prompt.includes('plan.md'));
+    assert.equal(await h.engine.artifact(run.id, 'plan.md'), '# Plan\n1. login form\n');
+
+    // Files already registered are not claimed again by a later step.
+    await writeFile(path.join(dir!, 'plan.md'), '# Plan v2\n');
+    await writeFile(path.join(dir!, 'review.md'), 'looks good');
+    await h.finishCurrent(run.id, 0, 'implemented');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.equal(r.history[1].messageArtifact, '1-implement.md');
+    assert.deepEqual(r.history[1].artifactsOut, ['review.md']);
+    assert.deepEqual(r.current.artifacts.map((a) => [a.name, a.producedBy.stepIndex]), [
+      ['0-plan.md', 0],
+      ['notes.txt', 0],
+      ['plan.md', 0],
+      ['1-implement.md', 1],
+      ['review.md', 1],
+    ]);
+  });
+
+  test('a step with no message still gets an (empty) message artifact', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.history[0].messageArtifact, '0-a.md');
+    assert.deepEqual(r.history[0].report, { vars: {} });
+    assert.equal(await h.engine.artifact(run.id, '0-a.md'), '');
+    assert.deepEqual(h.fsm.composed[1].previous, { stepName: 'A', messageArtifact: '0-a.md' });
+  });
+
+  test('a cwd var moves later steps; a relative cwd resolves against the reporting step', async () => {
+    const h = await harness();
+    const worktree = path.join(h.root, 'worktree');
+    await mkdir(path.join(worktree, 'sub'), { recursive: true });
+    const wf = await h.addWorkflow(
+      [agentStep('setup'), agentStep('work', { agent: 'codex' }), scriptStep('more', 'ls')],
+      [edge('setup', 'work'), edge('work', 'more')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, `worktree ready\nVARS: {"cwd": "${worktree}"}`);
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history[0].report?.vars, { cwd: worktree });
+    assert.equal(r.history[0].context.vars.cwd, h.projectDir, 'the record keeps the cwd it ran in');
+    assert.equal(r.current.vars.cwd, worktree);
+    assert.equal(r.context.cwd, h.projectDir, 'the context snapshot is never written');
+    assert.equal(r.history[1].context.vars.cwd, worktree);
+    const call = h.executor.steps[1];
+    assert.equal(call.cwd, worktree);
+    assert.equal(call.stepIndex, 1);
+    assert.equal(call.env?.WF_CWD, worktree);
+    assert.equal(call.env?.WF_VAR_CWD, worktree);
+    assert.deepEqual(h.fsm.composed[1].project, { text: 'A TypeScript project.', cwd: worktree });
+    assert.equal(h.agents.adapters.codex.commands[0].cwd, worktree);
+    assert.ok((await h.promptOf(run.id, 1)).includes(worktree));
+
+    await h.finishCurrent(run.id, 0, 'VARS: {"cwd": "sub"}');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.current.vars.cwd, path.join(worktree, 'sub'));
+    assert.equal(h.executor.steps[2].cwd, path.join(worktree, 'sub'));
+    assert.equal(h.scripts.calls[0].inv.cwd, path.join(worktree, 'sub'));
+  });
+
+  test('a cwd var pointing at a missing directory fails the run with a clear error', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'VARS: {"cwd": "/definitely/not/here"}');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'working directory does not exist: /definitely/not/here');
+    assert.equal(r.history.length, 1);
+    assert.equal(h.executor.steps.length, 1);
+  });
+
+  test('VARS merge into current.vars and reach later steps as environment and prompt', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow(
+      [agentStep('a'), scriptStep('b', 'echo'), agentStep('c')],
+      [edge('a', 'b'), edge('b', 'c')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'done\nVARS: {"branch": "feat/x", "pr-number": 42}');
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history[0].report?.vars, { branch: 'feat/x', 'pr-number': '42' });
+    assert.deepEqual(r.current.vars, { cwd: h.projectDir, branch: 'feat/x', 'pr-number': '42' });
+    const env = h.executor.steps[1].env!;
+    assert.equal(env.WF_VAR_BRANCH, 'feat/x');
+    assert.equal(env.WF_VAR_PR_NUMBER, '42');
+    assert.deepEqual(JSON.parse(env.WF_VARS_JSON), r.current.vars);
+
+    await h.finishCurrent(run.id, 0, 'VARS: {"branch": "feat/y", "tests": 12}');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.current.vars, { cwd: h.projectDir, branch: 'feat/y', 'pr-number': '42', tests: '12' });
+    assert.deepEqual(h.fsm.composed[1].context.vars, r.current.vars);
+    const prompt = await h.promptOf(run.id, 2);
+    assert.ok(prompt.includes('feat/y') && prompt.includes('42'));
+    assert.equal(h.executor.steps[2].env?.WF_VAR_TESTS, '12');
+  });
+});
+
 describe('engine transitions', () => {
-  test('OUTCOME selects the matching edge and the next prompt sees the previous step', async () => {
+  test('OUTCOME selects the matching edge; finishing and the next dispatch happen in one tick', async () => {
     const h = await harness();
     const wf = await h.addWorkflow(
       [agentStep('review'), agentStep('merge'), agentStep('fix')],
-      [edge('review', 'merge', 'approved'), edge('review', 'fix', 'changes')],
+      [edge('review', 'merge', on('approved')), edge('review', 'fix', on('changes'))],
     );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history[0].protocol.outcomes, ['approved', 'changes']);
+    assert.equal((await h.getRun(run.id)).history[0].protocol.outcomeRequired, true);
 
-    const firstPrompt = await readFile(path.join(h.store.stepDir(run.id, 0), 'prompt.md'), 'utf8');
-    assert.match(firstPrompt, /OUTCOME: <label>` where <label> is exactly one of: approved, changes/);
-
-    const dir0 = await h.finishCurrent(run.id, 0, 'Two issues found.\n**OUTCOME:** Changes');
+    await h.finishCurrent(run.id, 0, 'Two issues found.\nOUTCOME: Changes');
     await h.engine.tick();
 
     let r = await h.getRun(run.id);
     const rec = r.history[0];
     assert.equal(rec.status, 'succeeded');
     assert.equal(rec.exitCode, 0);
-    assert.equal(rec.outcome, 'Changes');
-    assert.equal(rec.lastMessage, 'Two issues found.\n**OUTCOME:** Changes');
-    assert.deepEqual(rec.varsOut, {});
+    assert.deepEqual(rec.report, { outcome: 'Changes', vars: {} });
     assert.ok(rec.finishedAt);
-    assert.equal(await readFile(path.join(dir0, 'last.md'), 'utf8'), rec.lastMessage);
-
-    // Finish processing and the next dispatch happen in the same tick.
+    assert.equal(rec.error, undefined);
     assert.equal(r.history.length, 2);
     assert.equal(r.history[1].stepId, 'fix');
     assert.equal(r.history[1].status, 'running');
-    const prompt = await readFile(path.join(h.store.stepDir(run.id, 1), 'prompt.md'), 'utf8');
-    assert.match(prompt, /# Previous step\n\nStep: REVIEW\nOutcome: Changes\n\nLast message:\n\nTwo issues found\./);
 
     await h.finishCurrent(run.id, 0, 'fixed');
     await h.engine.tick();
@@ -279,115 +554,47 @@ describe('engine transitions', () => {
     const h = await harness();
     const wf = await h.addWorkflow(
       [agentStep('a'), agentStep('b'), agentStep('recover')],
-      [edge('a', 'b'), edge('a', 'recover', 'error')],
+      [edge('a', 'b'), edge('a', 'recover', onError)],
     );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     await h.finishCurrent(run.id, 2, 'crashed');
     await h.engine.tick();
     let r = await h.getRun(run.id);
     assert.equal(r.history[0].status, 'failed');
     assert.equal(r.history[0].exitCode, 2);
+    assert.equal(r.history[0].messageArtifact, '0-a.md');
     assert.equal(r.history[1].stepId, 'recover');
+    assert.deepEqual(h.fsm.composed[1].previous, { stepName: 'A', messageArtifact: '0-a.md' });
 
     await h.finishCurrent(run.id, 1);
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.equal(r.status, 'failed');
-    assert.equal(r.error, 'agent exited 1');
+    assert.equal(r.error, 'step exited 1');
     assert.equal(r.history[1].status, 'failed');
-    assert.equal(r.history[1].lastMessage, undefined);
   });
 
-  test('an unmatched outcome without a wildcard fails the run', async () => {
+  test('an unmatched outcome takes the fallback edge, or fails the run without one', async () => {
     const h = await harness();
     const wf = await h.addWorkflow(
-      [agentStep('a'), agentStep('b'), agentStep('c')],
-      [edge('a', 'b', 'yes'), edge('a', 'c', 'no')],
+      [agentStep('a'), agentStep('b'), agentStep('c'), agentStep('d')],
+      [edge('a', 'b', on('yes')), edge('a', 'c', fallback), edge('c', 'b', on('yes')), edge('c', 'd', on('no'))],
     );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'OUTCOME: maybe');
     await h.engine.tick();
-    const r = await h.getRun(run.id);
-    assert.equal(r.status, 'failed');
-    assert.equal(r.error, 'no edge for outcome maybe');
-    assert.equal(r.history[0].status, 'succeeded');
-    assert.equal(r.pendingStepId, null);
-  });
-
-  test('VARS merge into run.vars, reach later steps as env and prompt, and cwd overrides the directory', async () => {
-    const h = await harness();
-    const worktree = path.join(h.root, 'worktree');
-    await mkdir(path.join(worktree, 'sub'), { recursive: true });
-    const wf = await h.addWorkflow(
-      [agentStep('setup'), agentStep('work', { agent: 'codex' }), agentStep('more')],
-      [edge('setup', 'work'), edge('work', 'more')],
-    );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
-    await h.engine.tick();
-    await h.finishCurrent(run.id, 0, `done\nVARS: {"cwd": "${worktree}", "branch": "feat/x", "pr-number": 42}`);
-    await h.engine.tick();
-
     let r = await h.getRun(run.id);
-    assert.deepEqual(r.history[0].varsOut, { cwd: worktree, branch: 'feat/x', 'pr-number': '42' });
-    assert.deepEqual(r.vars, { cwd: worktree, branch: 'feat/x', 'pr-number': '42' });
+    assert.equal(r.history[1].stepId, 'c');
 
-    const call = h.executor.steps[1];
-    assert.equal(call.cwd, worktree);
-    assert.equal(call.windowName, 'step-1');
-    assert.equal(call.env?.WF_CWD, worktree);
-    assert.equal(call.env?.WF_STEP_INDEX, '1');
-    assert.equal(call.env?.WF_VAR_CWD, worktree);
-    assert.equal(call.env?.WF_VAR_BRANCH, 'feat/x');
-    assert.equal(call.env?.WF_VAR_PR_NUMBER, '42');
-    assert.deepEqual(JSON.parse(call.env!.WF_VARS_JSON), r.vars);
-    assert.equal(h.agents.adapters.codex.commands[0].cwd, worktree);
-
-    const prompt = await readFile(path.join(h.store.stepDir(run.id, 1), 'prompt.md'), 'utf8');
-    assert.match(prompt, new RegExp(`Working directory: ${worktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-    assert.match(prompt, /# Variables\n\ncwd: .*\nbranch: feat\/x\npr-number: 42/);
-    assert.ok(!prompt.includes('do setup'), 'run dispatch and other steps stay out');
-
-    // Later VARS override earlier keys; a relative cwd resolves against the emitting step's cwd.
-    await h.finishCurrent(run.id, 0, 'VARS: {"branch": "feat/y", "cwd": "sub"}');
+    await h.finishCurrent(run.id, 0, 'OUTCOME: maybe');
     await h.engine.tick();
     r = await h.getRun(run.id);
-    assert.deepEqual(r.vars, { cwd: path.join(worktree, 'sub'), branch: 'feat/y', 'pr-number': '42' });
-    assert.equal(h.executor.steps[2].cwd, path.join(worktree, 'sub'));
-  });
-
-  test('a cwd var pointing at a missing directory fails the run with a clear error', async () => {
-    const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
-    await h.engine.tick();
-    await h.finishCurrent(run.id, 0, 'VARS: {"cwd": "/definitely/not/here"}');
-    await h.engine.tick();
-    const r = await h.getRun(run.id);
     assert.equal(r.status, 'failed');
-    assert.equal(r.error, 'working directory does not exist: /definitely/not/here');
-    assert.equal(r.history.length, 1);
-    assert.equal(h.executor.steps.length, 1);
-  });
-
-  test('re-entering the initial step repeats the run dispatch', async () => {
-    const h = await harness();
-    const wf = await h.addWorkflow(
-      [agentStep('impl'), agentStep('review')],
-      [edge('impl', 'review'), edge('review', 'impl', 'changes'), edge('review', 'impl', 'unused'), edge('review', 'impl', '*')],
-    );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: 'Add login' });
-    await h.engine.tick();
-    await h.finishCurrent(run.id, 0, 'implemented');
-    await h.engine.tick();
-    const reviewPrompt = await readFile(path.join(h.store.stepDir(run.id, 1), 'prompt.md'), 'utf8');
-    assert.ok(!reviewPrompt.includes('Add login'));
-    await h.finishCurrent(run.id, 0, 'OUTCOME: changes');
-    await h.engine.tick();
-    const again = await readFile(path.join(h.store.stepDir(run.id, 2), 'prompt.md'), 'utf8');
-    assert.match(again, /do impl\n\nAdd login/);
-    assert.match(again, /Step: REVIEW\nOutcome: changes/);
+    assert.match(r.error ?? '', /no edge for outcome maybe/);
+    assert.equal(r.history[1].status, 'succeeded');
+    assert.equal(r.pendingStepId, null);
   });
 });
 
@@ -395,7 +602,7 @@ describe('engine pause, resume, cancel', () => {
   test('pause takes effect at the step boundary and resume dispatches the pending step', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
 
     let r = await h.engine.pause(run.id);
@@ -432,10 +639,10 @@ describe('engine pause, resume, cancel', () => {
     assert.equal(h.executor.steps.length, 2);
   });
 
-  test('pause before the first dispatch, and resume clearing a pending request', async () => {
+  test('pause before the first dispatch, and resume withdrawing a pending pause', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.pause(run.id);
     await h.engine.tick();
     assert.equal((await h.getRun(run.id)).status, 'paused');
@@ -457,9 +664,9 @@ describe('engine pause, resume, cancel', () => {
   test('cancel kills the session, fails the running step and stops the run', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
-    assert.ok(h.executor.sessions.has(run.tmuxSession));
+    assert.ok(h.executor.sessions.has(run.id));
 
     const r = await h.engine.cancel(run.id);
     assert.equal(r.status, 'cancelled');
@@ -467,8 +674,8 @@ describe('engine pause, resume, cancel', () => {
     assert.equal(r.history[0].status, 'failed');
     assert.equal(r.history[0].error, 'cancelled');
     assert.ok(r.history[0].finishedAt);
-    assert.deepEqual(h.executor.killed, [run.tmuxSession]);
-    assert.ok(!h.executor.sessions.has(run.tmuxSession));
+    assert.deepEqual(h.executor.killed, [run.id]);
+    assert.ok(!h.executor.sessions.has(run.id));
     assert.deepEqual(await h.getRun(run.id), r);
 
     // Even if the step's exit lands later, a cancelled run is never advanced.
@@ -485,7 +692,7 @@ describe('engine pause, resume, cancel', () => {
   test('cancel works on a paused run and unknown runs are 404', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.pause(run.id);
     await h.engine.tick();
     const r = await h.engine.cancel(run.id);
@@ -495,27 +702,32 @@ describe('engine pause, resume, cancel', () => {
     await rejectsWithStatus(h.engine.resume('missing'), 404);
     await rejectsWithStatus(h.engine.cancel('missing'), 404);
     await rejectsWithStatus(h.engine.stepLog('missing', 0), 404);
+    await rejectsWithStatus(h.engine.stepPrompt('missing', 0), 404);
   });
 });
 
 describe('engine script steps and limits', () => {
-  test('script steps bypass the allocator and report through their log', async () => {
+  test('script steps skip the allocator, get no prompt, and report through their log', async () => {
     const h = await harness();
     const wf = await h.addWorkflow(
       [scriptStep('check', 'npm test\necho "OUTCOME: green"'), agentStep('ship'), agentStep('fix')],
-      [edge('check', 'ship', 'green'), edge('check', 'fix', 'red')],
+      [edge('check', 'ship', on('green')), edge('check', 'fix', on('red'))],
     );
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: 'ignored by scripts' });
+    const run = await h.start(wf, 'ship it');
     await h.engine.tick();
 
     let r = await h.getRun(run.id);
     const rec = r.history[0];
+    assert.equal(rec.kind, 'script');
     assert.equal(rec.agent, 'codex');
     assert.equal(rec.preferredAgent, 'codex');
     assert.equal(rec.allocationReason, 'script');
+    assert.equal(rec.prompt, undefined);
+    assert.deepEqual(rec.protocol, { outcomes: ['green', 'red'], outcomeRequired: true, artifactsDir: h.store.artifactsDir(run.id) });
     assert.equal(h.allocator.requests.length, 0);
     assert.equal(h.allocator.recorded.length, 0);
     assert.equal(h.agents.adapters.codex.commands.length, 0);
+    assert.equal(h.fsm.composed.length, 0);
     assert.equal(h.scripts.calls.length, 1);
     assert.equal(h.scripts.calls[0].source, 'npm test\necho "OUTCOME: green"');
     const stepDir = h.store.stepDir(run.id, 0);
@@ -523,14 +735,14 @@ describe('engine script steps and limits', () => {
     assert.ok(!existsSync(path.join(stepDir, 'prompt.md')), 'no prompt for scripts');
     assert.match(h.executor.steps[0].command, /script\.sh/);
     assert.equal(h.executor.steps[0].env?.WF_RUN_ID, run.id);
+    assert.equal(h.executor.steps[0].env?.WF_REQUEST, 'ship it');
 
     await h.finishCurrent(run.id, 0, '12 passing\nOUTCOME: green\nVARS: {"tests": 12}\n');
     await h.engine.tick();
     r = await h.getRun(run.id);
-    assert.equal(r.history[0].outcome, 'green');
-    assert.equal(r.history[0].lastMessage, '12 passing\nOUTCOME: green\nVARS: {"tests": 12}');
-    assert.deepEqual(r.vars, { tests: '12' });
-    assert.equal(await readFile(path.join(stepDir, 'last.md'), 'utf8'), r.history[0].lastMessage);
+    assert.deepEqual(r.history[0].report, { outcome: 'green', vars: { tests: '12' } });
+    assert.equal(await h.engine.artifact(run.id, '0-check.md'), '12 passing\nOUTCOME: green\nVARS: {"tests": 12}');
+    assert.deepEqual(r.current.vars, { cwd: h.projectDir, tests: '12' });
     assert.equal(r.history[1].stepId, 'ship');
     assert.equal(h.allocator.requests.length, 1);
   });
@@ -538,7 +750,7 @@ describe('engine script steps and limits', () => {
   test('a run that would exceed maxStepsPerRun fails with "step limit reached"', async () => {
     const h = await harness({ maxStepsPerRun: 2 });
     const wf = await h.addWorkflow([agentStep('loop')], [edge('loop', 'loop')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     await h.finishCurrent(run.id, 0);
     await h.engine.tick();
@@ -558,24 +770,25 @@ describe('engine recovery and robustness', () => {
   test('after a restart a running step with an exit file is processed', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf, 'go');
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'VARS: {"k": "v"}');
 
-    // Simulate a server restart: a new engine over the same store, tmux and files.
+    // Simulate a server restart: a new engine over the same store, sessions and files.
     const restarted = createEngine(h.deps);
     await restarted.tick();
     const r = await h.getRun(run.id);
     assert.equal(r.history[0].status, 'succeeded');
-    assert.deepEqual(r.vars, { k: 'v' });
+    assert.deepEqual(r.current.vars, { cwd: h.projectDir, k: 'v' });
+    assert.deepEqual(r.current.artifacts.map((a) => a.name), ['0-a.md']);
     assert.equal(r.history[1].stepId, 'b');
     assert.equal(r.history[1].status, 'running');
   });
 
   test('after a restart a running step with no exit file and a dead session fails with 137', async () => {
     const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('c')], [edge('a', 'b')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
     await h.engine.tick();
 
     // Session still alive: still running.
@@ -583,34 +796,34 @@ describe('engine recovery and robustness', () => {
     await restarted.tick();
     assert.equal((await h.getRun(run.id)).history[0].status, 'running');
 
-    h.executor.sessions.clear(); // tmux server died with the machine
+    h.executor.sessions.clear(); // the session died with the machine
     await restarted.tick();
     const r = await h.getRun(run.id);
     assert.equal(r.history[0].status, 'failed');
     assert.equal(r.history[0].exitCode, 137);
-    assert.match(r.history[0].error ?? '', /tmux session ended/);
+    assert.match(r.history[0].error ?? '', /session ended/);
     assert.equal(r.status, 'failed');
-    assert.equal(r.error, 'agent exited 137');
+    assert.equal(r.error, 'step exited 137');
   });
 
   test('a dead session with no exit file follows the error edge when present', async () => {
     const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('rescue')], [edge('a', 'b'), edge('a', 'rescue', 'error')]);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('rescue')], [edge('a', 'b'), edge('a', 'rescue', onError)]);
+    const run = await h.start(wf);
     await h.engine.tick();
     h.executor.sessions.clear();
     await h.engine.tick();
     const r = await h.getRun(run.id);
     assert.equal(r.history[0].exitCode, 137);
     assert.equal(r.history[1].stepId, 'rescue');
-    assert.ok(h.executor.sessions.has(run.tmuxSession), 'session recreated for the next step');
+    assert.ok(h.executor.sessions.has(run.id), 'session recreated for the next step');
   });
 
-  test('one bad run is failed with its error and the others still advance', async () => {
+  test('a run that fails does not stop the pass: it is failed with its error and the others advance', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const bad = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
-    const good = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const bad = await h.start(wf);
+    const good = await h.start(wf);
     // Corrupt the bad run's snapshot so dispatch throws.
     const b = await h.getRun(bad.id);
     b.pendingStepId = 'ghost';
@@ -628,8 +841,8 @@ describe('engine recovery and robustness', () => {
   test('a store that cannot read one run does not stop the tick', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const bad = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
-    const good = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const bad = await h.start(wf);
+    const good = await h.start(wf);
     h.store.runs.failOn = bad.id;
     const origError = console.error;
     console.error = () => {};
@@ -641,10 +854,23 @@ describe('engine recovery and robustness', () => {
     assert.equal((await h.getRun(good.id)).history.length, 1);
   });
 
+  test('a running run with neither a pending nor a running step is failed as stalled', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    const stored = await h.getRun(run.id);
+    stored.pendingStepId = null;
+    await h.store.runs.put(stored);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'run has no pending or running step');
+  });
+
   test('runStep failure marks the step and run failed', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     h.executor.failRunStep = 'tmux exploded';
     await h.engine.tick();
     const r = await h.getRun(run.id);
@@ -653,23 +879,68 @@ describe('engine recovery and robustness', () => {
     assert.match(r.error ?? '', /could not start step: tmux exploded/);
   });
 
+  test('the step record is saved before the executor launches it', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    let seen: Run | undefined;
+    const runStep = h.executor.runStep.bind(h.executor);
+    h.executor.runStep = async (opts) => {
+      seen = await h.store.runs.get(opts.runId);
+      return runStep(opts);
+    };
+    await h.engine.tick();
+    assert.ok(seen);
+    assert.equal(seen.history.length, 1);
+    assert.equal(seen.history[0].status, 'running');
+    assert.equal(seen.pendingStepId, null);
+  });
+
   test('concurrent ticks do not dispatch the same step twice', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    await h.start(wf);
     await Promise.all([h.engine.tick(), h.engine.tick(), h.engine.tick()]);
     assert.equal(h.executor.steps.length, 1);
     const tick = h.engine.tick;
     await tick(); // unbound call, as with setInterval(engine.tick)
     assert.equal(h.executor.steps.length, 1);
   });
+
+  test('a pause issued while a tick is dispatching waits for it and is not lost', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    const allocate = h.allocator.allocate.bind(h.allocator);
+    h.allocator.allocate = async (req) => {
+      entered();
+      await gate;
+      return allocate(req);
+    };
+
+    const ticking = h.engine.tick();
+    await inside;
+    const pausing = h.engine.pause(run.id);
+    release();
+    await ticking;
+    const paused = await pausing;
+    assert.equal(paused.pauseRequested, true);
+    assert.equal(paused.history.length, 1, 'pause ran after the dispatch was saved');
+    const r = await h.getRun(run.id);
+    assert.equal(r.pauseRequested, true);
+    assert.equal(r.history.length, 1);
+  });
 });
 
-describe('engine logs and attach', () => {
+describe('engine logs, prompts and attach', () => {
   test('stepLog returns the tail of log.txt', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     assert.equal(await h.engine.stepLog(run.id, 0), '', 'missing log is empty');
     const log = 'x'.repeat(30_000) + 'END';
@@ -684,14 +955,42 @@ describe('engine logs and attach', () => {
   test('stepLog does not start with a broken UTF-8 sequence', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.engine.start({ workflowId: wf.id, contextId: 'ctx1', initialDispatch: '' });
+    const run = await h.start(wf);
     await h.engine.tick();
     await writeFile(path.join(h.store.stepDir(run.id, 0), 'log.txt'), 'ééé');
     assert.equal(await h.engine.stepLog(run.id, 0, 3), 'é');
   });
 
-  test('attachCommand targets the run session', async () => {
+  test('stepPrompt returns the prompt as sent; 404 for script steps and unknown steps', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), scriptStep('s', 'true')], [edge('a', 's')]);
+    const run = await h.start(wf, 'the request');
+    await h.engine.tick();
+    const sent = await h.promptOf(run.id, 0);
+    assert.equal(await h.engine.stepPrompt(run.id, 0), sent);
+    assert.ok(sent.includes('the request'));
+
+    // Without the file, the stored prompt is rendered again.
+    await rm(path.join(h.store.stepDir(run.id, 0), 'prompt.md'));
+    assert.equal(await h.engine.stepPrompt(run.id, 0), sent);
+
+    await h.finishCurrent(run.id, 0, 'ok');
+    await h.engine.tick();
+    await rejectsWithStatus(h.engine.stepPrompt(run.id, 1), 404);
+    await rejectsWithStatus(h.engine.stepPrompt(run.id, 2), 404);
+    await rejectsWithStatus(h.engine.stepPrompt(run.id, -1), 404);
+  });
+
+  test('attachCommand is the executor command for the run', async () => {
     const h = await harness();
     assert.equal(h.engine.attachCommand('abc'), 'tmux attach -t wf-abc');
+  });
+
+  test('message artifact names use a slug of the step name', () => {
+    assert.equal(slug('Review Code!'), 'review-code');
+    assert.equal(slug('  Plan & Implement v2 '), 'plan-implement-v2');
+    assert.equal(slug('CI'), 'ci');
+    assert.equal(slug('---'), 'step');
+    assert.equal(messageArtifactName(3, 'Write PR'), '3-write-pr.md');
   });
 });

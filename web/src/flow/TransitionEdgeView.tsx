@@ -1,9 +1,9 @@
 import { BaseEdge, getBezierPath, type EdgeProps } from '@xyflow/react';
-import type { OutcomeEdge } from './convert';
+import type { TransitionEdge } from './convert';
 import { backEdgePath, isBackEdge } from './edgePath';
 
-/** Bezier edge with its outcome label; loops back around the side when the target is above. */
-export function OutcomeEdgeView(props: EdgeProps<OutcomeEdge>) {
+/** Bezier edge with its rule label; loops back around the side when the target is above. */
+export function TransitionEdgeView(props: EdgeProps<TransitionEdge>) {
   const source = { x: props.sourceX, y: props.sourceY };
   const target = { x: props.targetX, y: props.targetY };
   const [path, labelX, labelY] = isBackEdge(source, target)

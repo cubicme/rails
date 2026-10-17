@@ -2,23 +2,27 @@
 import type {
   AgentUsageResponse,
   ContextInput,
+  PromptText,
   RunSummary,
   StartRunInput,
   StepLog,
   WorkflowInput,
 } from '../../shared/api';
-import type { Context, Run, Workflow } from '../../shared/types';
+import type { Agent, Context, Run, Workflow } from '../../shared/types';
 
 const BASE = '/api';
 
 /** Thrown for every non-2xx response; `message` is the server's `{ error }` text when present. */
 export class ApiError extends Error {
   readonly status: number;
+  /** Validation problems from a 400 response, also listed in `message`. */
+  readonly problems: string[];
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, problems: string[] = []) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.problems = problems;
   }
 }
 
@@ -27,36 +31,61 @@ export function errorMessage(err: unknown): string {
   return String(err);
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const init: RequestInit = { method, headers: { Accept: 'application/json' } };
+async function send(method: string, path: string, accept: string, body?: unknown): Promise<Response> {
+  const init: RequestInit = { method, headers: { Accept: accept } };
   if (body !== undefined) {
     init.headers = { ...init.headers, 'Content-Type': 'application/json' };
     init.body = JSON.stringify(body);
   }
   const res = await fetch(BASE + path, init);
+  if (!res.ok) throw failure(method, path, res, await res.text());
+  return res;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await send(method, path, 'application/json', body);
   const text = await res.text();
-  if (!res.ok) throw new ApiError(failureMessage(method, path, res, text), res.status);
   if (res.status === 204 || text === '') return undefined as T;
   return JSON.parse(text) as T;
 }
 
-function failureMessage(method: string, path: string, res: Response, text: string): string {
+/** For text/plain routes: the body as is. */
+async function requestText(path: string): Promise<string> {
+  const res = await send('GET', path, 'text/plain, application/json');
+  return res.text();
+}
+
+function failure(method: string, path: string, res: Response, text: string): ApiError {
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && 'error' in parsed) {
-      const error = (parsed as { error: unknown }).error;
-      if (typeof error === 'string' && error) return error;
+      const { error, problems } = parsed as { error: unknown; problems?: unknown };
+      const list = Array.isArray(problems) ? problems.filter((p): p is string => typeof p === 'string') : [];
+      if (typeof error === 'string' && error) {
+        // The message may already summarize some problems; list only the ones it leaves out.
+        const unlisted = list.filter((p) => !error.includes(p));
+        const message = [error, ...unlisted.map((p) => `- ${p}`)].join('\n');
+        return new ApiError(message, res.status, list);
+      }
     }
   } catch {
     // Not JSON: fall through to a generic message.
   }
   const detail = text.trim().slice(0, 200);
-  return `${method} ${BASE}${path} failed: ${res.status} ${res.statusText}${detail ? ` (${detail})` : ''}`;
+  return new ApiError(
+    `${method} ${BASE}${path} failed: ${res.status} ${res.statusText}${detail ? ` (${detail})` : ''}`,
+    res.status,
+  );
 }
 
 const enc = encodeURIComponent;
+const tail = (bytes?: number) => (bytes !== undefined ? `?tail=${bytes}` : '');
 
 export const api = {
+  // Agents
+  listAgents: () => request<Agent[]>('GET', '/agents'),
+  agentUsage: () => request<AgentUsageResponse>('GET', '/agents/usage'),
+
   // Contexts
   listContexts: () => request<Context[]>('GET', '/contexts'),
   createContext: (input: ContextInput) => request<Context>('POST', '/contexts', input),
@@ -80,11 +109,10 @@ export const api = {
   resumeRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/resume`),
   cancelRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/cancel`),
   stepLog: (id: string, index: number, tailBytes?: number) =>
-    request<StepLog>(
-      'GET',
-      `/runs/${enc(id)}/steps/${index}/log${tailBytes !== undefined ? `?tail=${tailBytes}` : ''}`,
-    ),
-
-  // Agents
-  agentUsage: () => request<AgentUsageResponse>('GET', '/agents/usage'),
+    request<StepLog>('GET', `/runs/${enc(id)}/steps/${index}/log${tail(tailBytes)}`),
+  stepPrompt: (id: string, index: number) =>
+    request<PromptText>('GET', `/runs/${enc(id)}/steps/${index}/prompt`),
+  /** Text of an artifact file, or its last `tailBytes` bytes. */
+  artifact: (id: string, name: string, tailBytes?: number) =>
+    requestText(`/runs/${enc(id)}/artifacts/${enc(name)}${tail(tailBytes)}`),
 };

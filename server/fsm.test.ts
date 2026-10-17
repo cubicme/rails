@@ -1,125 +1,314 @@
 import assert from 'node:assert/strict';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
-import type { Context, Edge, Step, Workflow } from '../shared/types';
-import { createFsm, PREVIOUS_MESSAGE_LIMIT } from './fsm';
+import type { Artifact, Edge, EdgeRule, Prompt, Protocol, Report, RunContext, Step, Workflow } from '../shared/types';
+import { createFsm } from './fsm';
 import type { PromptInput } from './interfaces';
 
 const fsm = createFsm();
 const now = '2026-10-14T00:00:00.000Z';
-
-const context: Context = { id: 'c', name: 'proj', cwd: '/repo', text: 'Monorepo. Use pnpm.', createdAt: now, updatedAt: now };
+const DIR = '/data/runs/r1/artifacts';
 
 function step(id: string, extra: Partial<Step> = {}): Step {
   return { id, name: `Step ${id}`, kind: 'agent', agent: 'claude', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra };
 }
 
-function wf(edges: [string, string, string][], steps = ['a', 'b', 'c', 'd']): Workflow {
+const always: EdgeRule = { kind: 'always' };
+const fallback: EdgeRule = { kind: 'fallback' };
+const error: EdgeRule = { kind: 'error' };
+const out = (label: string): EdgeRule => ({ kind: 'outcome', label });
+
+function wf(edges: [string, string, EdgeRule][], steps = ['a', 'b', 'c', 'd']): Workflow {
   return {
     id: 'w',
     name: 'w',
     version: 1,
     initialStepId: steps[0],
     steps: steps.map((s) => step(s)),
-    edges: edges.map(([from, to, outcome], i): Edge => ({ id: `e${i}`, from, to, outcome })),
+    edges: edges.map(([from, to, rule], i): Edge => ({ id: `e${i}`, from, to, rule })),
     createdAt: now,
     updatedAt: now,
   };
 }
 
-function input(extra: Partial<PromptInput> = {}): PromptInput {
-  return { context, step: step('a'), cwd: '/repo', vars: {}, allowedOutcomes: [], ...extra };
+function artifact(name: string, stepIndex: number, stepName: string, bytes = 10): Artifact {
+  return { name, producedBy: { stepIndex, stepName }, createdAt: now, bytes };
 }
 
-describe('composePrompt', () => {
-  test('minimal prompt has context, task and how-to-finish sections only', () => {
-    const p = fsm.composePrompt(input());
-    assert.ok(p.startsWith('# Project context\n\nMonorepo. Use pnpm.\n\nWorking directory: /repo\n\n# Task\n\nDo a.\n\n# How to finish\n'));
-    assert.ok(!p.includes('# Previous step'));
-    assert.ok(!p.includes('# Variables'));
-    assert.ok(!p.includes('OUTCOME'), 'no outcome demanded without labelled edges');
-    assert.match(p, /VARS: \{"key": "value"\}/);
-    assert.match(p, /reserved key `cwd`/);
+function ctx(extra: Partial<RunContext> = {}): RunContext {
+  return { vars: { cwd: '/repo' }, artifacts: [], ...extra };
+}
+
+function protocol(outcomes: string[] = [], outcomeRequired = outcomes.length >= 2): Protocol {
+  return { outcomes, outcomeRequired, artifactsDir: DIR };
+}
+
+function input(extra: Partial<PromptInput> = {}): PromptInput {
+  return {
+    step: step('a'),
+    project: { text: 'Monorepo. Use pnpm.', cwd: '/repo' },
+    request: '',
+    context: ctx(),
+    protocol: protocol(),
+    ...extra,
+  };
+}
+
+const kinds = (p: Prompt) => p.sections.map((s) => s.kind);
+const headings = (text: string) => text.split('\n').filter((l) => l.startsWith('# '));
+
+/** The rendered text of one `# Heading` section, up to the next heading. */
+function section(text: string, heading: string): string {
+  const start = text.indexOf(`# ${heading}\n`);
+  assert.ok(start >= 0, `missing section ${heading}`);
+  const end = text.indexOf('\n# ', start + 1);
+  return text.slice(start, end < 0 ? undefined : end);
+}
+
+describe('protocolFor', () => {
+  test('lists outcome labels in edge order and ignores other rules and other steps', () => {
+    const w = wf([
+      ['a', 'b', out('approved')],
+      ['a', 'd', error],
+      ['a', 'c', out(' Changes ')],
+      ['a', 'd', fallback],
+      ['b', 'c', out('other')],
+    ]);
+    assert.deepEqual(fsm.protocolFor(w, 'a', DIR), { outcomes: ['approved', 'Changes'], outcomeRequired: true, artifactsDir: DIR });
   });
 
-  test('sections appear in order with run dispatch, previous step and variables', () => {
-    const p = fsm.composePrompt(
-      input({
-        cwd: '/repo/.worktrees/feat',
-        runDispatch: 'Ticket: add OAuth login.',
-        vars: { cwd: '/repo/.worktrees/feat', branch: 'feat/oauth' },
-        previous: { stepName: 'Review', outcome: 'changes', lastMessage: 'Missing tests.\nOUTCOME: changes' },
-        allowedOutcomes: ['approved', 'changes'],
-      }),
-    );
-    const order = ['# Project context', '# Task', '# Previous step', '# Variables', '# How to finish'].map((h) => p.indexOf(h));
-    assert.ok(order.every((i) => i >= 0), 'all sections present');
-    assert.deepEqual([...order].sort((x, y) => x - y), order, 'sections in order');
-    assert.match(p, /Working directory: \/repo\/\.worktrees\/feat/);
-    assert.match(p, /# Task\n\nDo a\.\n\nTicket: add OAuth login\.\n/);
-    assert.match(p, /# Previous step\n\nStep: Review\nOutcome: changes\n\nLast message:\n\nMissing tests\.\nOUTCOME: changes\n/);
-    assert.match(p, /# Variables\n\ncwd: \/repo\/\.worktrees\/feat\nbranch: feat\/oauth\n/);
-    assert.match(p, /`OUTCOME: <label>` where <label> is exactly one of: approved, changes\./);
+  test('one outcome is optional; none is optional', () => {
+    assert.deepEqual(fsm.protocolFor(wf([['a', 'b', out('ok')], ['a', 'c', fallback]]), 'a', DIR), {
+      outcomes: ['ok'],
+      outcomeRequired: false,
+      artifactsDir: DIR,
+    });
+    assert.deepEqual(fsm.protocolFor(wf([['a', 'b', always]]), 'a', DIR), { outcomes: [], outcomeRequired: false, artifactsDir: DIR });
+    assert.deepEqual(fsm.protocolFor(wf([]), 'a', DIR).outcomes, []);
   });
 
-  test('previous step without outcome or message, empty context text, empty dispatch', () => {
-    const p = fsm.composePrompt(
-      input({ context: { ...context, text: '  ' }, step: step('a', { dispatch: '' }), previous: { stepName: 'Setup' } }),
-    );
-    assert.ok(p.startsWith('# Project context\n\nWorking directory: /repo\n\n# Task\n\n(no instructions given)\n'));
-    assert.match(p, /Step: Setup\nOutcome: \(none\)\n\nLast message:\n\n\(none\)/);
-  });
-
-  test('a single allowed outcome is offered but not demanded', () => {
-    const p = fsm.composePrompt(input({ allowedOutcomes: ['approved'] }));
-    assert.match(p, /Optional: `OUTCOME: approved`/);
-    assert.ok(!p.includes('Required'));
-  });
-
-  test('a huge previous message is clipped to its tail', () => {
-    const long = 'a'.repeat(PREVIOUS_MESSAGE_LIMIT) + 'TAIL';
-    const p = fsm.composePrompt(input({ previous: { stepName: 'Script', lastMessage: long } }));
-    assert.match(p, /\(truncated, last 20000 characters\)/);
-    assert.ok(p.includes('TAIL'));
-    assert.ok(p.length < long.length + 2000);
+  test('defensive against unvalidated input: blank and duplicate labels are dropped', () => {
+    const w = wf([['a', 'b', out('ok')], ['a', 'c', out('  ')], ['a', 'd', out('OK')]]);
+    assert.deepEqual(fsm.protocolFor(w, 'a', DIR), { outcomes: ['ok'], outcomeRequired: false, artifactsDir: DIR });
   });
 });
 
-describe('parseResult', () => {
-  test('absent or empty message', () => {
-    assert.deepEqual(fsm.parseResult(undefined), { vars: {} });
-    assert.deepEqual(fsm.parseResult(''), { vars: {} });
-    assert.deepEqual(fsm.parseResult('All done, nothing to report.'), { vars: {} });
-  });
-
-  test('plain lines', () => {
-    assert.deepEqual(fsm.parseResult('Done.\nOUTCOME: approved\nVARS: {"branch": "feat/x"}'), {
-      outcome: 'approved',
-      vars: { branch: 'feat/x' },
+describe('composePrompt', () => {
+  test('first step with nothing optional: project, task, protocol', () => {
+    assert.deepEqual(fsm.composePrompt(input()), {
+      sections: [
+        { kind: 'project', text: 'Monorepo. Use pnpm.', cwd: '/repo' },
+        { kind: 'task', dispatch: 'Do a.' },
+        { kind: 'protocol', protocol: protocol() },
+      ],
     });
   });
 
-  test('uses the last OUTCOME and the last VARS line', () => {
-    const r = fsm.parseResult('OUTCOME: first\nVARS: {"a": "1"}\nmore text\nOUTCOME:  Second \nVARS: {"b": "2"}\n');
-    assert.equal(r.outcome, 'Second');
-    assert.deepEqual(r.vars, { b: '2' });
+  test('all sections, in order, fed from project, request and context', () => {
+    const arts = [artifact('0-plan.md', 0, 'Plan')];
+    const p = fsm.composePrompt(
+      input({
+        project: { text: 'Monorepo.', cwd: '/repo/.worktrees/feat' },
+        request: 'Add OAuth login.',
+        context: ctx({ vars: { cwd: '/repo/.worktrees/feat', branch: 'feat/oauth' }, artifacts: arts }),
+        protocol: protocol(['approved', 'changes']),
+        previous: { stepName: 'Plan', outcome: 'done', messageArtifact: '0-plan.md' },
+      }),
+    );
+    assert.deepEqual(p.sections, [
+      { kind: 'project', text: 'Monorepo.', cwd: '/repo/.worktrees/feat' },
+      { kind: 'request', text: 'Add OAuth login.' },
+      { kind: 'task', dispatch: 'Do a.' },
+      { kind: 'previous', stepName: 'Plan', outcome: 'done', messageArtifact: '0-plan.md' },
+      { kind: 'variables', vars: { branch: 'feat/oauth' } },
+      { kind: 'artifacts', dir: DIR, items: arts },
+      { kind: 'protocol', protocol: protocol(['approved', 'changes']) },
+    ]);
   });
 
-  test('the last VARS line wins even when invalid', () => {
-    assert.deepEqual(fsm.parseResult('VARS: {"a": "1"}\nVARS: {not json}').vars, {});
-    assert.deepEqual(fsm.parseResult('VARS: not json at all').vars, {});
-    assert.deepEqual(fsm.parseResult('VARS:').vars, {});
+  test('a blank request, no vars besides cwd and no artifacts are omitted; previous without outcome has no outcome key', () => {
+    const p = fsm.composePrompt(input({ request: '  \n ', previous: { stepName: 'Plan', messageArtifact: '0-plan.md' } }));
+    assert.deepEqual(kinds(p), ['project', 'task', 'previous', 'protocol']);
+    assert.ok(!('outcome' in p.sections[2]));
+  });
+
+  test('the reserved cwd var is not repeated under variables', () => {
+    const p = fsm.composePrompt(input({ context: ctx({ vars: { cwd: '/repo', ticket: 'AB-1' } }) }));
+    assert.deepEqual(p.sections.find((s) => s.kind === 'variables'), { kind: 'variables', vars: { ticket: 'AB-1' } });
+    assert.deepEqual(kinds(fsm.composePrompt(input({ context: ctx({ vars: {} }) }))), ['project', 'task', 'protocol']);
+  });
+
+  test('the request appears for every step, first or later', () => {
+    const first = fsm.renderPrompt(fsm.composePrompt(input({ request: 'Ship the login page.' })));
+    const later = fsm.renderPrompt(
+      fsm.composePrompt(
+        input({
+          step: step('c'),
+          request: 'Ship the login page.',
+          context: ctx({ vars: { cwd: '/repo', x: '1' }, artifacts: [artifact('1-step-b.md', 1, 'Step b')] }),
+          previous: { stepName: 'Step b', messageArtifact: '1-step-b.md' },
+        }),
+      ),
+    );
+    for (const text of [first, later]) assert.match(section(text, 'Request'), /Ship the login page\./);
+  });
+
+  test('the prompt is a snapshot: later changes to the context do not leak in', () => {
+    const c = ctx({ vars: { cwd: '/repo', a: '1' }, artifacts: [artifact('x.md', 0, 'Plan')] });
+    const p = fsm.composePrompt(input({ context: c }));
+    c.vars.a = '2';
+    c.artifacts.push(artifact('y.md', 1, 'Build'));
+    assert.deepEqual(p.sections.find((s) => s.kind === 'variables'), { kind: 'variables', vars: { a: '1' } });
+    const arts = p.sections.find((s) => s.kind === 'artifacts');
+    assert.equal(arts?.kind === 'artifacts' && arts.items.length, 1);
+  });
+});
+
+describe('renderPrompt', () => {
+  const full = (protocolValue = protocol(['approved', 'changes'])) =>
+    fsm.renderPrompt(
+      fsm.composePrompt(
+        input({
+          project: { text: 'Monorepo. Use pnpm.', cwd: '/repo/.worktrees/feat' },
+          request: 'Add OAuth login.',
+          context: ctx({
+            vars: { cwd: '/repo/.worktrees/feat', branch: 'feat/oauth', notes: 'line one\nline two' },
+            artifacts: [artifact('0-plan.md', 0, 'Plan', 812), artifact('design.md', 0, 'Plan', 2048), artifact('1-build.md', 1, 'Build')],
+          }),
+          protocol: protocolValue,
+          previous: { stepName: 'Build', outcome: 'done', messageArtifact: '1-build.md' },
+        }),
+      ),
+    );
+
+  test('one heading per section, in order', () => {
+    const text = full();
+    assert.deepEqual(headings(text), ['# Project context', '# Request', '# Task', '# Previous step', '# Variables', '# Artifacts', '# How to finish']);
+    assert.ok(text.endsWith('\n'));
+  });
+
+  test('minimal prompt renders project, task and how-to-finish only', () => {
+    const text = fsm.renderPrompt(fsm.composePrompt(input()));
+    assert.ok(text.startsWith('# Project context\n\nMonorepo. Use pnpm.\n\nWorking directory: /repo\n\n# Task\n\nDo a.\n\n# How to finish\n'));
+    assert.deepEqual(headings(text), ['# Project context', '# Task', '# How to finish']);
+  });
+
+  test('blank project text and blank dispatch', () => {
+    const text = fsm.renderPrompt(fsm.composePrompt(input({ project: { text: '  ', cwd: '/repo' }, step: step('a', { dispatch: ' ' }) })));
+    assert.ok(text.startsWith('# Project context\n\nWorking directory: /repo\n\n# Task\n\n(no instructions given)\n'));
+  });
+
+  test('project context shows the directory the step runs in', () => {
+    assert.match(section(full(), 'Project context'), /Working directory: \/repo\/\.worktrees\/feat/);
+  });
+
+  test('the previous section names the message artifact and its path', () => {
+    const prev = section(full(), 'Previous step');
+    assert.match(prev, /Step: Build\n/);
+    assert.match(prev, /Outcome: done\n/);
+    assert.ok(prev.includes(`artifact 1-build.md at ${DIR}/1-build.md`), prev);
+  });
+
+  test('the previous section without an outcome says so', () => {
+    const text = fsm.renderPrompt(fsm.composePrompt(input({ previous: { stepName: 'Setup', messageArtifact: '0-setup.md' } })));
+    assert.match(section(text, 'Previous step'), /Outcome: \(none\)/);
+  });
+
+  test('variables are listed one per line; multi-line values stay on one line', () => {
+    const vars = section(full(), 'Variables');
+    assert.match(vars, /\nbranch: feat\/oauth\n/);
+    assert.match(vars, /\nnotes: "line one\\nline two"/);
+    assert.ok(!vars.includes('cwd:'));
+  });
+
+  test('artifacts are listed with path, producer and size', () => {
+    const arts = section(full(), 'Artifacts');
+    assert.ok(arts.includes(DIR));
+    assert.ok(arts.includes(`- ${DIR}/0-plan.md (from step 0 "Plan", 812 bytes)`), arts);
+    assert.ok(arts.includes(`- ${DIR}/design.md (from step 0 "Plan", 2048 bytes)`), arts);
+    assert.ok(arts.includes(`- ${DIR}/1-build.md (from step 1 "Build", 10 bytes)`), arts);
+  });
+
+  test('protocol: required outcomes are listed and called required', () => {
+    const finish = section(full(), 'How to finish');
+    assert.match(finish, /OUTCOME \(required\)/);
+    assert.match(finish, /exactly one of: `approved`, `changes`/);
+    assert.match(finish, /Example: OUTCOME: approved/);
+    assert.ok(!finish.includes('OUTCOME (optional)'));
+  });
+
+  test('protocol: a single outcome is offered as optional', () => {
+    const finish = section(full(protocol(['approved'])), 'How to finish');
+    assert.match(finish, /OUTCOME \(optional\): `approved`/);
+    assert.ok(!finish.includes('required'));
+  });
+
+  test('protocol: no outcomes means no OUTCOME line is asked for', () => {
+    const finish = section(full(protocol([])), 'How to finish');
+    assert.ok(!finish.includes('OUTCOME'));
+  });
+
+  test('protocol: placement, VARS, the cwd key and the artifacts directory are explained', () => {
+    const finish = section(full(), 'How to finish');
+    assert.match(finish, /very end of the message, each on its own line/);
+    assert.match(finish, /not inside a code block/);
+    assert.match(finish, /VARS \(optional\): .*JSON object on one line whose values are all strings/);
+    assert.match(finish, /Example: VARS: \{"key": "value"\}/);
+    assert.match(finish, /single VARS line; if you write several, only the last one counts/);
+    assert.match(finish, /reserved VARS key `cwd` sets the directory every later step runs in/);
+    assert.match(finish, /absolute path, or one relative to your working directory/);
+    assert.match(finish, /Example: VARS: \{"cwd": "\/absolute\/path\/to\/worktree", "key": "value"\}/);
+    assert.ok(!/^\W*CWD:/m.test(finish), 'no CWD line any more');
+    assert.ok(finish.includes(`Artifacts directory: ${DIR}`));
+    assert.match(finish, /every file in it is passed on to the steps after you/);
+  });
+
+  test('the rendered prompt contains no reporting lines of its own', () => {
+    assert.deepEqual(fsm.parseReport(full(), protocol(['approved', 'changes'])), { vars: {} });
+  });
+});
+
+describe('parseReport', () => {
+  const p = protocol(['approved', 'changes']);
+  const parse = (output: string | undefined) => fsm.parseReport(output, p);
+
+  test('absent, empty or report-less output', () => {
+    assert.deepEqual(parse(undefined), { vars: {} });
+    assert.deepEqual(parse(''), { vars: {} });
+    assert.deepEqual(parse('All done, nothing to report.'), { vars: {} });
+  });
+
+  test('plain lines', () => {
+    assert.deepEqual(parse('Done.\nOUTCOME: approved\nVARS: {"branch": "feat/x"}'), { outcome: 'approved', vars: { branch: 'feat/x' } });
+  });
+
+  test('the last OUTCOME and the last VARS line win', () => {
+    const r = parse('OUTCOME: first\nVARS: {"a": "1"}\nmore text\nOUTCOME:  Second \nVARS: {"b": "2"}\n');
+    assert.deepEqual(r, { outcome: 'Second', vars: { b: '2' } });
+  });
+
+  test('invalid JSON yields no vars, even when an earlier VARS line was valid', () => {
+    assert.deepEqual(parse('VARS: {"a": "1"}\nVARS: {not json}').vars, {});
+    assert.deepEqual(parse('VARS: not json at all').vars, {});
+    assert.deepEqual(parse('VARS:').vars, {});
   });
 
   test('VARS must be a JSON object', () => {
-    assert.deepEqual(fsm.parseResult('VARS: ["a"]').vars, {});
-    assert.deepEqual(fsm.parseResult('VARS: "x"').vars, {});
-    assert.deepEqual(fsm.parseResult('VARS: null').vars, {});
-    assert.deepEqual(fsm.parseResult('VARS: 3').vars, {});
+    for (const v of ['["a"]', '"x"', 'null', '3']) assert.deepEqual(parse(`VARS: ${v}`).vars, {}, v);
   });
 
   test('VARS values are coerced to strings; objects and arrays are JSON-stringified', () => {
-    const r = fsm.parseResult('VARS: {"n": 42, "f": 1.5, "t": true, "z": null, "o": {"k": [1, "x"]}, "arr": [1, 2], "s": "plain"}');
+    const r = parse('VARS: {"n": 42, "f": 1.5, "t": true, "z": null, "o": {"k": [1, "x"]}, "arr": [1, 2], "s": "plain"}');
     assert.deepEqual(r.vars, { n: '42', f: '1.5', t: 'true', z: 'null', o: '{"k":[1,"x"]}', arr: '[1,2]', s: 'plain' });
+  });
+
+  test('the reserved cwd key stays in vars as written; applyReport resolves it', () => {
+    assert.deepEqual(parse('VARS: {"cwd": "../wt", "branch": "b"}'), { vars: { cwd: '../wt', branch: 'b' } });
+  });
+
+  test('a CWD line is not part of the protocol', () => {
+    assert.deepEqual(parse('CWD: /repo/wt\nOUTCOME: approved'), { outcome: 'approved', vars: {} });
   });
 
   test('leading whitespace and markdown decoration', () => {
@@ -141,124 +330,161 @@ describe('parseResult', () => {
       ['OUTCOME: _approved_', 'approved'],
       ['OUTCOME: Needs Changes', 'Needs Changes'],
     ];
-    for (const [line, expected] of cases) {
-      assert.equal(fsm.parseResult(`summary\n${line}\n`).outcome, expected, line);
-    }
+    for (const [line, expected] of cases) assert.equal(parse(`summary\n${line}\n`).outcome, expected, line);
   });
 
   test('VARS with decoration and surrounding backticks', () => {
-    assert.deepEqual(fsm.parseResult('**VARS:** `{"a": "1"}`').vars, { a: '1' });
-    assert.deepEqual(fsm.parseResult('  `VARS: {"a": "1"}`').vars, { a: '1' });
-    assert.deepEqual(fsm.parseResult('VARS: ``{"a": "x`y"}``').vars, { a: 'x`y' });
+    assert.deepEqual(parse('**VARS:** `{"a": "1"}`').vars, { a: '1' });
+    assert.deepEqual(parse('  `VARS: {"a": "1"}`').vars, { a: '1' });
+    assert.deepEqual(parse('VARS: ``{"a": "x`y"}``').vars, { a: 'x`y' });
   });
 
   test('CRLF line endings and code fences', () => {
-    const r = fsm.parseResult('text\r\n```\r\nOUTCOME: done\r\nVARS: {"a": "1"}\r\n```\r\n');
-    assert.equal(r.outcome, 'done');
-    assert.deepEqual(r.vars, { a: '1' });
+    assert.deepEqual(parse('text\r\n```\r\nOUTCOME: done\r\nVARS: {"a": "1"}\r\n```\r\n'), { outcome: 'done', vars: { a: '1' } });
   });
 
   test('pretty-printed VARS object starting on the VARS line', () => {
-    const r = fsm.parseResult('VARS: {\n  "cwd": "/tmp/wt",\n  "n": 1\n}\nOUTCOME: ok');
-    assert.deepEqual(r.vars, { cwd: '/tmp/wt', n: '1' });
-    assert.equal(r.outcome, 'ok');
-    assert.deepEqual(fsm.parseResult('VARS: {\n  "a": \n```\n}').vars, {});
+    assert.deepEqual(parse('VARS: {\n  "cwd": "/tmp/wt",\n  "n": 1\n}\nOUTCOME: ok'), { outcome: 'ok', vars: { cwd: '/tmp/wt', n: '1' } });
+    assert.deepEqual(parse('VARS: {\n  "a": \n```\n}').vars, {});
   });
 
   test('keyword must start the line, be upper case and be followed by a colon', () => {
-    assert.equal(fsm.parseResult('The OUTCOME: approved').outcome, undefined);
-    assert.equal(fsm.parseResult('Outcome: approved').outcome, undefined);
-    assert.equal(fsm.parseResult('OUTCOMES: approved').outcome, undefined);
-    assert.equal(fsm.parseResult('OUTCOME approved').outcome, undefined);
+    assert.equal(parse('The OUTCOME: approved').outcome, undefined);
+    assert.equal(parse('Outcome: approved').outcome, undefined);
+    assert.equal(parse('OUTCOMES: approved').outcome, undefined);
+    assert.equal(parse('OUTCOME approved').outcome, undefined);
+    assert.deepEqual(parse('Vars: {"a": "1"}').vars, {});
   });
 
-  test('an empty last OUTCOME yields no outcome', () => {
-    assert.equal(fsm.parseResult('OUTCOME: approved\nOUTCOME:   ').outcome, undefined);
-    assert.equal(fsm.parseResult('OUTCOME: ** **').outcome, undefined);
+  test('a blank last OUTCOME means no outcome', () => {
+    assert.equal(parse('OUTCOME: approved\nOUTCOME:   ').outcome, undefined);
+    assert.equal(parse('OUTCOME: ** **').outcome, undefined);
+    assert.equal(parse('OUTCOME: .').outcome, undefined);
+  });
+
+  test('the outcome keeps its case and is not checked against the protocol', () => {
+    assert.equal(parse('OUTCOME: Something Else').outcome, 'Something Else');
   });
 
   test('long decoration-only lines parse quickly', () => {
     const started = Date.now();
-    fsm.parseResult(`${'-*_'.repeat(20_000)}x\n${'*'.repeat(50_000)}`);
+    parse(`${'-*_'.repeat(20_000)}x\n${'*'.repeat(50_000)}`);
     assert.ok(Date.now() - started < 500);
   });
 });
 
-describe('allowedOutcomes', () => {
-  test('excludes reserved labels, dedupes case-insensitively, keeps order', () => {
-    const w = wf([
-      ['a', 'b', 'approved'],
-      ['a', 'c', ' Changes '],
-      ['a', 'd', 'error'],
-      ['a', 'd', '*'],
-      ['a', 'b', ''],
-      ['a', 'c', 'APPROVED'],
-      ['b', 'c', 'other'],
-    ]);
-    assert.deepEqual(fsm.allowedOutcomes(w, 'a'), ['approved', 'Changes']);
-    assert.deepEqual(fsm.allowedOutcomes(w, 'c'), []);
+describe('applyReport', () => {
+  const base = ctx({ vars: { cwd: '/repo', a: '1', b: '2' }, artifacts: [artifact('0-plan.md', 0, 'Plan')] });
+  const apply = (report: Report, stepCwd = '/repo') => fsm.applyReport(base, report, stepCwd);
+  const cwdOf = (cwd: string, stepCwd?: string) => apply({ vars: { cwd } }, stepCwd).vars.cwd;
+
+  test('merges vars, report wins, and keeps everything else', () => {
+    assert.deepEqual(apply({ vars: { b: 'two', c: '3' } }), { ...base, vars: { cwd: '/repo', a: '1', b: 'two', c: '3' } });
+  });
+
+  test('does not mutate the input context', () => {
+    const before = structuredClone(base);
+    apply({ vars: { a: 'x', cwd: '/elsewhere' } });
+    assert.deepEqual(base, before);
+  });
+
+  test('never touches artifacts', () => {
+    assert.deepEqual(apply({ vars: { x: '1', cwd: '/wt' } }).artifacts, base.artifacts);
+  });
+
+  test('an absolute cwd replaces the old one, normalized', () => {
+    assert.equal(cwdOf('/repo/.worktrees/feat'), '/repo/.worktrees/feat');
+    assert.equal(cwdOf('/repo/x/../wt/'), '/repo/wt');
+    assert.equal(cwdOf('  /trimmed  '), '/trimmed');
+    assert.equal(cwdOf('/'), '/');
+  });
+
+  test('a relative cwd resolves against the step cwd and ends up absolute', () => {
+    assert.equal(cwdOf('wt', '/work/main'), '/work/main/wt');
+    assert.equal(cwdOf('../wt', '/work/main'), '/work/wt');
+    assert.equal(cwdOf('.', '/work/main'), '/work/main');
+  });
+
+  test('~ expands to the home directory', () => {
+    assert.equal(cwdOf('~'), homedir());
+    assert.equal(cwdOf('~/src/app'), join(homedir(), 'src/app'));
+  });
+
+  test('a report without cwd keeps the old one; a blank cwd is ignored', () => {
+    assert.equal(apply({ vars: {} }, '/elsewhere').vars.cwd, '/repo');
+    assert.equal(cwdOf('', '/elsewhere'), '/repo');
+    assert.equal(cwdOf('   ', '/elsewhere'), '/repo');
+    assert.deepEqual(fsm.applyReport(ctx({ vars: {} }), { vars: { cwd: ' ', x: '1' } }, '/repo').vars, { x: '1' });
   });
 });
 
 describe('transition', () => {
-  const ok = (outcome?: string) => ({ exitCode: 0, parsed: { outcome, vars: {} } });
-  const exit = (code: number, outcome?: string) => ({ exitCode: code, parsed: { outcome, vars: {} } });
+  const ok = (outcome?: string) => ({ exitCode: 0, report: { outcome, vars: {} } });
+  const exit = (code: number, outcome?: string) => ({ exitCode: code, report: { outcome, vars: {} } });
+  const to = (stepId: string, edgeId: string) => ({ kind: 'next', stepId, edgeId });
 
   test('rule 1: non-zero exit takes the error edge', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', 'Error']]);
-    assert.deepEqual(fsm.transition(w, 'a', exit(1, 'approved')), { kind: 'next', stepId: 'c', edgeId: 'e1' });
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', error]]);
+    assert.deepEqual(fsm.transition(w, 'a', exit(1, 'approved')), to('c', 'e1'));
+  });
+
+  test('rule 1: a single error edge on exit 1 is taken', () => {
+    assert.deepEqual(fsm.transition(wf([['a', 'b', error]]), 'a', exit(1)), to('b', 'e0'));
   });
 
   test('rule 1: non-zero exit without an error edge fails', () => {
-    const w = wf([['a', 'b', '']]);
-    assert.deepEqual(fsm.transition(w, 'a', exit(137)), { kind: 'fail', reason: 'agent exited 137' });
-    assert.deepEqual(fsm.transition(wf([]), 'a', exit(2)), { kind: 'fail', reason: 'agent exited 2' });
+    assert.deepEqual(fsm.transition(wf([['a', 'b', always]]), 'a', exit(137)), { kind: 'fail', reason: 'step exited 137' });
+    assert.deepEqual(fsm.transition(wf([['a', 'b', fallback]]), 'a', exit(1)), { kind: 'fail', reason: 'step exited 1' });
+    assert.deepEqual(fsm.transition(wf([]), 'a', exit(2)), { kind: 'fail', reason: 'step exited 2' });
   });
 
   test('rule 2: no outgoing edges is done', () => {
-    assert.deepEqual(fsm.transition(wf([['b', 'c', '']]), 'a', ok('whatever')), { kind: 'done' });
+    assert.deepEqual(fsm.transition(wf([['b', 'c', always]]), 'a', ok('whatever')), { kind: 'done' });
   });
 
-  test('rule 2: only an error edge and a successful exit is done', () => {
-    assert.deepEqual(fsm.transition(wf([['a', 'b', 'error']]), 'a', ok()), { kind: 'done' });
+  test('rule 2: an error-only step that exits 0 is done', () => {
+    assert.deepEqual(fsm.transition(wf([['a', 'b', error]]), 'a', ok()), { kind: 'done' });
+    assert.deepEqual(fsm.transition(wf([['a', 'b', error]]), 'a', ok('error')), { kind: 'done' });
   });
 
-  test('rule 3: a single edge is always taken, whatever its label or the outcome', () => {
-    assert.deepEqual(fsm.transition(wf([['a', 'b', '']]), 'a', ok()), { kind: 'next', stepId: 'b', edgeId: 'e0' });
-    assert.deepEqual(fsm.transition(wf([['a', 'b', 'approved']]), 'a', ok('rejected')), { kind: 'next', stepId: 'b', edgeId: 'e0' });
-    assert.deepEqual(fsm.transition(wf([['a', 'b', '*']]), 'a', ok()), { kind: 'next', stepId: 'b', edgeId: 'e0' });
+  test('rule 3: a single edge is taken whatever its rule or the outcome', () => {
+    assert.deepEqual(fsm.transition(wf([['a', 'b', always]]), 'a', ok()), to('b', 'e0'));
+    assert.deepEqual(fsm.transition(wf([['a', 'b', out('approved')]]), 'a', ok('rejected')), to('b', 'e0'));
+    assert.deepEqual(fsm.transition(wf([['a', 'b', out('approved')]]), 'a', ok()), to('b', 'e0'));
+    assert.deepEqual(fsm.transition(wf([['a', 'b', fallback]]), 'a', ok('x')), to('b', 'e0'));
   });
 
   test('rule 3: the error edge does not count as the single edge', () => {
-    const w = wf([['a', 'b', ''], ['a', 'c', 'error']]);
-    assert.deepEqual(fsm.transition(w, 'a', ok()), { kind: 'next', stepId: 'b', edgeId: 'e0' });
+    const w = wf([['a', 'c', error], ['a', 'b', always]]);
+    assert.deepEqual(fsm.transition(w, 'a', ok()), to('b', 'e1'));
   });
 
-  test('rule 4: outcome matches a label case-insensitively and trimmed', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', ' Changes '], ['a', 'd', '*']]);
-    assert.deepEqual(fsm.transition(w, 'a', ok('APPROVED')), { kind: 'next', stepId: 'b', edgeId: 'e0' });
-    assert.deepEqual(fsm.transition(w, 'a', ok('changes')), { kind: 'next', stepId: 'c', edgeId: 'e1' });
+  test('rule 4: outcome matches a label trimmed and case-insensitively', () => {
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', out(' Changes ')], ['a', 'd', fallback]]);
+    assert.deepEqual(fsm.transition(w, 'a', ok('APPROVED')), to('b', 'e0'));
+    assert.deepEqual(fsm.transition(w, 'a', ok('  changes ')), to('c', 'e1'));
   });
 
   test('rule 4: a reported outcome cannot select the error edge on success', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', 'error'], ['a', 'd', '*']]);
-    assert.deepEqual(fsm.transition(w, 'a', ok('error')), { kind: 'next', stepId: 'd', edgeId: 'e2' });
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', error], ['a', 'd', fallback]]);
+    assert.deepEqual(fsm.transition(w, 'a', ok('error')), to('d', 'e2'));
   });
 
-  test('rule 5: the wildcard catches unmatched and missing outcomes', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', '*']]);
-    assert.deepEqual(fsm.transition(w, 'a', ok('meh')), { kind: 'next', stepId: 'c', edgeId: 'e1' });
-    assert.deepEqual(fsm.transition(w, 'a', ok()), { kind: 'next', stepId: 'c', edgeId: 'e1' });
+  test('rule 5: the fallback catches unmatched and missing outcomes', () => {
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', fallback]]);
+    assert.deepEqual(fsm.transition(w, 'a', ok('meh')), to('c', 'e1'));
+    assert.deepEqual(fsm.transition(w, 'a', ok()), to('c', 'e1'));
   });
 
-  test('rule 6: no match and no wildcard fails', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', 'changes']]);
+  test('rule 6: no match and no fallback fails', () => {
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', out('changes')]]);
     assert.deepEqual(fsm.transition(w, 'a', ok('maybe')), { kind: 'fail', reason: 'no edge for outcome maybe' });
     assert.deepEqual(fsm.transition(w, 'a', ok()), { kind: 'fail', reason: 'no edge for outcome (none)' });
+    assert.deepEqual(fsm.transition(w, 'a', ok('  ')), { kind: 'fail', reason: 'no edge for outcome (none)' });
   });
 
-  test('rule order: error edge beats a matching outcome when the exit is non-zero', () => {
-    const w = wf([['a', 'b', 'approved'], ['a', 'c', 'error']]);
-    assert.deepEqual(fsm.transition(w, 'a', exit(3, 'approved')), { kind: 'next', stepId: 'c', edgeId: 'e1' });
+  test('rule order: the error edge beats a matching outcome when the exit is non-zero', () => {
+    const w = wf([['a', 'b', out('approved')], ['a', 'c', error]]);
+    assert.deepEqual(fsm.transition(w, 'a', exit(3, 'approved')), to('c', 'e1'));
   });
 });

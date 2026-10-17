@@ -9,9 +9,11 @@ import {
   createExecutor,
   escapeDoubleQuoted,
   parseExitFile,
+  sessionName,
   shellSingleQuote,
   tmuxLiteral,
   tmuxStartDir,
+  windowName,
   writeRunScript,
 } from './executor';
 
@@ -24,6 +26,36 @@ async function tempDir(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'executor-test-'));
   roots.push(dir);
   return dir;
+}
+
+/**
+ * A stand-in tmux binary: appends its argv to <dir>/calls (one arg per line, `---` after
+ * each call) and keeps one session's existence in <dir>/alive.
+ */
+async function fakeTmux(dir: string): Promise<{ bin: string; calls: () => Promise<string[][]> }> {
+  const bin = path.join(dir, 'fake-tmux');
+  const state = shellSingleQuote(dir);
+  await writeFile(
+    bin,
+    [
+      '#!/bin/bash',
+      `for a in "$@"; do printf '%s\\n' "$a"; done >> ${state}/calls`,
+      `echo --- >> ${state}/calls`,
+      'if [ "$1" = -L ]; then shift 2; fi',
+      'case "$1" in',
+      `  has-session) [ -e ${state}/alive ] ;;`,
+      `  new-session) touch ${state}/alive ;;`,
+      `  kill-session) rm -f ${state}/alive ;;`,
+      'esac',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const calls = async () => {
+    const text = await readFile(path.join(dir, 'calls'), 'utf8');
+    return text.split('---\n').slice(0, -1).map((call) => call.split('\n').slice(0, -1));
+  };
+  return { bin, calls };
 }
 
 describe('run.sh', () => {
@@ -127,25 +159,90 @@ describe('exit file', () => {
     await writeFile(path.join(dir, 'exit'), '42\n');
     assert.equal(await ex.stepExit(dir), 42);
   });
+});
 
-  test('tmux argument escaping and name validation', async () => {
+describe('tmux naming and arguments', () => {
+  test('tmux argument escaping', () => {
     assert.equal(tmuxLiteral('/a/b'), '/a/b');
     assert.equal(tmuxLiteral('/a/b;'), '/a/b\\;');
     assert.equal(tmuxLiteral('a;b'), 'a;b');
     assert.equal(tmuxStartDir('/p/C# #S #{session_name} #(id)'), '/p/C## ##S ##{session_name} ##(id)');
     assert.equal(tmuxStartDir('/p/x#;'), '/p/x##\\;');
-    const ex = createExecutor({ tmuxBin: '/nonexistent/tmux' });
-    const dir = await tempDir();
-    await assert.rejects(ex.runStep({ session: 'wf-a', windowName: 'step 1', cwd: dir, command: 'true', stepDir: dir }), /invalid tmux window name/);
-    await assert.rejects(ex.runStep({ session: 'wf:a', windowName: 'step-1', cwd: dir, command: 'true', stepDir: dir }), /invalid tmux session name/);
-    await assert.rejects(ex.ensureSession('wf.a', dir), /invalid tmux session name/);
-    await assert.rejects(ex.killSession('a b'), /invalid tmux session name/);
-    assert.equal(await ex.isSessionAlive('wf-a'), false, 'missing tmux binary reads as no session');
   });
 
-  test('attachCommand', () => {
-    assert.equal(createExecutor().attachCommand('wf-abc'), 'tmux attach -t wf-abc');
-    assert.equal(createExecutor({ socketName: 's1' }).attachCommand('wf-abc'), 'tmux -L s1 attach -t wf-abc');
+  test('session is wf-<runId>, window is step-<stepIndex>', () => {
+    assert.equal(sessionName('3f2a-9c_X'), 'wf-3f2a-9c_X');
+    assert.equal(sessionName('0c6d1b7e-5a43-4b8e-9f0a-2d6c8e1f4a77'), 'wf-0c6d1b7e-5a43-4b8e-9f0a-2d6c8e1f4a77');
+    assert.equal(windowName(0), 'step-0');
+    assert.equal(windowName(12), 'step-12');
+    for (const bad of ['', 'a b', 'wf:a', 'a.b', 'a=b', "a'b", 'a;b', '$(x)', 'a\nb']) {
+      assert.throws(() => sessionName(bad), /invalid run id/, JSON.stringify(bad));
+    }
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => windowName(bad), /invalid step index/, String(bad));
+    }
+  });
+
+  test('invalid run ids and step indexes never reach tmux or the step directory', async () => {
+    const dir = await tempDir();
+    const fake = await fakeTmux(dir);
+    const ex = createExecutor({ tmuxBin: fake.bin });
+    const stepDir = path.join(dir, 'step');
+    await assert.rejects(ex.runStep({ runId: 'wf:a', stepIndex: 1, cwd: dir, command: 'true', stepDir }), /invalid run id/);
+    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: -1, cwd: dir, command: 'true', stepDir }), /invalid step index/);
+    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: 0.5, cwd: dir, command: 'true', stepDir }), /invalid step index/);
+    await assert.rejects(stat(stepDir), 'a refused step writes no run.sh');
+    await assert.rejects(ex.ensureSession('a.b', dir), /invalid run id/);
+    await assert.rejects(ex.killSession('a b'), /invalid run id/);
+    assert.throws(() => ex.attachCommand('a b'), /invalid run id/);
+    assert.equal(await ex.isSessionAlive('a:b'), false, 'no session can exist for an invalid run id');
+    await assert.rejects(stat(path.join(dir, 'calls')), 'tmux was never called');
+    assert.equal(await createExecutor({ tmuxBin: '/nonexistent/tmux' }).isSessionAlive('a'), false, 'missing tmux binary reads as no session');
+  });
+
+  test('every method addresses the run by runId; runStep derives the window name', async () => {
+    const dir = await tempDir();
+    const fake = await fakeTmux(dir);
+    const ex = createExecutor({ tmuxBin: fake.bin, socketName: 'sock' });
+    const cwd = path.join(dir, 'w#1;');
+    const stepDir = path.join(dir, 'steps', '4');
+
+    assert.equal(await ex.isSessionAlive('r1'), false);
+    await ex.ensureSession('r1', cwd);
+    assert.equal(await ex.isSessionAlive('r1'), true);
+    await ex.runStep({ runId: 'r1', stepIndex: 4, cwd, command: 'true', stepDir, env: { WF_STEP_INDEX: '4' } });
+    await ex.killSession('r1');
+    assert.equal(await ex.isSessionAlive('r1'), false);
+    await ex.killSession('r1'); // idempotent: no kill-session for a missing session
+
+    const startDir = path.join(dir, 'w##1\\;');
+    const s = ['-L', 'sock'];
+    assert.deepEqual(await fake.calls(), [
+      [...s, 'has-session', '-t', '=wf-r1'],
+      [...s, 'has-session', '-t', '=wf-r1'],
+      [...s, 'new-session', '-d', '-s', 'wf-r1', '-c', startDir],
+      [...s, 'set-option', '-t', '=wf-r1:', 'remain-on-exit', 'on'],
+      [...s, 'has-session', '-t', '=wf-r1'],
+      [
+        ...s, 'new-window', '-d', '-t', '=wf-r1:', '-n', 'step-4', '-c', startDir,
+        'bash', path.join(stepDir, 'run.sh'),
+        ';',
+        'set-option', '-w', '-t', '=wf-r1:=step-4', 'remain-on-exit', 'on',
+      ],
+      [...s, 'has-session', '-t', '=wf-r1'],
+      [...s, 'kill-session', '-t', '=wf-r1'],
+      [...s, 'has-session', '-t', '=wf-r1'],
+      [...s, 'has-session', '-t', '=wf-r1'],
+    ]);
+    assert.equal(
+      await readFile(path.join(stepDir, 'run.sh'), 'utf8'),
+      buildRunScript({ cwd, command: 'true', stepDir, env: { WF_STEP_INDEX: '4' } }),
+    );
+  });
+
+  test('attachCommand(runId)', () => {
+    assert.equal(createExecutor().attachCommand('abc'), 'tmux attach -t wf-abc');
+    assert.equal(createExecutor({ socketName: 's1' }).attachCommand('abc'), 'tmux -L s1 attach -t wf-abc');
   });
 });
 
@@ -155,27 +252,29 @@ describe('tmux smoke', () => {
   test('session, step window, exit code, kill', { skip: hasTmux ? false : 'tmux not on PATH', timeout: 20_000 }, async () => {
     const socketName = `rails-test-${process.pid}-${Date.now()}`;
     const ex = createExecutor({ socketName });
-    const session = `wf-smoke-${process.pid}`;
+    const runId = `smoke-${process.pid}`;
+    const session = `wf-${runId}`;
     const root = await tempDir();
     const cwd = path.join(root, "work dir #S 'q' $x;");
     const stepDir = path.join(root, 'steps', '0');
     await mkdir(cwd);
     const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socketName, ...args], { encoding: 'utf8' }).trim();
     try {
-      assert.equal(await ex.isSessionAlive(session), false);
-      await ex.ensureSession(session, cwd);
-      await ex.ensureSession(session, cwd); // idempotent
-      assert.equal(await ex.isSessionAlive(session), true);
-      assert.equal(await ex.isSessionAlive(`${session}-other`), false);
-      assert.equal(await ex.isSessionAlive('wf-smoke'), false, 'no prefix matching');
+      assert.equal(await ex.isSessionAlive(runId), false);
+      await ex.ensureSession(runId, cwd);
+      await ex.ensureSession(runId, cwd); // idempotent
+      assert.equal(await ex.isSessionAlive(runId), true);
+      assert.equal(await ex.isSessionAlive(`${runId}-other`), false);
+      assert.equal(await ex.isSessionAlive('smoke'), false, 'no prefix matching');
+      assert.equal(ex.attachCommand(runId), `tmux -L ${socketName} attach -t ${session}`);
       assert.match(tmux('show-options', '-t', session, 'remain-on-exit'), /remain-on-exit on/);
       const realCwd = execFileSync('bash', ['-c', 'cd "$1" && pwd -P', '_', cwd], { encoding: 'utf8' }).trim();
       const startPath = tmux('display-message', '-p', '-t', `=${session}:`, '#{pane_current_path}');
       assert.ok(startPath === cwd || startPath === realCwd, `session starts in ${startPath}`);
 
       await ex.runStep({
-        session,
-        windowName: 'step-0',
+        runId,
+        stepIndex: 0,
         cwd,
         stepDir,
         env: { WF_VAR_MSG: "hello 'tmux'" },
@@ -190,7 +289,7 @@ describe('tmux smoke', () => {
       assert.equal(await readFile(path.join(cwd, 'msg.txt'), 'utf8'), "hello 'tmux'\n");
       // An instantly exiting command must leave its window too.
       const stepDir1 = path.join(root, 'steps', '1');
-      await ex.runStep({ session, windowName: 'step-1', cwd, stepDir: stepDir1, command: 'true' });
+      await ex.runStep({ runId, stepIndex: 1, cwd, stepDir: stepDir1, command: 'true' });
       for (let i = 0; i < 100 && (await ex.stepExit(stepDir1)) === undefined; i++) await new Promise((r) => setTimeout(r, 100));
       assert.equal(await ex.stepExit(stepDir1), 0);
       await new Promise((r) => setTimeout(r, 300));
@@ -199,9 +298,9 @@ describe('tmux smoke', () => {
       assert.match(windows, /^step-0 1$/m, 'step window stays open after exit');
       assert.match(windows, /^step-1 1$/m, 'fast step window stays open after exit');
 
-      await ex.killSession(session);
-      assert.equal(await ex.isSessionAlive(session), false);
-      await ex.killSession(session); // idempotent
+      await ex.killSession(runId);
+      assert.equal(await ex.isSessionAlive(runId), false);
+      await ex.killSession(runId); // idempotent
     } finally {
       spawnSync('tmux', ['-L', socketName, 'kill-server']);
     }

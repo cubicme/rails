@@ -1,36 +1,34 @@
 // HTTP API. Routes and response shapes follow the table in shared/api.ts.
 // Mounted at /api by index.ts, which also installs express.json() and CORS.
+//
+// Request bodies go through two gates:
+//   1. shape: types and required fields, checked here -> 400 { error }
+//   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
 
 import { randomUUID } from 'node:crypto';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } from 'express';
-import type { ContextInput, RunSummary, StartRunInput, StepLog, WorkflowInput } from '../shared/api';
-import {
-  AGENT_IDS,
-  EFFORTS,
-  type AgentId,
-  type Context,
-  type Edge,
-  type Effort,
-  type Run,
-  type Step,
-  type StepKind,
-  type Workflow,
-} from '../shared/types';
-import type { AgentAllocator, Collection, RunService, Store } from './interfaces';
-import { isModelName } from './modelSettings';
+import type { ContextInput, PromptText, RunSummary, StartRunInput, StepLog, WorkflowInput } from '../shared/api';
+import type { Context, Edge, EdgeRule, Effort, Run, Step, StepKind, StepRecord, Workflow } from '../shared/types';
+import { validateContextInput, validateWorkflow } from '../shared/validate';
+import type { AgentAllocator, AgentCatalog, Collection, RunService, Store } from './interfaces';
 
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
-/** An error that maps to a specific HTTP status. Anything carrying a numeric `status` is treated alike. */
+/**
+ * An error that maps to a specific HTTP status. Anything carrying a numeric `status`
+ * is treated alike; a `problems` string array on any error is passed through.
+ */
 export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly problems?: string[];
+  constructor(status: number, message: string, problems?: string[]) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    if (problems !== undefined) this.problems = problems;
   }
 }
 
@@ -52,9 +50,16 @@ function messageOf(err: unknown): string {
   return 'Internal server error';
 }
 
+function problemsOf(err: unknown): string[] | undefined {
+  if (typeof err !== 'object' || err === null || !('problems' in err)) return undefined;
+  const problems = (err as { problems: unknown }).problems;
+  if (!Array.isArray(problems) || problems.length === 0) return undefined;
+  return problems.every((p) => typeof p === 'string') ? (problems as string[]) : undefined;
+}
+
 /**
- * Renders any error as `{ error }`. Errors with a numeric 4xx/5xx `status` keep it,
- * everything else is 500. Also install it on the app so body-parser errors
+ * Renders any error as `{ error, problems? }`. Errors with a numeric 4xx/5xx `status`
+ * keep it, everything else is 500. Also install it on the app so body-parser errors
  * (malformed JSON, body too large) come back as JSON.
  */
 export const apiErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
@@ -64,7 +69,8 @@ export const apiErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   }
   const status = statusOf(err);
   if (status >= 500) console.error(`[api] ${req.method} ${req.originalUrl} failed:`, err);
-  res.status(status).json({ error: messageOf(err) });
+  const problems = status < 500 ? problemsOf(err) : undefined;
+  res.status(status).json(problems ? { error: messageOf(err), problems } : { error: messageOf(err) });
 };
 
 /** Express 4 does not catch rejected promises; forward them to the error handler. */
@@ -75,12 +81,12 @@ function wrap(fn: (req: Request, res: Response) => Promise<void>): RequestHandle
 }
 
 // ---------------------------------------------------------------------------
-// Validation helpers
+// Shape checks (types and required fields). Business rules live in shared/validate.ts.
 // ---------------------------------------------------------------------------
 
 type Json = Record<string, unknown>;
 
-const STEP_KINDS: StepKind[] = ['agent', 'script'];
+const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'];
 const MAX_REPORTED_PROBLEMS = 10;
 
 function isObject(value: unknown): value is Json {
@@ -95,36 +101,49 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function isAgentId(value: unknown): value is AgentId {
-  return typeof value === 'string' && (AGENT_IDS as string[]).includes(value);
-}
-
-/** Blank or absent means "agent default"; returns undefined for that. */
-function blankToUndefined(value: unknown): unknown {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value === 'string' && value.trim() === '') return undefined;
-  return typeof value === 'string' ? value.trim() : value;
-}
-
 function requireObjectBody(body: unknown): Json {
   if (!isObject(body)) throw new HttpError(400, 'Request body must be a JSON object');
   return body;
 }
 
-function failIfProblems(problems: string[]): void {
-  if (problems.length === 0) return;
+function summarize(problems: string[]): string {
   const shown = problems.slice(0, MAX_REPORTED_PROBLEMS);
   const more = problems.length - shown.length;
-  throw new HttpError(400, shown.join('; ') + (more > 0 ? `; and ${more} more` : ''));
+  return shown.join('; ') + (more > 0 ? `; and ${more} more` : '');
+}
+
+/** Shape problems: 400 with the messages joined into `error`. */
+function failIfMalformed(problems: string[]): void {
+  if (problems.length > 0) throw new HttpError(400, summarize(problems));
+}
+
+/** Rule problems from shared/validate.ts: `status` with `{ error, problems }`. */
+function failIfInvalid(problems: string[], subject: string, status = 400): void {
+  if (problems.length > 0) throw new HttpError(status, `${subject} is invalid: ${summarize(problems)}`, problems);
+}
+
+/**
+ * Optional model/effort: absent, null or blank means "agent default" (undefined).
+ * Anything else must be a string; it is trimmed. Membership is a validation rule.
+ */
+function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problems: string[]): string | undefined {
+  const value = raw[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    problems.push(`${at}.${key} must be a string`);
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
 }
 
 function parseContextInput(rawBody: unknown): ContextInput {
   const body = requireObjectBody(rawBody);
   const problems: string[] = [];
-  if (!isNonEmptyString(body.name)) problems.push('name must be a non-empty string');
-  if (!isNonEmptyString(body.cwd)) problems.push('cwd must be a non-empty string');
+  if (typeof body.name !== 'string') problems.push('name must be a string');
+  if (typeof body.cwd !== 'string') problems.push('cwd must be a string');
   if (body.text !== undefined && typeof body.text !== 'string') problems.push('text must be a string');
-  failIfProblems(problems);
+  failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     cwd: (body.cwd as string).trim(),
@@ -139,103 +158,92 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   }
   const before = problems.length;
   if (!isNonEmptyString(raw.id)) problems.push(`${at}.id must be a non-empty string`);
-  if (!isNonEmptyString(raw.name)) problems.push(`${at}.name must be a non-empty string`);
-  if (!STEP_KINDS.includes(raw.kind as StepKind)) problems.push(`${at}.kind must be one of: ${STEP_KINDS.join(', ')}`);
-  if (!isAgentId(raw.agent)) problems.push(`${at}.agent must be one of: ${AGENT_IDS.join(', ')}`);
+  if (typeof raw.name !== 'string') problems.push(`${at}.name must be a string`);
+  if (typeof raw.kind !== 'string') problems.push(`${at}.kind must be a string`);
+  if (typeof raw.agent !== 'string') problems.push(`${at}.agent must be a string`);
   if (typeof raw.dispatch !== 'string') problems.push(`${at}.dispatch must be a string`);
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
-  const model = blankToUndefined(raw.model);
-  if (model !== undefined && (typeof model !== 'string' || !isModelName(model))) {
-    problems.push(`${at}.model must be a model name such as opus or gpt-5.5 (letters, digits, . _ - : / [ ])`);
-  }
-  const effort = blankToUndefined(raw.effort);
-  if (effort !== undefined && !EFFORTS.includes(effort as Effort)) {
-    problems.push(`${at}.effort must be one of: ${EFFORTS.join(', ')}`);
-  }
+  const model = optionalSetting(raw, 'model', at, problems);
+  const effort = optionalSetting(raw, 'effort', at, problems);
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
     problems.push(`${at}.position must be an object with numeric x and y`);
   }
   if (problems.length > before) return undefined;
   const pos = position as { x: number; y: number };
+  // kind and agent are only known to be strings here; validateWorkflow rejects unknown ones.
   return {
     id: raw.id as string,
     name: (raw.name as string).trim(),
     kind: raw.kind as StepKind,
-    agent: raw.agent as AgentId,
-    dispatch: raw.dispatch as string,
-    ...(model !== undefined && { model: model as string }),
+    agent: raw.agent as Step['agent'],
+    ...(model !== undefined && { model }),
     ...(effort !== undefined && { effort: effort as Effort }),
+    dispatch: raw.dispatch as string,
     script: raw.script as string,
     position: { x: pos.x, y: pos.y },
   };
 }
 
-function parseEdge(raw: unknown, at: string, stepIds: Set<string>, problems: string[]): Edge | undefined {
+function parseRule(raw: unknown, at: string, problems: string[]): EdgeRule | undefined {
+  if (!isObject(raw) || !RULE_KINDS.includes(raw.kind as EdgeRule['kind'])) {
+    problems.push(`${at} must be an object whose kind is one of: ${RULE_KINDS.join(', ')}`);
+    return undefined;
+  }
+  const kind = raw.kind as EdgeRule['kind'];
+  if (kind !== 'outcome') return { kind };
+  if (typeof raw.label !== 'string') {
+    problems.push(`${at}.label must be a string`);
+    return undefined;
+  }
+  return { kind, label: raw.label.trim() };
+}
+
+function parseEdge(raw: unknown, at: string, problems: string[]): Edge | undefined {
   if (!isObject(raw)) {
     problems.push(`${at} must be an object`);
     return undefined;
   }
   const before = problems.length;
   if (!isNonEmptyString(raw.id)) problems.push(`${at}.id must be a non-empty string`);
-  for (const end of ['from', 'to'] as const) {
-    const ref = raw[end];
-    if (typeof ref !== 'string') problems.push(`${at}.${end} must be a step id`);
-    else if (!stepIds.has(ref)) problems.push(`${at}.${end} references unknown step "${ref}"`);
-  }
-  if (typeof raw.outcome !== 'string') problems.push(`${at}.outcome must be a string`);
-  if (problems.length > before) return undefined;
-  return {
-    id: raw.id as string,
-    from: raw.from as string,
-    to: raw.to as string,
-    outcome: (raw.outcome as string).trim(),
-  };
+  if (typeof raw.from !== 'string') problems.push(`${at}.from must be a step id`);
+  if (typeof raw.to !== 'string') problems.push(`${at}.to must be a step id`);
+  const rule = parseRule(raw.rule, `${at}.rule`, problems);
+  if (problems.length > before || !rule) return undefined;
+  return { id: raw.id as string, from: raw.from as string, to: raw.to as string, rule };
 }
 
 function parseWorkflowInput(rawBody: unknown): WorkflowInput {
   const body = requireObjectBody(rawBody);
   const problems: string[] = [];
-  if (!isNonEmptyString(body.name)) problems.push('name must be a non-empty string');
+  if (typeof body.name !== 'string') problems.push('name must be a string');
 
   const steps: Step[] = [];
-  const stepIds = new Set<string>();
   if (!Array.isArray(body.steps)) {
     problems.push('steps must be an array');
   } else {
     body.steps.forEach((raw: unknown, i) => {
-      // Collect ids even from otherwise invalid steps so edge checks do not add noise.
-      if (isObject(raw) && isNonEmptyString(raw.id)) {
-        if (stepIds.has(raw.id)) problems.push(`steps[${i}].id "${raw.id}" is used by more than one step`);
-        stepIds.add(raw.id);
-      }
       const step = parseStep(raw, `steps[${i}]`, problems);
       if (step) steps.push(step);
     });
   }
 
   const edges: Edge[] = [];
-  const edgeIds = new Set<string>();
   if (!Array.isArray(body.edges)) {
     problems.push('edges must be an array');
   } else {
     body.edges.forEach((raw: unknown, i) => {
-      if (isObject(raw) && isNonEmptyString(raw.id)) {
-        if (edgeIds.has(raw.id)) problems.push(`edges[${i}].id "${raw.id}" is used by more than one edge`);
-        edgeIds.add(raw.id);
-      }
-      const edge = parseEdge(raw, `edges[${i}]`, stepIds, problems);
+      const edge = parseEdge(raw, `edges[${i}]`, problems);
       if (edge) edges.push(edge);
     });
   }
 
   const initial = body.initialStepId;
-  if (initial !== undefined && initial !== null) {
-    if (typeof initial !== 'string') problems.push('initialStepId must be null or a step id');
-    else if (!stepIds.has(initial)) problems.push(`initialStepId references unknown step "${initial}"`);
+  if (initial !== undefined && initial !== null && typeof initial !== 'string') {
+    problems.push('initialStepId must be null or a step id');
   }
 
-  failIfProblems(problems);
+  failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     initialStepId: (initial as string | null | undefined) ?? null,
@@ -249,14 +257,12 @@ function parseStartRunInput(rawBody: unknown): StartRunInput {
   const problems: string[] = [];
   if (!isNonEmptyString(body.workflowId)) problems.push('workflowId must be a non-empty string');
   if (!isNonEmptyString(body.contextId)) problems.push('contextId must be a non-empty string');
-  if (body.initialDispatch !== undefined && typeof body.initialDispatch !== 'string') {
-    problems.push('initialDispatch must be a string');
-  }
-  failIfProblems(problems);
+  if (body.request !== undefined && typeof body.request !== 'string') problems.push('request must be a string');
+  failIfMalformed(problems);
   return {
     workflowId: body.workflowId as string,
     contextId: body.contextId as string,
-    initialDispatch: (body.initialDispatch as string | undefined) ?? '',
+    request: (body.request as string | undefined) ?? '',
   };
 }
 
@@ -283,6 +289,12 @@ async function mustGet<T extends { id: string }>(collection: Collection<T>, id: 
   const item = await collection.get(id);
   if (!item) throw new HttpError(404, `${label} ${id} not found`);
   return item;
+}
+
+function mustGetRecord(run: Run, index: number): StepRecord {
+  const record = run.history.find((r) => r.index === index);
+  if (!record) throw new HttpError(404, `Run ${run.id} has no step ${index}`);
+  return record;
 }
 
 function byName(a: { name: string }, b: { name: string }): number {
@@ -319,10 +331,37 @@ export function toRunSummary(run: Run): RunSummary {
 // Router
 // ---------------------------------------------------------------------------
 
-export function createApi(deps: { store: Store; allocator: AgentAllocator; runs: RunService }): Router {
-  const { store, allocator, runs } = deps;
+export function createApi(deps: {
+  store: Store;
+  allocator: AgentAllocator;
+  catalog: AgentCatalog;
+  runs: RunService;
+}): Router {
+  const { store, allocator, catalog, runs } = deps;
   const router = express.Router();
   const now = () => new Date().toISOString();
+
+  function contextInput(body: unknown): ContextInput {
+    const input = parseContextInput(body);
+    failIfInvalid(validateContextInput(input), 'Context');
+    return input;
+  }
+
+  function workflowInput(body: unknown): WorkflowInput {
+    const input = parseWorkflowInput(body);
+    failIfInvalid(validateWorkflow(input, catalog.all()), 'Workflow');
+    return input;
+  }
+
+  // Agents ------------------------------------------------------------------
+
+  router.get('/agents', (_req, res) => {
+    res.json(catalog.all());
+  });
+
+  router.get('/agents/usage', wrap(async (_req, res) => {
+    res.json(await allocator.usage());
+  }));
 
   // Contexts ----------------------------------------------------------------
 
@@ -332,7 +371,7 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
   }));
 
   router.post('/contexts', wrap(async (req, res) => {
-    const input = parseContextInput(req.body);
+    const input = contextInput(req.body);
     const at = now();
     const context: Context = { id: randomUUID(), ...input, createdAt: at, updatedAt: at };
     await store.contexts.put(context);
@@ -341,7 +380,7 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
 
   router.put('/contexts/:id', wrap(async (req, res) => {
     const existing = await mustGet(store.contexts, req.params.id, 'Context');
-    const input = parseContextInput(req.body);
+    const input = contextInput(req.body);
     const context: Context = { ...input, id: existing.id, createdAt: existing.createdAt, updatedAt: now() };
     await store.contexts.put(context);
     res.json(context);
@@ -365,7 +404,7 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
   }));
 
   router.post('/workflows', wrap(async (req, res) => {
-    const input = parseWorkflowInput(req.body);
+    const input = workflowInput(req.body);
     const at = now();
     const workflow: Workflow = { id: randomUUID(), version: 1, ...input, createdAt: at, updatedAt: at };
     await store.workflows.put(workflow);
@@ -374,7 +413,7 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
 
   router.put('/workflows/:id', wrap(async (req, res) => {
     const existing = await mustGet(store.workflows, req.params.id, 'Workflow');
-    const input = parseWorkflowInput(req.body);
+    const input = workflowInput(req.body);
     const workflow: Workflow = {
       ...input,
       id: existing.id,
@@ -410,6 +449,8 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
     const input = parseStartRunInput(req.body);
     const workflow = await mustGet(store.workflows, input.workflowId, 'Workflow');
     await mustGet(store.contexts, input.contextId, 'Context');
+    // A saved workflow can become invalid later, e.g. when config.json drops a model.
+    failIfInvalid(validateWorkflow(workflow, catalog.all()), `Workflow "${workflow.name}"`, 409);
     if (workflow.initialStepId === null || !workflow.steps.some((s) => s.id === workflow.initialStepId)) {
       throw new HttpError(409, `Workflow "${workflow.name}" has no initial step`);
     }
@@ -436,9 +477,7 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
     const index = parseNonNegativeInt(req.params.index, 'index');
     const tail = parseTail(req.query.tail);
     const run = await mustGet(store.runs, req.params.id, 'Run');
-    if (!run.history.some((r) => r.index === index)) {
-      throw new HttpError(404, `Run ${run.id} has no step ${index}`);
-    }
+    mustGetRecord(run, index);
     const body: StepLog = {
       runId: run.id,
       index,
@@ -448,10 +487,28 @@ export function createApi(deps: { store: Store; allocator: AgentAllocator; runs:
     res.json(body);
   }));
 
-  // Agents ------------------------------------------------------------------
+  router.get('/runs/:id/steps/:index/prompt', wrap(async (req, res) => {
+    const index = parseNonNegativeInt(req.params.index, 'index');
+    const run = await mustGet(store.runs, req.params.id, 'Run');
+    const record = mustGetRecord(run, index);
+    if (record.kind === 'script') {
+      throw new HttpError(404, `Step ${index} of run ${run.id} is a script step and has no prompt`);
+    }
+    const body: PromptText = { runId: run.id, index, text: await runs.stepPrompt(run.id, index) };
+    res.json(body);
+  }));
 
-  router.get('/agents/usage', wrap(async (_req, res) => {
-    res.json(await allocator.usage());
+  router.get('/runs/:id/artifacts/:name', wrap(async (req, res) => {
+    const tail = parseTail(req.query.tail);
+    const run = await mustGet(store.runs, req.params.id, 'Run');
+    const name = req.params.name;
+    // Only registered names reach the engine, so a crafted name cannot escape the artifacts dir.
+    if (!run.current.artifacts.some((a) => a.name === name)) {
+      throw new HttpError(404, `Run ${run.id} has no artifact "${name}"`);
+    }
+    const text = await runs.artifact(run.id, name, tail);
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.type('text/plain').send(text);
   }));
 
   // Fallthrough -------------------------------------------------------------

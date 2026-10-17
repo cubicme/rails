@@ -1,8 +1,14 @@
 // JSON-file persistence. One file per item:
 //   <dataDir>/contexts/<id>.json
 //   <dataDir>/workflows/<id>.json
-//   <dataDir>/runs/<id>/run.json   (plus per-step files under <dataDir>/runs/<id>/steps/<index>)
+//   <dataDir>/runs/<id>/run.json   (plus per-step files under <dataDir>/runs/<id>/steps/<index>
+//                                   and artifacts under <dataDir>/runs/<id>/artifacts)
 // Writes are atomic: the JSON is written to a temp file in the same directory, fsynced, then renamed.
+//
+// Workflows and runs written before domain v2 are migrated when read (see migrations.ts). A
+// migrated item is written back once, so the next read finds the new shape. Reads of migrated
+// collections, puts and removes of one id are serialized, so a migration (its write-back and a
+// run's message artifacts) never overwrites a newer put or resurrects a removed item.
 
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -10,6 +16,7 @@ import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Context, Run, Workflow } from '../shared/types';
 import type { Collection, Store } from './interfaces';
+import { migrateRun, migrateWorkflow } from './migrations';
 
 function hasCode(err: unknown, code: string): boolean {
   return typeof err === 'object' && err !== null && (err as NodeJS.ErrnoException).code === code;
@@ -81,14 +88,63 @@ function byCreatedAt(a: { id: string }, b: { id: string }): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-function createCollection<T extends { id: string }>(name: string, layout: Layout): Collection<T> {
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Returns the item in the current shape: `raw` itself when it already is, otherwise a new
+ * object. May write side files (a run's message artifacts) but never the item's JSON.
+ */
+type Migrate<T> = (raw: object, id: string) => T | Promise<T>;
+
+function createCollection<T extends { id: string }>(
+  name: string,
+  layout: Layout,
+  migrate?: Migrate<T>,
+): Collection<T> {
+  // Per-id FIFO lock: puts, removes and migrating reads of one id never interleave.
+  const tails = new Map<string, Promise<void>>();
+
+  async function exclusive<R>(id: string, fn: () => Promise<R>): Promise<R> {
+    const prev = tails.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const tail = prev.then(() => gate);
+    tails.set(id, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (tails.get(id) === tail) tails.delete(id);
+    }
+  }
+
+  /** Reads one item, migrating it (and writing it back once) when it is in an old shape. */
+  async function load(id: string): Promise<T | undefined> {
+    if (!migrate) return readJson<T>(layout.file(id));
+    return exclusive(id, async () => {
+      const raw = await readJson<unknown>(layout.file(id));
+      if (!isObject(raw)) return raw as T | undefined;
+      const item = await migrate(raw, id);
+      if (item !== raw) {
+        // Best effort: the item is still served if the write-back fails; the next read retries.
+        await writeJsonAtomic(layout.file(id), item).catch((err: Error) => {
+          console.warn(`[store] could not write back migrated ${name} ${id}: ${err.message}`);
+        });
+      }
+      return item;
+    });
+  }
+
   return {
     async list() {
       const ids = await layout.listIds();
       const items = await Promise.all(
         ids.map(async (id): Promise<unknown> => {
           try {
-            return await readJson<unknown>(layout.file(id));
+            return await load(id);
           } catch (err) {
             console.warn(`[store] skipping unreadable ${name} ${id}: ${(err as Error).message}`);
             return undefined;
@@ -102,17 +158,18 @@ function createCollection<T extends { id: string }>(name: string, layout: Layout
 
     async get(id) {
       if (!isSafeId(id)) return undefined;
-      return readJson<T>(layout.file(id));
+      return load(id);
     },
 
     async put(item) {
       assertSafeId(item?.id);
-      await writeJsonAtomic(layout.file(item.id), item);
+      const id = item.id;
+      await exclusive(id, () => writeJsonAtomic(layout.file(id), item));
     },
 
     async remove(id) {
       if (!isSafeId(id)) return;
-      await rm(layout.removeTarget(id), { recursive: true, force: true });
+      await exclusive(id, () => rm(layout.removeTarget(id), { recursive: true, force: true }));
     },
   };
 }
@@ -165,11 +222,24 @@ export function createStore(dataDir: string): Store {
     return dir;
   }
 
+  function artifactsDir(runId: string): string {
+    const dir = path.join(runDir(runId), 'artifacts');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
   return {
     contexts: createCollection<Context>('context', flatLayout(path.join(root, 'contexts'))),
-    workflows: createCollection<Workflow>('workflow', flatLayout(path.join(root, 'workflows'))),
-    runs: createCollection<Run>('run', dirLayout(runsDir, 'run.json')),
+    workflows: createCollection<Workflow>('workflow', flatLayout(path.join(root, 'workflows')), (raw) =>
+      migrateWorkflow(raw),
+    ),
+    // Not artifactsDir(): reading must not create directories; migrateRun creates it only
+    // when it writes a message artifact.
+    runs: createCollection<Run>('run', dirLayout(runsDir, 'run.json'), (raw, id) =>
+      migrateRun(raw, path.join(runsDir, id, 'artifacts')),
+    ),
     runDir,
     stepDir,
+    artifactsDir,
   };
 }

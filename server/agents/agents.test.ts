@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { Step } from '../../shared/types';
+import { loadConfig } from '../config';
 import type { AgentInvocation, AppConfig } from '../interfaces';
+import { createCatalog } from './catalog';
 import { extractClaudeResult } from './claude';
 import { createAgentRegistry, createScriptRunner, renderCommand } from './index';
 
@@ -34,14 +37,31 @@ function config(claude: string, codex: string): AppConfig {
     port: 3001,
     tickMs: 2000,
     maxStepsPerRun: 30,
-    agents: { claude: { command: claude, weeklyQuota: 10 }, codex: { command: codex, weeklyQuota: 10 } },
+    agents: {
+      claude: {
+        label: 'Claude Code',
+        command: claude,
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        models: ['sonnet', { id: 'opus', label: 'Opus' }],
+        weeklyQuota: 10,
+      },
+      codex: {
+        label: 'Codex',
+        command: codex,
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        models: ['gpt-5.5', { id: 'gpt-6-luna' }],
+        weeklyQuota: 10,
+      },
+    },
     fallback: { claude: 'codex', codex: 'claude' },
   };
 }
 
-const repoConfig: AppConfig = JSON.parse(
-  readFileSync(fileURLToPath(new URL('../../config.json', import.meta.url)), 'utf8'),
-);
+const repoConfig: AppConfig = loadConfig(fileURLToPath(new URL('../../config.json', import.meta.url)));
+
+function step(extra: Partial<Step> = {}): Step {
+  return { id: 's', name: 'S', kind: 'agent', agent: 'claude', dispatch: 'do', script: '', position: { x: 0, y: 0 }, ...extra };
+}
 
 // Shape of `claude -p --output-format stream-json --verbose` output, cut off mid-line at the end.
 const CLAUDE_LOG = [
@@ -127,16 +147,24 @@ describe('model settings', () => {
     assert.equal(claude.command(inv, { effort: 'low' }), `claude -p --effort low < "${inv.promptFile}"`);
   });
 
-  it('passes model and effort to codex as -m and model_reasoning_effort, capping max at xhigh', () => {
+  it('passes model and effort to codex as -m and model_reasoning_effort', () => {
     const codex = createAgentRegistry(templates).get('codex');
     assert.equal(
       codex.command(inv, { model: 'gpt-5.5', effort: 'high' }),
       `codex exec -m 'gpt-5.5' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`,
     );
-    assert.equal(
-      codex.command(inv, { effort: 'max' }),
-      `codex exec -c 'model_reasoning_effort="xhigh"' - < "${inv.promptFile}"`,
-    );
+    assert.equal(codex.command(inv, { model: 'gpt-6-luna' }), `codex exec -m 'gpt-6-luna' - < "${inv.promptFile}"`);
+  });
+
+  it('passes every effort through as given, without mapping it', () => {
+    const registry = createAgentRegistry(templates);
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
+      assert.equal(registry.get('claude').command(inv, { effort }), `claude -p --effort ${effort} < "${inv.promptFile}"`);
+      assert.equal(
+        registry.get('codex').command(inv, { effort }),
+        `codex exec -c 'model_reasoning_effort="${effort}"' - < "${inv.promptFile}"`,
+      );
+    }
   });
 
   it('single-quotes the model so the shell never interprets it', () => {
@@ -155,6 +183,96 @@ describe('model settings', () => {
     const registry = createAgentRegistry(repoConfig);
     assert.match(registry.get('claude').command(inv, { model: 'opus', effort: 'high' }), /^claude -p --output-format stream-json --verbose --model 'opus' --effort high < /);
     assert.match(registry.get('codex').command(inv, { model: 'gpt-5.5' }), /exec --skip-git-repo-check -m 'gpt-5.5' -o /);
+  });
+});
+
+describe('agent catalog', () => {
+  const templates = config('claude -p {model_args} < "{prompt_file}"', 'codex exec {model_args} - < "{prompt_file}"');
+
+  it('serves every configured agent in AGENT_IDS order with ascending efforts and normalized models', () => {
+    const base = config('c', 'x');
+    const reordered: AppConfig = {
+      ...base,
+      agents: {
+        codex: { ...base.agents.codex, efforts: ['xhigh', 'low', 'high'] },
+        claude: base.agents.claude,
+      } as AppConfig['agents'],
+    };
+    assert.deepEqual(createCatalog(reordered).all(), [
+      {
+        id: 'claude',
+        label: 'Claude Code',
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
+      },
+      { id: 'codex', label: 'Codex', efforts: ['low', 'high', 'xhigh'], models: [{ id: 'gpt-5.5' }, { id: 'gpt-6-luna' }] },
+    ]);
+  });
+
+  it('serves the shipped config.json: claude goes up to max, codex up to xhigh', () => {
+    const catalog = createCatalog(repoConfig);
+    assert.deepEqual(catalog.all().map((a) => a.id), ['claude', 'codex']);
+    assert.deepEqual(catalog.get('claude')?.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(catalog.get('codex')?.efforts, ['low', 'medium', 'high', 'xhigh']);
+    assert.ok(catalog.get('claude')?.models.some((m) => m.id === 'opus'));
+  });
+
+  it('gets one agent, undefined for an unknown id, and hands out copies', () => {
+    const catalog = createCatalog(templates);
+    assert.equal(catalog.get('codex')?.label, 'Codex');
+    assert.equal(catalog.get('gemini' as never), undefined);
+    catalog.get('claude')!.models.push({ id: 'intruder' });
+    catalog.all()[0].efforts.length = 0;
+    assert.deepEqual(catalog.get('claude')?.models.map((m) => m.id), ['sonnet', 'opus']);
+    assert.deepEqual(catalog.get('claude')?.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+  });
+
+  describe('settingsFor', () => {
+    const catalog = createCatalog(templates);
+
+    it('gives the preferred agent the step model and effort', () => {
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'claude'), { model: 'opus', effort: 'max' });
+      assert.deepEqual(catalog.settingsFor(step({ agent: 'codex', model: 'gpt-5.5', effort: 'high' }), 'codex'), {
+        model: 'gpt-5.5',
+        effort: 'high',
+      });
+    });
+
+    it('drops the model for a fallback agent but keeps an effort the fallback lists', () => {
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'high' }), 'codex'), { effort: 'high' });
+      assert.deepEqual(catalog.settingsFor(step({ agent: 'codex', model: 'gpt-5.5', effort: 'low' }), 'claude'), { effort: 'low' });
+    });
+
+    it('drops an effort the fallback agent does not list', () => {
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'codex'), {});
+      assert.deepEqual(catalog.settingsFor(step({ effort: 'max' }), 'codex'), {});
+    });
+
+    it('is empty when the step leaves both to the agent defaults', () => {
+      assert.deepEqual(catalog.settingsFor(step(), 'claude'), {});
+      assert.deepEqual(catalog.settingsFor(step({ model: '', effort: undefined }), 'claude'), {});
+      assert.deepEqual(catalog.settingsFor(step(), 'codex'), {});
+    });
+
+    it('is empty for a script step', () => {
+      assert.deepEqual(catalog.settingsFor(step({ kind: 'script', model: 'opus', effort: 'high' }), 'claude'), {});
+    });
+  });
+
+  it('settings from the catalog render as flags of the agent that serves the step', () => {
+    const catalog = createCatalog(templates);
+    const registry = createAgentRegistry(templates);
+    const planner = step({ model: 'opus', effort: 'max' });
+    const implementer = step({ agent: 'codex', model: 'gpt-5.5', effort: 'high' });
+
+    const flags = (s: Step, agent: 'claude' | 'codex') => registry.get(agent).command(inv, catalog.settingsFor(s, agent));
+    assert.equal(flags(planner, 'claude'), `claude -p --model 'opus' --effort max < "${inv.promptFile}"`);
+    assert.equal(flags(implementer, 'codex'), `codex exec -m 'gpt-5.5' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`);
+    // Claude out of quota: codex serves the planner on its default model; it does not list max.
+    assert.equal(flags(planner, 'codex'), `codex exec  - < "${inv.promptFile}"`);
+    assert.equal(flags(step({ model: 'opus', effort: 'xhigh' }), 'codex'), `codex exec -c 'model_reasoning_effort="xhigh"' - < "${inv.promptFile}"`);
+    // Codex out of quota: claude keeps the effort, drops the codex model.
+    assert.equal(flags(implementer, 'claude'), `claude -p --effort high < "${inv.promptFile}"`);
   });
 });
 

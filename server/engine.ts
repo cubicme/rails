@@ -3,28 +3,30 @@
 // run are serialized through a per-run lock so a tick never overwrites an API change.
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, rm, stat, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { RESERVED_VARS } from '../shared/types';
-import type { ModelSettings, Run, Step, StepRecord, Vars } from '../shared/types';
+import type { Artifact, ModelSettings, Prompt, Run, RunContext, Step, StepRecord } from '../shared/types';
+import { validateWorkflow } from '../shared/validate';
 import type {
   AgentAllocator,
+  AgentCatalog,
   AgentInvocation,
   AgentRegistry,
   AppConfig,
   Executor,
   Fsm,
+  PromptInput,
   RunService,
   ScriptRunner,
   StartRunOptions,
   Store,
 } from './interfaces';
-import { settingsForAgent } from './modelSettings';
 
 export interface EngineDeps {
   store: Store;
   allocator: AgentAllocator;
+  catalog: AgentCatalog;
   agents: AgentRegistry;
   scripts: ScriptRunner;
   executor: Executor;
@@ -32,29 +34,39 @@ export interface EngineDeps {
   config: AppConfig;
 }
 
-/** Error with an HTTP-ish status: 404 unknown run/workflow/context, 409 invalid state. */
+/** Error with an HTTP-ish status: 404 unknown run/workflow/context/step/artifact, 409 invalid state. */
 export class EngineError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** Validation problems, when the error is an invalid workflow. */
+  readonly problems?: string[];
+  constructor(status: number, message: string, problems?: string[]) {
     super(message);
     this.name = 'EngineError';
     this.status = status;
+    if (problems) this.problems = problems;
   }
 }
 
 export const DEFAULT_LOG_TAIL_BYTES = 20_000;
-/** Exit code recorded when a step's tmux session vanished without writing an exit file. */
+export const DEFAULT_ARTIFACT_TAIL_BYTES = 1_000_000;
+/** Exit code recorded when a step's session vanished without writing an exit file. */
 export const LOST_SESSION_EXIT_CODE = 137;
 
 const TERMINAL: ReadonlySet<Run['status']> = new Set(['done', 'failed', 'cancelled']);
 
-export function sessionName(runId: string): string {
-  return `wf-${runId}`;
-}
-
 /** WF_VAR_<KEY>: key upper-cased, anything outside [A-Z0-9] replaced by `_`. */
 export function varEnvName(key: string): string {
   return `WF_VAR_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+/** Lower-cased, every run of characters outside [a-z0-9] becomes one `-`, leading/trailing `-` trimmed. */
+export function slug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'step';
+}
+
+/** File name of the artifact holding a step's final message. */
+export function messageArtifactName(index: number, stepName: string): string {
+  return `${index}-${slug(stepName)}.md`;
 }
 
 function nowIso(): string {
@@ -78,6 +90,10 @@ function stepFiles(stepDir: string) {
     logFile: path.join(stepDir, 'log.txt'),
     lastMessageFile: path.join(stepDir, 'last.md'),
   };
+}
+
+function tailSize(tailBytes: number | undefined, fallback: number): number {
+  return tailBytes !== undefined && Number.isFinite(tailBytes) && tailBytes > 0 ? Math.floor(tailBytes) : fallback;
 }
 
 /** Reads the last `bytes` bytes of a file, dropping a split UTF-8 sequence at the start. */
@@ -104,7 +120,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 }
 
 export function createEngine(deps: EngineDeps): RunService {
-  const { store, allocator, agents, scripts, executor, fsm, config } = deps;
+  const { store, allocator, catalog, agents, scripts, executor, fsm, config } = deps;
 
   // ---- per-run serialization ------------------------------------------------
 
@@ -137,23 +153,13 @@ export function createEngine(deps: EngineDeps): RunService {
 
   // ---- helpers ---------------------------------------------------------------
 
-  /** vars.cwd when set (non-empty), else the context's cwd. */
-  function cwdFor(run: Run): string {
-    return run.vars[RESERVED_VARS.cwd] || run.context.cwd;
-  }
-
-  /** A relative or ~ `cwd` var is resolved against the directory of the step that set it. */
-  function normalizeVarsOut(vars: Vars, stepCwd: string): Vars {
-    const out = { ...vars };
-    const raw = out[RESERVED_VARS.cwd]?.trim();
-    if (raw) {
-      const expanded = raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw;
-      out[RESERVED_VARS.cwd] = path.resolve(stepCwd, expanded);
-    }
-    return out;
+  /** The directory a step with this context runs in: the reserved `cwd` var. */
+  function cwdOf(context: RunContext): string {
+    return context.vars[RESERVED_VARS.cwd] ?? '';
   }
 
   async function assertDirectory(dir: string): Promise<void> {
+    if (!dir) throw new Error(`working directory is not set (vars.${RESERVED_VARS.cwd} is empty)`);
     let ok = false;
     try {
       ok = path.isAbsolute(dir) && (await stat(dir)).isDirectory();
@@ -163,15 +169,19 @@ export function createEngine(deps: EngineDeps): RunService {
     if (!ok) throw new Error(`working directory does not exist: ${dir}`);
   }
 
-  function buildEnv(run: Run, index: number, stepDir: string, cwd: string): Record<string, string> {
+  function buildEnv(run: Run, index: number, stepDir: string, cwd: string, artifactsDir: string): Record<string, string> {
+    const { current } = run;
     const env: Record<string, string> = {
       WF_RUN_ID: run.id,
       WF_STEP_INDEX: String(index),
       WF_STEP_DIR: stepDir,
       WF_CWD: cwd,
-      WF_VARS_JSON: JSON.stringify(run.vars),
+      WF_REQUEST: run.request,
+      WF_ARTIFACTS_DIR: artifactsDir,
+      WF_ARTIFACTS_JSON: JSON.stringify(current.artifacts),
+      WF_VARS_JSON: JSON.stringify(current.vars),
     };
-    for (const [key, value] of Object.entries(run.vars)) env[varEnvName(key)] = value;
+    for (const [key, value] of Object.entries(current.vars)) env[varEnvName(key)] = value;
     return env;
   }
 
@@ -188,44 +198,85 @@ export function createEngine(deps: EngineDeps): RunService {
     if (error !== undefined) run.error = error;
   }
 
+  /** The finished step that led to the next dispatch, as the prompt names it. */
+  function previousOf(run: Run): PromptInput['previous'] {
+    for (let i = run.history.length - 1; i >= 0; i--) {
+      const rec = run.history[i];
+      if (rec.status === 'running') continue;
+      if (!rec.messageArtifact) return undefined;
+      return {
+        stepName: rec.stepName,
+        ...(rec.report?.outcome !== undefined ? { outcome: rec.report.outcome } : {}),
+        messageArtifact: rec.messageArtifact,
+      };
+    }
+    return undefined;
+  }
+
+  // ---- artifacts -------------------------------------------------------------
+
+  async function describeArtifact(dir: string, name: string, producedBy: Artifact['producedBy']): Promise<Artifact | undefined> {
+    try {
+      const info = await stat(path.join(dir, name));
+      if (!info.isFile()) return undefined;
+      return { name, producedBy, createdAt: nowIso(), bytes: info.size };
+    } catch {
+      return undefined; // vanished between listing and stat
+    }
+  }
+
+  /** Regular files in `dir` whose names are not in `known`, sorted by name. */
+  async function newArtifacts(dir: string, known: ReadonlySet<string>, producedBy: Artifact['producedBy']): Promise<Artifact[]> {
+    const names = (await readdir(dir)).filter((n) => !known.has(n)).sort();
+    const found: Artifact[] = [];
+    for (const name of names) {
+      const artifact = await describeArtifact(dir, name, producedBy);
+      if (artifact) found.push(artifact);
+    }
+    return found;
+  }
+
   // ---- step completion -------------------------------------------------------
 
   async function finishStep(run: Run, rec: StepRecord, exitCode: number, lostSession: boolean): Promise<void> {
-    const step = findStep(run, rec.stepId);
-    const stepCwd = cwdFor(run); // vars only change when a step finishes, so this is the step's cwd
+    const stepCwd = cwdOf(rec.context);
     const inv: AgentInvocation = { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: stepCwd };
 
     const errors: string[] = [];
-    if (lostSession) errors.push('tmux session ended before the step wrote an exit code');
+    if (lostSession) errors.push('session ended before the step wrote an exit code');
 
-    let lastMessage: string | undefined;
+    let output: string | undefined;
     try {
-      lastMessage =
-        step.kind === 'script'
-          ? await scripts.readLastMessage(inv)
-          : await agents.get(rec.agent).readLastMessage(inv);
+      output = rec.kind === 'script' ? await scripts.readLastMessage(inv) : await agents.get(rec.agent).readLastMessage(inv);
     } catch (err) {
       errors.push(`could not read last message: ${errorText(err)}`);
     }
-    if (lastMessage !== undefined) {
-      // Keep last.md as the canonical copy; never clobber what the adapter wrote itself.
-      await writeFile(inv.lastMessageFile, lastMessage, { flag: 'wx' }).catch(() => undefined);
-    }
 
-    const parsed = fsm.parseResult(lastMessage);
-    const varsOut = normalizeVarsOut(parsed.vars, stepCwd);
+    // The step's message becomes an artifact; any other new file in the directory is the step's too.
+    const artifactsDir = store.artifactsDir(run.id);
+    await mkdir(artifactsDir, { recursive: true });
+    const producedBy = { stepIndex: rec.index, stepName: rec.stepName };
+    const messageName = messageArtifactName(rec.index, rec.stepName);
+    await writeFile(path.join(artifactsDir, messageName), output ?? '');
+    const message = await describeArtifact(artifactsDir, messageName, producedBy);
+    const known = new Set(run.current.artifacts.map((a) => a.name));
+    known.add(messageName);
+    const produced = await newArtifacts(artifactsDir, known, producedBy);
+
+    const report = fsm.parseReport(output, rec.protocol);
+    const next = fsm.applyReport(run.current, report, stepCwd);
+    const kept = run.current.artifacts.filter((a) => a.name !== messageName);
+    run.current = { ...next, artifacts: [...kept, ...(message ? [message] : []), ...produced] };
 
     rec.finishedAt = nowIso();
     rec.exitCode = exitCode;
     rec.status = exitCode === 0 ? 'succeeded' : 'failed';
-    if (parsed.outcome !== undefined) rec.outcome = parsed.outcome;
-    if (lastMessage !== undefined) rec.lastMessage = lastMessage;
-    rec.varsOut = varsOut;
+    rec.report = report;
+    if (message) rec.messageArtifact = messageName;
+    rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
 
-    run.vars = { ...run.vars, ...varsOut };
-
-    const t = fsm.transition(run.workflow, rec.stepId, { exitCode, parsed: { ...parsed, vars: varsOut } });
+    const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
     if (t.kind === 'next') run.pendingStepId = t.stepId;
     else if (t.kind === 'done') endRun(run, 'done');
     else endRun(run, 'failed', t.reason);
@@ -245,14 +296,20 @@ export function createEngine(deps: EngineDeps): RunService {
     // A leftover exit file would make the new step look finished immediately.
     await rm(path.join(stepDir, 'exit'), { force: true });
 
-    const cwd = cwdFor(run);
+    const cwd = cwdOf(run.current);
     await assertDirectory(cwd);
+    const artifactsDir = store.artifactsDir(run.id);
+    await mkdir(artifactsDir, { recursive: true });
+
+    const context: RunContext = structuredClone(run.current);
+    const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    const env = buildEnv(run, index, stepDir, cwd);
+    const env = buildEnv(run, index, stepDir, cwd, artifactsDir);
 
     let agent = step.agent;
     let allocationReason = 'script';
     let settings: ModelSettings = {};
+    let prompt: Prompt | undefined;
     let command: string;
     if (step.kind === 'script') {
       command = await scripts.command(inv, step.script);
@@ -260,38 +317,38 @@ export function createEngine(deps: EngineDeps): RunService {
       const allocation = await allocator.allocate({ preferred: step.agent, runId: run.id, stepId: step.id });
       agent = allocation.agent;
       allocationReason = allocation.reason;
-      const adapter = agents.get(agent);
-      const previousRec = [...run.history].reverse().find((r) => r.status !== 'running');
-      const initialDispatch = run.initialDispatch?.trim();
-      const prompt = fsm.composePrompt({
-        context: run.context,
+      settings = catalog.settingsFor(step, agent);
+      prompt = fsm.composePrompt({
         step,
-        cwd,
-        runDispatch: step.id === run.workflow.initialStepId && initialDispatch ? initialDispatch : undefined,
-        vars: run.vars,
-        previous: previousRec
-          ? { stepName: previousRec.stepName, outcome: previousRec.outcome, lastMessage: previousRec.lastMessage }
-          : undefined,
-        allowedOutcomes: fsm.allowedOutcomes(run.workflow, step.id),
+        project: { text: run.context.text, cwd },
+        request: run.request,
+        context,
+        protocol,
+        previous: previousOf(run),
       });
-      await writeFile(inv.promptFile, prompt);
-      settings = settingsForAgent(step, agent);
-      command = adapter.command(inv, settings);
+      await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
+      command = agents.get(agent).command(inv, settings);
       await allocator.recordUsage(agent, run.id);
     }
 
-    await executor.ensureSession(run.tmuxSession, cwd);
+    await executor.ensureSession(run.id, cwd);
 
     const rec: StepRecord = {
       index,
       stepId: step.id,
       stepName: step.name,
+      kind: step.kind,
       preferredAgent: step.agent,
       agent,
       allocationReason,
-      ...settings,
+      ...(settings.model !== undefined ? { model: settings.model } : {}),
+      ...(settings.effort !== undefined ? { effort: settings.effort } : {}),
+      context,
+      protocol,
+      ...(prompt ? { prompt } : {}),
       startedAt: nowIso(),
       status: 'running',
+      artifactsOut: [],
     };
     run.history.push(rec);
     run.pendingStepId = null;
@@ -300,7 +357,7 @@ export function createEngine(deps: EngineDeps): RunService {
     await save(run);
 
     try {
-      await executor.runStep({ session: run.tmuxSession, windowName: `step-${index}`, cwd, command, env, stepDir });
+      await executor.runStep({ runId: run.id, stepIndex: index, cwd, command, env, stepDir });
     } catch (err) {
       rec.status = 'failed';
       rec.finishedAt = nowIso();
@@ -321,7 +378,7 @@ export function createEngine(deps: EngineDeps): RunService {
       let exitCode = await executor.stepExit(stepDir);
       let lostSession = false;
       if (exitCode === undefined) {
-        if (await executor.isSessionAlive(run.tmuxSession)) return false;
+        if (await executor.isSessionAlive(run.id)) return false;
         // The step may have finished between the two checks.
         exitCode = await executor.stepExit(stepDir);
         if (exitCode === undefined) {
@@ -411,9 +468,13 @@ export function createEngine(deps: EngineDeps): RunService {
     if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
     const context = await store.contexts.get(opts.contextId);
     if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+    const problems = validateWorkflow(workflow, catalog.all());
+    if (problems.length) {
+      throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
+    }
     const initial = workflow.initialStepId;
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
-      throw new EngineError(409, `workflow ${workflow.name} has no valid initial step`);
+      throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
     }
     const id = randomUUID();
     const now = nowIso();
@@ -423,13 +484,12 @@ export function createEngine(deps: EngineDeps): RunService {
       workflow: structuredClone(workflow),
       contextId: context.id,
       context: structuredClone(context),
-      initialDispatch: opts.initialDispatch ?? '',
+      request: opts.request ?? '',
+      current: { vars: { [RESERVED_VARS.cwd]: context.cwd }, artifacts: [] },
       status: 'running',
-      vars: {},
       pendingStepId: initial,
       pauseRequested: false,
       history: [],
-      tmuxSession: sessionName(id),
       createdAt: now,
       updatedAt: now,
     };
@@ -467,9 +527,9 @@ export function createEngine(deps: EngineDeps): RunService {
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
       let killError: string | undefined;
       try {
-        await executor.killSession(run.tmuxSession);
+        await executor.killSession(run.id);
       } catch (err) {
-        killError = `could not kill tmux session: ${errorText(err)}`;
+        killError = `could not kill the run's session: ${errorText(err)}`;
       }
       for (const rec of run.history) {
         if (rec.status !== 'running') continue;
@@ -486,20 +546,43 @@ export function createEngine(deps: EngineDeps): RunService {
     });
   }
 
-  async function stepLog(runId: string, index: number, tailBytes?: number): Promise<string> {
+  async function recordAt(runId: string, index: number): Promise<StepRecord> {
     const run = await loadRun(runId);
-    if (!Number.isInteger(index) || !run.history.some((r) => r.index === index)) {
-      throw new EngineError(404, `run ${runId} has no step ${index}`);
+    const rec = Number.isInteger(index) ? run.history.find((r) => r.index === index) : undefined;
+    if (!rec) throw new EngineError(404, `run ${runId} has no step ${index}`);
+    return rec;
+  }
+
+  async function stepLog(runId: string, index: number, tailBytes?: number): Promise<string> {
+    await recordAt(runId, index);
+    return readTail(stepFiles(store.stepDir(runId, index)).logFile, tailSize(tailBytes, DEFAULT_LOG_TAIL_BYTES));
+  }
+
+  async function stepPrompt(runId: string, index: number): Promise<string> {
+    const rec = await recordAt(runId, index);
+    if (rec.kind === 'script') throw new EngineError(404, `step ${index} of run ${runId} is a script step and has no prompt`);
+    try {
+      return await readFile(stepFiles(store.stepDir(runId, index)).promptFile, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    const bytes = tailBytes !== undefined && Number.isFinite(tailBytes) && tailBytes > 0
-      ? Math.floor(tailBytes)
-      : DEFAULT_LOG_TAIL_BYTES;
-    return readTail(stepFiles(store.stepDir(runId, index)).logFile, bytes);
+    // The file is gone (or never written by this version): render the stored prompt.
+    if (rec.prompt) return fsm.renderPrompt(rec.prompt);
+    throw new EngineError(404, `step ${index} of run ${runId} has no prompt`);
+  }
+
+  async function artifact(runId: string, name: string, tailBytes?: number): Promise<string> {
+    const run = await loadRun(runId);
+    // Only registered names are served, so `name` can never escape the artifacts directory.
+    if (!run.current.artifacts.some((a) => a.name === name)) {
+      throw new EngineError(404, `run ${runId} has no artifact ${name}`);
+    }
+    return readTail(path.join(store.artifactsDir(runId), name), tailSize(tailBytes, DEFAULT_ARTIFACT_TAIL_BYTES));
   }
 
   function attachCommand(runId: string): string {
-    return executor.attachCommand(sessionName(runId));
+    return executor.attachCommand(runId);
   }
 
-  return { start, pause, resume, cancel, tick, stepLog, attachCommand };
+  return { start, pause, resume, cancel, tick, stepLog, stepPrompt, artifact, attachCommand };
 }

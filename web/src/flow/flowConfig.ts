@@ -1,16 +1,16 @@
 import { MarkerType, type DefaultEdgeOptions, type EdgeTypes, type NodeTypes } from '@xyflow/react';
 import { STEP_NODE_TYPE } from './convert';
-import { OutcomeEdgeView } from './OutcomeEdgeView';
 import { StepNodeView } from './StepNodeView';
+import { TransitionEdgeView } from './TransitionEdgeView';
 
-const OUTCOME_EDGE_TYPE = 'outcome';
+const TRANSITION_EDGE_TYPE = 'transition';
 
 // Module-level constants: React Flow warns when nodeTypes/edgeTypes change identity between renders.
 export const nodeTypes: NodeTypes = { [STEP_NODE_TYPE]: StepNodeView };
-export const edgeTypes: EdgeTypes = { [OUTCOME_EDGE_TYPE]: OutcomeEdgeView };
+export const edgeTypes: EdgeTypes = { [TRANSITION_EDGE_TYPE]: TransitionEdgeView };
 
 export const defaultEdgeOptions: DefaultEdgeOptions = {
-  type: OUTCOME_EDGE_TYPE,
+  type: TRANSITION_EDGE_TYPE,
   markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18 },
   labelBgPadding: [4, 2],
   labelBgBorderRadius: 3,

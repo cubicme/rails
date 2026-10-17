@@ -2,18 +2,18 @@
 // so the final message is read from that file rather than parsed from the log.
 
 import { readFile } from 'node:fs/promises';
-import type { Effort, ModelSettings } from '../../shared/types';
+import type { ModelSettings } from '../../shared/types';
 import type { AgentAdapter } from '../interfaces';
 import { singleQuote } from './shell';
 
-/** Codex reasoning effort tops out at xhigh. */
-const CODEX_EFFORT: Record<Effort, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
-
-/** `-m` and a `model_reasoning_effort` config override. */
+/**
+ * `-m` and a `model_reasoning_effort` config override. The effort is passed as given: the
+ * catalog only hands codex the levels its config lists, so nothing is mapped here.
+ */
 export function codexModelArgs(settings: ModelSettings): string {
   const args: string[] = [];
   if (settings.model) args.push('-m', singleQuote(settings.model));
-  if (settings.effort) args.push('-c', singleQuote(`model_reasoning_effort="${CODEX_EFFORT[settings.effort]}"`));
+  if (settings.effort) args.push('-c', singleQuote(`model_reasoning_effort="${settings.effort}"`));
   return args.join(' ');
 }
 
