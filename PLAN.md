@@ -17,10 +17,10 @@ Runtime: Node 22, TypeScript, ESM, `tsx`. Storage: JSON files under `data/`. Tes
 | Agents | `AgentId` union + command config | `Agent { id, label, efforts, models }` served by `AgentCatalog`; `GET /agents` |
 | Step model/effort | free text, global effort list | must be in the preferred agent's `models` / `efforts`; validated at save |
 | Edge | `outcome: string` with reserved `''`, `*`, `error` | `rule: EdgeRule` = always / outcome(label) / fallback / error |
-| Run state | `run.vars`, `run.initialDispatch`, reserved `cwd` var, `run.tmuxSession` | `run.current: RunContext { cwd, request, text, vars, artifacts }`; no tmux in the domain |
+| Run state | `run.vars`, `run.initialDispatch`, `run.tmuxSession` | `run.request` (immutable) + `run.current: RunContext { vars, artifacts }`; `vars.cwd` stays the reserved key, seeded from `context.cwd`; no tmux in the domain |
 | Artifacts | none | files in `<runDir>/artifacts/`; engine registers new files after each step; each step's message is written there as `<index>-<slug>.md` |
 | Prompt | string from the Fsm | `Prompt { sections }` + `renderPrompt`; stored on the StepRecord; `GET /runs/:id/steps/:i/prompt` |
-| Reporting | `OUTCOME:` / `VARS:` with `cwd` key | `Protocol` object; `OUTCOME:` / `VARS:` / `CWD:` lines; `Report { outcome?, vars, cwd? }` |
+| Reporting | `OUTCOME:` / `VARS:` with `cwd` key | `Protocol` object; same `OUTCOME:` / `VARS:` lines; `Report { outcome?, vars }` |
 | StepRecord | `lastMessage`, `varsOut` | `context`, `protocol`, `prompt?`, `report?`, `messageArtifact?`, `artifactsOut` |
 | Validation | in `api.ts`, duplicated in `web/convert.ts` | `shared/validate.ts` used by api, engine and web |
 | Executor | engine names tmux sessions | executor owns naming; all methods take `runId` |
@@ -49,17 +49,18 @@ Files: `server/fsm.ts`, `server/fsm.test.ts`.
 - Pure. No I/O. `renderPrompt` headings: `# Project context`, `# Request`, `# Task`, `# Previous step`, `# Variables`,
   `# Artifacts`, `# How to finish`.
 Tests: section order and omissions; the request appears for every step; the previous section names the message artifact;
-artifacts listed with producer; protocol text lists outcomes and says required/optional; `parseReport` last-line wins,
-markdown decoration, backticks, `cwd` inside VARS becomes `report.cwd`, invalid JSON, blank outcome; `applyReport` merges,
-resolves relative and `~` cwd against stepCwd, never touches artifacts; every transition rule including `error`-only edge
+artifacts listed with producer; protocol text lists outcomes and says required/optional and explains the `cwd` key;
+`parseReport` last-line wins, markdown decoration, backticks, invalid JSON, blank outcome; `applyReport` merges vars,
+resolves a relative or `~` `cwd` against stepCwd and keeps it absolute, ignores a blank `cwd`, never touches artifacts;
+every transition rule including `error`-only edge
 on exit 0 (done) and single `error` edge on exit 1 (next).
 
 ### 3. store — agent C
 Files: `server/store.ts`, `server/migrations.ts` (new), `server/store.test.ts`, `server/migrations.test.ts`.
 - `artifactsDir(runId)`.
 - Read-time migration of old JSON: edges with `outcome` string -> `rule` (`''`->always, `*`->fallback, `error`->error,
-  else outcome); runs with `vars`/`initialDispatch`/`tmuxSession` -> `current` (`cwd` from `vars.cwd` or `context.cwd`,
-  `request` from `initialDispatch`, `text` from `context.text`, remaining vars, `artifacts: []`); step records gain
+  else outcome); runs with `vars`/`initialDispatch`/`tmuxSession` -> `request` from `initialDispatch`,
+  `current = { vars: { cwd: context.cwd, ...vars }, artifacts: [] }` (an existing `vars.cwd` wins), `tmuxSession` dropped; step records gain
   `kind` (from the snapshot step), `context` (best effort: the run's migrated current), `protocol` (outcomes from the
   snapshot edges), `artifactsOut: []`, and `report` from `outcome`/`varsOut`; `lastMessage` is written to
   `<artifactsDir>/<index>-<slug>.md` and registered when present. Migrated items are written back once.
@@ -87,19 +88,21 @@ Tests: existing tests adapted; `attachCommand(runId)`; `runStep` derives the win
 
 ### 6. engine — agent F
 Files: `server/engine.ts`, `server/engine.test.ts`, `server/testing/fakes.ts`.
-- Implements `RunService` per the tick comment in `server/interfaces.ts`; uses `validateWorkflow` on start;
+- Implements `RunService` per the tick comment in `server/interfaces.ts`; `run.request` and `current.vars.cwd` are the
+  run-level inputs the prompt and env draw from; uses `validateWorkflow` on start;
   registers artifacts by scanning `artifactsDir` for names not yet in `current.artifacts`; slug = lower-case, non
   `[a-z0-9]` -> `-`, trimmed; `stepPrompt`, `artifact` with tail; errors carry a numeric `status`.
 - Fakes updated to the new interfaces (add `FakeCatalog`, `MemoryStore.artifactsDir`, executor by runId).
 Tests: start seeds `current` and rejects an invalid workflow with 409; the request reaches the prompt of a later
 step; a script that writes a file into `WF_ARTIFACTS_DIR` gets it registered with producedBy; the message artifact is
-written and named; `CWD:` moves later steps; vars merge; pause/resume/cancel; step limit; restart recovery; script
+written and named; a `cwd` var moves later steps; vars merge; pause/resume/cancel; step limit; restart recovery; script
 step skips the allocator; a run that fails does not stop the pass.
 
 ### 7. api + index — agent G
 Files: `server/api.ts`, `server/index.ts`, `server/api.test.ts`, `server/journeys.test.ts`.
 - Routes exactly as `shared/api.ts`. Workflow and context bodies are shape-checked, then `validateWorkflow` /
-  `validateContextInput` decide 400 with `{ error, problems }`. `GET /agents` from the catalog. Artifact route returns
+  `validateContextInput` decide 400 with `{ error, problems }`. `GET /agents` from the catalog. Run summaries and the
+  run page read `run.request` and `run.current.vars.cwd`. Artifact route returns
   `text/plain`. `createApi(deps: { store, allocator, catalog, runs })`. `index.ts` wires `createCatalog`.
 - Journeys test rewritten against the new shapes: planner on opus/max -> implementer on codex/high; claude out of quota
   -> codex keeps a listed effort, drops the model; defaults -> no flags; unknown model/effort refused at save; a plan
@@ -110,7 +113,7 @@ Tests: as above plus existing API tests adapted.
 Files: everything under `web/`.
 - `GET /agents` feeds the step panel: agent select, model select and effort select filtered by agent, each with a
   "default" option. Edge panel edits `rule` (kind select + label). Editor warnings come from `validateWorkflow`
-  (delete `workflowWarnings`). Start form sends `request`. Run page: shows `current` (cwd, request, vars, artifacts
+  (delete `workflowWarnings`). Start form sends `request`. Run page: shows `run.request`, `current.vars` (cwd first), artifacts
   with producer and a viewer using the artifact route), history items show model/effort, report, message via the
   artifact route, and a "Prompt" toggle using the prompt route rendered by section.
 Tests: `convert.test.ts` adapted to `rule`; a test for rule <-> label display; `format.test.ts` kept.
@@ -154,5 +157,5 @@ IDs: `crypto.randomUUID()`. Timestamps: ISO strings. `dataDir` is `<repo>/data`.
 
 1. `npm run typecheck` clean.
 2. `npm test` green, count >= 149.
-3. Real run through the API: script step writes `plan.md` to `WF_ARTIFACTS_DIR` and `CWD:`; codex step sees the
+3. Real run through the API: script step writes `plan.md` to `WF_ARTIFACTS_DIR` and sets `cwd` in VARS; codex step sees the
    request and the plan in its prompt and reports an outcome; closing script reads `WF_VAR_*`.

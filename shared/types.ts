@@ -115,8 +115,15 @@ export interface Workflow {
 // Run context and artifacts: what flows through a run
 // ---------------------------------------------------------------------------
 
-/** Flat string key/values a step passes to later steps. No reserved keys. */
+/**
+ * Flat string key/values a step passes to later steps.
+ * Reserved key:
+ *   cwd  the directory the next step runs in. Seeded from Context.cwd at start.
+ *        A step may set it (absolute, or relative to its own cwd) to move later
+ *        steps, e.g. into a worktree.
+ */
 export type Vars = Record<string, string>;
+export const RESERVED_VARS = { cwd: 'cwd' } as const;
 
 /** A file in the run's artifacts directory. Steps write files there; the engine registers them. */
 export interface Artifact {
@@ -128,16 +135,11 @@ export interface Artifact {
 }
 
 /**
- * The mutable state every step receives and may extend. Seeded from a Context
- * and the run request; never written back to the Context entity.
+ * The mutable state every step receives and may extend: variables and artifacts.
+ * Seeded with vars.cwd = Context.cwd and no artifacts; never written back to the
+ * Context entity. The immutable inputs of a run (Context, request) live on the Run.
  */
 export interface RunContext {
-  /** Directory the next step runs in. A step may move it (e.g. into a worktree). */
-  cwd: string;
-  /** The run-level request given at start. Visible to every step. */
-  request: string;
-  /** Context.text, immutable. */
-  text: string;
   vars: Vars;
   artifacts: Artifact[];
 }
@@ -152,8 +154,8 @@ export interface RunContext {
  *
  * Reporting lines, each on its own line at the end of the output:
  *   OUTCOME: <label>        required when outcomeRequired, else optional
- *   VARS: {"k": "v"}        one-line JSON object of string values
- *   CWD: <path>             move later steps to this directory (absolute, or relative to the step's cwd)
+ *   VARS: {"k": "v"}        one-line JSON object of string values; the reserved key
+ *                           `cwd` moves later steps (absolute, or relative to the step's cwd)
  * Files written to artifactsDir are registered as artifacts after the step.
  *
  * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST,
@@ -186,7 +188,6 @@ export interface Prompt {
 export interface Report {
   outcome?: string;
   vars: Vars;
-  cwd?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +237,9 @@ export interface Run {
   contextId: string;
   /** Immutable snapshot of the seed taken at start. */
   context: Context;
-  /** The live run context. Starts from `context` and the request; each step may extend it. */
+  /** The run-level request given at start. Visible to every step. Immutable. */
+  request: string;
+  /** The live run context: vars (cwd seeded from context.cwd) and artifacts. */
   current: RunContext;
   status: RunStatus;
   /**

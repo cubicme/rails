@@ -187,6 +187,10 @@ export interface Executor {
 
 export interface PromptInput {
   step: Step;
+  /** Context.text and the directory this step runs in (context.vars.cwd). */
+  project: { text: string; cwd: string };
+  /** Run.request. */
+  request: string;
   context: RunContext;
   protocol: Protocol;
   /** The step that led here, if any. Its message is an artifact in context.artifacts. */
@@ -202,30 +206,30 @@ export interface Fsm {
   /** outcomes = labels of the step's outcome edges in edge order; outcomeRequired = outcomes.length >= 2. */
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
-   * Sections, in order: project (context.text, context.cwd), request (omitted when blank),
+   * Sections, in order: project (project.text, project.cwd), request (omitted when blank),
    * task, previous (omitted for the first step), variables (omitted when empty),
    * artifacts (omitted when empty), protocol.
    */
   composePrompt(input: PromptInput): Prompt;
   /**
    * Markdown: one `# Heading` per section. The protocol section explains the
-   * OUTCOME, VARS and CWD lines and the artifacts directory; it lists the allowed
-   * outcomes and says whether OUTCOME is required. Script steps never see this
-   * text; they get the same facts as environment variables.
+   * OUTCOME and VARS lines (including the reserved `cwd` key) and the artifacts
+   * directory; it lists the allowed outcomes and says whether OUTCOME is required.
+   * Script steps never see this text; they get the same facts as environment variables.
    */
   renderPrompt(prompt: Prompt): string;
   /**
-   * Reads the LAST `OUTCOME:`, `VARS:` and `CWD:` lines (keyword upper-case at line
-   * start after optional markdown decoration; backticks stripped). VARS values are
+   * Reads the LAST `OUTCOME:` and `VARS:` lines (keyword upper-case at line start
+   * after optional markdown decoration; backticks stripped). VARS values are
    * coerced with String(), objects JSON-stringified; invalid JSON yields {}.
-   * A `cwd` key inside VARS is treated as a CWD line and removed from vars.
    * Outcome is trimmed, original case, trailing '.' stripped; blank means absent.
    */
   parseReport(output: string | undefined, protocol: Protocol): Report;
   /**
-   * Returns a new context: vars merged (report wins), cwd replaced when report.cwd
-   * is set (relative paths resolved against `stepCwd`, `~` expanded). Artifacts
-   * untouched; the engine registers them.
+   * Returns a new context: vars merged (report wins). When the report sets `cwd`,
+   * a relative path is resolved against `stepCwd` and `~` is expanded, so
+   * context.vars.cwd is always absolute; a blank `cwd` is ignored (keeps the old
+   * value). Artifacts untouched; the engine registers them.
    */
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext;
   /**
@@ -253,8 +257,8 @@ export interface StartRunOptions {
 export interface RunService {
   /**
    * 404 when workflow or context is missing; 409 when validateWorkflow reports problems.
-   * Snapshots workflow + context, current = { cwd: context.cwd, request, text: context.text,
-   * vars: {}, artifacts: [] }, pendingStepId = initialStepId, status running. Does not dispatch.
+   * Snapshots workflow + context, run.request = request, current = { vars: { cwd: context.cwd },
+   * artifacts: [] }, pendingStepId = initialStepId, status running. Does not dispatch.
    */
   start(opts: StartRunOptions): Promise<Run>;
   /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running. */
@@ -273,17 +277,19 @@ export interface RunService {
    *      register every other new file in artifactsDir (name not yet in
    *        current.artifacts) with producedBy = this step -> record.artifactsOut;
    *      report = fsm.parseReport(output, record.protocol);
-   *      current = fsm.applyReport(current, report, record.context.cwd) + the new artifacts;
+   *      current = fsm.applyReport(current, report, record.context.vars.cwd) + the new artifacts;
    *      transition -> pendingStepId / done / failed; record status, exitCode, report.
    *
    *  - pendingStepId set and status running and !pauseRequested:
    *      fail if history.length >= config.maxStepsPerRun;
-   *      fail if current.cwd is not an existing absolute directory;
+   *      cwd = current.vars.cwd; fail if it is not an existing absolute directory;
    *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
-   *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST, WF_ARTIFACTS_DIR,
-   *            WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON, WF_VAR_<KEY> per var;
+   *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST (run.request),
+   *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
+   *            WF_VAR_<KEY> per var;
    *      agent step: allocate; settings = catalog.settingsFor(step, agent);
-   *        prompt = fsm.composePrompt({ step, context: current, protocol, previous });
+   *        prompt = fsm.composePrompt({ step, project: { text: context.text, cwd },
+   *                                     request: run.request, context: current, protocol, previous });
    *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command; recordUsage;
    *      script step: scriptRunner.command; no allocation; agent = preferredAgent; reason "script";
    *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
