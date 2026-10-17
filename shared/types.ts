@@ -1,36 +1,65 @@
 // Domain types shared by server and web. No logic here.
+//
+// Entities:   Agent, Model, Context, Workflow (Step, Edge), Run (RunContext, Artifact, StepRecord)
+// Values:     Prompt, Protocol, Report — what we tell a step, how it must answer, what it answered.
+
+// ---------------------------------------------------------------------------
+// Agents and models
+// ---------------------------------------------------------------------------
 
 export type AgentId = 'claude' | 'codex';
 export const AGENT_IDS: AgentId[] = ['claude', 'codex'];
 
-/** Project context: where an agent works and what it should know about the project. */
-export interface Context {
+/** Every effort level the runner knows. Each agent lists the subset it accepts. */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** A model an agent provides. `id` is the exact string the agent's CLI accepts. */
+export interface Model {
   id: string;
-  name: string;
-  /** Absolute working directory the agents run in. */
-  cwd: string;
-  /** Free text prepended to every step prompt of a run using this context. */
-  text: string;
-  createdAt: string;
-  updatedAt: string;
+  label?: string;
 }
 
-/** How hard the agent thinks. Each agent maps a level it does not support to its nearest one. */
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** A harness that runs steps. Comes from config.json; the catalog serves it. */
+export interface Agent {
+  id: AgentId;
+  label: string;
+  /** Effort levels this agent accepts, in ascending order. */
+  efforts: Effort[];
+  /** Models this agent provides. A model belongs to exactly one agent. */
+  models: Model[];
+}
 
-/** Model and effort an agent runs with. An absent field means the agent's own default. */
+/** Resolved settings an adapter turns into CLI flags. Absent means the agent's default. */
 export interface ModelSettings {
   model?: string;
   effort?: Effort;
 }
 
+// ---------------------------------------------------------------------------
+// Context: the stored seed of a run
+// ---------------------------------------------------------------------------
+
+export interface Context {
+  id: string;
+  name: string;
+  /** Absolute working directory the run starts in. */
+  cwd: string;
+  /** Free text about the project, shown to every step. Immutable during a run. */
+  text: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Workflow
+// ---------------------------------------------------------------------------
+
 export type StepKind = 'agent' | 'script';
 
 /**
- * One FSM state. Either an agent step (dispatch text given to an agent) or a
- * script step (bash run directly, no agent, no quota). Both report the same
- * way: optional `OUTCOME:` and `VARS:` lines in their final output.
+ * One FSM state. An agent step hands `dispatch` to an agent; a script step runs
+ * `script` with bash. Both answer through the Protocol (see below).
  */
 export interface Step {
   id: string;
@@ -38,38 +67,36 @@ export interface Step {
   kind: StepKind;
   /** Preferred agent. The allocator may substitute a fallback. Ignored for script steps. */
   agent: AgentId;
+  /** Must be one of the preferred agent's models. Absent means its default. Ignored for script steps. */
+  model?: string;
+  /** Must be one of the preferred agent's efforts. Absent means its default. Ignored for script steps. */
+  effort?: Effort;
   /** Plain-text instructions for the agent. Not a template. Ignored for script steps. */
   dispatch: string;
-  /**
-   * Model name or alias for the preferred agent, e.g. `opus` or `gpt-5.5`. Absent means
-   * the agent's default. Not passed to a fallback agent. Ignored for script steps.
-   */
-  model?: string;
-  /** Effort level, passed to whichever agent serves the step. Ignored for script steps. */
-  effort?: Effort;
-  /**
-   * Bash source for script steps. Ignored for agent steps. Runs in the step's cwd with
-   * env WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_VARS_JSON and WF_VAR_<KEY>
-   * (key upper-cased, non-alphanumerics replaced by _). Its stdout is the "last message".
-   */
+  /** Bash source. Ignored for agent steps. See Protocol for the environment it gets. */
   script: string;
   /** Canvas position for the editor. */
   position: { x: number; y: number };
 }
 
 /**
- * One FSM transition.
- * `outcome` is the label the agent must report to take this edge.
- * Reserved labels:
- *   ''      only valid when the step has exactly one outgoing edge; always taken
- *   '*'     taken when the reported outcome matches no other edge
- *   'error' taken when the agent process exits non-zero
+ * When an edge is taken. A step's outgoing edges are evaluated by the Fsm:
+ *   error    the step process exited non-zero (checked first)
+ *   always   the step has exactly one outgoing edge; taken regardless of outcome
+ *   outcome  the reported outcome equals `label` (trimmed, case-insensitive)
+ *   fallback no outcome edge matched
  */
+export type EdgeRule =
+  | { kind: 'always' }
+  | { kind: 'outcome'; label: string }
+  | { kind: 'fallback' }
+  | { kind: 'error' };
+
 export interface Edge {
   id: string;
   from: string;
   to: string;
-  outcome: string;
+  rule: EdgeRule;
 }
 
 export interface Workflow {
@@ -84,42 +111,120 @@ export interface Workflow {
   updatedAt: string;
 }
 
+// ---------------------------------------------------------------------------
+// Run context and artifacts: what flows through a run
+// ---------------------------------------------------------------------------
+
+/** Flat string key/values a step passes to later steps. No reserved keys. */
+export type Vars = Record<string, string>;
+
+/** A file in the run's artifacts directory. Steps write files there; the engine registers them. */
+export interface Artifact {
+  /** File name inside the artifacts directory. Unique within a run. */
+  name: string;
+  producedBy: { stepIndex: number; stepName: string };
+  createdAt: string;
+  bytes: number;
+}
+
+/**
+ * The mutable state every step receives and may extend. Seeded from a Context
+ * and the run request; never written back to the Context entity.
+ */
+export interface RunContext {
+  /** Directory the next step runs in. A step may move it (e.g. into a worktree). */
+  cwd: string;
+  /** The run-level request given at start. Visible to every step. */
+  request: string;
+  /** Context.text, immutable. */
+  text: string;
+  vars: Vars;
+  artifacts: Artifact[];
+}
+
+// ---------------------------------------------------------------------------
+// Prompt, Protocol, Report
+// ---------------------------------------------------------------------------
+
+/**
+ * How a step must answer. Rendered into the prompt for agent steps; exported as
+ * environment for script steps. The parser reads a step's output against it.
+ *
+ * Reporting lines, each on its own line at the end of the output:
+ *   OUTCOME: <label>        required when outcomeRequired, else optional
+ *   VARS: {"k": "v"}        one-line JSON object of string values
+ *   CWD: <path>             move later steps to this directory (absolute, or relative to the step's cwd)
+ * Files written to artifactsDir are registered as artifacts after the step.
+ *
+ * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST,
+ * WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON, WF_VAR_<KEY>
+ * (key upper-cased, non [A-Z0-9] -> _).
+ */
+export interface Protocol {
+  /** Labels of the step's outcome edges, in edge order. */
+  outcomes: string[];
+  /** True when the step has two or more outcome edges. */
+  outcomeRequired: boolean;
+  artifactsDir: string;
+}
+
+export type PromptSection =
+  | { kind: 'project'; text: string; cwd: string }
+  | { kind: 'request'; text: string }
+  | { kind: 'task'; dispatch: string }
+  | { kind: 'previous'; stepName: string; outcome?: string; messageArtifact: string }
+  | { kind: 'variables'; vars: Vars }
+  | { kind: 'artifacts'; dir: string; items: Artifact[] }
+  | { kind: 'protocol'; protocol: Protocol };
+
+/** What an agent step was told, as structure. Rendered to text by the Fsm. */
+export interface Prompt {
+  sections: PromptSection[];
+}
+
+/** What a step answered, parsed against its Protocol. */
+export interface Report {
+  outcome?: string;
+  vars: Vars;
+  cwd?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------
+
 export type RunStatus = 'running' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
-/**
- * Variables flow between steps as flat string key/values.
- * Reserved key:
- *   cwd  when set, later steps run in this directory instead of context.cwd
- *        (e.g. a worktree created by an earlier step).
- */
-export type Vars = Record<string, string>;
-export const RESERVED_VARS = { cwd: 'cwd' } as const;
-
 /** One executed (or executing) step of a run. */
 export interface StepRecord {
-  /** 0-based position in run.history. Also the tmux window name suffix and step dir name. */
+  /** 0-based position in run.history. Also the step dir name. */
   index: number;
   stepId: string;
   stepName: string;
+  kind: StepKind;
   preferredAgent: AgentId;
-  /** Agent actually used after allocation. */
+  /** Agent actually used after allocation. For script steps equals preferredAgent. */
   agent: AgentId;
   allocationReason: string;
-  /** Model the agent was told to use; absent when it ran its default. */
+  /** Settings the agent actually ran with. */
   model?: string;
-  /** Effort the agent was told to use; absent when it ran its default. */
   effort?: Effort;
+  /** The run context this step was dispatched with. */
+  context: RunContext;
+  protocol: Protocol;
+  /** Agent steps only. */
+  prompt?: Prompt;
   startedAt: string;
   finishedAt?: string;
   exitCode?: number;
   status: StepStatus;
-  /** Outcome label parsed from the agent's final message, if any. */
-  outcome?: string;
-  /** Final agent message, used for outcome and vars parsing and shown in the UI. */
-  lastMessage?: string;
-  /** Variables the agent emitted in this step. Merged into run.vars. */
-  varsOut?: Vars;
+  /** Parsed from the step's output once finished. */
+  report?: Report;
+  /** Name of the artifact holding the step's final message, once finished. */
+  messageArtifact?: string;
+  /** Artifacts this step added, by name. */
+  artifactsOut: string[];
   error?: string;
 }
 
@@ -129,12 +234,11 @@ export interface Run {
   /** Immutable snapshot taken at start. */
   workflow: Workflow;
   contextId: string;
-  /** Immutable snapshot taken at start. */
+  /** Immutable snapshot of the seed taken at start. */
   context: Context;
-  /** Appended to the initial step's dispatch for this run only. */
-  initialDispatch: string;
+  /** The live run context. Starts from `context` and the request; each step may extend it. */
+  current: RunContext;
   status: RunStatus;
-  vars: Vars;
   /**
    * Step waiting to be dispatched by the next engine tick.
    * null while a step is running or when the run has ended.
@@ -143,12 +247,14 @@ export interface Run {
   /** When true the engine stops at the next step boundary and sets status 'paused'. */
   pauseRequested: boolean;
   history: StepRecord[];
-  /** tmux session name, e.g. wf-<runId>. */
-  tmuxSession: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
 }
+
+// ---------------------------------------------------------------------------
+// Quota (unchanged; redesign pending)
+// ---------------------------------------------------------------------------
 
 export interface AgentUsage {
   used: number;

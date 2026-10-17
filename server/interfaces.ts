@@ -3,19 +3,26 @@
 //
 // Dependency direction (arrows = "uses"):
 //
-//   api ──> RunService (engine) ──> Store, AgentAllocator, AgentRegistry, ScriptRunner, Executor, Fsm
-//   api ──> Store, AgentAllocator
+//   api ──> RunService (engine) ──> Store, AgentAllocator, AgentCatalog, AgentRegistry,
+//                                   ScriptRunner, Executor, Fsm, validateWorkflow
+//   api ──> Store, AgentAllocator, AgentCatalog, validateWorkflow
+//   web ──> shared/* only (validateWorkflow for editor warnings)
 //
-// Store, AgentAllocator, AgentRegistry, ScriptRunner, Executor and Fsm do not depend on each other.
+// Store, AgentAllocator, AgentCatalog, AgentRegistry, ScriptRunner, Executor and Fsm
+// do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 
 import type {
+  Agent,
   AgentId,
   AgentUsage,
   Context,
   ModelSettings,
+  Prompt,
+  Protocol,
+  Report,
   Run,
+  RunContext,
   Step,
-  Vars,
   Workflow,
 } from '../shared/types';
 
@@ -39,10 +46,26 @@ export interface Store {
   runDir(runId: string): string;
   /** Absolute directory for one step of a run: <runDir>/steps/<index>. Created on demand. */
   stepDir(runId: string, index: number): string;
+  /** Absolute directory for a run's artifacts: <runDir>/artifacts. Created on demand. */
+  artifactsDir(runId: string): string;
 }
 
 // ---------------------------------------------------------------------------
-// AgentAllocator: the "agent service". Decides which agent serves a step.
+// AgentCatalog: the agents and models the runner can use, from config.json.
+// ---------------------------------------------------------------------------
+
+export interface AgentCatalog {
+  all(): Agent[];
+  get(id: AgentId): Agent | undefined;
+  /**
+   * Settings for `agent` serving `step`. The model applies only when `agent` is
+   * the step's preferred agent; the effort applies only when `agent` lists it.
+   */
+  settingsFor(step: Step, agent: AgentId): ModelSettings;
+}
+
+// ---------------------------------------------------------------------------
+// AgentAllocator: decides which agent serves a step. Unchanged in this round.
 // ---------------------------------------------------------------------------
 
 export interface AllocationRequest {
@@ -73,7 +96,7 @@ export interface AgentAllocator {
 
 // ---------------------------------------------------------------------------
 // AgentRegistry / AgentAdapter: how to invoke each CLI agent and read its result.
-// Adapters know nothing about tmux, the FSM or the store.
+// Adapters know nothing about tmux, the Fsm or the store.
 // ---------------------------------------------------------------------------
 
 export interface AgentInvocation {
@@ -127,13 +150,14 @@ export interface ScriptRunner {
 // ---------------------------------------------------------------------------
 // Executor: runs step commands inside tmux and reports completion.
 // One tmux session per run, one window per step. Windows stay open after exit
-// (remain-on-exit) so the user can inspect scrollback.
+// (remain-on-exit) so the user can inspect scrollback. The executor owns
+// session naming; the domain never sees tmux.
 // ---------------------------------------------------------------------------
 
 export interface RunStepOptions {
-  session: string;
-  /** e.g. step-3 */
-  windowName: string;
+  runId: string;
+  /** Step index; the executor derives the window name. */
+  stepIndex: number;
   cwd: string;
   /** Bash command line from AgentAdapter.command or ScriptRunner.command. */
   command: string;
@@ -144,45 +168,29 @@ export interface RunStepOptions {
 }
 
 export interface Executor {
-  /** Create the detached session if missing. Idempotent. */
-  ensureSession(session: string, cwd: string): Promise<void>;
-  /** Start the command in a new window and return immediately. */
+  /** Create the run's detached session if missing. Idempotent. */
+  ensureSession(runId: string, cwd: string): Promise<void>;
+  /** Start the command in a new window of the run's session and return immediately. */
   runStep(opts: RunStepOptions): Promise<void>;
   /** Exit code once the step finished, undefined while running or not started. */
   stepExit(stepDir: string): Promise<number | undefined>;
-  isSessionAlive(session: string): Promise<boolean>;
-  /** Kills the session and everything in it. Idempotent. */
-  killSession(session: string): Promise<void>;
+  isSessionAlive(runId: string): Promise<boolean>;
+  /** Kills the run's session and everything in it. Idempotent. */
+  killSession(runId: string): Promise<void>;
   /** e.g. `tmux attach -t wf-abc123` */
-  attachCommand(session: string): string;
+  attachCommand(runId: string): string;
 }
 
 // ---------------------------------------------------------------------------
-// Fsm: pure functions over workflow + agent output. No I/O.
+// Fsm: pure domain rules. No I/O.
 // ---------------------------------------------------------------------------
 
 export interface PromptInput {
-  context: Context;
   step: Step;
-  /** Directory the agent runs in: vars.cwd if set, else context.cwd. Stated in the prompt. */
-  cwd: string;
-  /** Run-level dispatch; only set for the initial step. Appended after step.dispatch. */
-  runDispatch?: string;
-  vars: Vars;
-  /**
-   * The step that led here, if any. Lets a step that is re-entered (e.g. an
-   * implementer sent back by a reviewer) see why.
-   */
-  previous?: { stepName: string; outcome?: string; lastMessage?: string };
-  /** From Fsm.allowedOutcomes. When length >= 2 the prompt must demand an OUTCOME line. */
-  allowedOutcomes: string[];
-}
-
-export interface ParsedResult {
-  /** Value of the last `OUTCOME: <label>` line, trimmed, original case. */
-  outcome?: string;
-  /** Parsed from the last `VARS: {json}` line. Values coerced to strings. Empty when absent or invalid. */
-  vars: Vars;
+  context: RunContext;
+  protocol: Protocol;
+  /** The step that led here, if any. Its message is an artifact in context.artifacts. */
+  previous?: { stepName: string; outcome?: string; messageArtifact: string };
 }
 
 export type Transition =
@@ -191,33 +199,45 @@ export type Transition =
   | { kind: 'fail'; reason: string };
 
 export interface Fsm {
+  /** outcomes = labels of the step's outcome edges in edge order; outcomeRequired = outcomes.length >= 2. */
+  protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
-   * Builds the full prompt:
-   *   # Project context      (context.text, then `Working directory: <cwd>`)
-   *   # Task                 (step.dispatch, then runDispatch if present)
-   *   # Previous step        (name, outcome, last message; omitted for the first step)
-   *   # Variables            (one `key: value` per line, omitted when empty)
-   *   # How to finish        (always ask for optional VARS line and mention the reserved `cwd` key;
-   *                           demand `OUTCOME: <one of ...>` when allowedOutcomes.length >= 2)
+   * Sections, in order: project (context.text, context.cwd), request (omitted when blank),
+   * task, previous (omitted for the first step), variables (omitted when empty),
+   * artifacts (omitted when empty), protocol.
    */
-  composePrompt(input: PromptInput): string;
-  parseResult(lastMessage: string | undefined): ParsedResult;
-  /** Outgoing edge labels excluding '', '*' and 'error'. */
-  allowedOutcomes(workflow: Workflow, stepId: string): string[];
+  composePrompt(input: PromptInput): Prompt;
   /**
-   * Rules, in order:
-   *  1. exitCode !== 0        -> edge 'error' if present, else fail("agent exited <code>")
-   *  2. no outgoing edges     -> done
-   *  3. one outgoing edge     -> next (label ignored unless it is 'error')
-   *  4. outcome matches label (case-insensitive) -> next
-   *  5. edge '*' present      -> next
-   *  6. otherwise             -> fail("no edge for outcome <x>")
+   * Markdown: one `# Heading` per section. The protocol section explains the
+   * OUTCOME, VARS and CWD lines and the artifacts directory; it lists the allowed
+   * outcomes and says whether OUTCOME is required. Script steps never see this
+   * text; they get the same facts as environment variables.
    */
-  transition(
-    workflow: Workflow,
-    stepId: string,
-    result: { exitCode: number; parsed: ParsedResult },
-  ): Transition;
+  renderPrompt(prompt: Prompt): string;
+  /**
+   * Reads the LAST `OUTCOME:`, `VARS:` and `CWD:` lines (keyword upper-case at line
+   * start after optional markdown decoration; backticks stripped). VARS values are
+   * coerced with String(), objects JSON-stringified; invalid JSON yields {}.
+   * A `cwd` key inside VARS is treated as a CWD line and removed from vars.
+   * Outcome is trimmed, original case, trailing '.' stripped; blank means absent.
+   */
+  parseReport(output: string | undefined, protocol: Protocol): Report;
+  /**
+   * Returns a new context: vars merged (report wins), cwd replaced when report.cwd
+   * is set (relative paths resolved against `stepCwd`, `~` expanded). Artifacts
+   * untouched; the engine registers them.
+   */
+  applyReport(context: RunContext, report: Report, stepCwd: string): RunContext;
+  /**
+   * Rules, in order, over the step's outgoing edges:
+   *  1. exitCode !== 0            -> 'error' edge if present, else fail("step exited <code>")
+   *  2. no outgoing edges         -> done
+   *  3. exactly one edge          -> next, whatever its rule (except 'error', which falls to 6)
+   *  4. outcome edge whose label matches report.outcome (trimmed, case-insensitive) -> next
+   *  5. 'fallback' edge present   -> next
+   *  6. otherwise                 -> fail("no edge for outcome <x>")
+   */
+  transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,39 +247,59 @@ export interface Fsm {
 export interface StartRunOptions {
   workflowId: string;
   contextId: string;
-  initialDispatch: string;
+  request: string;
 }
 
 export interface RunService {
-  /** Snapshots workflow + context, sets pendingStepId = initialStepId, status running. Does not dispatch. */
+  /**
+   * 404 when workflow or context is missing; 409 when validateWorkflow reports problems.
+   * Snapshots workflow + context, current = { cwd: context.cwd, request, text: context.text,
+   * vars: {}, artifacts: [] }, pendingStepId = initialStepId, status running. Does not dispatch.
+   */
   start(opts: StartRunOptions): Promise<Run>;
-  /** Sets pauseRequested. Takes effect at the next step boundary. 409 semantics if not running. */
+  /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running. */
   pause(runId: string): Promise<Run>;
   /** Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. */
   resume(runId: string): Promise<Run>;
-  /** Kills the tmux session, marks the running step failed, status cancelled. */
+  /** Kills the session, marks the running step failed, status cancelled. 409 if finished. */
   cancel(runId: string): Promise<Run>;
   /**
    * One pass over all runs with status running or paused:
-   *  - running step finished  -> read last message, parse, record, merge vars,
-   *                              transition -> set pendingStepId / done / failed
-   *  - pendingStepId set and status running and !pauseRequested
-   *                           -> fail if history.length >= config.maxStepsPerRun;
-   *                              cwd = vars.cwd ?? context.cwd;
-   *                              env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD,
-   *                                    WF_VARS_JSON, WF_VAR_<KEY> for each var;
-   *                              agent step: allocate, compose prompt (previous = last
-   *                                finished record), write prompt file, adapter.command,
-   *                                recordUsage;
-   *                              script step: scriptRunner.command, no allocation,
-   *                                StepRecord.agent = preferredAgent, reason "script";
-   *                              executor.runStep, push StepRecord(running)
-   *  - pendingStepId set and pauseRequested -> status paused
-   * Must be safe to call repeatedly and after a server restart.
+   *
+   *  - running step finished (exit file present, or session dead -> exit 137):
+   *      output = adapter/scriptRunner.readLastMessage;
+   *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
+   *        as an artifact (producedBy = this step) -> record.messageArtifact;
+   *      register every other new file in artifactsDir (name not yet in
+   *        current.artifacts) with producedBy = this step -> record.artifactsOut;
+   *      report = fsm.parseReport(output, record.protocol);
+   *      current = fsm.applyReport(current, report, record.context.cwd) + the new artifacts;
+   *      transition -> pendingStepId / done / failed; record status, exitCode, report.
+   *
+   *  - pendingStepId set and status running and !pauseRequested:
+   *      fail if history.length >= config.maxStepsPerRun;
+   *      fail if current.cwd is not an existing absolute directory;
+   *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
+   *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST, WF_ARTIFACTS_DIR,
+   *            WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON, WF_VAR_<KEY> per var;
+   *      agent step: allocate; settings = catalog.settingsFor(step, agent);
+   *        prompt = fsm.composePrompt({ step, context: current, protocol, previous });
+   *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command; recordUsage;
+   *      script step: scriptRunner.command; no allocation; agent = preferredAgent; reason "script";
+   *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
+   *
+   *  - pendingStepId set and pauseRequested -> status paused.
+   *
+   * Must be safe to call repeatedly and after a server restart. One bad run must
+   * not stop the pass: catch per run, mark it failed with the error text.
    */
   tick(): Promise<void>;
   /** Tail of the raw log file for a step. */
   stepLog(runId: string, index: number, tailBytes?: number): Promise<string>;
+  /** The rendered prompt file as sent to the agent. 404 for script steps or unknown index. */
+  stepPrompt(runId: string, index: number): Promise<string>;
+  /** Tail of an artifact file. 404 when the name is not registered on the run. */
+  artifact(runId: string, name: string, tailBytes?: number): Promise<string>;
   attachCommand(runId: string): string;
 }
 
@@ -268,12 +308,15 @@ export interface RunService {
 // ---------------------------------------------------------------------------
 
 export interface AgentConfig {
+  label: string;
   /**
    * Bash command template. Placeholders: {prompt_file} {log_file} {last_message_file} {cwd},
    * and {model_args} for the step's model and effort flags (empty when the step has none).
-   * Used by the CLI adapters so the user can change flags without code changes.
    */
   command: string;
+  efforts: string[];
+  /** Model ids, or { id, label } objects. */
+  models: Array<string | { id: string; label?: string }>;
   weeklyQuota: number;
 }
 

@@ -1,5 +1,9 @@
-// HTTP contract between web and server. All bodies are JSON.
+// HTTP contract between web and server. All bodies are JSON unless noted.
 // Base path: /api
+//
+// Agents
+//   GET    /agents                        -> Agent[]            (the catalog)
+//   GET    /agents/usage                  -> Record<AgentId, AgentUsage>
 //
 // Contexts
 //   GET    /contexts                      -> Context[]
@@ -10,25 +14,24 @@
 // Workflows
 //   GET    /workflows                     -> Workflow[]
 //   GET    /workflows/:id                 -> Workflow
-//   POST   /workflows       WorkflowInput -> Workflow
-//   PUT    /workflows/:id   WorkflowInput -> Workflow   (bumps version)
+//   POST   /workflows       WorkflowInput -> Workflow           (400 with problems when invalid)
+//   PUT    /workflows/:id   WorkflowInput -> Workflow           (bumps version)
 //   DELETE /workflows/:id                 -> 204
 //
 // Runs
 //   GET    /runs                          -> RunSummary[]
 //   GET    /runs/:id                      -> Run
-//   POST   /runs            StartRunInput -> Run
+//   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid)
 //   POST   /runs/:id/pause                -> Run
 //   POST   /runs/:id/resume               -> Run
 //   POST   /runs/:id/cancel               -> Run
-//   GET    /runs/:id/steps/:index/log?tail=<bytes> -> StepLog
+//   GET    /runs/:id/steps/:index/log?tail=<bytes>      -> StepLog
+//   GET    /runs/:id/steps/:index/prompt                -> PromptText   (rendered prompt as sent)
+//   GET    /runs/:id/artifacts/:name?tail=<bytes>       -> ArtifactText (text/plain body)
 //
-// Agents
-//   GET    /agents/usage                  -> Record<AgentId, AgentUsage>
-//
-// Errors: { error: string } with 400 (validation), 404 (missing), 409 (invalid state).
+// Errors: { error: string, problems?: string[] } with 400 (validation), 404 (missing), 409 (invalid state).
 
-import type { AgentId, AgentUsage, Context, Run, RunStatus, Workflow } from './types';
+import type { Agent, AgentId, AgentUsage, Context, Run, RunStatus, Workflow } from './types';
 
 export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
 
@@ -37,7 +40,8 @@ export type WorkflowInput = Pick<Workflow, 'name' | 'initialStepId' | 'steps' | 
 export interface StartRunInput {
   workflowId: string;
   contextId: string;
-  initialDispatch: string;
+  /** Becomes RunContext.request. */
+  request: string;
 }
 
 export interface RunSummary {
@@ -62,6 +66,12 @@ export interface StepLog {
   attachCommand: string;
 }
 
+export interface PromptText {
+  runId: string;
+  index: number;
+  text: string;
+}
+
 export type AgentUsageResponse = Record<AgentId, AgentUsage>;
 
-export type { AgentId, AgentUsage, Context, Run, Workflow };
+export type { Agent, AgentId, AgentUsage, Context, Run, Workflow };

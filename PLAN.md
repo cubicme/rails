@@ -1,91 +1,132 @@
-# Implementation plan
+# Plan: domain v2
 
-Contracts live in `shared/types.ts`, `shared/api.ts` and `server/interfaces.ts`.
-Modules implement one interface each and import others only via `server/interfaces.ts`.
-Storage is JSON files under `data/`. Runtime is Node 22, TypeScript, ESM, run with `tsx`.
+Goal: pure domain entities with explicit relations. Agents and models become entities; a run
+carries a RunContext (cwd, request, text, vars, artifacts as files); what we tell a step and how
+it must answer are modeled as Prompt, Protocol and Report; edges carry typed rules; workflow
+validation lives in one shared pure module.
 
-## Modules
+Contracts are final and live in `shared/types.ts`, `shared/api.ts`, `server/interfaces.ts`.
+Runtime: Node 22, TypeScript, ESM, `tsx`. Storage: JSON files under `data/`. Tests: `node:test`,
+`npm test` runs `server/**/*.test.ts` and `web/src/**/*.test.ts`. Baseline before this work:
+149 tests green.
 
-| # | Module | Files | Implements | Depends on | Owner |
-|---|--------|-------|-----------|------------|-------|
-| 1 | store | `server/store.ts` | `Store` | fs | agent A |
-| 2 | allocator | `server/allocator.ts` | `AgentAllocator` | `AppConfig`, `data/usage.json` | agent A |
-| 3 | agents | `server/agents/{index,claude,codex,script}.ts` | `AgentRegistry`, `AgentAdapter`, `ScriptRunner` | `AppConfig` | agent A |
-| 4 | executor | `server/executor.ts` | `Executor` | tmux CLI | agent B |
-| 5 | fsm | `server/fsm.ts` | `Fsm` | nothing | agent B |
-| 6 | engine | `server/engine.ts` | `RunService` | 1 to 5 via interfaces | agent B |
-| 7 | api | `server/api.ts`, `server/index.ts`, `server/config.ts` | HTTP in `shared/api.ts` | 1, 2, 6 | agent C |
-| 8 | web | `web/**` | consumes `shared/api.ts` | 7 over HTTP | agent D |
+## What changed in the contracts (read this before touching code)
 
-## Per-module notes
+| Area | Before | After |
+|---|---|---|
+| Agents | `AgentId` union + command config | `Agent { id, label, efforts, models }` served by `AgentCatalog`; `GET /agents` |
+| Step model/effort | free text, global effort list | must be in the preferred agent's `models` / `efforts`; validated at save |
+| Edge | `outcome: string` with reserved `''`, `*`, `error` | `rule: EdgeRule` = always / outcome(label) / fallback / error |
+| Run state | `run.vars`, `run.initialDispatch`, reserved `cwd` var, `run.tmuxSession` | `run.current: RunContext { cwd, request, text, vars, artifacts }`; no tmux in the domain |
+| Artifacts | none | files in `<runDir>/artifacts/`; engine registers new files after each step; each step's message is written there as `<index>-<slug>.md` |
+| Prompt | string from the Fsm | `Prompt { sections }` + `renderPrompt`; stored on the StepRecord; `GET /runs/:id/steps/:i/prompt` |
+| Reporting | `OUTCOME:` / `VARS:` with `cwd` key | `Protocol` object; `OUTCOME:` / `VARS:` / `CWD:` lines; `Report { outcome?, vars, cwd? }` |
+| StepRecord | `lastMessage`, `varsOut` | `context`, `protocol`, `prompt?`, `report?`, `messageArtifact?`, `artifactsOut` |
+| Validation | in `api.ts`, duplicated in `web/convert.ts` | `shared/validate.ts` used by api, engine and web |
+| Executor | engine names tmux sessions | executor owns naming; all methods take `runId` |
+| Start run | `initialDispatch` appended to the initial step only | `request` shown to every step |
 
-**store** — one JSON file per item: `data/contexts/<id>.json`, `data/workflows/<id>.json`,
-`data/runs/<id>/run.json`. Atomic writes (write temp, rename). `stepDir` is `data/runs/<id>/steps/<index>`.
+## Modules, owners, tests
 
-**allocator** — weekly window starts Monday 00:00 local. Usage persisted in `data/usage.json`
-as `{ [weekStart]: { [agent]: count } }`. Fallback from `config.fallback`.
+Each module is one agent. Owners edit only their files. Everything typechecks together only at
+integration, so each owner verifies with their own test files plus
+`npx tsc --noEmit -p tsconfig.json 2>&1 | grep <own files>`.
 
-**agents** — adapters render `config.agents[id].command` with the placeholders.
-Claude: stream-json log; `readLastMessage` finds the last line with `"type":"result"` and returns `result`.
-Codex: the command writes the last message to `{last_message_file}` with `-o`; `readLastMessage` reads it.
-Script: `ScriptRunner` writes `script.sh` next to the prompt file and returns `bash <script.sh> 2>&1 | tee <log>`;
-`readLastMessage` returns the log. No permission flags are passed to either CLI; they inherit the user's defaults.
+### 1. catalog + agents + config — agent A
+Files: `server/config.ts`, `server/agents/catalog.ts` (new), `server/agents/{index,claude,codex,script,shell}.ts`,
+`server/modelSettings.ts` (delete; logic moves into the catalog), tests `server/agents/*.test.ts`, `server/config.test.ts`.
+- `loadConfig` validates `label`, `efforts` (subset of `EFFORT_LEVELS`, non-empty), `models` (non-empty, unique ids,
+  string or `{id,label}`), rejects unknown agent ids in `agents`/`fallback`.
+- `createCatalog(config)`: `all()` in `AGENT_IDS` order; `get`; `settingsFor` per the interface comment.
+- Adapters unchanged except: no effort mapping any more (codex gets only the levels it lists), `{model_args}` rendering as today.
+Tests: config rejects a missing `models`, an effort outside `EFFORT_LEVELS`, duplicate model ids; catalog `settingsFor`
+drops the model for a fallback agent and drops an effort the fallback does not list; adapter flag rendering for both agents;
+existing adapter tests keep passing.
 
-**executor** — writes `<stepDir>/run.sh`:
+### 2. fsm — agent B
+Files: `server/fsm.ts`, `server/fsm.test.ts`.
+- `protocolFor`, `composePrompt`, `renderPrompt`, `parseReport`, `applyReport`, `transition` exactly per `server/interfaces.ts`.
+- Pure. No I/O. `renderPrompt` headings: `# Project context`, `# Request`, `# Task`, `# Previous step`, `# Variables`,
+  `# Artifacts`, `# How to finish`.
+Tests: section order and omissions; the request appears for every step; the previous section names the message artifact;
+artifacts listed with producer; protocol text lists outcomes and says required/optional; `parseReport` last-line wins,
+markdown decoration, backticks, `cwd` inside VARS becomes `report.cwd`, invalid JSON, blank outcome; `applyReport` merges,
+resolves relative and `~` cwd against stepCwd, never touches artifacts; every transition rule including `error`-only edge
+on exit 0 (done) and single `error` edge on exit 1 (next).
+
+### 3. store — agent C
+Files: `server/store.ts`, `server/migrations.ts` (new), `server/store.test.ts`, `server/migrations.test.ts`.
+- `artifactsDir(runId)`.
+- Read-time migration of old JSON: edges with `outcome` string -> `rule` (`''`->always, `*`->fallback, `error`->error,
+  else outcome); runs with `vars`/`initialDispatch`/`tmuxSession` -> `current` (`cwd` from `vars.cwd` or `context.cwd`,
+  `request` from `initialDispatch`, `text` from `context.text`, remaining vars, `artifacts: []`); step records gain
+  `kind` (from the snapshot step), `context` (best effort: the run's migrated current), `protocol` (outcomes from the
+  snapshot edges), `artifactsOut: []`, and `report` from `outcome`/`varsOut`; `lastMessage` is written to
+  `<artifactsDir>/<index>-<slug>.md` and registered when present. Migrated items are written back once.
+Tests: existing store tests; migration of a v1 workflow and a v1 run fixture; already-migrated items untouched.
+
+### 4. validate — agent D
+Files: `shared/validate.ts` (new), `shared/validate.test.ts` (new).
+```ts
+export function validateWorkflow(input: WorkflowInput, agents: Agent[]): string[]   // problems, [] when valid
+export function validateContextInput(input: ContextInput): string[]
 ```
-#!/bin/bash
-set -o pipefail
-cd "<cwd>"
-export WF_RUN_ID='...'   # one line per env entry, single-quote escaped
-<command>
-echo $? > "<stepDir>/exit"
-```
-Session: `tmux new-session -d -s <session> -c <cwd>` with `remain-on-exit on`.
-Step: `tmux new-window -d -t <session>: -n <windowName> -c <cwd> "bash <stepDir>/run.sh"`.
-`stepExit` reads `<stepDir>/exit`. Treat a dead session with no exit file as exit code 137.
+Rules: name non-empty; step ids unique, names non-empty; kind in `agent|script`; agent in `agents`; model in that
+agent's models; effort in that agent's efforts; agent step needs non-empty dispatch, script step non-empty script;
+edges reference existing steps, ids unique; per step: at most one `always`, one `fallback`, one `error`; `always` only
+when it is the step's only non-error edge; outcome labels non-empty and unique per step (case-insensitive);
+initialStepId null or existing. Messages are human sentences naming the step. Pure, no imports beyond `shared/types`
+and `shared/api`.
+Tests: one test per rule, plus a valid workflow returns `[]`.
 
-**fsm** — pure. Prompt sections and transition rules are specified in `server/interfaces.ts`.
-`VARS:` values are coerced with `String()`; nested objects are JSON-stringified.
+### 5. executor — agent E
+Files: `server/executor.ts`, `server/executor.test.ts`.
+- All methods take `runId`; session name `wf-<runId>`, window `step-<index>`; otherwise unchanged (escaping, remain-on-exit,
+  run.sh shape, exit file).
+Tests: existing tests adapted; `attachCommand(runId)`; `runStep` derives the window name.
 
-**engine** — `tick()` is the only place that mutates run state besides start/pause/resume/cancel.
-Prompt file: `<stepDir>/prompt.md`. Log: `<stepDir>/log.txt`. Last message: `<stepDir>/last.md`.
-On restart, `tick()` must recover: a running StepRecord with an exit file is processed; without one and
-with a dead session it is marked failed with exit 137.
+### 6. engine — agent F
+Files: `server/engine.ts`, `server/engine.test.ts`, `server/testing/fakes.ts`.
+- Implements `RunService` per the tick comment in `server/interfaces.ts`; uses `validateWorkflow` on start;
+  registers artifacts by scanning `artifactsDir` for names not yet in `current.artifacts`; slug = lower-case, non
+  `[a-z0-9]` -> `-`, trimmed; `stepPrompt`, `artifact` with tail; errors carry a numeric `status`.
+- Fakes updated to the new interfaces (add `FakeCatalog`, `MemoryStore.artifactsDir`, executor by runId).
+Tests: start seeds `current` and rejects an invalid workflow with 409; the request reaches the prompt of a later
+step; a script that writes a file into `WF_ARTIFACTS_DIR` gets it registered with producedBy; the message artifact is
+written and named; `CWD:` moves later steps; vars merge; pause/resume/cancel; step limit; restart recovery; script
+step skips the allocator; a run that fails does not stop the pass.
 
-**api** — Express, `express.json()`, CORS, routes exactly as in `shared/api.ts`.
-`index.ts` is the composition root: load config, build store, allocator, registry, executor, fsm,
-engine, mount the API, `setInterval(engine.tick, config.tickMs)`. Validate inputs with plain checks and
-return `{ error }` with 400/404/409.
+### 7. api + index — agent G
+Files: `server/api.ts`, `server/index.ts`, `server/api.test.ts`, `server/journeys.test.ts`.
+- Routes exactly as `shared/api.ts`. Workflow and context bodies are shape-checked, then `validateWorkflow` /
+  `validateContextInput` decide 400 with `{ error, problems }`. `GET /agents` from the catalog. Artifact route returns
+  `text/plain`. `createApi(deps: { store, allocator, catalog, runs })`. `index.ts` wires `createCatalog`.
+- Journeys test rewritten against the new shapes: planner on opus/max -> implementer on codex/high; claude out of quota
+  -> codex keeps a listed effort, drops the model; defaults -> no flags; unknown model/effort refused at save; a plan
+  written to the artifacts dir is listed in the reviewer's prompt.
+Tests: as above plus existing API tests adapted.
 
-**web** — Vite + React 18 + react-router + `@xyflow/react`. Pages: Contexts (list + form),
-Workflows (list), Workflow editor (React Flow canvas; node side panel: name, kind (agent/script), agent + dispatch or
-script textarea, set as initial, delete; edge side panel: outcome, delete; save), Runs (start form + list), Run detail
-(read-only canvas with current node highlighted and visited nodes marked, pause/resume/cancel buttons,
-history with outcome, vars and last message, log tail polled every 2 s, attach command).
-Poll `GET /runs/:id` every 2 s. Vite dev server proxies `/api` to `http://localhost:3001`.
+### 8. web — agent H
+Files: everything under `web/`.
+- `GET /agents` feeds the step panel: agent select, model select and effort select filtered by agent, each with a
+  "default" option. Edge panel edits `rule` (kind select + label). Editor warnings come from `validateWorkflow`
+  (delete `workflowWarnings`). Start form sends `request`. Run page: shows `current` (cwd, request, vars, artifacts
+  with producer and a viewer using the artifact route), history items show model/effort, report, message via the
+  artifact route, and a "Prompt" toggle using the prompt route rendered by section.
+Tests: `convert.test.ts` adapted to `rule`; a test for rule <-> label display; `format.test.ts` kept.
 
-## Execution order
-
-1. Agents A, B, C, D run in parallel against the interfaces. Each owns only its files.
-2. Agent B uses in-memory fakes of Store/Allocator/Registry/Executor to test the engine; it must not
-   edit agent A's files.
-3. Integration: `npm install`, `npm run typecheck`, start `npm run dev`, create a context pointing at a
-   scratch git repo, a two-step workflow (claude then codex), start a run, watch it finish.
-
-## Done when
-
-- A workflow can be drawn, saved and reloaded in the editor.
-- A run executes claude, codex and script steps in its own tmux session, runs later steps in the `cwd` var, follows `OUTCOME:` edges,
-  passes `VARS:` to later steps, can be paused at a step boundary, resumed and cancelled.
-- The run page shows the active step and the agent's last message without a reload.
-
-## Factories (exact export names, so modules wire together without coordination)
+## Factories (exact export names)
 
 ```ts
 // server/store.ts
 export function createStore(dataDir: string): Store
-// server/allocator.ts
+// server/migrations.ts
+export function migrateWorkflow(raw: unknown): Workflow
+export function migrateRun(raw: unknown, artifactsDir: string): Promise<Run>
+// server/allocator.ts (unchanged)
 export function createAllocator(config: AppConfig, dataDir: string): AgentAllocator
+// server/agents/catalog.ts
+export function createCatalog(config: AppConfig): AgentCatalog
 // server/agents/index.ts
 export function createAgentRegistry(config: AppConfig): AgentRegistry
 export function createScriptRunner(): ScriptRunner
@@ -95,14 +136,23 @@ export function createExecutor(): Executor
 export function createFsm(): Fsm
 // server/engine.ts
 export function createEngine(deps: {
-  store: Store; allocator: AgentAllocator; agents: AgentRegistry; scripts: ScriptRunner;
-  executor: Executor; fsm: Fsm; config: AppConfig;
+  store: Store; allocator: AgentAllocator; catalog: AgentCatalog; agents: AgentRegistry;
+  scripts: ScriptRunner; executor: Executor; fsm: Fsm; config: AppConfig;
 }): RunService
 // server/config.ts
 export function loadConfig(path: string): AppConfig
-// server/api.ts  (express Router mounted at /api by index.ts)
-export function createApi(deps: { store: Store; allocator: AgentAllocator; runs: RunService }): Router
+// server/api.ts
+export function createApi(deps: { store: Store; allocator: AgentAllocator; catalog: AgentCatalog; runs: RunService }): Router
+// shared/validate.ts
+export function validateWorkflow(input: WorkflowInput, agents: Agent[]): string[]
+export function validateContextInput(input: ContextInput): string[]
 ```
 
-Tests: `node:test` files named `*.test.ts` next to the module, run with `npm test`.
 IDs: `crypto.randomUUID()`. Timestamps: ISO strings. `dataDir` is `<repo>/data`.
+
+## Integration (done by the coordinator after all owners report)
+
+1. `npm run typecheck` clean.
+2. `npm test` green, count >= 149.
+3. Real run through the API: script step writes `plan.md` to `WF_ARTIFACTS_DIR` and `CWD:`; codex step sees the
+   request and the plan in its prompt and reports an outcome; closing script reads `WF_VAR_*`.

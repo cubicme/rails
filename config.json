@@ -4,11 +4,17 @@
   "maxStepsPerRun": 30,
   "agents": {
     "claude": {
+      "label": "Claude Code",
       "command": "claude -p --output-format stream-json --verbose {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "models": ["sonnet", "opus", "fable"],
       "weeklyQuota": 1000
     },
     "codex": {
+      "label": "Codex",
       "command": "codex --no-daemon exec --skip-git-repo-check {model_args} -o \"{last_message_file}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\"",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "models": ["gpt-6.1-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6-luna"],
       "weeklyQuota": 1000
     }
   },
