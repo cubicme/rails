@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Runs one claude step interactively in the current tmux pane, so the agent gets the
+# interactive tool set (Artifact and friends), which `claude -p` never has.
+#
+#   claude-step <prompt_file> <last_message_file> <log_file> [claude args...]
+#
+# Installs one Stop hook (bin/claude-stop-hook.mjs) that writes claude's final message to
+# <last_message_file> and then types /exit into this pane. When claude has exited, the
+# session transcript is appended to <log_file>. Exits non-zero when no final message was
+# written (interrupted, crashed, or never got past a dialog).
+#
+# Environment: TMUX_PANE (set by tmux, required), CLAUDE_STEP_NODE (node binary for the
+# hook, default `node` on PATH), CLAUDE_STEP_EXIT_DELAY_MS (wait before /exit, default 1000).
+
+set -u
+
+if [ "$#" -lt 3 ]; then
+  echo "usage: claude-step <prompt_file> <last_message_file> <log_file> [claude args...]" >&2
+  exit 2
+fi
+prompt_file=$1
+last_message_file=$2
+log_file=$3
+shift 3
+
+if [ -z "${TMUX_PANE:-}" ]; then
+  echo "claude-step: must run inside a tmux pane (TMUX_PANE unset), or nothing can end the session" >&2
+  exit 2
+fi
+
+bin_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+node=${CLAUDE_STEP_NODE:-$(command -v node)}
+if [ -z "$node" ] || [ ! -x "$node" ]; then
+  echo "claude-step: no node binary for the Stop hook (set CLAUDE_STEP_NODE or put node on PATH)" >&2
+  exit 2
+fi
+
+step_dir=$(dirname "$last_message_file")
+settings_file=$step_dir/claude-settings.json
+transcript_path_file=$step_dir/claude-transcript-path
+rm -f "$last_message_file" "$transcript_path_file"
+
+"$node" "$bin_dir/claude-stop-hook.mjs" --write-settings "$settings_file" \
+  --last-message-file "$last_message_file" \
+  --transcript-path-file "$transcript_path_file" \
+  --pane "$TMUX_PANE" \
+  --exit-delay-ms "${CLAUDE_STEP_EXIT_DELAY_MS:-1000}" || exit 2
+
+echo "claude-step: interactive claude in tmux pane $TMUX_PANE; the transcript is appended here when claude exits" > "$log_file"
+
+# Foreground, so claude gets the pane's TTY. Not exec: the steps below run after it exits.
+claude "$@" --settings "$settings_file" "$(cat "$prompt_file")"
+status=$?
+
+if [ -s "$transcript_path_file" ]; then
+  transcript=$(cat "$transcript_path_file")
+  [ -r "$transcript" ] && cat "$transcript" >> "$log_file"
+fi
+
+if [ ! -s "$last_message_file" ]; then
+  echo "claude-step: claude exited ($status) with no last message in $last_message_file" >&2
+  [ "$status" -ne 0 ] && exit "$status"
+  exit 1
+fi
+exit "$status"

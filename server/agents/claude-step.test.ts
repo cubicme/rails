@@ -116,3 +116,118 @@ describe('claude Stop hook', () => {
     assert.ok(hook.command.startsWith(`'${process.execPath}' `), hook.command);
   });
 });
+
+/**
+ * Stub claude: records its argv (NUL-separated), then, unless STUB_CLAUDE_STOP is 0, plays the
+ * Stop hook from its --settings file with STUB_CLAUDE_MESSAGE and a transcript, and exits
+ * with STUB_CLAUDE_EXIT.
+ */
+async function stubClaude(): Promise<void> {
+  await writeFile(
+    path.join(stubs, 'claude'),
+    [
+      '#!/bin/bash',
+      `printf '%s\\0' "$@" > "$STUB_CLAUDE_ARGS"`,
+      'settings=; prev=',
+      'for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done',
+      'if [ "${STUB_CLAUDE_STOP:-1}" = 1 ]; then',
+      `  cmd=$("${process.execPath}" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hooks.Stop[0].hooks[0].command)' "$settings")`,
+      `  "${process.execPath}" -e 'console.log(JSON.stringify({ last_assistant_message: process.argv[1], transcript_path: process.argv[2] }))' "$STUB_CLAUDE_MESSAGE" "$STUB_TRANSCRIPT" | sh -c "$cmd"`,
+      'fi',
+      'exit "${STUB_CLAUDE_EXIT:-0}"',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+}
+
+const TRANSCRIPT = [
+  JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: 'Do it.' } }),
+  JSON.stringify({ type: 'assistant', isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text: 'FOUND' }] } }),
+  '',
+].join('\n');
+
+describe('claude-step wrapper', () => {
+  let files: { prompt: string; last: string; log: string };
+
+  beforeEach(async () => {
+    await stubClaude();
+    const stepDir = path.join(tmp, 'steps', '0');
+    await mkdir(stepDir, { recursive: true });
+    files = { prompt: path.join(stepDir, 'prompt.md'), last: path.join(stepDir, 'last.md'), log: path.join(stepDir, 'log.txt') };
+    await writeFile(files.prompt, "Call ToolSearch with query 'select:Artifact'.\nReply with FOUND or MISSING.");
+    await writeFile(path.join(tmp, 'transcript.jsonl'), TRANSCRIPT);
+  });
+
+  function runWrapper(extraEnv: Record<string, string> = {}, args: string[] = [files.prompt, files.last, files.log, '--model', 'haiku', '--effort', 'low']) {
+    return spawnSync(WRAPPER, args, {
+      env: env({
+        TMUX_PANE: '%9',
+        CLAUDE_STEP_NODE: process.execPath,
+        CLAUDE_STEP_EXIT_DELAY_MS: '0',
+        STUB_CLAUDE_ARGS: path.join(tmp, 'claude-args'),
+        STUB_CLAUDE_MESSAGE: 'FOUND',
+        STUB_TRANSCRIPT: path.join(tmp, 'transcript.jsonl'),
+        ...extraEnv,
+      }),
+      encoding: 'utf8',
+    });
+  }
+
+  async function claudeArgs(): Promise<string[]> {
+    return (await readFile(path.join(tmp, 'claude-args'), 'utf8')).split('\0').slice(0, -1);
+  }
+
+  it('runs claude on the prompt with the model args and its Stop hook, and leaves message and transcript', async () => {
+    const res = runWrapper();
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await readFile(files.last, 'utf8'), 'FOUND');
+
+    const args = await claudeArgs();
+    const prompt = await readFile(files.prompt, 'utf8');
+    assert.deepEqual(args, ['--model', 'haiku', '--effort', 'low', '--settings', args[5], prompt]);
+    assert.equal(path.dirname(args[5]), path.dirname(files.last), 'the settings file lives in the step dir');
+    assert.match(await readFile(args[5], 'utf8'), /"Stop"/);
+
+    const log = await readFile(files.log, 'utf8');
+    const [header, ...rest] = log.split('\n');
+    assert.match(header, /^claude-step: .*%9/);
+    assert.equal(rest.join('\n'), TRANSCRIPT);
+    assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%9\t/exit\tEnter']);
+  });
+
+  it('forwards no model args when the step uses the defaults', async () => {
+    const res = runWrapper({}, [files.prompt, files.last, files.log]);
+    assert.equal(res.status, 0, res.stderr);
+    const args = await claudeArgs();
+    assert.equal(args[0], '--settings');
+    assert.equal(args.length, 3);
+  });
+
+  it('fails the step when claude ends without the hook writing a last message', async () => {
+    await writeFile(files.last, 'stale message from an earlier attempt');
+    const res = runWrapper({ STUB_CLAUDE_STOP: '0' });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /no last message/);
+    assert.equal(existsSync(files.last), false, 'a stale message is removed before claude starts');
+  });
+
+  it('keeps the exit code of a failing claude', async () => {
+    const res = runWrapper({ STUB_CLAUDE_EXIT: '3' });
+    assert.equal(res.status, 3);
+    assert.equal(await readFile(files.last, 'utf8'), 'FOUND');
+  });
+
+  it('refuses to run outside a tmux pane, since nobody could end the session', () => {
+    const res = runWrapper({ TMUX_PANE: '' });
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /TMUX_PANE/);
+    assert.equal(existsSync(path.join(tmp, 'claude-args')), false);
+  });
+
+  it('prints its usage when the step files are missing', () => {
+    const res = runWrapper({}, [files.prompt, files.last]);
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /usage: claude-step/);
+  });
+});
