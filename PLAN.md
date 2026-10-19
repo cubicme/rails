@@ -159,3 +159,26 @@ IDs: `crypto.randomUUID()`. Timestamps: ISO strings. `dataDir` is `<repo>/data`.
 2. `npm test` green, count >= 149.
 3. Real run through the API: script step writes `plan.md` to `WF_ARTIFACTS_DIR` and sets `cwd` in VARS; codex step sees the
    request and the plan in its prompt and reports an outcome; closing script reads `WF_VAR_*`.
+
+## Round 3: interactive claude steps
+
+Goal: claude steps run the interactive CLI in the step's tmux window instead of `claude -p`, so they
+get the interactive tool set (`Artifact`). Contracts in `server/interfaces.ts` are unchanged.
+
+- `config.json`: `claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args}`. No repo path.
+- `server/agents/claude.ts`: `claudeCommandPrefix()` puts `<repo>/bin` on PATH and sets `CLAUDE_STEP_NODE`
+  to the server's node. `readLastMessage` reads `last.md` first, then falls back to `extractClaudeResult`
+  on the log (stream-json, or transcript lines with `isSidechain: true` skipped).
+- `bin/claude-step`: writes `claude-settings.json` in the step dir with one Stop hook, removes inherited
+  Claude Code session variables, runs `claude {model_args} --settings <file> "<prompt>"` in the foreground,
+  appends the transcript to the log, and exits non-zero when no last message was written.
+- `bin/claude-stop-hook.mjs`: writes `last_assistant_message` atomically to `last.md`, saves `transcript_path`,
+  then sends `tmux send-keys -t $TMUX_PANE /exit Enter` from a detached process after 1 s
+  (`CLAUDE_STEP_EXIT_DELAY_MS`).
+- Notes: the cwd must be under a trusted folder (the trust dialog blocks the step otherwise).
+  `AskUserQuestion` and permission prompts block the step until someone attaches.
+- Tests: `server/agents/claude-step.test.ts` (hook and wrapper, stub tmux and claude), `server/agents/agents.test.ts`
+  (command and fallback), `server/claude-step.journey.test.ts` (real tmux, stub claude).
+- Acceptance: a real run with `--model haiku` and the prompt "Call ToolSearch with query 'select:Artifact'. Reply
+  with exactly one line: FOUND or MISSING." leaves FOUND in the last-message file, exits 0 and closes the window.
+- Out of scope: pausing on `needs_user_input`, repeated-issues loop guard.

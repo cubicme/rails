@@ -72,6 +72,30 @@ models it provides. No permission flags are passed, so each CLI runs with your o
   agent) and the effort is kept only if the fallback lists it.
 - Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
 
+### Claude steps run interactively
+
+A claude step runs the interactive `claude` CLI in the step's tmux window, not `claude -p`, so the
+agent gets the interactive tool set (the `Artifact` tool above all, which `claude -p` never has).
+
+- The command template in config.json names `claude-step`, the wrapper in `bin/`, with no path.
+  The adapter puts the repo's `bin/` first on `PATH` and gives the wrapper the server's node binary.
+  So the template must start with a simple command, not with `(`, `{` or `if`.
+- The wrapper installs one Stop hook (`bin/claude-stop-hook.mjs`) through `--settings`. When claude
+  finishes its turn, the hook writes the final message to the step's `last.md` and types `/exit`
+  into the pane. The step log is the session transcript (JSON lines), added when claude exits.
+- If claude exits without a final message (a crash, an interrupt), the step fails.
+- The wrapper removes the variables of a Claude Code session it was started from
+  (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, ...). Otherwise claude starts as that session's SDK
+  child, without `Artifact`.
+
+Requirements and limits:
+
+- The step's cwd must be under a folder that claude trusts. Otherwise the trust dialog stops the
+  step until someone attaches and answers it.
+- `AskUserQuestion` and permission prompts stop the step until someone attaches
+  (`tmux attach -t wf-<run id>`, or the attach command in the UI) and answers.
+- Cancel kills the tmux session, so the hook does not run and no message is written.
+
 ## Layout
 
 ```
@@ -82,6 +106,7 @@ server/interfaces.ts   module contracts
 server/store.ts        JSON files under data/, with read-time migration of old shapes
 server/allocator.ts    agent quota + fallback
 server/agents/         catalog, claude, codex, script adapters
+bin/                   claude-step wrapper and its Stop hook (claude steps)
 server/executor.ts     tmux
 server/fsm.ts          prompt, protocol, report parsing, transitions
 server/engine.ts       run lifecycle, artifacts, tick
