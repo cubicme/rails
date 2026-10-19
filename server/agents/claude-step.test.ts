@@ -128,6 +128,7 @@ async function stubClaude(): Promise<void> {
     [
       '#!/bin/bash',
       `printf '%s\\0' "$@" > "$STUB_CLAUDE_ARGS"`,
+      `env > "$STUB_CLAUDE_ARGS.env"`,
       'settings=; prev=',
       'for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done',
       'if [ "${STUB_CLAUDE_STOP:-1}" = 1 ]; then',
@@ -194,6 +195,28 @@ describe('claude-step wrapper', () => {
     assert.match(header, /^claude-step: .*%9/);
     assert.equal(rest.join('\n'), TRANSCRIPT);
     assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%9\t/exit\tEnter']);
+  });
+
+  it('starts claude as a fresh top-level session, not as a child of a Claude Code session it was launched from', async () => {
+    const parentSession = {
+      CLAUDECODE: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'sdk-cli',
+      CLAUDE_CODE_SESSION_ID: 'parent',
+      CLAUDE_CODE_CHILD_SESSION: '1',
+      CLAUDE_CODE_SESSION_ATTENDED: '0',
+      CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/parent.sock',
+      CLAUDE_CODE_MESSAGING_TOKEN: 'secret',
+      CLAUDE_CODE_EXECPATH: '/parent/claude',
+      CLAUDE_PID: '1',
+      CLAUDE_EFFORT: 'medium',
+      AI_AGENT: 'claude-code_agent',
+    };
+    const res = runWrapper({ ...parentSession, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = await readFile(path.join(tmp, 'claude-args.env'), 'utf8');
+    for (const name of Object.keys(parentSession)) assert.doesNotMatch(seen, new RegExp(`^${name}=`, 'm'), name);
+    assert.match(seen, /^CLAUDE_CONFIG_DIR=\/kept\/config$/m);
+    assert.match(seen, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
   });
 
   it('forwards no model args when the step uses the defaults', async () => {

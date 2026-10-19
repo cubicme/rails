@@ -48,6 +48,13 @@ rm -f "$last_message_file" "$transcript_path_file"
 
 echo "claude-step: interactive claude in tmux pane $TMUX_PANE; the transcript is appended here when claude exits" > "$log_file"
 
+# The server or the tmux server may have been started from inside a Claude Code session.
+# Its session variables would make this claude start as that session's SDK child, which
+# has no interactive tool set (no Artifact). User settings (CLAUDE_CONFIG_DIR, ANTHROPIC_*) stay.
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION \
+  CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN \
+  CLAUDE_CODE_EXECPATH CLAUDE_PID CLAUDE_EFFORT AI_AGENT
+
 # Foreground, so claude gets the pane's TTY. Not exec: the steps below run after it exits.
 claude "$@" --settings "$settings_file" "$(cat "$prompt_file")"
 status=$?
