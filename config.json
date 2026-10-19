@@ -5,7 +5,7 @@
   "agents": {
     "claude": {
       "label": "Claude Code",
-      "command": "claude -p --output-format stream-json --verbose {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
+      "command": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args}",
       "efforts": ["low", "medium", "high", "xhigh", "max"],
       "models": ["sonnet", "opus", "fable"],
       "weeklyQuota": 1000

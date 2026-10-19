@@ -1,19 +1,38 @@
-// Claude Code CLI adapter. The configured command runs
-//   claude -p --output-format stream-json --verbose
-// and tees the JSON-lines stream to the log file.
+// Claude Code CLI adapter. The configured command runs the shipped bin/claude-step
+// wrapper, which runs claude interactively in the step's tmux pane (so the agent gets
+// the interactive tool set, Artifact above all, that `claude -p` never has). Its Stop
+// hook writes the final message to the last-message file and ends the session; the
+// session transcript (JSON lines) is appended to the log file when claude exits.
 
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import type { ModelSettings } from '../../shared/types';
-import type { AgentAdapter } from '../interfaces';
+import type { AgentAdapter, AgentInvocation } from '../interfaces';
 import { singleQuote } from './shell';
+
+/** The repo's bin/ directory, where claude-step and its Stop hook live. */
+const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
+
+/**
+ * Environment assignments put before every rendered claude command: the repo's bin/ goes
+ * first on PATH so config.json can name `claude-step` without a path, and the wrapper runs
+ * the Stop hook with this server's node. The template must therefore start with a simple
+ * command (an assignment cannot precede `(`, `{` or `if`).
+ */
+export function claudeCommandPrefix(): string {
+  return `PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)} `;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Text of a top-level assistant event (not a subagent's), or undefined when it has none. */
+/**
+ * Text of a top-level assistant event or transcript record, or undefined when it has none.
+ * Subagent output is skipped: `parent_tool_use_id` in stream-json, `isSidechain` in a transcript.
+ */
 function assistantText(event: Record<string, unknown>): string | undefined {
-  if (event.type !== 'assistant' || event.parent_tool_use_id) return undefined;
+  if (event.type !== 'assistant' || event.parent_tool_use_id || event.isSidechain === true) return undefined;
   const content = isRecord(event.message) ? event.message.content : undefined;
   if (!Array.isArray(content)) return undefined;
   const parts = content
@@ -23,10 +42,10 @@ function assistantText(event: Record<string, unknown>): string | undefined {
 }
 
 /**
- * Final message from a stream-json log: the `result` string of the last
- * `"type":"result"` event. Non-JSON lines and a partially written trailing line
- * are skipped. If the run ended without a usable result event (e.g. the process
- * was killed), falls back to the text of the last top-level assistant message.
+ * Final message from a claude log, either a `claude -p` stream-json log or a session
+ * transcript: the `result` string of the last `"type":"result"` event when there is one,
+ * otherwise the text of the last top-level assistant message. Non-JSON lines and a
+ * partially written trailing line are skipped.
  */
 export function extractClaudeResult(log: string): string | undefined {
   const events: Record<string, unknown>[] = [];
@@ -63,19 +82,33 @@ export function claudeModelArgs(settings: ModelSettings): string {
   return args.join(' ');
 }
 
-/** `command` renders the configured template (see createAgentRegistry). */
+/** `command` renders the configured template (see createAgentRegistry); the adapter adds claudeCommandPrefix. */
 export function createClaudeAdapter(command: AgentAdapter['command']): AgentAdapter {
   return {
     id: 'claude',
-    command,
+    command: (inv, settings) => claudeCommandPrefix() + command(inv, settings),
     async readLastMessage(inv) {
-      let log: string;
-      try {
-        log = await readFile(inv.logFile, 'utf8');
-      } catch {
-        return undefined;
-      }
-      return extractClaudeResult(log);
+      return (await messageFromStopHook(inv)) ?? (await messageFromLog(inv));
     },
   };
+}
+
+async function readIfExists(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the Stop hook saved from `last_assistant_message`; undefined when missing or blank. */
+async function messageFromStopHook(inv: AgentInvocation): Promise<string | undefined> {
+  const text = (await readIfExists(inv.lastMessageFile))?.trim();
+  return text ? text : undefined;
+}
+
+/** Fallback when the hook wrote nothing: the transcript (or an old stream-json log). */
+async function messageFromLog(inv: AgentInvocation): Promise<string | undefined> {
+  const log = await readIfExists(inv.logFile);
+  return log === undefined ? undefined : extractClaudeResult(log);
 }

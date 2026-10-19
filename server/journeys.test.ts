@@ -1,6 +1,6 @@
 // User journeys over HTTP with every real module wired as in index.ts, except tmux:
 // a recording executor stands in for it, and the test plays each agent by leaving the
-// files its CLI would leave (claude's stream-json log, codex's last-message file).
+// files its CLI would leave (the last-message file claude's Stop hook or codex -o writes).
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -161,9 +161,9 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
     const { command, stepDir } = launch(runId, index);
     const agent = (await getRun(runId)).history[index].agent;
     if (agent === 'claude') {
-      const logFile = /\| tee "([^"]+)"/.exec(command)?.[1];
-      assert.ok(logFile, `claude command tees its log: ${command}`);
-      await writeFile(logFile, JSON.stringify({ type: 'result', result: message }) + '\n');
+      const lastMessageFile = /claude-step "[^"]+" "([^"]+)"/.exec(command)?.[1];
+      assert.ok(lastMessageFile, `claude command names its last-message file: ${command}`);
+      await writeFile(lastMessageFile, message);
     } else {
       const lastMessageFile = / -o "([^"]+)"/.exec(command)?.[1];
       assert.ok(lastMessageFile, `codex command names its last-message file: ${command}`);
@@ -235,7 +235,7 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the planner is dispatched');
-  assert.match(launch(run.id, 0).command, /^claude -p .*--model 'opus' --effort max < /);
+  assert.match(launch(run.id, 0).command, /^PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+' claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort max$/);
 
   await agentFinishes(run.id, 0, 'Plan ready.');
   await settle(run.id, dispatched(1), 'the implementer is dispatched');
@@ -303,7 +303,7 @@ test('journey: steps left on defaults run their agents without model or effort f
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the claude step is dispatched');
-  assert.match(launch(run.id, 0).command, /^claude /);
+  assert.match(launch(run.id, 0).command, / claude-step "[^"]+" "[^"]+" "[^"]+" $/);
   assert.doesNotMatch(launch(run.id, 0).command, /--model|--effort/);
 
   await agentFinishes(run.id, 0, 'Done.');
