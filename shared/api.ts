@@ -16,6 +16,7 @@
 //   GET    /workflows/:id                 -> Workflow
 //   POST   /workflows       WorkflowInput -> Workflow           (400 with problems when invalid)
 //   PUT    /workflows/:id   WorkflowInput -> Workflow           (bumps version)
+//   POST   /workflows/:id/duplicate       -> Workflow           (201; a copy named "<name> (copy)" at version 1)
 //   DELETE /workflows/:id                 -> 204
 //
 // Runs

@@ -100,6 +100,7 @@ export const api = {
   updateWorkflow: (id: string, input: WorkflowInput) =>
     request<Workflow>('PUT', `/workflows/${enc(id)}`, input),
   deleteWorkflow: (id: string) => request<void>('DELETE', `/workflows/${enc(id)}`),
+  duplicateWorkflow: (id: string) => request<Workflow>('POST', `/workflows/${enc(id)}/duplicate`),
 
   // Runs
   listRuns: () => request<RunSummary[]>('GET', '/runs'),

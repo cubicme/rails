@@ -425,6 +425,24 @@ export function createApi(deps: {
     res.json(workflow);
   }));
 
+  router.post('/workflows/:id/duplicate', wrap(async (req, res) => {
+    const source = await mustGet(store.workflows, req.params.id, 'Workflow');
+    const at = now();
+    // Steps and edges are copied verbatim; their ids are scoped to the workflow, so edges keep pointing at the right steps.
+    const copy: Workflow = {
+      id: randomUUID(),
+      name: `${source.name} (copy)`,
+      version: 1,
+      initialStepId: source.initialStepId,
+      steps: structuredClone(source.steps),
+      edges: structuredClone(source.edges),
+      createdAt: at,
+      updatedAt: at,
+    };
+    await store.workflows.put(copy);
+    res.status(201).json(copy);
+  }));
+
   router.delete('/workflows/:id', wrap(async (req, res) => {
     await mustGet(store.workflows, req.params.id, 'Workflow');
     await store.workflows.remove(req.params.id);

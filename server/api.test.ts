@@ -494,6 +494,31 @@ test('workflows: POST starts at version 1, PUT bumps version and preserves creat
   assert.deepEqual((await call('GET', '/workflows')).body, []);
 });
 
+test('workflows: POST /workflows/:id/duplicate makes an independent copy at version 1', async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const created = await call<Workflow>('POST', '/workflows', input);
+  await call('PUT', `/workflows/${created.body.id}`, input); // version 2, so the copy's version 1 is visible
+
+  const copy = await call<Workflow>('POST', `/workflows/${created.body.id}/duplicate`);
+  assert.equal(copy.status, 201, copy.text);
+  assert.notEqual(copy.body.id, created.body.id);
+  assert.equal(copy.body.name, `${input.name} (copy)`);
+  assert.equal(copy.body.version, 1);
+  assert.equal(copy.body.initialStepId, input.initialStepId);
+  assert.deepEqual(copy.body.steps, input.steps);
+  assert.deepEqual(copy.body.edges, input.edges);
+
+  // Editing the copy leaves the original alone.
+  const edited = await call<Workflow>('PUT', `/workflows/${copy.body.id}`, { ...input, name: 'Edited copy', steps: [], edges: [], initialStepId: null });
+  assert.equal(edited.status, 200, edited.text);
+  const original = await call<Workflow>('GET', `/workflows/${created.body.id}`);
+  assert.equal(original.body.steps.length, input.steps.length);
+  assert.equal(original.body.version, 2);
+
+  assertError(await call('POST', '/workflows/missing/duplicate'), 404, /Workflow missing not found/);
+});
+
 test('workflows: edges keep only their rule, and outcome labels are trimmed', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();

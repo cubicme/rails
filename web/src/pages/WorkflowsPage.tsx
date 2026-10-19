@@ -20,6 +20,16 @@ export default function WorkflowsPage() {
     void reload();
   }, []);
 
+  const duplicate = async (wf: Workflow) => {
+    setError(undefined);
+    try {
+      const copy = await api.duplicateWorkflow(wf.id);
+      navigate(`/workflows/${copy.id}`);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
   const remove = async (wf: Workflow) => {
     if (!window.confirm(`Delete workflow "${wf.name}"? Existing runs keep their snapshot.`)) return;
     setError(undefined);
@@ -72,6 +82,9 @@ export default function WorkflowsPage() {
                 <td className="actions">
                   <button type="button" className="small" onClick={() => navigate(`/workflows/${wf.id}`)}>
                     Open
+                  </button>
+                  <button type="button" className="small" title="Create a copy and open it" onClick={() => duplicate(wf)}>
+                    Duplicate
                   </button>
                   <button type="button" className="small danger" onClick={() => remove(wf)}>
                     Delete
