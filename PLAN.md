@@ -166,7 +166,7 @@ Goal: claude steps run the interactive CLI in the step's tmux window instead of 
 get the interactive tool set (`Artifact`). Contracts in `server/interfaces.ts` are unchanged.
 
 - `config.json`: `claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args}`. No repo path.
-- `server/agents/claude.ts`: `claudeCommandPrefix()` puts `<repo>/bin` on PATH and sets `CLAUDE_STEP_NODE`
+- `server/agents/claude.ts`: `withClaudeStepEnvironment()` runs the rendered template in a subshell that puts `<repo>/bin` on PATH and sets `CLAUDE_STEP_NODE`
   to the server's node. `readLastMessage` reads `last.md` first, then falls back to `extractClaudeResult`
   on the log (stream-json, or transcript lines with `isSidechain: true` skipped).
 - `bin/claude-step`: writes `claude-settings.json` in the step dir with one Stop hook, removes inherited

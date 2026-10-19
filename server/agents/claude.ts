@@ -14,13 +14,15 @@ import { singleQuote } from './shell';
 const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
 
 /**
- * Environment assignments put before every rendered claude command: the repo's bin/ goes
- * first on PATH so config.json can name `claude-step` without a path, and the wrapper runs
- * the Stop hook with this server's node. The template must therefore start with a simple
- * command (an assignment cannot precede `(`, `{` or `if`).
+ * Runs a rendered claude command in a subshell that has the repo's bin/ first on PATH (so
+ * config.json can name `claude-step` without a path) and CLAUDE_STEP_NODE set to this
+ * server's node (the wrapper runs the Stop hook with it). The whole template is inside the
+ * subshell, so any bash command list works, every command in it sees the environment, the
+ * exit status is the template's, and nothing leaks into the rest of run.sh. The template
+ * gets lines of its own, so a trailing comment cannot swallow the closing parenthesis.
  */
-export function claudeCommandPrefix(): string {
-  return `PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)} `;
+export function withClaudeStepEnvironment(command: string): string {
+  return `(\nexport PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}\n${command}\n)`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -82,11 +84,11 @@ export function claudeModelArgs(settings: ModelSettings): string {
   return args.join(' ');
 }
 
-/** `command` renders the configured template (see createAgentRegistry); the adapter adds claudeCommandPrefix. */
+/** `command` renders the configured template (see createAgentRegistry); the adapter wraps it in withClaudeStepEnvironment. */
 export function createClaudeAdapter(command: AgentAdapter['command']): AgentAdapter {
   return {
     id: 'claude',
-    command: (inv, settings) => claudeCommandPrefix() + command(inv, settings),
+    command: (inv, settings) => withClaudeStepEnvironment(command(inv, settings)),
     async readLastMessage(inv) {
       return (await messageFromStopHook(inv)) ?? (await messageFromLog(inv));
     },

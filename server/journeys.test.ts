@@ -235,7 +235,7 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the planner is dispatched');
-  assert.match(launch(run.id, 0).command, /^PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+' claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort max$/);
+  assert.match(launch(run.id, 0).command, /^\(\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort max\n\)$/);
 
   await agentFinishes(run.id, 0, 'Plan ready.');
   await settle(run.id, dispatched(1), 'the implementer is dispatched');
@@ -303,7 +303,7 @@ test('journey: steps left on defaults run their agents without model or effort f
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the claude step is dispatched');
-  assert.match(launch(run.id, 0).command, / claude-step "[^"]+" "[^"]+" "[^"]+" $/);
+  assert.match(launch(run.id, 0).command, /^claude-step "[^"]+" "[^"]+" "[^"]+" $/m);
   assert.doesNotMatch(launch(run.id, 0).command, /--model|--effort/);
 
   await agentFinishes(run.id, 0, 'Done.');

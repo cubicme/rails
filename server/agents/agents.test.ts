@@ -10,7 +10,7 @@ import type { Step } from '../../shared/types';
 import { loadConfig } from '../config';
 import type { AgentInvocation, AppConfig } from '../interfaces';
 import { createCatalog } from './catalog';
-import { claudeCommandPrefix, extractClaudeResult } from './claude';
+import { extractClaudeResult, withClaudeStepEnvironment } from './claude';
 import { createAgentRegistry, createScriptRunner, renderCommand } from './index';
 
 let tmp: string;
@@ -107,7 +107,7 @@ describe('agent registry', () => {
 
   it('renders the configured command templates', () => {
     const registry = createAgentRegistry(config('c {prompt_file} {cwd}', 'x {last_message_file} {log_file}'));
-    assert.equal(registry.get('claude').command(inv, {}), `${claudeCommandPrefix()}c ${inv.promptFile} ${inv.cwd}`);
+    assert.equal(registry.get('claude').command(inv, {}), withClaudeStepEnvironment(`c ${inv.promptFile} ${inv.cwd}`));
     assert.equal(registry.get('codex').command(inv, {}), `x ${inv.lastMessageFile} ${inv.logFile}`);
   });
 
@@ -115,7 +115,7 @@ describe('agent registry', () => {
     const registry = createAgentRegistry(repoConfig);
     const claude = registry.get('claude').command(inv, {});
     const codex = registry.get('codex').command(inv, {});
-    assert.equal(claude, `${claudeCommandPrefix()}claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" `);
+    assert.equal(claude, withClaudeStepEnvironment(`claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" `));
     assert.ok(codex.includes(`-o "${inv.lastMessageFile}"`));
     assert.ok(codex.includes(`< "${inv.promptFile}"`));
     assert.ok(codex.includes(`tee "${inv.logFile}"`));
@@ -131,7 +131,7 @@ describe('model settings', () => {
 
   it('renders {model_args} empty when the step uses the agent defaults', () => {
     const registry = createAgentRegistry(templates);
-    assert.equal(registry.get('claude').command(inv, {}), `${claudeCommandPrefix()}claude -p  < "${inv.promptFile}"`);
+    assert.equal(registry.get('claude').command(inv, {}), withClaudeStepEnvironment(`claude -p  < "${inv.promptFile}"`));
     assert.equal(registry.get('codex').command(inv, {}), `codex exec  - < "${inv.promptFile}"`);
   });
 
@@ -139,9 +139,9 @@ describe('model settings', () => {
     const claude = createAgentRegistry(templates).get('claude');
     assert.equal(
       claude.command(inv, { model: 'claude-opus-5-5[1m]', effort: 'max' }),
-      `${claudeCommandPrefix()}claude -p --model 'claude-opus-5-5[1m]' --effort max < "${inv.promptFile}"`,
+      withClaudeStepEnvironment(`claude -p --model 'claude-opus-5-5[1m]' --effort max < "${inv.promptFile}"`),
     );
-    assert.equal(claude.command(inv, { effort: 'low' }), `${claudeCommandPrefix()}claude -p --effort low < "${inv.promptFile}"`);
+    assert.equal(claude.command(inv, { effort: 'low' }), withClaudeStepEnvironment(`claude -p --effort low < "${inv.promptFile}"`));
   });
 
   it('passes model and effort to codex as -m and model_reasoning_effort', () => {
@@ -156,7 +156,7 @@ describe('model settings', () => {
   it('passes every effort through as given, without mapping it', () => {
     const registry = createAgentRegistry(templates);
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
-      assert.equal(registry.get('claude').command(inv, { effort }), `${claudeCommandPrefix()}claude -p --effort ${effort} < "${inv.promptFile}"`);
+      assert.equal(registry.get('claude').command(inv, { effort }), withClaudeStepEnvironment(`claude -p --effort ${effort} < "${inv.promptFile}"`));
       assert.equal(
         registry.get('codex').command(inv, { effort }),
         `codex exec -c 'model_reasoning_effort="${effort}"' - < "${inv.promptFile}"`,
@@ -166,19 +166,19 @@ describe('model settings', () => {
 
   it('single-quotes the model so the shell never interprets it', () => {
     const claude = createAgentRegistry(templates).get('claude');
-    assert.equal(claude.command(inv, { model: "it's" }), `${claudeCommandPrefix()}claude -p --model 'it'\\''s' < "${inv.promptFile}"`);
+    assert.equal(claude.command(inv, { model: "it's" }), withClaudeStepEnvironment(`claude -p --model 'it'\\''s' < "${inv.promptFile}"`));
   });
 
   it('refuses settings it cannot apply when the template has no {model_args} placeholder', () => {
     const registry = createAgentRegistry(config('claude -p < "{prompt_file}"', 'codex exec - < "{prompt_file}"'));
-    assert.equal(registry.get('claude').command(inv, {}), `${claudeCommandPrefix()}claude -p < "${inv.promptFile}"`);
+    assert.equal(registry.get('claude').command(inv, {}), withClaudeStepEnvironment(`claude -p < "${inv.promptFile}"`));
     assert.throws(() => registry.get('claude').command(inv, { model: 'opus' }), /agents\.claude\.command has no \{model_args\}/);
     assert.throws(() => registry.get('codex').command(inv, { effort: 'low' }), /agents\.codex\.command has no \{model_args\}/);
   });
 
   it('the shipped config.json templates apply model settings', () => {
     const registry = createAgentRegistry(repoConfig);
-    assert.match(registry.get('claude').command(inv, { model: 'opus', effort: 'high' }), / claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort high$/);
+    assert.match(registry.get('claude').command(inv, { model: 'opus', effort: 'high' }), /^claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort high\n\)$/m);
     assert.match(registry.get('codex').command(inv, { model: 'gpt-5.5' }), /exec --skip-git-repo-check -m 'gpt-5.5' -o /);
   });
 });
@@ -263,26 +263,57 @@ describe('agent catalog', () => {
     const implementer = step({ agent: 'codex', model: 'gpt-5.5', effort: 'high' });
 
     const flags = (s: Step, agent: 'claude' | 'codex') => registry.get(agent).command(inv, catalog.settingsFor(s, agent));
-    assert.equal(flags(planner, 'claude'), `${claudeCommandPrefix()}claude -p --model 'opus' --effort max < "${inv.promptFile}"`);
+    assert.equal(flags(planner, 'claude'), withClaudeStepEnvironment(`claude -p --model 'opus' --effort max < "${inv.promptFile}"`));
     assert.equal(flags(implementer, 'codex'), `codex exec -m 'gpt-5.5' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`);
     // Claude out of quota: codex serves the planner on its default model; it does not list max.
     assert.equal(flags(planner, 'codex'), `codex exec  - < "${inv.promptFile}"`);
     assert.equal(flags(step({ model: 'opus', effort: 'xhigh' }), 'codex'), `codex exec -c 'model_reasoning_effort="xhigh"' - < "${inv.promptFile}"`);
     // Codex out of quota: claude keeps the effort, drops the codex model.
-    assert.equal(flags(implementer, 'claude'), `${claudeCommandPrefix()}claude -p --effort high < "${inv.promptFile}"`);
+    assert.equal(flags(implementer, 'claude'), withClaudeStepEnvironment(`claude -p --effort high < "${inv.promptFile}"`));
   });
 });
 
 describe('claude adapter', () => {
+  const bin = fileURLToPath(new URL('../../bin/', import.meta.url));
+
+  /** Renders `template` as the claude command and runs it the way run.sh does: one line of a bash script. */
+  function runClaudeTemplate(template: string): { status: number | null; stdout: string; stderr: string } {
+    const command = createAgentRegistry(config(template, 'codex')).get('claude').command(inv, {});
+    return spawnSync('bash', ['-c', `${command}\necho "exit=$?"`], { encoding: 'utf8' });
+  }
+
   it('puts the shipped bin/ on PATH and hands the server node to the wrapper', () => {
-    const bin = fileURLToPath(new URL('../../bin/', import.meta.url));
-    const prefix = claudeCommandPrefix();
-    assert.ok(prefix.includes(`CLAUDE_STEP_NODE='${process.execPath}'`), prefix);
-    const res = spawnSync('bash', ['-c', `${prefix}bash -c 'command -v claude-step; echo "$CLAUDE_STEP_NODE"'`], { encoding: 'utf8' });
+    const res = runClaudeTemplate(`command -v claude-step; echo "$CLAUDE_STEP_NODE"`);
     assert.equal(res.status, 0, res.stderr);
-    assert.deepEqual(res.stdout.split('\n').slice(0, 2), [path.join(bin, 'claude-step'), process.execPath]);
+    assert.deepEqual(res.stdout.split('\n').slice(0, 3), [path.join(bin, 'claude-step'), process.execPath, 'exit=0']);
     assert.equal(statSync(path.join(bin, 'claude-step')).mode & 0o100, 0o100, 'the wrapper is executable');
     assert.ok(statSync(path.join(bin, 'claude-stop-hook.mjs')).isFile());
+  });
+
+  it('runs grouped, subshell and conditional templates', () => {
+    for (const template of [
+      `{ command -v claude-step; }`,
+      `(command -v claude-step)`,
+      `if true; then command -v claude-step; fi`,
+      `command -v claude-step # trailing comment`,
+    ]) {
+      const res = runClaudeTemplate(template);
+      assert.equal(res.stderr, '', template);
+      assert.deepEqual(res.stdout.split('\n').slice(0, 2), [path.join(bin, 'claude-step'), 'exit=0'], template);
+    }
+  });
+
+  it('finds the wrapper after earlier commands in a compound template', () => {
+    const res = runClaudeTemplate(`true && command -v claude-step; echo "$CLAUDE_STEP_NODE" | cat`);
+    assert.equal(res.stderr, '');
+    assert.deepEqual(res.stdout.split('\n').slice(0, 3), [path.join(bin, 'claude-step'), process.execPath, 'exit=0']);
+  });
+
+  it('keeps the exit status of the template and does not leak its environment', () => {
+    assert.match(runClaudeTemplate('false').stdout, /^exit=1$/m);
+    assert.match(runClaudeTemplate('exit 7').stdout, /^exit=7$/m);
+    const res = spawnSync('bash', ['-c', `${createAgentRegistry(config('true', 'codex')).get('claude').command(inv, {})}\necho "[$CLAUDE_STEP_NODE]"`], { encoding: 'utf8', env: { ...process.env, CLAUDE_STEP_NODE: '' } });
+    assert.equal(res.stdout, '[]\n');
   });
 
   it('reads the last-message file the Stop hook wrote before looking at the log', async () => {
