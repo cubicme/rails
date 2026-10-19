@@ -1,0 +1,122 @@
+// @ts-check
+// Stop hook for an interactive claude step (see bin/claude-step). Plain Node, no dependencies.
+//
+//   claude-stop-hook.mjs --last-message-file F --transcript-path-file T --pane P [--exit-delay-ms N]
+//     The Stop hook itself. Reads the hook JSON on stdin, writes `last_assistant_message`
+//     atomically to F and `transcript_path` to T, then types `/exit` into tmux pane P after
+//     N ms from a detached process, so claude can finish the hook before the keys arrive.
+//     Never exits 2: that would stop claude from stopping.
+//
+//   claude-stop-hook.mjs --write-settings S <same options>
+//     Writes the claude settings file S with this hook as its one Stop hook.
+//
+//   claude-stop-hook.mjs --send-exit --pane P [--exit-delay-ms N]
+//     The detached sender: waits N ms, then `tmux send-keys -t P /exit Enter`.
+
+import { execFile, spawn } from 'node:child_process';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const SELF = fileURLToPath(import.meta.url);
+const DEFAULT_EXIT_DELAY_MS = 1000;
+const HOOK_TIMEOUT_S = 30;
+
+/** @param {string[]} argv */
+function parseOptions(argv) {
+  /** @type {Record<string, string | true>} */
+  const options = {};
+  for (let i = 0; i < argv.length; i++) {
+    const name = argv[i].replace(/^--/, '');
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith('--')) options[name] = true;
+    else options[name] = argv[++i];
+  }
+  return options;
+}
+
+/** @param {Record<string, string | true>} options @param {string} name */
+function required(options, name) {
+  const value = options[name];
+  if (typeof value !== 'string' || value === '') throw new Error(`--${name} is required`);
+  return value;
+}
+
+/** @param {Record<string, string | true>} options */
+function exitDelayMs(options) {
+  const delay = Number(options['exit-delay-ms'] ?? DEFAULT_EXIT_DELAY_MS);
+  return Number.isFinite(delay) && delay >= 0 ? delay : DEFAULT_EXIT_DELAY_MS;
+}
+
+/** @param {string} value */
+function singleQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** @param {string} file @param {string} content */
+function writeAtomically(file, content) {
+  const tmp = `${file}.tmp.${process.pid}`;
+  writeFileSync(tmp, content);
+  renameSync(tmp, file);
+}
+
+/** @param {Record<string, string | true>} options */
+function writeSettings(options) {
+  const words = [
+    process.execPath,
+    SELF,
+    '--last-message-file', required(options, 'last-message-file'),
+    '--transcript-path-file', required(options, 'transcript-path-file'),
+    '--pane', required(options, 'pane'),
+    '--exit-delay-ms', String(exitDelayMs(options)),
+  ];
+  const settings = {
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: words.map(singleQuote).join(' '), timeout: HOOK_TIMEOUT_S }] }] },
+  };
+  writeAtomically(required(options, 'write-settings'), `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+/** Starts the detached /exit sender and lets this process exit without waiting for it. @param {string} pane @param {number} delay */
+function scheduleExit(pane, delay) {
+  spawn(process.execPath, [SELF, '--send-exit', '--pane', pane, '--exit-delay-ms', String(delay)], {
+    detached: true,
+    stdio: 'ignore',
+  }).unref();
+}
+
+/** @param {Record<string, string | true>} options */
+function sendExit(options) {
+  const pane = required(options, 'pane');
+  setTimeout(() => {
+    execFile('tmux', ['send-keys', '-t', pane, '/exit', 'Enter'], (err) => {
+      if (err) process.exitCode = 1;
+    });
+  }, exitDelayMs(options));
+}
+
+/** @param {Record<string, string | true>} options */
+function onStop(options) {
+  const pane = required(options, 'pane');
+  try {
+    const payload = JSON.parse(readFileSync(0, 'utf8'));
+    const message = payload?.last_assistant_message;
+    if (typeof message === 'string' && message.trim() !== '') {
+      writeAtomically(required(options, 'last-message-file'), message);
+    }
+    if (typeof payload?.transcript_path === 'string') {
+      writeAtomically(required(options, 'transcript-path-file'), payload.transcript_path);
+    }
+  } finally {
+    // The step must end whatever happened above; the wrapper reports a missing message.
+    scheduleExit(pane, exitDelayMs(options));
+  }
+}
+
+const options = parseOptions(process.argv.slice(2));
+try {
+  if (options['write-settings']) writeSettings(options);
+  else if (options['send-exit']) sendExit(options);
+  else onStop(options);
+} catch (err) {
+  process.stderr.write(`claude-stop-hook: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+}
