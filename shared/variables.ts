@@ -61,10 +61,6 @@ export function resolveStep(step: Step, vars: Vars): Step {
   return resolved;
 }
 
-export function resolveWorkflow<T extends { steps: Step[] }>(workflow: T, vars: Vars): T {
-  return { ...workflow, steps: workflow.steps.map((step) => resolveStep(step, vars)) };
-}
-
 /** One sentence naming the variable when `value` is not valid for its type, else undefined. */
 export function variableValueProblem(def: VariableDef, value: string, agents: Agent[]): string | undefined {
   return VARIABLE_KINDS[def.type]?.problem(def.name, value, agents);

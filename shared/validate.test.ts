@@ -388,6 +388,18 @@ describe('validateWorkflow with run variables', () => {
   });
 });
 
+describe('validateWorkflow with given variable values', () => {
+  it('checks bound steps with the given values instead of the defaults', () => {
+    const input = workflow([agentStep('impl', 'Implement', { agent: 'codex', bindings: { effort: 'e' } })], [], {
+      variables: [{ name: 'e', type: 'effort', default: 'low' }],
+    });
+    assert.deepEqual(validateWorkflow(input, agents, { e: 'high' }), []);
+    assert.deepEqual(validateWorkflow(input, agents, { e: 'max' }), [
+      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high). (bound to variable "e")',
+    ]);
+  });
+});
+
 describe('validateStep', () => {
   it('reports the problems of one step as it would be dispatched', () => {
     assert.deepEqual(validateStep(agentStep('a', 'Plan', { effort: 'high' }), agents), []);

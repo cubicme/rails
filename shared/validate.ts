@@ -7,11 +7,11 @@
 // Input shape (strings, arrays, objects) is checked by the API before this runs;
 // these functions still never throw on odd values, they report them.
 //
-// Steps are checked as a run with the variables' defaults would dispatch them: bound
-// fields take the default of their variable, and a problem with a bound field names it.
+// Steps are checked as a run would dispatch them: bound fields take the value of their
+// variable (the default unless given), and a problem with a bound field names it.
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
-import type { Agent, BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef } from './types';
+import type { Agent, BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
@@ -19,7 +19,8 @@ const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'
 /** Rule kinds a step may have at most one outgoing edge of. */
 const SINGLE_RULE_KINDS: EdgeRule['kind'][] = ['always', 'fallback', 'error'];
 
-export function validateWorkflow(input: WorkflowInput, agents: Agent[]): string[] {
+/** `values` are the variable values the steps are checked with; the declared defaults when absent. */
+export function validateWorkflow(input: WorkflowInput, agents: Agent[], values?: Vars): string[] {
   const problems: string[] = [];
   if (isBlank(input.name)) problems.push('The workflow needs a name.');
 
@@ -38,13 +39,13 @@ export function validateWorkflow(input: WorkflowInput, agents: Agent[]): string[
 
   const variables = Array.isArray(input.variables) ? input.variables : [];
   problems.push(...variableProblems(variables, agents));
-  const defaults = variableDefaults(variables);
+  const vars = values ?? variableDefaults(variables);
 
   input.steps.forEach((step, index) => {
     const label = stepLabel(step, index);
     const binding = bindingProblems(step, label, variables);
     problems.push(...binding.problems);
-    const resolved = resolveStep({ ...step, bindings: binding.valid }, defaults);
+    const resolved = resolveStep({ ...step, bindings: binding.valid }, vars);
     for (const { field, text } of stepProblems(resolved, label, agents)) {
       if (field && binding.reported.has(field)) continue;
       const name = field && binding.valid[field];

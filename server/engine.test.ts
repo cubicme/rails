@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import type { Context, Edge, EdgeRule, Run, Step, Workflow } from '../shared/types';
+import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { createEngine, EngineError, messageArtifactName, slug } from './engine';
 import type { AgentConfig, AppConfig } from './interfaces';
 import {
@@ -54,14 +54,19 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
   const context: Context = { id: 'ctx1', name: 'proj', cwd: projectDir, text: 'A TypeScript project.', createdAt: now, updatedAt: now };
   await store.contexts.put(context);
 
-  async function addWorkflow(steps: Step[], edges: Edge[], initialStepId: string | null = steps[0]?.id ?? null) {
-    const wf: Workflow = { id: `wf-${steps.map((s) => s.id).join('-')}`, name: 'wf', version: 1, initialStepId, variables: [], steps, edges, createdAt: now, updatedAt: now };
+  async function addWorkflow(
+    steps: Step[],
+    edges: Edge[],
+    initialStepId: string | null = steps[0]?.id ?? null,
+    variables: VariableDef[] = [],
+  ) {
+    const wf: Workflow = { id: `wf-${steps.map((s) => s.id).join('-')}`, name: 'wf', version: 1, initialStepId, variables, steps, edges, createdAt: now, updatedAt: now };
     await store.workflows.put(wf);
     return wf;
   }
 
-  function start(wf: Workflow, request = '') {
-    return engine.start({ workflowId: wf.id, contextId: 'ctx1', request });
+  function start(wf: Workflow, request = '', variables?: Record<string, string>) {
+    return engine.start({ workflowId: wf.id, contextId: 'ctx1', request, variables });
   }
 
   async function getRun(id: string): Promise<Run> {
@@ -302,6 +307,126 @@ describe('engine model settings', () => {
     assert.equal(r.status, 'failed');
     assert.match(r.error ?? '', /\{model_args\} placeholder/);
     assert.equal(h.executor.steps.length, 0);
+  });
+});
+
+describe('engine run variables', () => {
+  const effortVar: VariableDef = { name: 'planning_effort', type: 'effort', default: 'medium' };
+
+  async function boundWorkflow(h: Awaited<ReturnType<typeof harness>>, steps: Step[], edges: Edge[] = [], variables = [effortVar]) {
+    return h.addWorkflow(steps, edges, steps[0]?.id ?? null, variables);
+  }
+
+  test('start records the variables with defaults applied and seeds them after cwd', async () => {
+    const h = await harness();
+    const ticket: VariableDef = { name: 'ticket', type: 'string', default: 'none' };
+    const wf = await boundWorkflow(h, [agentStep('a')], [], [effortVar, ticket]);
+    const run = await h.start(wf, '', { ticket: 'T-7' });
+
+    assert.deepEqual(run.variables, { planning_effort: 'medium', ticket: 'T-7' });
+    assert.deepEqual(run.current.vars, { cwd: h.projectDir, planning_effort: 'medium', ticket: 'T-7' });
+    assert.deepEqual(Object.keys(run).slice(5, 8), ['request', 'variables', 'current']);
+  });
+
+  test('start answers 400 naming the variable for unknown or invalid values', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(h, [agentStep('a', { bindings: { effort: 'planning_effort' } })]);
+    await assert.rejects(h.start(wf, '', { planning_effort: 'turbo' }), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 400);
+      assert.match(err.problems?.[0] ?? '', /"planning_effort".*"turbo"/);
+      return true;
+    });
+    await rejectsWithStatus(h.start(wf, '', { nope: 'x' }), 400);
+    assert.deepEqual(await h.store.runs.list(), []);
+  });
+
+  test('start answers 400 when a value makes a bound step invalid', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(h, [agentStep('a', { agent: 'codex', bindings: { effort: 'planning_effort' } })]);
+    await assert.rejects(h.start(wf, '', { planning_effort: 'max' }), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 400);
+      assert.match(err.problems?.[0] ?? '', /effort "max".*bound to variable "planning_effort"/);
+      return true;
+    });
+  });
+
+  test('a bound effort, model and agent reach the allocator, the adapter and the record', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(
+      h,
+      [agentStep('a', { model: 'opus', bindings: { agent: 'who', model: 'which', effort: 'planning_effort' } })],
+      [],
+      [effortVar, { name: 'who', type: 'agent', default: 'claude' }, { name: 'which', type: 'model', default: '' }],
+    );
+    const run = await h.start(wf, '', { who: 'codex', which: 'gpt-5', planning_effort: 'xhigh' });
+    await h.engine.tick();
+
+    assert.deepEqual(h.allocator.requests, [{ preferred: 'codex', runId: run.id, stepId: 'a' }]);
+    assert.deepEqual(h.agents.adapters.codex.settings, [{ model: 'gpt-5', effort: 'xhigh' }]);
+    const rec = (await h.getRun(run.id)).history[0];
+    assert.equal(rec.preferredAgent, 'codex');
+    assert.equal(rec.model, 'gpt-5');
+    assert.equal(rec.effort, 'xhigh');
+    assert.ok(!('bindings' in h.fsm.composed[0].step), 'the prompt gets the resolved step');
+  });
+
+  test('an empty model or effort value leaves the agent on its default', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(h, [agentStep('a', { effort: 'max', bindings: { effort: 'planning_effort' } })]);
+    const run = await h.start(wf, '', { planning_effort: '' });
+    await h.engine.tick();
+    assert.deepEqual(h.agents.adapters.claude.settings, [{}]);
+    assert.ok(!('effort' in (await h.getRun(run.id)).history[0]));
+  });
+
+  test('a bound dispatch reaches the prompt and a bound script the script runner', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(
+      h,
+      [agentStep('a', { bindings: { dispatch: 'task' } }), scriptStep('b', 'echo literal', { bindings: { script: 'check' } })],
+      [edge('a', 'b')],
+      [{ name: 'task', type: 'string', default: 'Plan it.' }, { name: 'check', type: 'string', default: 'npm test' }],
+    );
+    const run = await h.start(wf, '', { task: 'Plan the login page.' });
+    await h.engine.tick();
+    assert.ok((await h.promptOf(run.id, 0)).includes('Plan the login page.'));
+    await h.finishCurrent(run.id, 0, 'planned');
+    await h.engine.tick();
+    assert.deepEqual(h.scripts.calls.map((c) => c.source), ['npm test']);
+    assert.equal(h.executor.steps[1].env?.WF_VAR_CHECK, 'npm test');
+  });
+
+  test('a step that sets a variable changes the next bound dispatch', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(h, [agentStep('a', { bindings: { effort: 'planning_effort' } }), agentStep('b')], [
+      edge('a', 'b', on('done')),
+      edge('a', 'a', on('again')),
+    ]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'OUTCOME: again\nVARS: {"planning_effort": "max"}');
+    await h.engine.tick();
+
+    assert.deepEqual(h.agents.adapters.claude.settings.map((s) => s.effort), ['medium', 'max']);
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.variables, { planning_effort: 'medium' }, 'the start values stay as they were');
+  });
+
+  test('a set value that is invalid for a bound step fails the run before dispatch', async () => {
+    const h = await harness();
+    const wf = await boundWorkflow(h, [agentStep('a'), agentStep('b', { bindings: { effort: 'planning_effort' } })], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'VARS: {"planning_effort": "nope"}');
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.match(r.error ?? '', /^step "B" cannot be dispatched with the current variables: .*effort "nope"/);
+    assert.equal(r.history.length, 1);
+    assert.equal(h.executor.steps.length, 1);
   });
 });
 

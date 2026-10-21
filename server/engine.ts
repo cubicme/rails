@@ -6,8 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, ModelSettings, Prompt, Run, RunContext, Step, StepRecord } from '../shared/types';
-import { validateWorkflow } from '../shared/validate';
+import type { Artifact, ModelSettings, Prompt, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import { validateStep, validateWorkflow } from '../shared/validate';
+import { resolveStep, runVariables } from '../shared/variables';
 import type {
   AgentAllocator,
   AgentCatalog,
@@ -191,6 +192,16 @@ export function createEngine(deps: EngineDeps): RunService {
     return step;
   }
 
+  /** The step as it will run: bound fields take the run's current variables, then the result is checked. */
+  function stepToDispatch(run: Run, stepId: string): Step {
+    const step = resolveStep(findStep(run, stepId), run.current.vars);
+    const problems = validateStep(step, catalog.all());
+    if (problems.length) {
+      throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
+    }
+    return step;
+  }
+
   function endRun(run: Run, status: 'done' | 'failed', error?: string): void {
     run.status = status;
     run.pendingStepId = null;
@@ -289,7 +300,7 @@ export function createEngine(deps: EngineDeps): RunService {
       endRun(run, 'failed', 'step limit reached');
       return;
     }
-    const step = findStep(run, stepId);
+    const step = stepToDispatch(run, stepId);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -463,6 +474,18 @@ export function createEngine(deps: EngineDeps): RunService {
 
   // ---- public API --------------------------------------------------------------
 
+  /** The values a run of `workflow` starts with. 400 when a value is invalid or makes a bound step invalid. */
+  function startVariables(workflow: Workflow, given: Record<string, string>): Vars {
+    const agents = catalog.all();
+    const { vars, problems } = runVariables(workflow.variables, given, agents);
+    if (problems.length) throw new EngineError(400, `run variables are invalid: ${problems.join(' ')}`, problems);
+    const stepProblems = validateWorkflow(workflow, agents, vars);
+    if (stepProblems.length) {
+      throw new EngineError(400, `run variables make the workflow invalid: ${stepProblems.join(' ')}`, stepProblems);
+    }
+    return vars;
+  }
+
   async function start(opts: StartRunOptions): Promise<Run> {
     const workflow = await store.workflows.get(opts.workflowId);
     if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
@@ -472,6 +495,7 @@ export function createEngine(deps: EngineDeps): RunService {
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
+    const variables = startVariables(workflow, opts.variables ?? {});
     const initial = workflow.initialStepId;
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
@@ -485,8 +509,8 @@ export function createEngine(deps: EngineDeps): RunService {
       contextId: context.id,
       context: structuredClone(context),
       request: opts.request ?? '',
-      variables: {},
-      current: { vars: { [RESERVED_VARS.cwd]: context.cwd }, artifacts: [] },
+      variables,
+      current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
       pendingStepId: initial,
       pauseRequested: false,

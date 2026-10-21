@@ -2,7 +2,6 @@ import type { Agent, Step, VariableDef } from './types';
 import {
   bindableFields,
   resolveStep,
-  resolveWorkflow,
   runVariables,
   variableDefaults,
   variableOptions,
@@ -101,12 +100,6 @@ describe('resolveStep', () => {
     const copy = structuredClone(step);
     resolveStep(step, { planning_effort: 'max' });
     assert.deepEqual(step, copy);
-  });
-
-  it('resolves every step of a workflow', () => {
-    const wf = { name: 'x', steps: [agentStep({ bindings: { effort: 'planning_effort' } })] };
-    assert.equal(resolveWorkflow(wf, { planning_effort: 'xhigh' }).steps[0].effort, 'xhigh');
-    assert.equal(wf.steps[0].effort, 'medium');
   });
 });
 

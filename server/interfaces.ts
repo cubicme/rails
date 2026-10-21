@@ -58,7 +58,7 @@ export interface AgentCatalog {
   all(): Agent[];
   get(id: AgentId): Agent | undefined;
   /**
-   * Settings for `agent` serving `step`. The model applies only when `agent` is
+   * Settings for `agent` serving `step` (the resolved step, bindings applied). The model applies only when `agent` is
    * the step's preferred agent; the effort applies only when `agent` lists it.
    */
   settingsFor(step: Step, agent: AgentId): ModelSettings;
@@ -186,6 +186,7 @@ export interface Executor {
 // ---------------------------------------------------------------------------
 
 export interface PromptInput {
+  /** The resolved step: bindings applied. */
   step: Step;
   /** Context.text and the directory this step runs in (context.vars.cwd). */
   project: { text: string; cwd: string };
@@ -253,13 +254,18 @@ export interface StartRunOptions {
   workflowId: string;
   contextId: string;
   request: string;
+  /** Values for the workflow's variables by name; missing ones take their default. */
+  variables?: Record<string, string>;
 }
 
 export interface RunService {
   /**
    * 404 when workflow or context is missing; 409 when validateWorkflow reports problems.
-   * Snapshots workflow + context, run.request = request, current = { vars: { cwd: context.cwd },
-   * artifacts: [] }, pendingStepId = initialStepId, status running. Does not dispatch.
+   * vars = runVariables(workflow.variables, variables); 400 with its problems, or with the
+   * problems of validateWorkflow(workflow, agents, vars) (a value makes a bound step invalid).
+   * Snapshots workflow + context, run.request = request, run.variables = vars,
+   * current = { vars: { cwd: context.cwd, ...vars }, artifacts: [] },
+   * pendingStepId = initialStepId, status running. Does not dispatch.
    */
   start(opts: StartRunOptions): Promise<Run>;
   /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running. */
@@ -283,6 +289,9 @@ export interface RunService {
    *
    *  - pendingStepId set and status running and !pauseRequested:
    *      fail if history.length >= config.maxStepsPerRun;
+   *      step = resolveStep(snapshot step, current.vars); fail the run when validateStep reports
+   *        problems ('step "X" cannot be dispatched with the current variables: ...');
+   *        everything below uses the resolved step;
    *      cwd = current.vars.cwd; fail if it is not an existing absolute directory;
    *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
    *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST (run.request),
