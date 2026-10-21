@@ -1,7 +1,6 @@
 import { useState } from 'react';
-import { RESERVED_VARS, type Artifact, type Request, type StepRecord } from '../../../shared/types';
+import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
 import { elapsed, formatDateTime } from '../format';
-import { ArtifactText } from './ArtifactText';
 import { PromptView } from './PromptView';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
@@ -12,24 +11,23 @@ interface Props {
   record: StepRecord;
   /** The run's requests, for the titles of what a step asked or continues. */
   requests: Request[];
-  /** The run's artifacts, for sizes. */
-  artifacts: Artifact[];
-  onViewArtifact?: (name: string) => void;
+  /** Opens an artifact of the run, like the step's message, in the run's artifact viewer. */
+  onViewArtifact: (name: string) => void;
   onAttachCommand?: (command: string) => void;
 }
 
-type Panel = 'message' | 'prompt' | 'log';
+type Panel = 'prompt' | 'log';
 
-export function HistoryItem({ runId, record, requests, artifacts, onViewArtifact, onAttachCommand }: Props) {
-  const [open, setOpen] = useState<Record<Panel, boolean>>({ message: false, prompt: false, log: false });
+export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachCommand }: Props) {
+  const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
   const substituted = record.agent !== record.preferredAgent;
   const report = record.report;
+  const message = record.messageArtifact;
   const varsOut = report?.vars ?? {};
   const varsOutCount = Object.keys(varsOut).length;
   const ranIn = record.context.vars[RESERVED_VARS.cwd];
-  const sizeOf = (name: string) => artifacts.find((a) => a.name === name)?.bytes;
   const titleOf = (id: string) => requests.find((r) => r.id === id)?.title ?? id;
   const asked = record.asked ? requests.find((r) => r.id === record.asked) : undefined;
 
@@ -43,8 +41,8 @@ export function HistoryItem({ runId, record, requests, artifacts, onViewArtifact
         {isAgent && <span className="badge agent">{record.agent}</span>}
         {isAgent && substituted && <span className="muted">preferred {record.preferredAgent}</span>}
         <span className="spacer" />
-        {record.messageArtifact && (
-          <button type="button" className={`small${open.message ? ' active' : ''}`} onClick={() => toggle('message')}>
+        {message && (
+          <button type="button" className="small" title={`Show ${message}`} onClick={() => onViewArtifact(message)}>
             Message
           </button>
         )}
@@ -117,21 +115,17 @@ export function HistoryItem({ runId, record, requests, artifacts, onViewArtifact
           <>
             <dt>Artifacts</dt>
             <dd className="artifact-list">
-              {record.artifactsOut.map((name) =>
-                onViewArtifact ? (
-                  <button
-                    key={name}
-                    type="button"
-                    className="link-button artifact-link"
-                    title={`Show ${name}`}
-                    onClick={() => onViewArtifact(name)}
-                  >
-                    {name}
-                  </button>
-                ) : (
-                  <code key={name}>{name}</code>
-                ),
-              )}
+              {record.artifactsOut.map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  className="link-button artifact-link"
+                  title={`Show ${name}`}
+                  onClick={() => onViewArtifact(name)}
+                >
+                  {name}
+                </button>
+              ))}
             </dd>
           </>
         )}
@@ -142,11 +136,6 @@ export function HistoryItem({ runId, record, requests, artifacts, onViewArtifact
           <summary>Vars out ({varsOutCount})</summary>
           <VarsTable vars={varsOut} />
         </details>
-      )}
-      {open.message && record.messageArtifact && (
-        <div className="history-panel">
-          <ArtifactText runId={runId} name={record.messageArtifact} bytes={sizeOf(record.messageArtifact)} />
-        </div>
       )}
       {open.prompt && (
         <div className="history-panel">

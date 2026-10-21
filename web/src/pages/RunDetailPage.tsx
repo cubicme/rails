@@ -180,7 +180,6 @@ export default function RunDetailPage() {
                   runId={run.id}
                   record={record}
                   requests={run.requests}
-                  artifacts={artifacts}
                   onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
                 />
