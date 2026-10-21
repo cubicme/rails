@@ -350,8 +350,10 @@ textarea:focus {
   margin-left: 6px;
 }
 
+/* Takes the width the other columns leave and shrinks first, so the row's actions stay in view. */
 .table .truncate {
-  max-width: 280px;
+  width: 100%;
+  max-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -986,13 +988,6 @@ tr.row-link.row-active > th {
   gap: 2px 10px;
 }
 
-.artifact-viewer {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .artifact-text-head {
   display: flex;
   align-items: center;
@@ -1087,4 +1082,172 @@ tr.row-link.row-active > th {
 .waiting-banner {
   border: 2px solid var(--warn);
   background: var(--warn-soft);
+}
+
+/* Artifact modal: one artifact in a large dialog; markdown is rendered. */
+.artifact-modal {
+  width: min(1100px, 92vw);
+  height: 90vh;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+.artifact-modal::backdrop {
+  background: rgba(15, 20, 30, 0.4);
+}
+
+.artifact-modal .artifact-text {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.artifact-modal .artifact-text-head {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.artifact-modal .artifact-text > :not(.artifact-text-head) {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+}
+
+.artifact-modal .message {
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  padding: 16px;
+}
+
+.artifact-modal .markdown {
+  padding: 16px 28px 32px;
+}
+
+/* Rendered markdown. */
+.markdown {
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.markdown > * {
+  max-width: 90ch;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: 1.4em 0 0.5em;
+  line-height: 1.25;
+}
+
+.markdown h1 {
+  font-size: 1.7em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border);
+}
+
+.markdown h2 {
+  font-size: 1.35em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--border);
+}
+
+.markdown h3 {
+  font-size: 1.15em;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown table {
+  margin: 0 0 0.9em;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.6em;
+}
+
+.markdown li + li {
+  margin-top: 0.2em;
+}
+
+.markdown code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 0.1em 0.35em;
+  background: #f0f2f5;
+  border-radius: 4px;
+}
+
+.markdown pre {
+  padding: 12px;
+  background: #fafbfc;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: auto;
+}
+
+.markdown pre code {
+  padding: 0;
+  background: none;
+  font-size: 12.5px;
+}
+
+.markdown blockquote {
+  padding: 0 1em;
+  color: var(--muted);
+  border-left: 3px solid var(--border);
+}
+
+.markdown table {
+  border-collapse: collapse;
+  display: block;
+  overflow: auto;
+}
+
+.markdown th,
+.markdown td {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.markdown th {
+  background: var(--bg);
+}
+
+.markdown tr:nth-child(2n) td {
+  background: #fafbfc;
+}
+
+.markdown a {
+  color: var(--accent);
+}
+
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.5em 0;
+}
+
+.markdown img {
+  max-width: 100%;
 }
