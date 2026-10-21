@@ -392,3 +392,27 @@ Tests: `convert.test.ts` carries `driver`; a test for the option/text validation
 
 Out of scope: the `human` step kind and human-driven transitions, timeouts, external responders beyond `onRequest`,
 a codex interactive driver, binary artifacts in the inbox, mid-step asking, a `driver` variable type.
+
+### Verified (2026-10-21, claude 2.1.306, codex-cli 0.163.0)
+
+- Integration 4: `claude -p --output-format stream-json --verbose --resume <id> < prompt.md` takes the prompt on
+  stdin and keeps the session id, so the batch resume template feeds the prompt like the batch command.
+- Integration 5: `codex exec resume [SESSION_ID] -` takes the thread id and the prompt on stdin, with `--json`
+  and `-o`. The codex resume template stays.
+- Real runs on the API (port override), one-step "alpha or beta" workflow, answer `beta` in the inbox:
+  claude batch, claude interactive and codex each waited, were listed with workflow and context names,
+  continued with `--resume "<id>"` (codex: `exec resume "<thread id>"`), printed beta and finished `done`.
+  Codex with its resume template removed continued fresh (`resumed: false`, full prompt with `# Previous step`
+  and `# Answer`) and finished `done`.
+- Integration 3: an interactive step told to call `AskUserQuestion` got the PreToolUse denial and ended its
+  turn with an `ASK:` line instead.
+- Integration 6: a run cancelled while waiting lists its request as `cancelled` under `GET /requests?status=all`.
+
+Decisions beyond the design:
+- `onRequest` runs after the run is saved, so a hook that calls `GET /requests` sees the request. Tests replace it
+  through `EngineDeps.notify`.
+- A pause requested while a step asks survives the wait: the answered run pauses before its continuation.
+- Decline and cancel set the request to `cancelled`. `GET /requests?status=all` lists cancelled requests too.
+- An unsafe session token is dropped when the resume command is built, so that continuation starts fresh.
+- The request rules are `server/requests.ts`, the continuation strategy is `server/continuation.ts`, and
+  `onRequest` runs through `server/hooks.ts`. Both claude drivers unset a parent Claude Code session's variables.
