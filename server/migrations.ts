@@ -12,6 +12,10 @@
 //   Workflow    no `variables` (becomes [])
 //   Run         no `variables` (becomes {})
 //
+// v2 shapes before round 5 (requests):
+//   Run         no `requests` (becomes []) and no `pendingAnswer` (becomes null);
+//               step records keep `driver` absent (unknown)
+//
 // Both functions return their input object itself (same reference) when it is already in the
 // current shape, so callers can tell whether anything changed with `!==`. They never mutate
 // their input.
@@ -154,6 +158,8 @@ function isLegacyRun(run: Obj): boolean {
     typeof run.request !== 'string' ||
     !isObject(run.variables) ||
     !isObject(run.current) ||
+    !Array.isArray(run.requests) ||
+    !('pendingAnswer' in run) ||
     LEGACY_RUN_KEYS.some((k) => k in run)
   );
 }
@@ -257,7 +263,7 @@ async function migrateRecord(rec: Obj, position: number, m: RecordMigration): Pr
 
 /**
  * v1 run -> v2 run: the workflow snapshot's edges get rules; initialDispatch becomes `request`;
- * a missing `variables` becomes {};
+ * a missing `variables` becomes {}; a missing `requests` becomes [] and a missing `pendingAnswer` null;
  * vars become `current` (see seedCurrent); tmuxSession is dropped; each step record gains kind,
  * context, protocol, artifactsOut and a report, and its lastMessage is written to
  * `<artifactsDir>/<index>-<slug>.md` and registered as the record's messageArtifact.
@@ -290,9 +296,13 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
   const rest: Obj = { ...run };
   for (const key of LEGACY_RUN_KEYS) delete rest[key];
   rest.workflow = workflow;
-  if (Array.isArray(run.history)) rest.history = migratedHistory;
+  if (Array.isArray(run.history) && migratedHistory.some((rec, i) => rec !== history[i])) {
+    rest.history = migratedHistory;
+  }
+  const withRequests = withKeyAfter(rest, 'history', 'requests', Array.isArray(run.requests) ? run.requests : []);
+  const withAnswer = withKeyAfter(withRequests, 'requests', 'pendingAnswer', 'pendingAnswer' in run ? run.pendingAnswer : null);
   const request = typeof run.request === 'string' ? run.request : str(run.initialDispatch);
-  const withRequest = withKeyAfter(rest, 'context', 'request', request);
+  const withRequest = withKeyAfter(withAnswer, 'context', 'request', request);
   const variables = isObject(run.variables) ? run.variables : {};
   const withVariables = withKeyAfter(withRequest, 'request', 'variables', variables);
   return withKeyAfter(withVariables, 'variables', 'current', current) as unknown as Run;

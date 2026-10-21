@@ -55,6 +55,8 @@ function run(id: string, createdAt = '2026-10-14T09:00:00.000Z'): Run {
     pendingStepId: 's1',
     pauseRequested: false,
     history: [],
+    requests: [],
+    pendingAnswer: null,
     createdAt,
     updatedAt: createdAt,
   };
@@ -351,6 +353,20 @@ describe('store migration of v1 items', () => {
     assert.equal(r.history[0].protocol.artifactsDir, artifacts);
     assert.deepEqual(r.history[1].protocol.outcomes, ['needs_work']);
     assert.equal(r.history[1].messageArtifact, undefined);
+    assert.deepEqual(JSON.parse(await readFile(runFile('r1'), 'utf8')), r);
+
+    const ino = statSync(runFile('r1')).ino;
+    assert.deepEqual(await store.runs.get('r1'), r);
+    assert.equal(statSync(runFile('r1')).ino, ino, 'already migrated: no second write');
+  });
+
+  it('get() gives a round-4 run requests and pendingAnswer, writes it back once, and round-trips it', async () => {
+    const store = createStore(dataDir);
+    const { requests: _requests, pendingAnswer: _pendingAnswer, ...round4 } = run('r1');
+    await writeRaw(runFile('r1'), round4);
+
+    const r = await store.runs.get('r1');
+    assert.deepEqual(r, run('r1'));
     assert.deepEqual(JSON.parse(await readFile(runFile('r1'), 'utf8')), r);
 
     const ino = statSync(runFile('r1')).ino;

@@ -261,6 +261,8 @@ describe('migrateRun', () => {
       pendingStepId: null,
       pauseRequested: false,
       history,
+      requests: [],
+      pendingAnswer: null,
       createdAt: T(0),
       updatedAt: T(6),
     };
@@ -345,6 +347,36 @@ describe('migrateRun', () => {
     assert.deepEqual(run.variables, {});
     assert.deepEqual(run.workflow.variables, []);
     assert.deepEqual(Object.keys(run).slice(5, 8), ['request', 'variables', 'current']);
+  });
+
+  it('gives a round-4 run no requests and no pending answer, and leaves its records alone', async () => {
+    const round4 = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Record<string, unknown>;
+    delete round4.requests;
+    delete round4.pendingAnswer;
+    const before = structuredClone(round4);
+    const run = await migrateRun(round4, artifactsDir);
+    assert.notEqual(run, round4);
+    assert.deepEqual(round4, before, 'input not mutated');
+    assert.deepEqual(run.requests, []);
+    assert.equal(run.pendingAnswer, null);
+    assert.equal(run.history, round4.history, 'records are not touched');
+    assert.ok(run.history.every((rec) => !('driver' in rec)), 'driver stays absent when unknown');
+    const keys = Object.keys(run);
+    assert.deepEqual(keys.slice(keys.indexOf('history'), keys.indexOf('history') + 3), ['history', 'requests', 'pendingAnswer']);
+
+    // Either field missing on its own is migrated too; the other one is kept.
+    const asked = { ...run, requests: [{ id: 'q1' }] } as Record<string, unknown>;
+    delete asked.pendingAnswer;
+    const migrated = await migrateRun(asked, artifactsDir);
+    assert.deepEqual(migrated.requests, [{ id: 'q1' }]);
+    assert.equal(migrated.pendingAnswer, null);
+    const pending = { ...run, pendingAnswer: 'q1', requests: 'bad' };
+    const fixed = await migrateRun(pending, artifactsDir);
+    assert.deepEqual(fixed.requests, []);
+    assert.equal(fixed.pendingAnswer, 'q1');
+
+    // Already migrated: the same object.
+    assert.equal(await migrateRun(run, artifactsDir), run);
   });
 
   it('rejects non-objects', async () => {
