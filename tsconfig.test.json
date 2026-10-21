@@ -1,0 +1,7 @@
+{
+  // How tsx compiles the tests (TSX_TSCONFIG_PATH in the test script). It covers every file, so
+  // component tests (*.test.tsx) and the components they render compile with the automatic JSX runtime.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "jsx": "react-jsx" },
+  "include": ["server", "shared", "web/src"]
+}
