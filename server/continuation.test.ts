@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { Request, StepRecord } from '../shared/types';
-import { continuationCommand, continuationEnv, pinnedSettings, promptAnswer } from './continuation';
+import type { Request, Step, StepRecord } from '../shared/types';
+import { continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
 import type { AgentInvocation } from './interfaces';
 import type { Continuation } from './requests';
 import { FakeAdapter } from './testing/fakes';
@@ -52,6 +52,33 @@ describe('pinnedSettings', () => {
   test('the asking record’s model, effort and driver, only those it has', () => {
     assert.deepEqual(pinnedSettings(asking()), { effort: 'high', driver: 'batch' });
     assert.deepEqual(pinnedSettings(asking({ model: 'opus', effort: undefined, driver: 'interactive' })), { model: 'opus', driver: 'interactive' });
+  });
+});
+
+describe('pinStep', () => {
+  const step: Step = {
+    id: 'impl',
+    name: 'Implement',
+    kind: 'agent',
+    agent: 'claude',
+    model: 'opus',
+    effort: 'max',
+    driver: 'interactive',
+    dispatch: 'Build it.',
+    script: '',
+    bindings: { model: 'which' },
+    position: { x: 0, y: 0 },
+  };
+
+  test('the serving agent and the asking settings replace the resolved ones; the rest stays', () => {
+    const { model: _model, ...onDefaultModel } = step;
+    const pinned = pinStep(step, asking());
+    assert.deepEqual(pinned, { ...onDefaultModel, agent: 'codex', effort: 'high', driver: 'batch' });
+    assert.ok(!('model' in pinned), 'an asking record on the default model leaves the step on it');
+  });
+
+  test('a script continuation keeps its step', () => {
+    assert.equal(pinStep(step, asking({ kind: 'script' })), step);
   });
 });
 

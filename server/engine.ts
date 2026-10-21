@@ -13,7 +13,7 @@ import { RESERVED_VARS } from '../shared/types';
 import type { AgentId, Artifact, ModelSettings, Prompt, Request, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { resolveStep, runVariables } from '../shared/variables';
-import { continuationCommand, continuationEnv, pinnedSettings, promptAnswer } from './continuation';
+import { continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
 import { EngineError } from './errors';
 import { runDetached } from './hooks';
 import type {
@@ -30,6 +30,7 @@ import type {
   StartRunOptions,
   Store,
 } from './interfaces';
+import type { Continuation } from './requests';
 import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
 
 export interface EngineDeps {
@@ -193,8 +194,10 @@ export function createEngine(deps: EngineDeps): RunService {
   }
 
   /** The step as it will run: bound fields take the run's current variables, then the result is checked. */
-  function stepToDispatch(run: Run, stepId: string): Step {
-    const step = resolveStep(findStep(run, stepId), run.current.vars);
+  /** The step resolved against the current variables; a continuation keeps the asking record's agent and settings. */
+  function stepToDispatch(run: Run, stepId: string, continuation: Continuation | undefined): Step {
+    const resolved = resolveStep(findStep(run, stepId), run.current.vars);
+    const step = continuation ? pinStep(resolved, continuation.asking) : resolved;
     const problems = validateStep(step, catalog.all());
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
@@ -316,7 +319,9 @@ export function createEngine(deps: EngineDeps): RunService {
       endRun(run, 'failed', 'step limit reached');
       return;
     }
-    const step = stepToDispatch(run, stepId);
+    // An answered request makes this dispatch a continuation of the step that asked.
+    const continuation = continuationOf(run);
+    const step = stepToDispatch(run, stepId, continuation);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -331,8 +336,6 @@ export function createEngine(deps: EngineDeps): RunService {
     const context: RunContext = structuredClone(run.current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    // An answered request makes this dispatch a continuation of the step that asked.
-    const continuation = continuationOf(run);
     const env = { ...buildEnv(run, index, stepDir, cwd, artifactsDir), ...(continuation ? continuationEnv(continuation) : {}) };
 
     let preferredAgent: AgentId = step.agent;

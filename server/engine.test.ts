@@ -1349,6 +1349,51 @@ describe('engine requests: a step that asks', () => {
     assert.equal(moved.history[2].allocationReason, 'preferred');
   });
 
+  test('a continuation keeps the asking settings when the asking report rebinds agent, model and effort', async () => {
+    for (const path_ of ['resumed', 'fresh'] as const) {
+      const h = await harness();
+      if (path_ === 'resumed') {
+        h.agents.adapters.claude.session = 'sess-1';
+        h.agents.adapters.claude.resumeTemplate = true;
+      }
+      const steps = [
+        agentStep('a', { driver: 'interactive', bindings: { agent: 'who', model: 'which', effort: 'how' } }),
+        agentStep('b'),
+      ];
+      const variables: VariableDef[] = [
+        { name: 'who', type: 'agent', default: 'claude' },
+        { name: 'which', type: 'model', default: 'opus' },
+        { name: 'how', type: 'effort', default: 'max' },
+      ];
+      const wf = await h.addWorkflow(steps, [edge('a', 'b')], 'a', variables);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      // Codex has neither interactive, opus nor max: validating the rebound step would fail the run.
+      await h.finishCurrent(run.id, 0, 'VARS: {"who": "codex", "which": "gpt-5", "how": "low"}\nASK: Ready?');
+      await h.engine.tick();
+      const waiting = await h.getRun(run.id);
+      assert.equal(waiting.status, 'waiting', path_);
+
+      await h.engine.answer(waiting.requests[0].id, { text: 'yes' });
+      await h.engine.tick();
+      const after = await h.getRun(run.id);
+      assert.equal(after.status, 'running', `${path_}: ${after.error ?? ''}`);
+      const rec = after.history[1];
+      assert.deepEqual(
+        [rec.preferredAgent, rec.agent, rec.model, rec.effort, rec.driver],
+        ['claude', 'claude', 'opus', 'max', 'interactive'],
+        path_,
+      );
+      assert.deepEqual(rec.continues, { request: waiting.requests[0].id, resumed: path_ === 'resumed' }, path_);
+      assert.equal(h.allocator.requests.length, 1, `${path_}: no allocation for the continuation`);
+
+      // The next dispatch of a step reads the rebound variables as usual.
+      await h.finishCurrent(run.id, 0, 'OUTCOME: done');
+      await h.engine.tick();
+      assert.equal((await h.getRun(run.id)).history[2].stepId, 'b', path_);
+    }
+  });
+
   test('without a session or a resume template the continuation starts fresh with every section and the answer after previous', async () => {
     for (const setup of ['no session', 'no template'] as const) {
       const h = await harness();

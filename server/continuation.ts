@@ -5,7 +5,7 @@
 // and the prompt carries the answer next to the asking step's message. Both paths must work.
 
 import { RESERVED_VARS } from '../shared/types';
-import type { ModelSettings } from '../shared/types';
+import type { ModelSettings, Step } from '../shared/types';
 import type { AgentAdapter, AgentInvocation, PromptInput } from './interfaces';
 import type { Continuation } from './requests';
 
@@ -16,6 +16,17 @@ export function pinnedSettings(asking: Continuation['asking']): ModelSettings {
     ...(asking.effort !== undefined ? { effort: asking.effort } : {}),
     ...(asking.driver !== undefined ? { driver: asking.driver } : {}),
   };
+}
+
+/**
+ * The resolved step with the asking record's agent and settings in place of whatever the current
+ * variables bind them to, so validating the continuation checks what it will actually run with.
+ * Every other field keeps its current value. Script continuations are left as they are.
+ */
+export function pinStep(step: Step, asking: Continuation['asking']): Step {
+  if (asking.kind !== 'agent') return step;
+  const { model: _model, effort: _effort, driver: _driver, ...rest } = step;
+  return { ...rest, agent: asking.agent, ...pinnedSettings(asking) };
 }
 
 /**
