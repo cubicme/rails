@@ -3,7 +3,7 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Workflow } from '../shared/types';
+import type { Artifact, Ask, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Workflow } from '../shared/types';
 import type { Fsm, PromptInput, Transition } from './interfaces';
 
 const CWD = RESERVED_VARS.cwd;
@@ -40,8 +40,22 @@ function protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): 
 // Prompt: structure
 // ---------------------------------------------------------------------------
 
+/** A copy, so the prompt stays a snapshot like the other sections. */
+function answerSection({ request, answer, askedAt }: NonNullable<PromptInput['answer']>): PromptSection {
+  return {
+    kind: 'answer',
+    request: { ...request, options: [...request.options], ...(request.answer ? { answer: { ...request.answer } } : {}) },
+    answer: { ...answer },
+    askedAt: { ...askedAt },
+  };
+}
+
 function composePrompt(input: PromptInput): Prompt {
-  const { step, project, request, context, protocol, previous } = input;
+  const { step, project, request, context, protocol, previous, answer } = input;
+  const protocolSection: PromptSection = { kind: 'protocol', protocol: { ...protocol, outcomes: [...protocol.outcomes] } };
+  // A resumed agent already holds the rest of the prompt in its session.
+  if (answer && input.resumed) return { sections: [answerSection(answer), protocolSection] };
+
   const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
   if (request.trim()) sections.push({ kind: 'request', text: request });
   sections.push({ kind: 'task', dispatch: step.dispatch });
@@ -53,6 +67,7 @@ function composePrompt(input: PromptInput): Prompt {
       messageArtifact: previous.messageArtifact,
     });
   }
+  if (answer) sections.push(answerSection(answer));
   // The reserved cwd is the project section's working directory; list only the other vars.
   const { [CWD]: _cwd, ...vars } = context.vars;
   if (Object.keys(vars).length) sections.push({ kind: 'variables', vars });
@@ -63,7 +78,7 @@ function composePrompt(input: PromptInput): Prompt {
       items: context.artifacts.map((a) => ({ ...a, producedBy: { ...a.producedBy } })),
     });
   }
-  sections.push({ kind: 'protocol', protocol: { ...protocol, outcomes: [...protocol.outcomes] } });
+  sections.push(protocolSection);
   return { sections };
 }
 
@@ -119,6 +134,25 @@ function renderPrevious(s: Extract<PromptSection, { kind: 'previous' }>, artifac
   ].join('\n');
 }
 
+function renderAnswer(s: Extract<PromptSection, { kind: 'answer' }>, artifactsDir: string): string {
+  const { request, answer, askedAt } = s;
+  const where = artifactsDir ? ` at ${inDir(artifactsDir, askedAt.messageArtifact)}` : '';
+  const lines = [
+    '# Answer',
+    '',
+    `You continue step ${askedAt.stepIndex} "${request.stepName}", which asked a question; the run waited for the answer. ` +
+      `Its final message: artifact ${askedAt.messageArtifact}${where}.`,
+    '',
+    `Question: ${request.title.trim()}`,
+  ];
+  if (request.options.length) lines.push(`Options: ${codeList(request.options)}`);
+  if (answer.option !== undefined) lines.push(`Chosen option: ${answer.option}`);
+  if (answer.text.trim()) lines.push('Answer:', answer.text.trim());
+  else lines.push('Answer: (no text)');
+  lines.push('', 'Continue your task from there and finish as usual, or ask again.');
+  return lines.join('\n');
+}
+
 function renderVariables(s: Extract<PromptSection, { kind: 'variables' }>): string {
   const lines = Object.entries(s.vars).map(([k, v]) => `${k}: ${varValue(v)}`);
   return `# Variables\n\nRun variables and values set by earlier steps:\n\n${lines.join('\n')}`;
@@ -163,6 +197,12 @@ function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string
     `- The reserved VARS key \`${CWD}\` sets the directory every later step runs in instead of your working directory, ` +
       'for example a git worktree you created. Use an absolute path, or one relative to your working directory. ' +
       `Example: VARS: {"${CWD}": "/absolute/path/to/worktree", "key": "value"}`,
+    '- ASK (optional): when you cannot finish without something from the user, such as a test on a ' +
+      'device, a decision or a review, end with ASK instead of OUTCOME. The run waits until the user ' +
+      'answers in the inbox; then you continue in this same session with the answer and finish as usual, ' +
+      'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
+      'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
+      "Never ask through your harness's own question tool: nobody is watching the terminal.",
   );
 
   return `# How to finish\n\n${files}\n\n${intro}\n\n${lines.join('\n')}`;
@@ -186,6 +226,8 @@ function renderPrompt(prompt: Prompt): string {
         return renderTask(s);
       case 'previous':
         return renderPrevious(s, artifactsDir);
+      case 'answer':
+        return renderAnswer(s, artifactsDir);
       case 'variables':
         return renderVariables(s);
       case 'artifacts':
@@ -204,7 +246,7 @@ function renderPrompt(prompt: Prompt): string {
 // Optional leading markdown (quotes, headings, list bullets, emphasis, backticks), the
 // keyword, optional closing emphasis, the colon, then the value. A single character class
 // (no nested quantifiers) keeps matching linear on long lines such as `-----`.
-const KEYWORD_LINE = /^[\s>#*_`~-]*(OUTCOME|VARS)\s*[*_`~]*\s*:(.*)$/;
+const KEYWORD_LINE = /^[\s>#*_`~-]*(OUTCOME|VARS|ASK)\s*[*_`~]*\s*:(.*)$/;
 
 /** Strips surrounding whitespace, emphasis markers and backticks. */
 function stripDecoration(value: string): string {
@@ -252,6 +294,34 @@ function coerce(value: unknown): string {
   return value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+/** Trimmed, non-empty strings, de-duplicated ignoring case; the first spelling is kept. */
+function askOptions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const options: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const option = item.trim();
+    const key = norm(option);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    options.push(option);
+  }
+  return options;
+}
+
+/** The JSON form when it has a non-blank title, else the whole value as a plain title. Blank is no ask. */
+function parseAsk(raw: string): Ask | undefined {
+  const value = stripDecoration(raw);
+  if (!value) return undefined;
+  const obj = value.startsWith('{') ? tryParseObject(value) : undefined;
+  if (obj && typeof obj.title === 'string' && obj.title.trim()) {
+    const to = typeof obj.to === 'string' && obj.to.trim() ? obj.to.trim() : 'user';
+    return { title: obj.title.trim(), options: askOptions(obj.options), to };
+  }
+  return { title: value, options: [], to: 'user' };
+}
+
 function parseReport(output: string | undefined, _protocol: Protocol): Report {
   const report: Report = { vars: {} };
   if (!output) return report;
@@ -259,10 +329,12 @@ function parseReport(output: string | undefined, _protocol: Protocol): Report {
   const lines = output.split(/\r?\n/);
   let outcomeLine: string | undefined;
   let varsLine: { index: number; value: string } | undefined;
+  let askLine: string | undefined;
   lines.forEach((line, index) => {
     const m = KEYWORD_LINE.exec(line);
     if (!m) return;
     if (m[1] === 'OUTCOME') outcomeLine = m[2];
+    else if (m[1] === 'ASK') askLine = m[2];
     else varsLine = { index, value: m[2] };
   });
 
@@ -274,6 +346,10 @@ function parseReport(output: string | undefined, _protocol: Protocol): Report {
     for (const [k, v] of Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value))) {
       report.vars[k] = coerce(v);
     }
+  }
+  if (askLine !== undefined) {
+    const ask = parseAsk(askLine);
+    if (ask) report.ask = ask;
   }
   return report;
 }

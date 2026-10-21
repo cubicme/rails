@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
-import type { Artifact, Edge, EdgeRule, Prompt, Protocol, Report, RunContext, Step, Workflow } from '../shared/types';
+import type { Answer, Artifact, Edge, EdgeRule, Prompt, Protocol, Report, Request, RunContext, Step, Workflow } from '../shared/types';
 import { createFsm } from './fsm';
 import type { PromptInput } from './interfaces';
 
@@ -54,6 +54,26 @@ function input(extra: Partial<PromptInput> = {}): PromptInput {
     protocol: protocol(),
     ...extra,
   };
+}
+
+function request(extra: Partial<Request> = {}): Request {
+  return {
+    id: 'q1',
+    runId: 'r1',
+    stepIndex: 2,
+    stepName: 'Implement',
+    to: 'user',
+    title: 'Does the login work on the device?',
+    options: ['works', 'broken'],
+    status: 'answered',
+    createdAt: now,
+    ...extra,
+  };
+}
+
+function answered(req: Request = request(), answer: Partial<Answer> = {}): NonNullable<PromptInput['answer']> {
+  const a: Answer = { option: 'broken', text: 'The button does nothing.', by: 'user', at: now, ...answer };
+  return { request: { ...req, answer: a }, answer: a, askedAt: { stepIndex: req.stepIndex, messageArtifact: '2-implement.md' } };
 }
 
 const kinds = (p: Prompt) => p.sections.map((s) => s.kind);
@@ -155,6 +175,52 @@ describe('composePrompt', () => {
     for (const text of [first, later]) assert.match(section(text, 'Request'), /Ship the login page\./);
   });
 
+  test('a fresh continuation keeps every section and puts the answer after previous', () => {
+    const p = fsm.composePrompt(
+      input({
+        request: 'Add OAuth login.',
+        context: ctx({ vars: { cwd: '/repo', branch: 'b' }, artifacts: [artifact('2-implement.md', 2, 'Implement')] }),
+        previous: { stepName: 'Implement', messageArtifact: '2-implement.md' },
+        answer: answered(),
+        resumed: false,
+      }),
+    );
+    assert.deepEqual(kinds(p), ['project', 'request', 'task', 'previous', 'answer', 'variables', 'artifacts', 'protocol']);
+    assert.deepEqual(p.sections[4], { kind: 'answer', ...answered() });
+  });
+
+  test('a fresh continuation without a previous step puts the answer after the task', () => {
+    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered() }))), ['project', 'task', 'answer', 'protocol']);
+  });
+
+  test('a resumed continuation carries only the answer and the protocol', () => {
+    const p = fsm.composePrompt(
+      input({
+        request: 'Add OAuth login.',
+        context: ctx({ vars: { cwd: '/repo', branch: 'b' }, artifacts: [artifact('2-implement.md', 2, 'Implement')] }),
+        previous: { stepName: 'Implement', messageArtifact: '2-implement.md' },
+        answer: answered(),
+        resumed: true,
+      }),
+    );
+    assert.deepEqual(p.sections, [
+      { kind: 'answer', ...answered() },
+      { kind: 'protocol', protocol: protocol() },
+    ]);
+  });
+
+  test('resumed without an answer is an ordinary prompt', () => {
+    assert.deepEqual(kinds(fsm.composePrompt(input({ resumed: true }))), ['project', 'task', 'protocol']);
+  });
+
+  test('the answer section is a snapshot of the request', () => {
+    const a = answered();
+    const p = fsm.composePrompt(input({ answer: a }));
+    a.request.options.push('later');
+    const s = p.sections.find((x) => x.kind === 'answer');
+    assert.deepEqual(s?.kind === 'answer' && s.request.options, ['works', 'broken']);
+  });
+
   test('the prompt is a snapshot: later changes to the context do not leak in', () => {
     const c = ctx({ vars: { cwd: '/repo', a: '1' }, artifacts: [artifact('x.md', 0, 'Plan')] });
     const p = fsm.composePrompt(input({ context: c }));
@@ -251,7 +317,8 @@ describe('renderPrompt', () => {
 
   test('protocol: no outcomes means no OUTCOME line is asked for', () => {
     const finish = section(full(protocol([])), 'How to finish');
-    assert.ok(!finish.includes('OUTCOME'));
+    assert.ok(!finish.includes('- OUTCOME'));
+    assert.ok(!/OUTCOME \((required|optional)\)/.test(finish));
   });
 
   test('protocol: placement, VARS, the cwd key and the artifacts directory are explained', () => {
@@ -269,8 +336,60 @@ describe('renderPrompt', () => {
     assert.match(finish, /every file in it is passed on to the steps after you/);
   });
 
+  test('protocol: ASK is explained, with the inbox and both forms', () => {
+    const finish = section(full(), 'How to finish');
+    assert.ok(
+      finish.includes(
+        '- ASK (optional): when you cannot finish without something from the user, such as a test on a ' +
+          'device, a decision or a review, end with ASK instead of OUTCOME. The run waits until the user ' +
+          'answers in the inbox; then you continue in this same session with the answer and finish as usual, ' +
+          'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
+          'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
+          "Never ask through your harness's own question tool: nobody is watching the terminal.",
+      ),
+      finish,
+    );
+    assert.ok(finish.indexOf('- ASK') > finish.indexOf('reserved VARS key'), 'ASK comes after the VARS lines');
+  });
+
   test('the rendered prompt contains no reporting lines of its own', () => {
     assert.deepEqual(fsm.parseReport(full(), protocol(['approved', 'changes'])), { vars: {} });
+  });
+
+  test('a resumed continuation renders the answer and how to finish only', () => {
+    const text = fsm.renderPrompt(fsm.composePrompt(input({ answer: answered(), resumed: true })));
+    assert.deepEqual(headings(text), ['# Answer', '# How to finish']);
+    assert.ok(text.startsWith('# Answer\n'));
+    assert.deepEqual(fsm.parseReport(text, protocol()), { vars: {} });
+  });
+
+  test('a fresh continuation renders the answer after the previous step', () => {
+    const text = fsm.renderPrompt(
+      fsm.composePrompt(input({ previous: { stepName: 'Implement', messageArtifact: '2-implement.md' }, answer: answered() })),
+    );
+    assert.deepEqual(headings(text), ['# Project context', '# Task', '# Previous step', '# Answer', '# How to finish']);
+  });
+
+  test('the answer names the asking step, its message, the question, the options, the choice and the text', () => {
+    const ans = section(fsm.renderPrompt(fsm.composePrompt(input({ answer: answered() }))), 'Answer');
+    assert.ok(ans.includes('step 2 "Implement"'), ans);
+    assert.ok(ans.includes(`artifact 2-implement.md at ${DIR}/2-implement.md`), ans);
+    assert.match(ans, /\nQuestion: Does the login work on the device\?\n/);
+    assert.match(ans, /\nOptions: `works`, `broken`\n/);
+    assert.match(ans, /\nChosen option: broken\n/);
+    assert.match(ans, /\nAnswer:\nThe button does nothing\.\n/);
+    assert.match(ans, /Continue your task from there and finish as usual, or ask again\./);
+  });
+
+  test('a free-text answer has no options or choice; a blank text says so', () => {
+    const free = answered(request({ options: [] }), { option: undefined, text: 'Use the staging server.' });
+    delete free.answer.option;
+    const ans = section(fsm.renderPrompt(fsm.composePrompt(input({ answer: free }))), 'Answer');
+    assert.ok(!ans.includes('Options:'), ans);
+    assert.ok(!ans.includes('Chosen option:'), ans);
+    assert.match(ans, /\nAnswer:\nUse the staging server\.\n/);
+    const blank = section(fsm.renderPrompt(fsm.composePrompt(input({ answer: answered(request(), { text: '  ' }) }))), 'Answer');
+    assert.match(blank, /\nAnswer: \(no text\)\n/);
   });
 });
 
@@ -369,6 +488,60 @@ describe('parseReport', () => {
 
   test('the outcome keeps its case and is not checked against the protocol', () => {
     assert.equal(parse('OUTCOME: Something Else').outcome, 'Something Else');
+  });
+
+  test('ASK: a plain question asks for free text, addressed to the user', () => {
+    assert.deepEqual(parse('Check the build.\nASK: Does it start on the device?'), {
+      vars: {},
+      ask: { title: 'Does it start on the device?', options: [], to: 'user' },
+    });
+  });
+
+  test('ASK: the JSON form offers options and may name who answers', () => {
+    assert.deepEqual(parse('ASK: {"title": "Does it work?", "options": ["works", "broken"]}').ask, {
+      title: 'Does it work?',
+      options: ['works', 'broken'],
+      to: 'user',
+    });
+    assert.deepEqual(parse('ASK: {"title": " Review? ", "to": " lead "}').ask, { title: 'Review?', options: [], to: 'lead' });
+    assert.deepEqual(parse('ASK: {"title": "Review?", "to": "  "}').ask?.to, 'user');
+    assert.deepEqual(parse('ASK: {"title": "Review?", "to": 3}').ask?.to, 'user');
+  });
+
+  test('ASK: options are trimmed, non-empty strings, de-duplicated ignoring case (first spelling kept)', () => {
+    const r = parse('ASK: {"title": "Pick", "options": [" Works ", "works", "", "  ", 3, null, "Broken", "BROKEN", "later"]}');
+    assert.deepEqual(r.ask?.options, ['Works', 'Broken', 'later']);
+    assert.deepEqual(parse('ASK: {"title": "Pick", "options": "works"}').ask?.options, []);
+  });
+
+  test('ASK: invalid JSON, or JSON without a usable title, is taken as a plain title', () => {
+    assert.deepEqual(parse('ASK: {not json}').ask, { title: '{not json}', options: [], to: 'user' });
+    assert.deepEqual(parse('ASK: {"options": ["a"]}').ask, { title: '{"options": ["a"]}', options: [], to: 'user' });
+    assert.deepEqual(parse('ASK: {"title": "  "}').ask, { title: '{"title": "  "}', options: [], to: 'user' });
+  });
+
+  test('ASK: the last line wins; a blank last ASK means no ask', () => {
+    assert.equal(parse('ASK: first?\ntext\nASK: second?').ask?.title, 'second?');
+    assert.equal(parse('ASK: first?\nASK:   ').ask, undefined);
+    assert.equal(parse('ASK: ** **').ask, undefined);
+    assert.equal(parse('ASK:').ask, undefined);
+  });
+
+  test('ASK: decoration, bullets and backticks', () => {
+    assert.equal(parse('- ASK: Ready?').ask?.title, 'Ready?');
+    assert.equal(parse('**ASK:** Ready?').ask?.title, 'Ready?');
+    assert.equal(parse('`ASK: Ready?`').ask?.title, 'Ready?');
+    assert.deepEqual(parse('ASK: `{"title": "Ready?", "options": ["yes", "no"]}`').ask, { title: 'Ready?', options: ['yes', 'no'], to: 'user' });
+    assert.equal(parse('Ask: Ready?').ask, undefined);
+    assert.equal(parse('Please ASK: Ready?').ask, undefined);
+  });
+
+  test('ASK next to OUTCOME and VARS keeps all of them in the report', () => {
+    assert.deepEqual(parse('OUTCOME: approved\nVARS: {"a": "1"}\nASK: Ship it?'), {
+      outcome: 'approved',
+      vars: { a: '1' },
+      ask: { title: 'Ship it?', options: [], to: 'user' },
+    });
   });
 
   test('long decoration-only lines parse quickly', () => {
