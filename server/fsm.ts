@@ -121,7 +121,7 @@ function renderPrevious(s: Extract<PromptSection, { kind: 'previous' }>, artifac
 
 function renderVariables(s: Extract<PromptSection, { kind: 'variables' }>): string {
   const lines = Object.entries(s.vars).map(([k, v]) => `${k}: ${varValue(v)}`);
-  return `# Variables\n\nSet by earlier steps:\n\n${lines.join('\n')}`;
+  return `# Variables\n\nRun variables and values set by earlier steps:\n\n${lines.join('\n')}`;
 }
 
 function renderArtifacts(s: Extract<PromptSection, { kind: 'artifacts' }>): string {

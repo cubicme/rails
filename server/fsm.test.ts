@@ -223,6 +223,10 @@ describe('renderPrompt', () => {
     assert.ok(!vars.includes('cwd:'));
   });
 
+  test('variables say they come from the run start or from earlier steps', () => {
+    assert.match(section(full(), 'Variables'), /^# Variables\n\nRun variables and values set by earlier steps:\n/);
+  });
+
   test('artifacts are listed with path, producer and size', () => {
     const arts = section(full(), 'Artifacts');
     assert.ok(arts.includes(DIR));
