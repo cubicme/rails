@@ -4,17 +4,34 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Context } from '../../../shared/types';
 import { ContextsTable } from './ContextsTable';
-import { openableRows, rowClasses } from './testing/rows';
+import { buttonsLabelled, openableRows, rowClasses } from './testing/rows';
 
 const rails: Context = { id: 'c1', name: 'rails', cwd: '/work/rails', text: 'Orchestration', createdAt: '2026-10-22T00:00:00.000Z', updatedAt: '2026-10-22T01:00:00.000Z' };
 const orbit: Context = { ...rails, id: 'c2', name: 'orbit', cwd: '/work/orbit' };
 const noop = () => {};
 
-test('every context row opens for editing with a click; Delete stays, Edit is gone', () => {
+test('every context row opens for editing with a click; its name is a button for the keyboard; Edit is gone', () => {
   const html = renderToStaticMarkup(<ContextsTable contexts={[rails, orbit]} editingId="c2" onEdit={noop} onDelete={noop} />);
   assert.deepEqual(rowClasses(html), ['row-link', 'row-link row-active']);
-  const buttons = [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
-  assert.deepEqual(buttons, ['Delete', 'Delete']);
+  const buttons = [...html.matchAll(/<button type="button"[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(buttons, ['rails', 'Delete', 'orbit', 'Delete']);
+});
+
+test('activating a context name from the keyboard edits that context', () => {
+  const edited: string[] = [];
+  const table = ContextsTable({ contexts: [rails, orbit], editingId: null, onEdit: (c) => edited.push(c.id), onDelete: noop });
+  // A native button turns Enter and Space into a click.
+  buttonsLabelled(table, 'orbit')[0].props.onClick();
+  assert.deepEqual(edited, ['c2']);
+});
+
+test('Delete deletes its context and does not edit it', () => {
+  const edited: string[] = [];
+  const deleted: string[] = [];
+  const table = ContextsTable({ contexts: [rails, orbit], editingId: null, onEdit: (c) => edited.push(c.id), onDelete: (c) => deleted.push(c.id) });
+  buttonsLabelled(table, 'Delete')[0].props.onClick();
+  assert.deepEqual(deleted, ['c1']);
+  assert.deepEqual(edited, []);
 });
 
 test('opening a context row edits that context', () => {

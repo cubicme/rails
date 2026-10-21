@@ -10,7 +10,7 @@ interface Props {
   onDelete: (context: Context) => void;
 }
 
-/** The contexts, one row each; a click on a row opens the context in the edit form. */
+/** The contexts, one row each; a click on a row, or on its name from the keyboard, opens the context in the edit form. */
 export function ContextsTable({ contexts, editingId, onEdit, onDelete }: Props) {
   return (
     <table className="table">
@@ -26,7 +26,11 @@ export function ContextsTable({ contexts, editingId, onEdit, onDelete }: Props) 
       <tbody>
         {contexts.map((ctx) => (
           <OpenableRow key={ctx.id} active={ctx.id === editingId} onOpen={() => onEdit(ctx)}>
-            <td>{ctx.name}</td>
+            <td>
+              <button type="button" className="link-button" onClick={() => onEdit(ctx)}>
+                {ctx.name}
+              </button>
+            </td>
             <td>
               <code>{ctx.cwd}</code>
             </td>
