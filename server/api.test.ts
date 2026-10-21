@@ -413,6 +413,14 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['unknown rule kind', { ...base, edges: [{ ...edge0, rule: { kind: 'sometimes' } }] }, /edges\[0\]\.rule must be an object whose kind/],
     ['outcome rule without label', { ...base, edges: [{ ...edge0, rule: { kind: 'outcome' } }] }, /edges\[0\]\.rule\.label must be a string/],
     ['initial step wrong type', { ...base, initialStepId: 4 }, /initialStepId must be null or a step id/],
+    ['variables not an array', { ...base, variables: {} }, /^variables must be an array$/],
+    ['variable not an object', { ...base, variables: ['x'] }, /variables\[0\] must be an object/],
+    ['variable name not a string', { ...base, variables: [{ name: 1, type: 'string', default: '' }] }, /variables\[0\]\.name must be a string/],
+    ['variable type not a string', { ...base, variables: [{ name: 'x', default: '' }] }, /variables\[0\]\.type must be a string/],
+    ['variable default not a string', { ...base, variables: [{ name: 'x', type: 'string', default: 3 }] }, /variables\[0\]\.default must be a string/],
+    ['variable description not a string', { ...base, variables: [{ name: 'x', type: 'string', default: '', description: [] }] }, /variables\[0\]\.description must be a string/],
+    ['bindings not an object', { ...base, steps: [{ ...step0, bindings: ['effort'] }, step1] }, /steps\[0\]\.bindings must be an object/],
+    ['binding not a string', { ...base, steps: [step0, { ...step1, bindings: { effort: 2 } }] }, /steps\[1\]\.bindings\.effort must be a string/],
   ];
   for (const [label, body, pattern] of cases) {
     assertMalformed(await call('POST', '/workflows', body), pattern, label);
@@ -451,6 +459,9 @@ test('workflows: definitions that break the rules get 400 with problems from val
       'Implement',
     ],
     ['unknown initial step', { ...base, initialStepId: 'ghost' }],
+    ['undeclared variable binding', { ...base, steps: [{ ...implement, bindings: { effort: 'ghost' } }, review] }, 'Implement'],
+    ['invalid variable', { ...base, variables: [{ name: 'cwd', type: 'string', default: '' }] }],
+    ['variable of an unknown type', { ...base, variables: [{ name: 'size', type: 'number', default: '3' }] }],
   ];
   for (const [label, body, stepName] of cases) {
     const reply = await call('POST', '/workflows', body);
@@ -496,9 +507,33 @@ test('workflows: POST starts at version 1, PUT bumps version and preserves creat
   assert.deepEqual((await call('GET', '/workflows')).body, []);
 });
 
-test('workflows: POST /workflows/:id/duplicate makes an independent copy at version 1', async (t) => {
+test('workflows: variables and bindings are saved trimmed, with blank bindings dropped', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...input,
+    variables: [
+      { name: ' impl_effort ', type: 'effort', default: 'high', description: ' How hard to think ', extra: 1 },
+      { name: 'ticket', type: 'string' },
+    ],
+    steps: [{ ...implement, bindings: { effort: ' impl_effort ', model: ' ' } }, { ...review, bindings: { dispatch: '' } }],
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(created.body.variables, [
+    { name: 'impl_effort', type: 'effort', default: 'high', description: 'How hard to think' },
+    { name: 'ticket', type: 'string', default: '' },
+  ]);
+  assert.deepEqual(created.body.steps[0].bindings, { effort: 'impl_effort' });
+  assert.ok(!('bindings' in created.body.steps[1]));
+
+  const withoutVariables = await call<Workflow>('PUT', `/workflows/${created.body.id}`, input);
+  assert.deepEqual(withoutVariables.body.variables, []);
+});
+
+test('workflows: POST /workflows/:id/duplicate makes an independent copy at version 1', async (t) => {
+  const { call } = await setup(t);
+  const input = { ...validWorkflowInput(), variables: [{ name: 'ticket', type: 'string', default: 'T-1' }] };
   const created = await call<Workflow>('POST', '/workflows', input);
   await call('PUT', `/workflows/${created.body.id}`, input); // version 2, so the copy's version 1 is visible
 
@@ -510,6 +545,7 @@ test('workflows: POST /workflows/:id/duplicate makes an independent copy at vers
   assert.equal(copy.body.initialStepId, input.initialStepId);
   assert.deepEqual(copy.body.steps, input.steps);
   assert.deepEqual(copy.body.edges, input.edges);
+  assert.deepEqual(copy.body.variables, input.variables);
 
   // Editing the copy leaves the original alone.
   const edited = await call<Workflow>('PUT', `/workflows/${copy.body.id}`, { ...input, name: 'Edited copy', steps: [], edges: [], initialStepId: null });
@@ -667,6 +703,20 @@ test('runs: POST /runs checks the body and the stored workflow, then calls runs.
 
   await call<Run>('POST', '/runs', { workflowId: 'wf-1', contextId: 'ctx-1' });
   assert.deepEqual(runs.calls.at(-1), { method: 'start', args: [{ workflowId: 'wf-1', contextId: 'ctx-1', request: '' }] });
+});
+
+test('runs: POST /runs passes variable values to runs.start and checks their shape', async (t) => {
+  const { call, store, runs } = await setup(t);
+  await store.workflows.put(makeWorkflow());
+  await store.contexts.put(makeContext());
+  const start = { workflowId: 'wf-1', contextId: 'ctx-1', request: '' };
+
+  assertMalformed(await call('POST', '/runs', { ...start, variables: ['high'] }), /^variables must be an object of strings$/);
+  assertMalformed(await call('POST', '/runs', { ...start, variables: { effort: 3 } }), /^variables\.effort must be a string$/);
+  assert.equal(runs.calls.length, 0);
+
+  await call('POST', '/runs', { ...start, variables: { effort: 'xhigh' } });
+  assert.deepEqual(runs.calls, [{ method: 'start', args: [{ ...start, variables: { effort: 'xhigh' } }] }]);
 });
 
 test('runs: pause, resume and cancel delegate to the service', async (t) => {

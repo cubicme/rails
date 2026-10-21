@@ -4,12 +4,27 @@
 // Request bodies go through two gates:
 //   1. shape: types and required fields, checked here -> 400 { error }
 //   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
+// Run variable values are checked against the workflow by runs.start, whose 400 { error, problems }
+// passes through.
 
 import { randomUUID } from 'node:crypto';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } from 'express';
 import type { ContextInput, PromptText, RunSummary, StartRunInput, StepLog, WorkflowInput } from '../shared/api';
-import type { Context, Edge, EdgeRule, Effort, Run, Step, StepKind, StepRecord, Workflow } from '../shared/types';
+import type {
+  Context,
+  Edge,
+  EdgeRule,
+  Effort,
+  Run,
+  Step,
+  StepBindings,
+  StepKind,
+  StepRecord,
+  VariableDef,
+  VariableType,
+  Workflow,
+} from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
 import type { AgentAllocator, AgentCatalog, Collection, RunService, Store } from './interfaces';
 
@@ -137,6 +152,46 @@ function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problem
   return trimmed === '' ? undefined : trimmed;
 }
 
+/** Optional field -> variable map. Blank names mean unbound and are dropped; an empty map is absent. */
+function optionalBindings(raw: Json, at: string, problems: string[]): StepBindings | undefined {
+  const value = raw.bindings;
+  if (value === undefined || value === null) return undefined;
+  if (!isObject(value)) {
+    problems.push(`${at}.bindings must be an object`);
+    return undefined;
+  }
+  const bindings: Record<string, string> = {};
+  for (const [field, name] of Object.entries(value)) {
+    if (typeof name !== 'string') problems.push(`${at}.bindings.${field} must be a string`);
+    else if (name.trim() !== '') bindings[field] = name.trim();
+  }
+  // Unknown fields pass the shape gate; validateWorkflow names them.
+  return Object.keys(bindings).length > 0 ? (bindings as StepBindings) : undefined;
+}
+
+function parseVariable(raw: unknown, at: string, problems: string[]): VariableDef | undefined {
+  if (!isObject(raw)) {
+    problems.push(`${at} must be an object`);
+    return undefined;
+  }
+  const before = problems.length;
+  if (typeof raw.name !== 'string') problems.push(`${at}.name must be a string`);
+  if (typeof raw.type !== 'string') problems.push(`${at}.type must be a string`);
+  if (raw.default !== undefined && typeof raw.default !== 'string') problems.push(`${at}.default must be a string`);
+  if (raw.description !== undefined && typeof raw.description !== 'string') {
+    problems.push(`${at}.description must be a string`);
+  }
+  if (problems.length > before) return undefined;
+  const description = (raw.description as string | undefined)?.trim();
+  // type is only known to be a string here; validateWorkflow rejects unknown ones.
+  return {
+    name: (raw.name as string).trim(),
+    type: raw.type as VariableType,
+    default: (raw.default as string | undefined) ?? '',
+    ...(description && { description }),
+  };
+}
+
 function parseContextInput(rawBody: unknown): ContextInput {
   const body = requireObjectBody(rawBody);
   const problems: string[] = [];
@@ -165,6 +220,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
+  const bindings = optionalBindings(raw, at, problems);
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
     problems.push(`${at}.position must be an object with numeric x and y`);
@@ -181,6 +237,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     ...(effort !== undefined && { effort: effort as Effort }),
     dispatch: raw.dispatch as string,
     script: raw.script as string,
+    ...(bindings && { bindings }),
     position: { x: pos.x, y: pos.y },
   };
 }
@@ -238,6 +295,16 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
     });
   }
 
+  const variables: VariableDef[] = [];
+  if (body.variables !== undefined && !Array.isArray(body.variables)) {
+    problems.push('variables must be an array');
+  } else {
+    (body.variables ?? []).forEach((raw: unknown, i: number) => {
+      const variable = parseVariable(raw, `variables[${i}]`, problems);
+      if (variable) variables.push(variable);
+    });
+  }
+
   const initial = body.initialStepId;
   if (initial !== undefined && initial !== null && typeof initial !== 'string') {
     problems.push('initialStepId must be null or a step id');
@@ -247,7 +314,7 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
   return {
     name: (body.name as string).trim(),
     initialStepId: (initial as string | null | undefined) ?? null,
-    variables: [],
+    variables,
     steps,
     edges,
   };
@@ -259,11 +326,22 @@ function parseStartRunInput(rawBody: unknown): StartRunInput {
   if (!isNonEmptyString(body.workflowId)) problems.push('workflowId must be a non-empty string');
   if (!isNonEmptyString(body.contextId)) problems.push('contextId must be a non-empty string');
   if (body.request !== undefined && typeof body.request !== 'string') problems.push('request must be a string');
+  const variables = body.variables;
+  if (variables !== undefined) {
+    if (!isObject(variables)) problems.push('variables must be an object of strings');
+    else {
+      for (const [name, value] of Object.entries(variables)) {
+        if (typeof value !== 'string') problems.push(`variables.${name} must be a string`);
+      }
+    }
+  }
   failIfMalformed(problems);
+  // Names and values are checked against the workflow by runs.start.
   return {
     workflowId: body.workflowId as string,
     contextId: body.contextId as string,
     request: (body.request as string | undefined) ?? '',
+    ...(variables !== undefined && { variables: variables as Record<string, string> }),
   };
 }
 
