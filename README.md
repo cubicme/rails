@@ -18,6 +18,7 @@ Open http://localhost:5173. To run a second checkout beside the first one:
 1. **Contexts**: name, working directory, and free text about the project.
 2. **Workflows**: draw steps and edges, pick the initial step, save.
 3. **Runs**: choose workflow + context, write the request, start.
+4. **Inbox**: answer the steps that asked for something. See [Inbox and requests](#inbox-and-requests).
 
 Inspect a live run with the attach command shown on the run page:
 
@@ -27,8 +28,10 @@ tmux attach -t wf-<run id>
 
 ## Domain
 
-- **Agent**: a harness that runs steps (claude, codex). Each agent lists the efforts and the
-  models it provides in `config.json`. A model belongs to exactly one agent.
+- **Agent**: a harness that runs steps (claude, codex). Each agent lists the drivers, the efforts
+  and the models it provides in `config.json`. A model belongs to exactly one agent.
+- **Driver**: how an agent's CLI runs a step. `batch` runs it to completion (`claude -p`,
+  `codex exec`); `interactive` runs it in the step's tmux pane (claude only).
 - **Context**: the stored seed of a run: a working directory and project text.
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
@@ -39,6 +42,8 @@ tmux attach -t wf-<run id>
 - **Run**: snapshots of the workflow and context, the request, the variable values it started
   with, and the live run context: variables and artifacts. Each step record keeps the context it was dispatched with, the
   protocol it was given, the prompt (agent steps) and the report it answered with.
+- **Request**: what a step asked for when it ended with an `ASK:` line. It lives on its run. While it
+  is open the run is `waiting`. The answer goes back to the step that asked.
 
 ## How steps talk to each other
 
@@ -47,12 +52,20 @@ name, outcome and message, the variables, the artifacts so far, and the reportin
 steps get all of this as a prompt; script steps get it as environment variables
 (`WF_REQUEST`, `WF_CWD`, `WF_VAR_<KEY>`, `WF_VARS_JSON`, `WF_ARTIFACTS_DIR`, `WF_ARTIFACTS_JSON`).
 
-A step answers with up to two lines at the very end of its output:
+A step answers with up to three lines at the very end of its output:
 
 ```
 OUTCOME: <label>          # which outcome edge to take; required when a step has 2+ outcome edges
 VARS: {"pr": "431"}       # variables for later steps
+ASK: <question>           # instead of OUTCOME: wait for an answer, then continue this step
 ```
+
+- If a line occurs more than once, the last one counts. A blank line value means the line is absent.
+- `ASK: <one-line question>` asks for a free-text answer.
+  `ASK: {"title": "<question>", "options": ["works", "broken"], "to": "user"}` offers choices.
+  `options` and `to` are optional; `to` defaults to `user`. Invalid JSON after `ASK:` becomes the question.
+- With `ASK`, the engine ignores `OUTCOME` but applies `VARS`. The step's final message is the body of
+  the request: write what to check above the lines.
 
 - The reserved variable `cwd` moves all later steps into that directory, for example a worktree.
 - Run variables are in the same list, so a step can change one with `VARS:` and a later step
@@ -60,7 +73,7 @@ VARS: {"pr": "431"}       # variables for later steps
 - **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
-- Pause takes effect at the next step boundary. Cancel kills the tmux session.
+- Pause takes effect at the next step boundary. Cancel kills the tmux session and cancels an open request.
 - `maxStepsPerRun` in config.json stops runaway loops.
 
 ## Run variables
@@ -97,12 +110,66 @@ workflow, press "Extract to variable" next to Planning's effort: that declares `
 (type `effort`, default `medium`) and binds Planning's effort to it. A hard task picks `xhigh` in the start form. A reviewer can also report
 `VARS: {"planning_effort": "max"}` before it sends the run back to Planning.
 
+## Inbox and requests
+
+A step that cannot finish without you (a test on a device, a decision, a review) ends with `ASK:`
+instead of `OUTCOME:`. Then:
+
+1. The run goes to `waiting`. No process stays alive and no transition is taken.
+2. The **Inbox** page (open count in the nav) lists every open request across runs, newest first:
+   workflow, context, step, question, age, and the asking step's message. The run page shows the
+   same form in a "Waiting for you" banner.
+3. **Answer** picks an option (when the step offered some) and optionally adds text, or gives the
+   free text. The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
+4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels the request.
+
+A continuation keeps the asking step's agent, driver, model and effort. It does not go through the
+allocator, but usage is still counted. It **resumes** the agent's session when the adapter captured a
+session id, the driver has a `resume` template, and the run's `cwd` did not change. Then its prompt has
+only the answer and the reporting rules. Otherwise it starts **fresh** with the full prompt, the previous
+step's message and the answer. A script step runs its script again with `WF_ANSWER`, `WF_ANSWER_OPTION`,
+`WF_REQUEST_TITLE` and `WF_REQUEST_JSON`.
+
+A run has at most one open request. Pause and resume answer 409 while a run waits; answer the request.
+There are no timeouts.
+
+**Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
+answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
+`onRequest` in config.json is a bash line that runs detached each time a step asks, with `WF_RUN_ID`,
+`WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the run is
+saved, so it can read the request through the API. A failing hook is logged and never fails the run.
+
+```json
+"onRequest": "terminal-notifier -title \"$WF_WORKFLOW_NAME\" -message \"$WF_REQUEST_TITLE\" -open http://localhost:5173/inbox"
+```
+
 ## Agents and models
 
-`config.json` holds, per agent, the command template, the label, the efforts it accepts and the
-models it provides. No permission flags are passed, so each CLI runs with your own defaults
-(`~/.claude/settings.json`, `~/.codex/config.toml`).
+`config.json` holds, per agent, the label, the drivers with their command templates, the default
+driver, the efforts it accepts and the models it provides. No permission flags are passed, so each
+CLI runs with your own defaults (`~/.claude/settings.json`, `~/.codex/config.toml`).
 
+```json
+"claude": {
+  "drivers": {
+    "batch":       { "command": "claude -p ... {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
+                     "resume":  "claude -p ... {model_args} --resume \"{session}\" < \"{prompt_file}\" | tee \"{log_file}\"" },
+    "interactive": { "command": "claude-step ...", "resume": "claude-step ... --resume \"{session}\"" }
+  },
+  "defaultDriver": "batch",
+  ...
+}
+```
+
+- `drivers` is keyed by `batch` and `interactive`. `command` runs a step; the optional `resume`
+  continues a session and must contain `{session}`. `defaultDriver` names one of the drivers. The
+  round-4 `command` key is refused with a message that points at `drivers`.
+- Placeholders: `{prompt_file}`, `{log_file}`, `{last_message_file}`, `{cwd}`, `{model_args}`, and
+  `{session}` in resume templates. A session id that is not `[A-Za-z0-9_-]+` is never put in a command.
+- A step picks a driver from its agent's drivers, or leaves it on the agent's default. When a
+  fallback agent serves the step and does not offer that driver, it uses its own default.
+- The claude batch driver reads its session id from the stream-json log; codex runs with `--json` and
+  reads `thread_id` from `thread.started`. `codex exec resume <id> -` continues a codex thread.
 - A step picks a model and an effort from its agent's lists, or leaves them on the agent's default.
 - The adapter renders them into the `{model_args}` placeholder: claude gets `--model` and
   `--effort`; codex gets `-m` and `-c model_reasoning_effort=...`.
@@ -110,17 +177,21 @@ models it provides. No permission flags are passed, so each CLI runs with your o
   agent) and the effort is kept only if the fallback lists it.
 - Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
 
-### Claude steps run interactively
+### The interactive claude driver
 
-A claude step runs the interactive `claude` CLI in the step's tmux window, not `claude -p`, so the
-agent gets the interactive tool set (the `Artifact` tool above all, which `claude -p` never has).
+A claude step with `driver: interactive` runs the interactive `claude` CLI in the step's tmux window,
+not `claude -p`, so the agent gets the interactive tool set (the `Artifact` tool above all, which
+`claude -p` never has). It is opt-in per step; the default is `batch`.
 
 - The command template in config.json names `claude-step`, the wrapper in `bin/`, with no path.
   The adapter puts the repo's `bin/` first on `PATH` and gives the wrapper the server's node binary.
   So the template must start with a simple command, not with `(`, `{` or `if`.
-- The wrapper installs one Stop hook (`bin/claude-stop-hook.mjs`) through `--settings`. When claude
-  finishes its turn, the hook writes the final message to the step's `last.md` and types `/exit`
-  into the pane. The step log is the session transcript (JSON lines), added when claude exits.
+- The wrapper installs two hooks (`bin/claude-stop-hook.mjs`) through `--settings`. When claude
+  finishes its turn, the Stop hook writes the final message to the step's `last.md`, the session id
+  to the step's `session` file, and types `/exit` into the pane. The step log is the session
+  transcript (JSON lines), added when claude exits.
+- A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
+  its turn with an `ASK:` line instead.
 - If claude exits without a final message (a crash, an interrupt), the step fails.
 - The wrapper removes the variables of a Claude Code session it was started from
   (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, ...). Otherwise claude starts as that session's SDK
@@ -130,7 +201,7 @@ Requirements and limits:
 
 - The step's cwd must be under a folder that claude trusts. Otherwise the trust dialog stops the
   step until someone attaches and answers it.
-- `AskUserQuestion` and permission prompts stop the step until someone attaches
+- Permission prompts stop the step until someone attaches
   (`tmux attach -t wf-<run id>`, or the attach command in the UI) and answers.
 - Cancel kills the tmux session, so the hook does not run and no message is written.
 
@@ -145,10 +216,13 @@ server/interfaces.ts   module contracts
 server/store.ts        JSON files under data/, with read-time migration of old shapes
 server/allocator.ts    agent quota + fallback
 server/agents/         catalog, claude, codex, script adapters
-bin/                   claude-step wrapper and its Stop hook (claude steps)
+bin/                   claude-step wrapper and its hooks (interactive claude steps)
 server/executor.ts     tmux
 server/fsm.ts          prompt, protocol, report parsing, transitions
 server/engine.ts       run lifecycle, artifacts, tick
+server/requests.ts     the request rules of a run that asks (raise, answer, decline, cancel)
+server/continuation.ts how an answered step runs again: pinned settings, resumed or fresh
+server/hooks.ts        onRequest, run detached
 server/api.ts          Express routes
 web/                   React + React Flow UI
 ```
