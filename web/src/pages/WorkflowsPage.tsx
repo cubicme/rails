@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import type { Workflow } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { formatDateTime } from '../format';
+import { WorkflowsTable } from '../components/WorkflowsTable';
 
 export default function WorkflowsPage() {
   const navigate = useNavigate();
@@ -55,45 +55,12 @@ export default function WorkflowsPage() {
       ) : workflows.length === 0 ? (
         <p className="muted">No workflows yet.</p>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Version</th>
-              <th>Steps</th>
-              <th>Updated</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {workflows.map((wf) => (
-              <tr key={wf.id}>
-                <td>
-                  <Link to={`/workflows/${wf.id}`}>{wf.name}</Link>
-                  {wf.steps.length > 0 && !wf.initialStepId && (
-                    <span className="badge warn" title="Runs cannot start without an initial step">
-                      no initial step
-                    </span>
-                  )}
-                </td>
-                <td>v{wf.version}</td>
-                <td>{wf.steps.length}</td>
-                <td className="nowrap">{formatDateTime(wf.updatedAt)}</td>
-                <td className="actions">
-                  <button type="button" className="small" onClick={() => navigate(`/workflows/${wf.id}`)}>
-                    Open
-                  </button>
-                  <button type="button" className="small" title="Create a copy and open it" onClick={() => duplicate(wf)}>
-                    Duplicate
-                  </button>
-                  <button type="button" className="small danger" onClick={() => remove(wf)}>
-                    Delete
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <WorkflowsTable
+          workflows={workflows}
+          onOpen={(wf) => navigate(`/workflows/${wf.id}`)}
+          onDuplicate={duplicate}
+          onDelete={remove}
+        />
       )}
     </div>
   );
