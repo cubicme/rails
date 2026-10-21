@@ -184,8 +184,13 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
     return res.body;
   }
 
-  async function startRun(workflow: Workflow, context: Context, request = ''): Promise<Run> {
-    const res = await call<Run>('POST', '/runs', { workflowId: workflow.id, contextId: context.id, request });
+  async function startRun(
+    workflow: Workflow,
+    context: Context,
+    request = '',
+    variables?: Record<string, string>,
+  ): Promise<Run> {
+    const res = await call<Run>('POST', '/runs', { workflowId: workflow.id, contextId: context.id, request, variables });
     assert.equal(res.status, 201, res.text);
     return res.body;
   }
@@ -407,4 +412,145 @@ test('journey: a plan the planner writes to the artifacts dir is listed in the r
   const message = await call('GET', `/runs/${started.id}/artifacts/0-plan.md`);
   assert.match(message.text, /Plan ready\./);
   assert.equal((await call('GET', `/runs/${started.id}/artifacts/secret.md`)).status, 404);
+});
+
+// ---------------------------------------------------------------------------
+// Run variables
+// ---------------------------------------------------------------------------
+
+/** "easy task" and "hard task" as one workflow: the run picks how hard Planning thinks. */
+function orbitTask() {
+  return {
+    name: 'Task - orbit',
+    initialStepId: 'planning',
+    variables: [
+      { name: 'planning_effort', type: 'effort', default: 'medium', description: 'How hard Planning thinks' },
+      { name: 'reviewer_model', type: 'model', default: '' },
+    ],
+    steps: [
+      step('planning', { name: 'Planning', bindings: { effort: 'planning_effort' } }),
+      step('review', { name: 'Review', agent: 'codex', bindings: { model: 'reviewer_model' } }),
+      step('report', { name: 'Report', kind: 'script', script: 'echo "$WF_VAR_PLANNING_EFFORT"' }),
+    ],
+    edges: [always('e1', 'planning', 'review'), always('e2', 'review', 'report')],
+  };
+}
+
+test('journey: one workflow, two runs at different planning efforts', async (t) => {
+  const { call, settle, dispatched, launch, agentFinishes, createProject, saveWorkflow, startRun, projectDir } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow(orbitTask());
+  assert.deepEqual(saved.variables.map((v) => [v.name, v.type, v.default]), [
+    ['planning_effort', 'effort', 'medium'],
+    ['reviewer_model', 'model', ''],
+  ]);
+  assert.deepEqual(saved.steps[0].bindings, { effort: 'planning_effort' });
+
+  // An easy task: the defaults.
+  const easy = await startRun(saved, context, 'Rename a label');
+  assert.deepEqual(easy.variables, { planning_effort: 'medium', reviewer_model: '' });
+  assert.deepEqual(easy.current.vars, { cwd: projectDir, planning_effort: 'medium', reviewer_model: '' });
+  await settle(easy.id, dispatched(0), 'easy planning is dispatched');
+  assert.match(launch(easy.id, 0).command, / --effort medium\n/);
+
+  // A hard task: the same workflow, Planning at xhigh, the reviewer on a chosen model.
+  const hard = await startRun(saved, context, 'Rework notifications', { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
+  assert.deepEqual(hard.variables, { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
+  await settle(hard.id, dispatched(0), 'hard planning is dispatched');
+  assert.match(launch(hard.id, 0).command, / --effort xhigh\n/);
+  const prompt = (await call<PromptText>('GET', `/runs/${hard.id}/steps/0/prompt`)).body.text;
+  assert.match(prompt, /# Variables\n\n.*\n\nplanning_effort: xhigh\nreviewer_model: gpt-5\.5/);
+
+  await agentFinishes(hard.id, 0, 'Planned.');
+  await settle(hard.id, dispatched(1), 'the review is dispatched');
+  assert.match(launch(hard.id, 1).command, /^codex .* -m 'gpt-5\.5' /);
+  await agentFinishes(hard.id, 1, 'Reviewed.');
+  const reporting = await settle(hard.id, dispatched(2), 'the report script is dispatched');
+  assert.equal(launch(hard.id, 2).env?.WF_VAR_PLANNING_EFFORT, 'xhigh');
+  assert.deepEqual(
+    reporting.history.map((r) => [r.stepName, r.effort, r.model]),
+    [
+      ['Planning', 'xhigh', undefined],
+      ['Review', undefined, 'gpt-5.5'],
+      ['Report', undefined, undefined],
+    ],
+  );
+
+  // The easy run's review leaves codex on its default model.
+  await agentFinishes(easy.id, 0, 'Planned.');
+  await settle(easy.id, dispatched(1), 'the easy review is dispatched');
+  assert.doesNotMatch(launch(easy.id, 1).command, / -m /);
+});
+
+test('journey: values a run cannot use are refused at start, and bindings to nothing at save', async (t) => {
+  const { call, createProject, saveWorkflow } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow({
+    ...orbitTask(),
+    steps: [step('planning', { name: 'Planning', agent: 'codex', bindings: { effort: 'planning_effort' } })],
+    edges: [],
+  });
+  const start = (variables: Record<string, unknown>) =>
+    call<{ error: string; problems: string[] }>('POST', '/runs', { workflowId: saved.id, contextId: context.id, variables });
+
+  for (const [label, variables, pattern] of [
+    ['an effort nobody knows', { planning_effort: 'turbo' }, /"planning_effort".*"turbo"/],
+    ['an effort the bound agent does not list', { planning_effort: 'max' }, /"Planning" uses effort "max".*bound to variable "planning_effort"/],
+    ['a variable the workflow does not declare', { fable_effort: 'high' }, /"fable_effort"/],
+    ['a model no agent offers', { reviewer_model: 'gpt-9' }, /"reviewer_model".*"gpt-9"/],
+  ] as const) {
+    const res = await start(variables);
+    assert.equal(res.status, 400, `${label}: ${res.text}`);
+    assert.ok(res.body.problems.some((p) => pattern.test(p)), `${label}: ${res.body.problems}`);
+  }
+  assert.deepEqual((await call('GET', '/runs')).body, []);
+
+  const unbound = await call<{ problems: string[] }>('POST', '/workflows', {
+    ...orbitTask(),
+    steps: [step('planning', { bindings: { effort: 'fable_effort' } })],
+    edges: [],
+  });
+  assert.equal(unbound.status, 400, unbound.text);
+  assert.deepEqual(unbound.body.problems, ['"planning" binds effort to variable "fable_effort", which the workflow does not declare.']);
+});
+
+test('journey: a reviewer raises the implementer effort for the retry, and a bad value stops the run', async (t) => {
+  const { settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const outcome = (id: string, from: string, to: string, label: string) => ({ id, from, to, rule: { kind: 'outcome', label } });
+  const saved = await saveWorkflow({
+    name: 'Implement until approved',
+    initialStepId: 'implement',
+    variables: [{ name: 'impl_effort', type: 'effort', default: 'medium' }],
+    steps: [
+      step('implement', { name: 'Implement', bindings: { effort: 'impl_effort' } }),
+      step('review', { name: 'Review', agent: 'codex' }),
+      step('ship', { name: 'Ship' }),
+    ],
+    edges: [
+      always('e1', 'implement', 'review'),
+      outcome('e2', 'review', 'implement', 'changes'),
+      outcome('e3', 'review', 'ship', 'approved'),
+    ],
+  });
+
+  const run = await startRun(saved, context);
+  await settle(run.id, dispatched(0), 'the first implementation is dispatched');
+  assert.match(launch(run.id, 0).command, / --effort medium\n/);
+  await agentFinishes(run.id, 0, 'Done.');
+  await settle(run.id, dispatched(1), 'the review is dispatched');
+  await agentFinishes(run.id, 1, 'Needs more care.\nOUTCOME: changes\nVARS: {"impl_effort": "xhigh"}');
+
+  const retrying = await settle(run.id, dispatched(2), 'the retry is dispatched');
+  assert.match(launch(run.id, 2).command, / --effort xhigh\n/);
+  assert.equal(retrying.history[2].effort, 'xhigh');
+  assert.equal(retrying.variables.impl_effort, 'medium', 'the run keeps the values it started with');
+
+  await agentFinishes(run.id, 2, 'Done again.');
+  await settle(run.id, dispatched(3), 'the second review is dispatched');
+  await agentFinishes(run.id, 3, 'OUTCOME: changes\nVARS: {"impl_effort": "nope"}');
+  const stopped = await settle(run.id, ended, 'the run stops');
+  assert.equal(stopped.status, 'failed');
+  assert.match(stopped.error ?? '', /^step "Implement" cannot be dispatched with the current variables: .*effort "nope"/);
+  assert.equal(stopped.history.length, 4);
 });
