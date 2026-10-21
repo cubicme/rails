@@ -10,7 +10,7 @@ import type { Step } from '../../shared/types';
 import { loadConfig } from '../config';
 import type { AgentInvocation, AppConfig } from '../interfaces';
 import { createCatalog } from './catalog';
-import { extractClaudeResult, withClaudeStepEnvironment } from './claude';
+import { extractClaudeResult, extractClaudeSession, withClaudeStepEnvironment } from './claude';
 import { createAgentRegistry, createScriptRunner, renderCommand } from './index';
 
 let tmp: string;
@@ -32,6 +32,10 @@ afterEach(async () => {
   await rm(tmp, { recursive: true, force: true });
 });
 
+/**
+ * `claude` and `codex` are the batch command templates. Claude also has an interactive driver;
+ * only claude's drivers have resume templates.
+ */
 function config(claude: string, codex: string): AppConfig {
   return {
     port: 3001,
@@ -40,14 +44,19 @@ function config(claude: string, codex: string): AppConfig {
     agents: {
       claude: {
         label: 'Claude Code',
-        command: claude,
+        drivers: {
+          batch: { command: claude, resume: `${claude} --resume "{session}"` },
+          interactive: { command: 'claude-step "{prompt_file}" {model_args}', resume: 'claude-step "{prompt_file}" {model_args} --resume "{session}"' },
+        },
+        defaultDriver: 'batch',
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         models: ['sonnet', { id: 'opus', label: 'Opus' }],
         weeklyQuota: 10,
       },
       codex: {
         label: 'Codex',
-        command: codex,
+        drivers: { batch: { command: codex } },
+        defaultDriver: 'batch',
         efforts: ['low', 'medium', 'high', 'xhigh'],
         models: ['gpt-5.5', { id: 'gpt-6-luna' }],
         weeklyQuota: 10,
@@ -94,6 +103,11 @@ describe('renderCommand', () => {
   it('leaves unknown braces alone', () => {
     assert.equal(renderCommand('echo {other} ${HOME} {cwd}', inv), `echo {other} \${HOME} ${inv.cwd}`);
   });
+
+  it('fills {session} only when a session is given', () => {
+    assert.equal(renderCommand('x --resume "{session}" {cwd}', inv), `x --resume "{session}" ${inv.cwd}`);
+    assert.equal(renderCommand('x --resume "{session}" {cwd}', inv, '', 'sess-1'), `x --resume "sess-1" ${inv.cwd}`);
+  });
 });
 
 describe('agent registry', () => {
@@ -115,14 +129,82 @@ describe('agent registry', () => {
     const registry = createAgentRegistry(repoConfig);
     const claude = registry.get('claude').command(inv, {});
     const codex = registry.get('codex').command(inv, {});
-    assert.equal(claude, withClaudeStepEnvironment(`claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" `));
+    const interactive = registry.get('claude').command(inv, { driver: 'interactive' });
+    assert.equal(
+      claude,
+      withClaudeStepEnvironment(`claude -p --output-format stream-json --verbose  < "${inv.promptFile}" | tee "${inv.logFile}"`),
+    );
+    assert.equal(interactive, withClaudeStepEnvironment(`claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" `));
     assert.ok(codex.includes(`-o "${inv.lastMessageFile}"`));
+    assert.ok(codex.includes(' --json '));
     assert.ok(codex.includes(`< "${inv.promptFile}"`));
     assert.ok(codex.includes(`tee "${inv.logFile}"`));
-    for (const cmd of [claude, codex]) {
-      assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd|model_args)\}/);
+    for (const cmd of [claude, interactive, codex]) {
+      assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd|model_args|session)\}/);
       assert.doesNotMatch(cmd, /(^|[;&|]\s*)cd\s/);
     }
+  });
+});
+
+describe('drivers', () => {
+  const templates = config('claude -p {model_args} < "{prompt_file}"', 'codex exec {model_args} - < "{prompt_file}"');
+
+  it("runs the agent's default driver unless the settings name one", () => {
+    const claude = createAgentRegistry(templates).get('claude');
+    assert.equal(claude.command(inv, {}), withClaudeStepEnvironment(`claude -p  < "${inv.promptFile}"`));
+    assert.equal(claude.command(inv, { driver: 'batch' }), withClaudeStepEnvironment(`claude -p  < "${inv.promptFile}"`));
+    assert.equal(
+      claude.command(inv, { driver: 'interactive', effort: 'low' }),
+      withClaudeStepEnvironment(`claude-step "${inv.promptFile}" --effort low`),
+    );
+    const interactiveByDefault: AppConfig = { ...templates, agents: { ...templates.agents, claude: { ...templates.agents.claude, defaultDriver: 'interactive' } } };
+    assert.equal(createAgentRegistry(interactiveByDefault).get('claude').command(inv, {}), withClaudeStepEnvironment(`claude-step "${inv.promptFile}" `));
+  });
+
+  it('refuses a driver the agent does not have', () => {
+    const codex = createAgentRegistry(templates).get('codex');
+    assert.throws(() => codex.command(inv, { driver: 'interactive' }), /agents\.codex has no interactive driver/);
+    assert.equal(codex.resumeCommand(inv, { driver: 'interactive' }, 'sess-1'), undefined);
+  });
+
+  it("renders the driver's resume template with the session", () => {
+    const claude = createAgentRegistry(templates).get('claude');
+    assert.equal(
+      claude.resumeCommand(inv, { model: 'opus' }, 'sess-1_A'),
+      withClaudeStepEnvironment(`claude -p --model 'opus' < "${inv.promptFile}" --resume "sess-1_A"`),
+    );
+    assert.equal(
+      claude.resumeCommand(inv, { driver: 'interactive' }, 'sess-2'),
+      withClaudeStepEnvironment(`claude-step "${inv.promptFile}"  --resume "sess-2"`),
+    );
+  });
+
+  it('gives no resume command without a resume template', () => {
+    assert.equal(createAgentRegistry(templates).get('codex').resumeCommand(inv, {}, 'thread-1'), undefined);
+  });
+
+  it('refuses a session token that is not plain letters, digits, _ and -', () => {
+    const claude = createAgentRegistry(templates).get('claude');
+    for (const bad of ['abc;rm', '', 'a b', '$(id)', 'a"b', '../x']) {
+      assert.equal(claude.resumeCommand(inv, {}, bad), undefined, bad);
+    }
+  });
+
+  it('the shipped config.json resume templates continue the session', () => {
+    const registry = createAgentRegistry(repoConfig);
+    const id = '0f1e2d3c-aaaa-bbbb';
+    assert.match(
+      registry.get('claude').resumeCommand(inv, { model: 'opus' }, id) ?? '',
+      /^claude -p --output-format stream-json --verbose --model 'opus' --resume "0f1e2d3c-aaaa-bbbb" < "[^"]+" \| tee "[^"]+"$/m,
+    );
+    assert.match(
+      registry.get('claude').resumeCommand(inv, { driver: 'interactive' }, id) ?? '',
+      /^claude-step "[^"]+" "[^"]+" "[^"]+"  --resume "0f1e2d3c-aaaa-bbbb"$/m,
+    );
+    assert.match(
+      registry.get('codex').resumeCommand(inv, {}, id) ?? '',
+      /^codex --no-daemon exec resume --skip-git-repo-check --json  -o "[^"]+" "0f1e2d3c-aaaa-bbbb" - < "[^"]+" 2>&1 \| tee "[^"]+"$/,
+    );
   });
 });
 
@@ -172,14 +254,25 @@ describe('model settings', () => {
   it('refuses settings it cannot apply when the template has no {model_args} placeholder', () => {
     const registry = createAgentRegistry(config('claude -p < "{prompt_file}"', 'codex exec - < "{prompt_file}"'));
     assert.equal(registry.get('claude').command(inv, {}), withClaudeStepEnvironment(`claude -p < "${inv.promptFile}"`));
-    assert.throws(() => registry.get('claude').command(inv, { model: 'opus' }), /agents\.claude\.command has no \{model_args\}/);
-    assert.throws(() => registry.get('codex').command(inv, { effort: 'low' }), /agents\.codex\.command has no \{model_args\}/);
+    assert.throws(() => registry.get('claude').command(inv, { model: 'opus' }), /agents\.claude\.drivers\.batch\.command has no \{model_args\}/);
+    assert.throws(() => registry.get('codex').command(inv, { effort: 'low' }), /agents\.codex\.drivers\.batch\.command has no \{model_args\}/);
+    assert.throws(
+      () => registry.get('claude').resumeCommand(inv, { model: 'opus' }, 'sess-1'),
+      /agents\.claude\.drivers\.batch\.resume has no \{model_args\}/,
+    );
   });
 
   it('the shipped config.json templates apply model settings', () => {
     const registry = createAgentRegistry(repoConfig);
-    assert.match(registry.get('claude').command(inv, { model: 'opus', effort: 'high' }), /^claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort high\n\)$/m);
-    assert.match(registry.get('codex').command(inv, { model: 'gpt-5.5' }), /exec --skip-git-repo-check -m 'gpt-5.5' -o /);
+    assert.match(
+      registry.get('claude').command(inv, { model: 'opus', effort: 'high' }),
+      /^claude -p --output-format stream-json --verbose --model 'opus' --effort high < "[^"]+" \| tee "[^"]+"\n\)$/m,
+    );
+    assert.match(
+      registry.get('claude').command(inv, { model: 'opus', effort: 'high', driver: 'interactive' }),
+      /^claude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort high\n\)$/m,
+    );
+    assert.match(registry.get('codex').command(inv, { model: 'gpt-5.5' }), /exec --skip-git-repo-check --json -m 'gpt-5.5' -o /);
   });
 });
 
@@ -192,7 +285,8 @@ describe('agent catalog', () => {
       ...base,
       agents: {
         codex: { ...base.agents.codex, efforts: ['xhigh', 'low', 'high'] },
-        claude: base.agents.claude,
+        // Drivers come out in DRIVERS order, whatever order config.json lists them in.
+        claude: { ...base.agents.claude, drivers: { interactive: base.agents.claude.drivers.interactive, batch: base.agents.claude.drivers.batch } },
       } as AppConfig['agents'],
     };
     assert.deepEqual(createCatalog(reordered).all(), [
@@ -201,8 +295,17 @@ describe('agent catalog', () => {
         label: 'Claude Code',
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
+        drivers: ['batch', 'interactive'],
+        defaultDriver: 'batch',
       },
-      { id: 'codex', label: 'Codex', efforts: ['low', 'high', 'xhigh'], models: [{ id: 'gpt-5.5' }, { id: 'gpt-6-luna' }] },
+      {
+        id: 'codex',
+        label: 'Codex',
+        efforts: ['low', 'high', 'xhigh'],
+        models: [{ id: 'gpt-5.5' }, { id: 'gpt-6-luna' }],
+        drivers: ['batch'],
+        defaultDriver: 'batch',
+      },
     ]);
   });
 
@@ -212,6 +315,9 @@ describe('agent catalog', () => {
     assert.deepEqual(catalog.get('claude')?.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
     assert.deepEqual(catalog.get('codex')?.efforts, ['low', 'medium', 'high', 'xhigh']);
     assert.ok(catalog.get('claude')?.models.some((m) => m.id === 'opus'));
+    assert.deepEqual(catalog.get('claude')?.drivers, ['batch', 'interactive']);
+    assert.deepEqual(catalog.get('codex')?.drivers, ['batch']);
+    assert.equal(catalog.get('claude')?.defaultDriver, 'batch');
   });
 
   it('gets one agent, undefined for an unknown id, and hands out copies', () => {
@@ -220,39 +326,49 @@ describe('agent catalog', () => {
     assert.equal(catalog.get('gemini' as never), undefined);
     catalog.get('claude')!.models.push({ id: 'intruder' });
     catalog.all()[0].efforts.length = 0;
+    catalog.get('claude')!.drivers.length = 0;
     assert.deepEqual(catalog.get('claude')?.models.map((m) => m.id), ['sonnet', 'opus']);
     assert.deepEqual(catalog.get('claude')?.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(catalog.get('claude')?.drivers, ['batch', 'interactive']);
   });
 
   describe('settingsFor', () => {
     const catalog = createCatalog(templates);
 
     it('gives the preferred agent the step model and effort', () => {
-      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'claude'), { model: 'opus', effort: 'max' });
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'claude'), { model: 'opus', effort: 'max', driver: 'batch' });
       assert.deepEqual(catalog.settingsFor(step({ agent: 'codex', model: 'gpt-5.5', effort: 'high' }), 'codex'), {
         model: 'gpt-5.5',
         effort: 'high',
+        driver: 'batch',
       });
     });
 
     it('drops the model for a fallback agent but keeps an effort the fallback lists', () => {
-      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'high' }), 'codex'), { effort: 'high' });
-      assert.deepEqual(catalog.settingsFor(step({ agent: 'codex', model: 'gpt-5.5', effort: 'low' }), 'claude'), { effort: 'low' });
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'high' }), 'codex'), { effort: 'high', driver: 'batch' });
+      assert.deepEqual(catalog.settingsFor(step({ agent: 'codex', model: 'gpt-5.5', effort: 'low' }), 'claude'), { effort: 'low', driver: 'batch' });
     });
 
     it('drops an effort the fallback agent does not list', () => {
-      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'codex'), {});
-      assert.deepEqual(catalog.settingsFor(step({ effort: 'max' }), 'codex'), {});
+      assert.deepEqual(catalog.settingsFor(step({ model: 'opus', effort: 'max' }), 'codex'), { driver: 'batch' });
+      assert.deepEqual(catalog.settingsFor(step({ effort: 'max' }), 'codex'), { driver: 'batch' });
     });
 
-    it('is empty when the step leaves both to the agent defaults', () => {
-      assert.deepEqual(catalog.settingsFor(step(), 'claude'), {});
-      assert.deepEqual(catalog.settingsFor(step({ model: '', effort: undefined }), 'claude'), {});
-      assert.deepEqual(catalog.settingsFor(step(), 'codex'), {});
+    it("gives only the serving agent's default driver when the step leaves everything to the defaults", () => {
+      assert.deepEqual(catalog.settingsFor(step(), 'claude'), { driver: 'batch' });
+      assert.deepEqual(catalog.settingsFor(step({ model: '', effort: undefined }), 'claude'), { driver: 'batch' });
+      assert.deepEqual(catalog.settingsFor(step(), 'codex'), { driver: 'batch' });
+    });
+
+    it('keeps the step driver when the serving agent offers it, else uses that agent\'s default', () => {
+      assert.deepEqual(catalog.settingsFor(step({ driver: 'interactive' }), 'claude'), { driver: 'interactive' });
+      assert.deepEqual(catalog.settingsFor(step({ driver: 'batch' }), 'claude'), { driver: 'batch' });
+      // Claude out of quota: codex serves an interactive step with its own batch driver.
+      assert.deepEqual(catalog.settingsFor(step({ driver: 'interactive', effort: 'high' }), 'codex'), { effort: 'high', driver: 'batch' });
     });
 
     it('is empty for a script step', () => {
-      assert.deepEqual(catalog.settingsFor(step({ kind: 'script', model: 'opus', effort: 'high' }), 'claude'), {});
+      assert.deepEqual(catalog.settingsFor(step({ kind: 'script', model: 'opus', effort: 'high', driver: 'interactive' }), 'claude'), {});
     });
   });
 
@@ -314,6 +430,61 @@ describe('claude adapter', () => {
     assert.match(runClaudeTemplate('exit 7').stdout, /^exit=7$/m);
     const res = spawnSync('bash', ['-c', `${createAgentRegistry(config('true', 'codex')).get('claude').command(inv, {})}\necho "[$CLAUDE_STEP_NODE]"`], { encoding: 'utf8', env: { ...process.env, CLAUDE_STEP_NODE: '' } });
     assert.equal(res.stdout, '[]\n');
+  });
+
+  it('starts claude outside any Claude Code session the server was launched from, keeping user settings', () => {
+    const parentSession = {
+      CLAUDECODE: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'sdk-cli',
+      CLAUDE_CODE_SESSION_ID: 'parent',
+      CLAUDE_CODE_CHILD_SESSION: '1',
+      CLAUDE_CODE_SESSION_ATTENDED: '0',
+      CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/parent.sock',
+      CLAUDE_CODE_MESSAGING_TOKEN: 'secret',
+      CLAUDE_CODE_EXECPATH: '/parent/claude',
+      CLAUDE_PID: '1',
+      CLAUDE_EFFORT: 'medium',
+      AI_AGENT: 'claude-code_agent',
+    };
+    const command = createAgentRegistry(config('env', 'codex')).get('claude').command(inv, {});
+    const res = spawnSync('bash', ['-c', command], {
+      encoding: 'utf8',
+      env: { ...process.env, ...parentSession, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    for (const name of Object.keys(parentSession)) assert.doesNotMatch(res.stdout, new RegExp(`^${name}=`, 'm'), name);
+    assert.match(res.stdout, /^CLAUDE_CONFIG_DIR=\/kept\/config$/m);
+    assert.match(res.stdout, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
+  });
+
+  it('reads the session from the file the Stop hook wrote, before looking at the log', async () => {
+    const claude = createAgentRegistry(repoConfig).get('claude');
+    await writeFile(path.join(path.dirname(inv.lastMessageFile), 'session'), 'from-hook\n');
+    await writeFile(inv.logFile, CLAUDE_LOG);
+    assert.equal(await claude.readSession(inv), 'from-hook');
+  });
+
+  it('reads the session from a stream-json log: the last init or result event', async () => {
+    const claude = createAgentRegistry(repoConfig).get('claude');
+    await writeFile(path.join(path.dirname(inv.lastMessageFile), 'session'), ' \n');
+    await writeFile(inv.logFile, CLAUDE_LOG);
+    assert.equal(await claude.readSession(inv), 'sess-1');
+
+    const resumed = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'first' }),
+      JSON.stringify({ type: 'assistant', message: { content: [] }, session_id: 'not-this-one' }),
+      JSON.stringify({ type: 'result', result: 'ok', session_id: 'second' }),
+      JSON.stringify({ type: 'user', session_id: 'nor-this' }),
+      '',
+    ].join('\n');
+    assert.equal(extractClaudeSession(resumed), 'second');
+  });
+
+  it('has no session when neither the file nor the log names one', async () => {
+    const claude = createAgentRegistry(repoConfig).get('claude');
+    assert.equal(await claude.readSession(inv), undefined);
+    await writeFile(inv.logFile, 'claude-step: interactive claude in tmux pane %3\n{"type":"result","result":"x"}\n');
+    assert.equal(await claude.readSession(inv), undefined);
   });
 
   it('reads the last-message file the Stop hook wrote before looking at the log', async () => {
@@ -400,6 +571,30 @@ describe('codex adapter', () => {
     assert.equal(await codex.readLastMessage(inv), undefined);
     await writeFile(inv.lastMessageFile, '  \n');
     assert.equal(await codex.readLastMessage(inv), undefined);
+  });
+});
+
+describe('codex adapter sessions', () => {
+  it('reads the thread id of the thread.started event in `codex exec --json` output', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    await writeFile(
+      inv.logFile,
+      [
+        'Reading prompt from stdin...',
+        JSON.stringify({ type: 'thread.started', thread_id: '01a15ea2-7c3e-4b5d' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done.' } }),
+        '{"type":"turn.compl',
+      ].join('\n'),
+    );
+    assert.equal(await codex.readSession(inv), '01a15ea2-7c3e-4b5d');
+  });
+
+  it('has no session for plain-text output or a missing log', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    assert.equal(await codex.readSession(inv), undefined);
+    await writeFile(inv.logFile, 'codex\nthread.started thread_id: x\n{"type":"thread.started"}\n');
+    assert.equal(await codex.readSession(inv), undefined);
   });
 });
 

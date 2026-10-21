@@ -1,8 +1,8 @@
 // Loads and validates config.json. Plain checks only; every problem is reported at once.
 
 import { readFileSync } from 'node:fs';
-import { AGENT_IDS, EFFORT_LEVELS, type AgentId } from '../shared/types';
-import type { AgentConfig, AppConfig } from './interfaces';
+import { AGENT_IDS, DRIVERS, EFFORT_LEVELS, type AgentId, type Driver } from '../shared/types';
+import type { AgentConfig, AppConfig, DriverConfig } from './interfaces';
 
 const DEFAULTS = { port: 3001, tickMs: 2000, maxStepsPerRun: 30 } as const;
 
@@ -22,6 +22,10 @@ function isObject(value: unknown): value is Json {
 
 function isAgentId(value: unknown): value is AgentId {
   return typeof value === 'string' && (AGENT_IDS as string[]).includes(value);
+}
+
+function isDriver(value: unknown): value is Driver {
+  return typeof value === 'string' && (DRIVERS as string[]).includes(value);
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -71,6 +75,73 @@ function parseEfforts(id: AgentId, raw: unknown, problems: string[]): string[] {
     }
   });
   return efforts;
+}
+
+const SESSION = '{session}';
+
+/**
+ * `drivers` maps each driver the agent offers to its command template and an optional resume
+ * template. Only a resume template gets {session}, and it must use it.
+ */
+function parseDrivers(id: AgentId, raw: unknown, problems: string[]): AgentConfig['drivers'] {
+  const where = `agents.${id}.drivers`;
+  const known = DRIVERS.join(', ');
+  const drivers: AgentConfig['drivers'] = {};
+  if (raw === undefined) {
+    problems.push(`${where} is missing (expected an object keyed by: ${known})`);
+    return drivers;
+  }
+  if (!isObject(raw) || Object.keys(raw).length === 0) {
+    problems.push(`${where} must be a non-empty object keyed by: ${known} (got ${show(raw)})`);
+    return drivers;
+  }
+  for (const [key, entry] of Object.entries(raw)) {
+    const at = `${where}.${key}`;
+    if (!isDriver(key)) {
+      problems.push(`${at} is not a known driver (expected one of: ${known})`);
+      continue;
+    }
+    if (!isObject(entry)) {
+      problems.push(`${at} must be an object with a command (got ${show(entry)})`);
+      continue;
+    }
+    const { command, resume } = entry;
+    let ok = true;
+    if (command === undefined) {
+      problems.push(`${at}.command is missing`);
+      ok = false;
+    } else if (!isNonEmptyString(command)) {
+      problems.push(`${at}.command must be a non-empty string (got ${show(command)})`);
+      ok = false;
+    } else if (command.includes(SESSION)) {
+      problems.push(`${at}.command must not use ${SESSION}; only a resume template gets it`);
+      ok = false;
+    }
+    if (resume !== undefined) {
+      if (!isNonEmptyString(resume)) {
+        problems.push(`${at}.resume must be a non-empty string when given (got ${show(resume)})`);
+        ok = false;
+      } else if (!resume.includes(SESSION)) {
+        problems.push(`${at}.resume has no ${SESSION} placeholder, so it cannot continue a session`);
+        ok = false;
+      }
+    }
+    if (!ok) continue;
+    const driver: DriverConfig = { command: command as string };
+    if (resume !== undefined) driver.resume = resume as string;
+    drivers[key] = driver;
+  }
+  return drivers;
+}
+
+function parseDefaultDriver(id: AgentId, raw: unknown, drivers: AgentConfig['drivers'], problems: string[]): Driver {
+  const offered = DRIVERS.filter((d) => drivers[d] !== undefined).join(', ');
+  if (raw === undefined) {
+    problems.push(`agents.${id}.defaultDriver is missing (expected one of its drivers: ${offered})`);
+  } else if (!isDriver(raw) || drivers[raw] === undefined) {
+    problems.push(`agents.${id}.defaultDriver must be one of its drivers: ${offered} (got ${show(raw)})`);
+  }
+  return raw as Driver;
 }
 
 /** `owners` maps every model id seen so far to its agent: a model belongs to exactly one agent. */
@@ -148,15 +219,18 @@ function parseAgents(raw: unknown, problems: string[]): Record<AgentId, AgentCon
       problems.push(`agents.${id} must be an object (got ${show(entry)})`);
       continue;
     }
-    const { label, command, weeklyQuota } = entry;
+    const { label, weeklyQuota } = entry;
     if (label === undefined) problems.push(`agents.${id}.label is missing`);
     else if (!isNonEmptyString(label)) {
       problems.push(`agents.${id}.label must be a non-empty string (got ${show(label)})`);
     }
-    if (command === undefined) problems.push(`agents.${id}.command is missing`);
-    else if (!isNonEmptyString(command)) {
-      problems.push(`agents.${id}.command must be a non-empty string (got ${show(command)})`);
+    if (entry.command !== undefined) {
+      problems.push(
+        `agents.${id}.command is no longer supported; move it to agents.${id}.drivers.<driver>.command (drivers: ${DRIVERS.join(', ')})`,
+      );
     }
+    const drivers = parseDrivers(id, entry.drivers, problems);
+    const defaultDriver = parseDefaultDriver(id, entry.defaultDriver, drivers, problems);
     const efforts = parseEfforts(id, entry.efforts, problems);
     const models = parseModels(id, entry.models, owners, problems);
     if (weeklyQuota === undefined) problems.push(`agents.${id}.weeklyQuota is missing`);
@@ -165,7 +239,8 @@ function parseAgents(raw: unknown, problems: string[]): Record<AgentId, AgentCon
     }
     agents[id] = {
       label: label as string,
-      command: command as string,
+      drivers,
+      defaultDriver,
       efforts,
       models,
       weeklyQuota: weeklyQuota as number,
@@ -222,6 +297,10 @@ export function loadConfig(path: string): AppConfig {
     agents: parseAgents(raw.agents, problems),
     fallback: parseFallback(raw.fallback, problems),
   };
+  if (raw.onRequest !== undefined) {
+    if (isNonEmptyString(raw.onRequest)) config.onRequest = raw.onRequest;
+    else problems.push(`onRequest must be a non-empty string when given (got ${show(raw.onRequest)})`);
+  }
 
   if (problems.length > 0) {
     throw new Error(`Invalid config file ${path}:\n${problems.map((p) => `  - ${p}`).join('\n')}`);

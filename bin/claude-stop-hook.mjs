@@ -1,14 +1,19 @@
 // @ts-check
-// Stop hook for an interactive claude step (see bin/claude-step). Plain Node, no dependencies.
+// Hooks for an interactive claude step (see bin/claude-step). Plain Node, no dependencies.
 //
-//   claude-stop-hook.mjs --last-message-file F --transcript-path-file T --pane P [--exit-delay-ms N]
+//   claude-stop-hook.mjs --last-message-file F --transcript-path-file T --session-file I --pane P [--exit-delay-ms N]
 //     The Stop hook itself. Reads the hook JSON on stdin, writes `last_assistant_message`
-//     atomically to F and `transcript_path` to T, then types `/exit` into tmux pane P after
-//     N ms from a detached process, so claude can finish the hook before the keys arrive.
-//     Never exits 2: that would stop claude from stopping.
+//     atomically to F, `transcript_path` to T and `session_id` to I, then types `/exit` into
+//     tmux pane P after N ms from a detached process, so claude can finish the hook before the
+//     keys arrive. Never exits 2: that would stop claude from stopping.
 //
 //   claude-stop-hook.mjs --write-settings S <same options>
-//     Writes the claude settings file S with this hook as its one Stop hook.
+//     Writes the claude settings file S with this hook as its one Stop hook, and a PreToolUse
+//     hook on AskUserQuestion that runs this script with --deny-ask.
+//
+//   claude-stop-hook.mjs --deny-ask
+//     The PreToolUse hook: denies AskUserQuestion, since nobody watches the pane to answer it,
+//     and tells the model to end its turn with an ASK: line instead.
 //
 //   claude-stop-hook.mjs --send-exit --tmux-bin B --pane P [--exit-delay-ms N]
 //     The detached sender: waits N ms, then uses the captured tmux executable B.
@@ -21,6 +26,9 @@ import { fileURLToPath } from 'node:url';
 const SELF = fileURLToPath(import.meta.url);
 const DEFAULT_EXIT_DELAY_MS = 1000;
 const HOOK_TIMEOUT_S = 30;
+const DENY_ASK_REASON =
+  'Nobody is watching this terminal, so AskUserQuestion gets no answer. ' +
+  'Write what you need in your final message and end your turn with an ASK: line, as # How to finish describes.';
 
 /** @param {string[]} argv */
 function parseOptions(argv) {
@@ -67,11 +75,18 @@ function writeSettings(options) {
     SELF,
     '--last-message-file', required(options, 'last-message-file'),
     '--transcript-path-file', required(options, 'transcript-path-file'),
+    '--session-file', required(options, 'session-file'),
     '--pane', required(options, 'pane'),
     '--exit-delay-ms', String(exitDelayMs(options)),
   ];
+  const denyAsk = [process.execPath, SELF, '--deny-ask'];
   const settings = {
-    hooks: { Stop: [{ hooks: [{ type: 'command', command: words.map(singleQuote).join(' '), timeout: HOOK_TIMEOUT_S }] }] },
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: words.map(singleQuote).join(' '), timeout: HOOK_TIMEOUT_S }] }],
+      PreToolUse: [
+        { matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: denyAsk.map(singleQuote).join(' '), timeout: HOOK_TIMEOUT_S }] },
+      ],
+    },
   };
   writeAtomically(required(options, 'write-settings'), `${JSON.stringify(settings, null, 2)}\n`);
 }
@@ -123,15 +138,26 @@ function onStop(options) {
     if (typeof payload?.transcript_path === 'string') {
       writeAtomically(required(options, 'transcript-path-file'), payload.transcript_path);
     }
+    if (typeof payload?.session_id === 'string' && payload.session_id.trim() !== '') {
+      writeAtomically(required(options, 'session-file'), payload.session_id);
+    }
   } finally {
     // The step must end whatever happened above; the wrapper reports a missing message.
     scheduleExit(pane, exitDelayMs(options));
   }
 }
 
+function denyAsk() {
+  const decision = {
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: DENY_ASK_REASON },
+  };
+  process.stdout.write(`${JSON.stringify(decision)}\n`);
+}
+
 const options = parseOptions(process.argv.slice(2));
 try {
-  if (options['write-settings']) writeSettings(options);
+  if (options['deny-ask']) denyAsk();
+  else if (options['write-settings']) writeSettings(options);
   else if (options['send-exit']) sendExit(options);
   else onStop(options);
 } catch (err) {

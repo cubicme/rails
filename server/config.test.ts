@@ -27,7 +27,11 @@ function valid(claude: RawAgent = {}, codex: RawAgent = {}): Record<string, unkn
       // `undefined` values vanish in JSON.stringify, so a patch can remove a field.
       claude: {
         label: 'Claude Code',
-        command: 'claude -p {model_args} < "{prompt_file}"',
+        drivers: {
+          batch: { command: 'claude -p {model_args} < "{prompt_file}"', resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"' },
+          interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
+        },
+        defaultDriver: 'batch',
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         models: ['sonnet', { id: 'opus', label: 'Opus' }],
         weeklyQuota: 10,
@@ -35,7 +39,8 @@ function valid(claude: RawAgent = {}, codex: RawAgent = {}): Record<string, unkn
       },
       codex: {
         label: 'Codex',
-        command: 'codex exec {model_args} - < "{prompt_file}"',
+        drivers: { batch: { command: 'codex exec {model_args} - < "{prompt_file}"' } },
+        defaultDriver: 'batch',
         efforts: ['low', 'medium', 'high', 'xhigh'],
         models: ['gpt-5.5'],
         weeklyQuota: 10,
@@ -63,6 +68,78 @@ describe('loadConfig', () => {
     assert.ok(config.agents.claude.efforts.includes('max'));
     assert.ok(!config.agents.codex.efforts.includes('max'));
     assert.ok(config.agents.codex.models.length > 0);
+    assert.deepEqual(Object.keys(config.agents.claude.drivers), ['batch', 'interactive']);
+    assert.equal(config.agents.claude.defaultDriver, 'batch');
+    assert.match(config.agents.claude.drivers.batch?.resume ?? '', /--resume "\{session\}"/);
+    assert.deepEqual(Object.keys(config.agents.codex.drivers), ['batch']);
+    assert.equal(config.onRequest, undefined);
+  });
+
+  it('keeps drivers, their resume templates and the default driver', () => {
+    const config = loadConfig(write(valid()));
+    assert.deepEqual(config.agents.claude.drivers, {
+      batch: { command: 'claude -p {model_args} < "{prompt_file}"', resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"' },
+      interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
+    });
+    assert.equal(config.agents.claude.defaultDriver, 'batch');
+    assert.equal(loadConfig(write(valid({ defaultDriver: 'interactive' }))).agents.claude.defaultDriver, 'interactive');
+  });
+
+  it('rejects the old command key and names drivers', () => {
+    const message = problems(valid({ command: 'claude -p' }));
+    assert.match(
+      message,
+      /agents\.claude\.command is no longer supported; move it to agents\.claude\.drivers\.<driver>\.command \(drivers: batch, interactive\)/,
+    );
+  });
+
+  it('rejects missing, empty or non-object drivers', () => {
+    assert.match(problems(valid({ drivers: undefined })), /agents\.claude\.drivers is missing/);
+    assert.match(problems(valid({ drivers: {} })), /agents\.claude\.drivers must be a non-empty object/);
+    assert.match(problems(valid({}, { drivers: ['batch'] })), /agents\.codex\.drivers must be a non-empty object/);
+  });
+
+  it('rejects an unknown driver key and a driver that is not an object', () => {
+    const message = problems(valid({}, { drivers: { batch: { command: 'codex' }, tmux: { command: 'x' }, interactive: 'codex' } }));
+    assert.match(message, /agents\.codex\.drivers\.tmux is not a known driver \(expected one of: batch, interactive\)/);
+    assert.match(message, /agents\.codex\.drivers\.interactive must be an object with a command \(got "codex"\)/);
+  });
+
+  it('rejects a missing or blank driver command, and {session} in a command', () => {
+    assert.match(problems(valid({}, { drivers: { batch: {} } })), /agents\.codex\.drivers\.batch\.command is missing/);
+    assert.match(problems(valid({}, { drivers: { batch: { command: ' ' } } })), /agents\.codex\.drivers\.batch\.command must be a non-empty string/);
+    assert.match(
+      problems(valid({}, { drivers: { batch: { command: 'codex --resume {session}' } } })),
+      /agents\.codex\.drivers\.batch\.command must not use \{session\}; only a resume template gets it/,
+    );
+  });
+
+  it('rejects a resume template that is blank or has no {session}', () => {
+    assert.match(
+      problems(valid({}, { drivers: { batch: { command: 'codex', resume: 'codex resume' } } })),
+      /agents\.codex\.drivers\.batch\.resume has no \{session\} placeholder/,
+    );
+    assert.match(
+      problems(valid({}, { drivers: { batch: { command: 'codex', resume: '' } } })),
+      /agents\.codex\.drivers\.batch\.resume must be a non-empty string when given/,
+    );
+  });
+
+  it('rejects a missing default driver, or one the agent does not have', () => {
+    assert.match(
+      problems(valid({ defaultDriver: undefined })),
+      /agents\.claude\.defaultDriver is missing \(expected one of its drivers: batch, interactive\)/,
+    );
+    assert.match(
+      problems(valid({}, { defaultDriver: 'interactive' })),
+      /agents\.codex\.defaultDriver must be one of its drivers: batch \(got "interactive"\)/,
+    );
+  });
+
+  it('keeps an onRequest command and rejects a blank one', () => {
+    assert.equal(loadConfig(write({ ...valid(), onRequest: 'terminal-notifier -message "$WF_REQUEST_TITLE"' })).onRequest, 'terminal-notifier -message "$WF_REQUEST_TITLE"');
+    assert.match(problems({ ...valid(), onRequest: ' ' }), /onRequest must be a non-empty string when given \(got " "\)/);
+    assert.match(problems({ ...valid(), onRequest: 3 }), /onRequest must be a non-empty string when given/);
   });
 
   it('keeps label, efforts and models, and normalizes model objects', () => {

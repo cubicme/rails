@@ -4,10 +4,15 @@
 #
 #   claude-step <prompt_file> <last_message_file> <log_file> [claude args...]
 #
-# Installs one Stop hook (bin/claude-stop-hook.mjs) that writes claude's final message to
-# <last_message_file> and then types /exit into this pane. When claude has exited, the
-# session transcript is appended to <log_file>. Exits non-zero when no final message was
-# written (interrupted, crashed, or never got past a dialog).
+# Installs a Stop hook (bin/claude-stop-hook.mjs) that writes claude's final message to
+# <last_message_file> and its session id to <step dir>/session (the resume token; pass
+# `--resume <id>` among the claude args to continue that session), then types /exit into
+# this pane. A PreToolUse hook denies AskUserQuestion, which nobody would answer. When
+# claude has exited, the session transcript is appended to <log_file>. Exits non-zero when
+# no final message was written (interrupted, crashed, or never got past a dialog).
+#
+# The server runs this inside a subshell that unsets the variables of any Claude Code
+# session it was started from (see withClaudeStepEnvironment in server/agents/claude.ts).
 #
 # Environment: TMUX_PANE (set by tmux, required), CLAUDE_STEP_NODE (node binary for the
 # hook, default `node` on PATH), CLAUDE_STEP_EXIT_DELAY_MS (wait before /exit, default 1000).
@@ -38,22 +43,17 @@ fi
 step_dir=$(dirname "$last_message_file")
 settings_file=$step_dir/claude-settings.json
 transcript_path_file=$step_dir/claude-transcript-path
-rm -f "$last_message_file" "$transcript_path_file"
+session_file=$step_dir/session
+rm -f "$last_message_file" "$transcript_path_file" "$session_file"
 
 "$node" "$bin_dir/claude-stop-hook.mjs" --write-settings "$settings_file" \
   --last-message-file "$last_message_file" \
   --transcript-path-file "$transcript_path_file" \
+  --session-file "$session_file" \
   --pane "$TMUX_PANE" \
   --exit-delay-ms "${CLAUDE_STEP_EXIT_DELAY_MS:-1000}" || exit 2
 
 echo "claude-step: interactive claude in tmux pane $TMUX_PANE; the transcript is appended here when claude exits" > "$log_file"
-
-# The server or the tmux server may have been started from inside a Claude Code session.
-# Its session variables would make this claude start as that session's SDK child, which
-# has no interactive tool set (no Artifact). User settings (CLAUDE_CONFIG_DIR, ANTHROPIC_*) stay.
-unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION \
-  CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN \
-  CLAUDE_CODE_EXECPATH CLAUDE_PID CLAUDE_EFFORT AI_AGENT
 
 # Foreground, so claude gets the pane's TTY. Not exec: the steps below run after it exits.
 claude "$@" --settings "$settings_file" "$(cat "$prompt_file")"

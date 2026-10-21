@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { withClaudeStepEnvironment } from './claude';
 
 const BIN = fileURLToPath(new URL('../../bin/', import.meta.url));
 const HOOK = path.join(BIN, 'claude-stop-hook.mjs');
@@ -72,17 +73,27 @@ function runHook(stdin: string, pane = '%7') {
   senderScheduled = true;
   return spawnSync(
     process.execPath,
-    [HOOK, '--last-message-file', path.join(tmp, 'last.md'), '--transcript-path-file', path.join(tmp, 'transcript-path'), '--pane', pane, '--exit-delay-ms', '0'],
+    [
+      HOOK,
+      '--last-message-file', path.join(tmp, 'last.md'),
+      '--transcript-path-file', path.join(tmp, 'transcript-path'),
+      '--session-file', path.join(tmp, 'session'),
+      '--pane', pane,
+      '--exit-delay-ms', '0',
+    ],
     { input: stdin, env: env(), encoding: 'utf8' },
   );
 }
 
 describe('claude Stop hook', () => {
-  it('saves the final message atomically and the transcript path, then types /exit into the pane', async () => {
-    const res = runHook(JSON.stringify({ hook_event_name: 'Stop', last_assistant_message: 'FOUND\nOUTCOME: ok', transcript_path: '/t/s.jsonl' }));
+  it('saves the final message, the transcript path and the session id atomically, then types /exit into the pane', async () => {
+    const res = runHook(
+      JSON.stringify({ hook_event_name: 'Stop', last_assistant_message: 'FOUND\nOUTCOME: ok', transcript_path: '/t/s.jsonl', session_id: 'sess-42' }),
+    );
     assert.equal(res.status, 0, res.stderr);
     assert.equal(await readFile(path.join(tmp, 'last.md'), 'utf8'), 'FOUND\nOUTCOME: ok');
     assert.equal(await readFile(path.join(tmp, 'transcript-path'), 'utf8'), '/t/s.jsonl');
+    assert.equal(await readFile(path.join(tmp, 'session'), 'utf8'), 'sess-42');
     assert.deepEqual((await readdir(tmp)).filter((f) => f.includes('.tmp')), []);
     assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
   });
@@ -91,7 +102,25 @@ describe('claude Stop hook', () => {
     const res = runHook(JSON.stringify({ last_assistant_message: '', transcript_path: '/t/s.jsonl' }));
     assert.equal(res.status, 0, res.stderr);
     assert.equal(existsSync(path.join(tmp, 'last.md')), false);
+    assert.equal(existsSync(path.join(tmp, 'session')), false, 'no session_id, no session file');
     assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
+  });
+
+  it('answers AskUserQuestion with a deny that points the model at the ASK line', () => {
+    const res = spawnSync(process.execPath, [HOOK, '--deny-ask'], {
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: {} }),
+      env: env(),
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          'Nobody is watching this terminal, so AskUserQuestion gets no answer. Write what you need in your final message and end your turn with an ASK: line, as # How to finish describes.',
+      },
+    });
   });
 
   it('reports unreadable input as a non-blocking error and still ends the session', async () => {
@@ -139,12 +168,19 @@ describe('claude Stop hook', () => {
     assert.deepEqual(await tmuxCalls(), []);
   });
 
-  it('writes a settings file whose one Stop hook command calls this hook with its arguments quoted', async () => {
+  it('writes a settings file whose Stop hook and AskUserQuestion hook call this hook with their arguments quoted', async () => {
     const settingsFile = path.join(tmp, 'settings.json');
     const last = path.join(tmp, "it's last.md");
     const res = spawnSync(
       process.execPath,
-      [HOOK, '--write-settings', settingsFile, '--last-message-file', last, '--transcript-path-file', path.join(tmp, 'tp'), '--pane', '%3', '--exit-delay-ms', '250'],
+      [
+        HOOK, '--write-settings', settingsFile,
+        '--last-message-file', last,
+        '--transcript-path-file', path.join(tmp, 'tp'),
+        '--session-file', path.join(tmp, 'session'),
+        '--pane', '%3',
+        '--exit-delay-ms', '250',
+      ],
       { env: env(), encoding: 'utf8' },
     );
     assert.equal(res.status, 0, res.stderr);
@@ -161,10 +197,30 @@ describe('claude Stop hook', () => {
       HOOK,
       '--last-message-file', last,
       '--transcript-path-file', path.join(tmp, 'tp'),
+      '--session-file', path.join(tmp, 'session'),
       '--pane', '%3',
       '--exit-delay-ms', '250',
     ]);
     assert.ok(hook.command.startsWith(`'${process.execPath}' `), hook.command);
+
+    assert.equal(settings.hooks.PreToolUse.length, 1);
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'AskUserQuestion');
+    const deny = settings.hooks.PreToolUse[0].hooks[0];
+    assert.equal(deny.type, 'command');
+    assert.equal(typeof deny.timeout, 'number');
+    const denyArgv = spawnSync('sh', ['-c', deny.command.replace(/^'[^']*'/, `printf '%s\\n'`)], { encoding: 'utf8' });
+    assert.deepEqual(denyArgv.stdout.split('\n').slice(0, -1), [HOOK, '--deny-ask']);
+    assert.match(spawnSync('sh', ['-c', deny.command], { input: '{}', encoding: 'utf8' }).stdout, /"permissionDecision":"deny"/);
+  });
+
+  it('refuses to write settings without a session file', () => {
+    const res = spawnSync(
+      process.execPath,
+      [HOOK, '--write-settings', path.join(tmp, 's.json'), '--last-message-file', 'l', '--transcript-path-file', 't', '--pane', '%3'],
+      { env: env(), encoding: 'utf8' },
+    );
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /--session-file is required/);
   });
 });
 
@@ -184,7 +240,7 @@ async function stubClaude(): Promise<void> {
       'for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done',
       'if [ "${STUB_CLAUDE_STOP:-1}" = 1 ]; then',
       `  cmd=$("${process.execPath}" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hooks.Stop[0].hooks[0].command)' "$settings")`,
-      `  "${process.execPath}" -e 'console.log(JSON.stringify({ last_assistant_message: process.argv[1], transcript_path: process.argv[2] }))' "$STUB_CLAUDE_MESSAGE" "$STUB_TRANSCRIPT" | sh -c "$cmd"`,
+      `  "${process.execPath}" -e 'console.log(JSON.stringify({ last_assistant_message: process.argv[1], transcript_path: process.argv[2], session_id: "stub-session" }))' "$STUB_CLAUDE_MESSAGE" "$STUB_TRANSCRIPT" | sh -c "$cmd"`,
       'fi',
       'exit "${STUB_CLAUDE_EXIT:-0}"',
       '',
@@ -211,8 +267,14 @@ describe('claude-step wrapper', () => {
     await writeFile(path.join(tmp, 'transcript.jsonl'), TRANSCRIPT);
   });
 
-  function runWrapper(extraEnv: Record<string, string> = {}, args: string[] = [files.prompt, files.last, files.log, '--model', 'haiku', '--effort', 'low']) {
-    const res = spawnSync(WRAPPER, args, {
+  function runWrapper(
+    extraEnv: Record<string, string> = {},
+    args: string[] = [files.prompt, files.last, files.log, '--model', 'haiku', '--effort', 'low'],
+    viaAdapter = false,
+  ) {
+    // Through the adapter, the wrapper runs inside withClaudeStepEnvironment, as run.sh runs it.
+    const command = viaAdapter ? withClaudeStepEnvironment(`claude-step ${args.map((a) => JSON.stringify(a)).join(' ')}`) : undefined;
+    const res = spawnSync(command ? 'bash' : WRAPPER, command ? ['-c', command] : args, {
       env: env({
         TMUX_PANE: '%9',
         CLAUDE_STEP_NODE: process.execPath,
@@ -232,16 +294,19 @@ describe('claude-step wrapper', () => {
     return (await readFile(path.join(tmp, 'claude-args'), 'utf8')).split('\0').slice(0, -1);
   }
 
-  it('runs claude on the prompt with the model args and its Stop hook, and leaves message and transcript', async () => {
+  it('runs claude on the prompt with the model args and its Stop hook, and leaves message, session and transcript', async () => {
     const res = runWrapper();
     assert.equal(res.status, 0, res.stderr);
     assert.equal(await readFile(files.last, 'utf8'), 'FOUND');
+    assert.equal(await readFile(path.join(path.dirname(files.last), 'session'), 'utf8'), 'stub-session');
 
     const args = await claudeArgs();
     const prompt = await readFile(files.prompt, 'utf8');
     assert.deepEqual(args, ['--model', 'haiku', '--effort', 'low', '--settings', args[5], prompt]);
     assert.equal(path.dirname(args[5]), path.dirname(files.last), 'the settings file lives in the step dir');
-    assert.match(await readFile(args[5], 'utf8'), /"Stop"/);
+    const settings = await readFile(args[5], 'utf8');
+    assert.match(settings, /"Stop"/);
+    assert.match(settings, /"PreToolUse"/);
 
     const log = await readFile(files.log, 'utf8');
     const [header, ...rest] = log.split('\n');
@@ -264,12 +329,19 @@ describe('claude-step wrapper', () => {
       CLAUDE_EFFORT: 'medium',
       AI_AGENT: 'claude-code_agent',
     };
-    const res = runWrapper({ ...parentSession, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' });
+    const res = runWrapper({ ...parentSession, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' }, undefined, true);
     assert.equal(res.status, 0, res.stderr);
     const seen = await readFile(path.join(tmp, 'claude-args.env'), 'utf8');
     for (const name of Object.keys(parentSession)) assert.doesNotMatch(seen, new RegExp(`^${name}=`, 'm'), name);
     assert.match(seen, /^CLAUDE_CONFIG_DIR=\/kept\/config$/m);
     assert.match(seen, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
+  });
+
+  it('passes a --resume to claude, so a continuation continues the session', async () => {
+    const res = runWrapper({}, [files.prompt, files.last, files.log, '--model', 'haiku', '--resume', 'sess-7']);
+    assert.equal(res.status, 0, res.stderr);
+    const args = await claudeArgs();
+    assert.deepEqual(args.slice(0, 5), ['--model', 'haiku', '--resume', 'sess-7', '--settings']);
   });
 
   it('forwards no model args when the step uses the defaults', async () => {
@@ -281,11 +353,14 @@ describe('claude-step wrapper', () => {
   });
 
   it('fails the step when claude ends without the hook writing a last message', async () => {
+    const sessionFile = path.join(path.dirname(files.last), 'session');
     await writeFile(files.last, 'stale message from an earlier attempt');
+    await writeFile(sessionFile, 'stale-session');
     const res = runWrapper({ STUB_CLAUDE_STOP: '0' });
     assert.equal(res.status, 1);
     assert.match(res.stderr, /no last message/);
     assert.equal(existsSync(files.last), false, 'a stale message is removed before claude starts');
+    assert.equal(existsSync(sessionFile), false, 'a stale session is removed before claude starts');
   });
 
   it('keeps the exit code of a failing claude', async () => {

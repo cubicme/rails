@@ -1,5 +1,5 @@
 // User journey for an interactive claude step, end to end below the engine: the shipped
-// config.json command, the real claude adapter and executor, a real tmux server on a private
+// config.json interactive driver, the real claude adapter and executor, a real tmux server on a private
 // socket, and the bin/ scripts. Only `claude` is a stub: it plays the Stop hook from its
 // --settings file and then, like the real CLI, waits at its prompt until /exit is typed.
 
@@ -37,7 +37,7 @@ async function writeStubClaude(dir: string): Promise<void> {
       `printf '%s\\n' '{"type":"assistant","isSidechain":false,"message":{"content":[{"type":"text","text":"from the transcript"}]}}' > "$STUB_DIR/transcript.jsonl"`,
       '[ "${STUB_CLAUDE_STOP:-1}" = 0 ] && exit 0',
       `cmd=$('${node}' -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hooks.Stop[0].hooks[0].command)' "$settings")`,
-      `'${node}' -e 'console.log(JSON.stringify({ hook_event_name: "Stop", last_assistant_message: process.argv[1], transcript_path: process.argv[2] }))' "$STUB_MESSAGE" "$STUB_DIR/transcript.jsonl" | sh -c "$cmd"`,
+      `'${node}' -e 'console.log(JSON.stringify({ hook_event_name: "Stop", last_assistant_message: process.argv[1], transcript_path: process.argv[2], session_id: "journey-session" }))' "$STUB_MESSAGE" "$STUB_DIR/transcript.jsonl" | sh -c "$cmd"`,
       'while read -r -t 15 line; do [ "$line" = /exit ] && exit 0; done',
       'exit 9',
       '',
@@ -81,7 +81,7 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
       cwd,
     };
     await writeFile(inv.promptFile, 'Reply with FOUND or MISSING.\n');
-    await executor.runStep({ runId, stepIndex, cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, { model: 'haiku' }) });
+    await executor.runStep({ runId, stepIndex, cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, { model: 'haiku', driver: 'interactive' }) });
     const code = await waitForExit(() => executor.stepExit(stepDir));
     return { inv, code };
   }
@@ -90,6 +90,8 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
   const done = await runClaudeStep(0);
   assert.equal(done.code, 0, `exit code; log:\n${await readFile(done.inv.logFile, 'utf8').catch(() => '(none)')}`);
   assert.equal(await claude.readLastMessage(done.inv), FINAL_MESSAGE);
+  assert.equal(await readFile(path.join(path.dirname(done.inv.lastMessageFile), 'session'), 'utf8'), 'journey-session');
+  assert.equal(await claude.readSession(done.inv), 'journey-session', 'the continuation can resume this session');
   assert.equal(await readFile(path.join(stubs, 'stdin-kind'), 'utf8'), 'tty\n', 'claude runs on the pane TTY');
   const argv = (await readFile(path.join(stubs, 'argv'), 'utf8')).split('\0').slice(0, -1);
   assert.deepEqual(argv.slice(0, 2), ['--model', 'haiku']);
@@ -105,4 +107,5 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
   const crashed = await runClaudeStep(1, { STUB_CLAUDE_STOP: '0' });
   assert.equal(crashed.code, 1);
   assert.equal(await claude.readLastMessage(crashed.inv), undefined);
+  assert.equal(await claude.readSession(crashed.inv), undefined);
 });

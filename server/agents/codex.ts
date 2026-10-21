@@ -1,5 +1,7 @@
-// Codex CLI adapter. The configured command runs `codex exec ... -o {last_message_file}`,
-// so the final message is read from that file rather than parsed from the log.
+// Codex CLI adapter, batch driver only. The configured command runs
+// `codex exec --json ... -o {last_message_file}`, so the final message is read from that
+// file rather than parsed from the log, and the thread id (the resume token) from the
+// `thread.started` event of the JSONL log.
 
 import { readFile } from 'node:fs/promises';
 import type { ModelSettings } from '../../shared/types';
@@ -17,11 +19,39 @@ export function codexModelArgs(settings: ModelSettings): string {
   return args.join(' ');
 }
 
-/** `command` renders the configured template (see createAgentRegistry). */
-export function createCodexAdapter(command: AgentAdapter['command']): AgentAdapter {
+/**
+ * Thread id from `codex exec --json` output: the `thread_id` of the first `thread.started`
+ * event. A resumed thread starts with the same id. Undefined for plain-text output.
+ */
+export function extractCodexThread(log: string): string | undefined {
+  for (const rawLine of log.split('\n')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue; // Not JSON or a partial line still being written.
+    }
+    const { type, thread_id: threadId } = (event ?? {}) as Record<string, unknown>;
+    if (type === 'thread.started' && typeof threadId === 'string' && threadId !== '') return threadId;
+  }
+  return undefined;
+}
+
+/** `templates` render the configured driver templates (see createAgentRegistry). */
+export function createCodexAdapter(templates: Pick<AgentAdapter, 'command' | 'resumeCommand'>): AgentAdapter {
   return {
     id: 'codex',
-    command,
+    command: templates.command,
+    resumeCommand: templates.resumeCommand,
+    async readSession(inv) {
+      try {
+        return extractCodexThread(await readFile(inv.logFile, 'utf8'));
+      } catch {
+        return undefined;
+      }
+    },
     async readLastMessage(inv) {
       let text: string;
       try {
