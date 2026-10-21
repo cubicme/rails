@@ -32,9 +32,16 @@
 //   GET    /runs/:id/steps/:index/prompt                -> PromptText   (rendered prompt as sent)
 //   GET    /runs/:id/artifacts/:name?tail=<bytes>       -> ArtifactText (text/plain body)
 //
+// Requests (what waiting runs ask for; the inbox)
+//   GET    /requests?status=open|answered|all            -> RequestSummary[]  (newest first; default open;
+//                                                                              all includes cancelled)
+//   POST   /requests/:id/answer    AnswerInput           -> Run   (400 bad option or text; 404 unknown;
+//                                                                 409 not open or run not waiting)
+//   POST   /requests/:id/decline                         -> Run   (fails the run; 404, 409 as above)
+//
 // Errors: { error: string, problems?: string[] } with 400 (validation), 404 (missing), 409 (invalid state).
 
-import type { Agent, AgentId, AgentUsage, Context, Run, RunStatus, Workflow } from './types';
+import type { Agent, AgentId, AgentUsage, Context, Request, Run, RunStatus, Workflow } from './types';
 
 export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
 
@@ -58,8 +65,28 @@ export interface RunSummary {
   status: RunStatus;
   currentStepName: string | null;
   stepsCompleted: number;
+  /** The request the run waits on, when it waits. */
+  openRequest?: { id: string; title: string };
   createdAt: string;
   updatedAt: string;
+}
+
+export type RequestStatusFilter = 'open' | 'answered' | 'all';
+export const REQUEST_STATUS_FILTERS: RequestStatusFilter[] = ['open', 'answered', 'all'];
+
+export interface RequestSummary {
+  request: Request;
+  workflowName: string;
+  contextName: string;
+  runStatus: RunStatus;
+  /** The asking step's final message, when written. */
+  messageArtifact?: string;
+}
+
+/** With options, `option` must be one of them (case-insensitive); without, `text` must be non-blank. */
+export interface AnswerInput {
+  option?: string;
+  text: string;
 }
 
 export interface StepLog {
@@ -79,4 +106,4 @@ export interface PromptText {
 
 export type AgentUsageResponse = Record<AgentId, AgentUsage>;
 
-export type { Agent, AgentId, AgentUsage, Context, Run, Workflow };
+export type { Agent, AgentId, AgentUsage, Context, Request, Run, Workflow };

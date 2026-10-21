@@ -117,12 +117,16 @@ export const FAKE_AGENTS: Agent[] = [
     label: 'Claude Code',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
+    drivers: ['batch', 'interactive'],
+    defaultDriver: 'batch',
   },
   {
     id: 'codex',
     label: 'Codex',
     efforts: ['low', 'medium', 'high', 'xhigh'],
     models: [{ id: 'gpt-5' }, { id: 'gpt-5-mini' }],
+    drivers: ['batch'],
+    defaultDriver: 'batch',
   },
 ];
 
@@ -187,8 +191,14 @@ export class FakeAdapter implements AgentAdapter {
     this.settings.push(settings);
     return `fake-${this.id} < "${inv.promptFile}" | tee "${inv.logFile}"`;
   }
+  resumeCommand(_inv: AgentInvocation, _settings: ModelSettings, _session: string): string | undefined {
+    return undefined;
+  }
   async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
     return readIfExists(inv.lastMessageFile);
+  }
+  async readSession(_inv: AgentInvocation): Promise<string | undefined> {
+    return undefined;
   }
 }
 

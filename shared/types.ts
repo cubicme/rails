@@ -1,7 +1,8 @@
 // Domain types shared by server and web. No logic here.
 //
-// Entities:   Agent, Model, Context, Workflow (Step, Edge, VariableDef), Run (RunContext, Artifact, StepRecord)
+// Entities:   Agent, Model, Context, Workflow (Step, Edge, VariableDef), Run (RunContext, Artifact, StepRecord, Request)
 // Values:     Prompt, Protocol, Report — what we tell a step, how it must answer, what it answered.
+//             Ask, Answer — what a step asked for at its boundary, and what came back.
 
 // ---------------------------------------------------------------------------
 // Agents and models
@@ -13,6 +14,14 @@ export const AGENT_IDS: AgentId[] = ['claude', 'codex'];
 /** Every effort level the runner knows. Each agent lists the subset it accepts. */
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * How an agent's CLI runs a step.
+ *   batch        the CLI runs to completion on the prompt (`claude -p`, `codex exec`)
+ *   interactive  the CLI runs in the step's tmux pane (claude only; for steps that need the Artifact tool)
+ */
+export type Driver = 'batch' | 'interactive';
+export const DRIVERS: Driver[] = ['batch', 'interactive'];
 
 /** A model an agent provides. `id` is the exact string the agent's CLI accepts. */
 export interface Model {
@@ -28,12 +37,17 @@ export interface Agent {
   efforts: Effort[];
   /** Models this agent provides. A model belongs to exactly one agent. */
   models: Model[];
+  /** Drivers this agent offers, in DRIVERS order. Never empty. */
+  drivers: Driver[];
+  /** The driver a step gets when it names none, or names one this agent does not offer. */
+  defaultDriver: Driver;
 }
 
 /** Resolved settings an adapter turns into CLI flags. Absent means the agent's default. */
 export interface ModelSettings {
   model?: string;
   effort?: Effort;
+  driver?: Driver;
 }
 
 // ---------------------------------------------------------------------------
@@ -71,6 +85,11 @@ export interface Step {
   model?: string;
   /** Must be one of the preferred agent's efforts. Absent means its default. Ignored for script steps. */
   effort?: Effort;
+  /**
+   * Must be one of the preferred agent's drivers. Absent means its default. A literal only (not bindable).
+   * Ignored for script steps.
+   */
+  driver?: Driver;
   /** Plain-text instructions for the agent. Not a template. Ignored for script steps. */
   dispatch: string;
   /** Bash source. Ignored for agent steps. See Protocol for the environment it gets. */
@@ -185,11 +204,16 @@ export interface RunContext {
  *   OUTCOME: <label>        required when outcomeRequired, else optional
  *   VARS: {"k": "v"}        one-line JSON object of string values; the reserved key
  *                           `cwd` moves later steps (absolute, or relative to the step's cwd)
+ *   ASK: <question>         optional; ends the turn with a request instead of an outcome.
+ *   ASK: {"title": "<question>", "options": ["a", "b"], "to": "user"}
+ *                           the same with choices (options and to optional; to defaults to `user`).
+ *                           The step's final message is the request's body.
  * Files written to artifactsDir are registered as artifacts after the step.
  *
  * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST,
  * WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON, WF_VAR_<KEY>
- * (key upper-cased, non [A-Z0-9] -> _).
+ * (key upper-cased, non [A-Z0-9] -> _). A continuation also gets WF_ANSWER (the answer text),
+ * WF_ANSWER_OPTION (the chosen option or ''), WF_REQUEST_TITLE and WF_REQUEST_JSON (the answered Request).
  */
 export interface Protocol {
   /** Labels of the step's outcome edges, in edge order. */
@@ -204,6 +228,7 @@ export type PromptSection =
   | { kind: 'request'; text: string }
   | { kind: 'task'; dispatch: string }
   | { kind: 'previous'; stepName: string; outcome?: string; messageArtifact: string }
+  | { kind: 'answer'; request: Request; answer: Answer; askedAt: { stepIndex: number; messageArtifact: string } }
   | { kind: 'variables'; vars: Vars }
   | { kind: 'artifacts'; dir: string; items: Artifact[] }
   | { kind: 'protocol'; protocol: Protocol };
@@ -213,17 +238,30 @@ export interface Prompt {
   sections: PromptSection[];
 }
 
+/** What a step asked for instead of reporting an outcome. */
+export interface Ask {
+  /** One-line question. Never blank. */
+  title: string;
+  /** Choices offered, unique and non-empty. Empty means a free-text answer. */
+  options: string[];
+  /** Who should answer. Defaults to `user`. */
+  to: string;
+}
+
 /** What a step answered, parsed against its Protocol. */
 export interface Report {
   outcome?: string;
   vars: Vars;
+  /** When present the engine ignores `outcome` and waits for an answer; vars still apply. */
+  ask?: Ask;
 }
 
 // ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
 
-export type RunStatus = 'running' | 'paused' | 'done' | 'failed' | 'cancelled';
+/** `waiting`: a step asked; no process is alive until its request is answered. */
+export type RunStatus = 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
 /** One executed (or executing) step of a run. */
@@ -240,6 +278,14 @@ export interface StepRecord {
   /** Settings the agent actually ran with. */
   model?: string;
   effort?: Effort;
+  /** Driver the agent ran with. Absent for script steps and for records written before drivers existed. */
+  driver?: Driver;
+  /** Opaque resume token the adapter read after the step finished, when it found one. */
+  session?: string;
+  /** Id of the request this step raised. */
+  asked?: string;
+  /** Set on a continuation: the request it answers, and whether it resumed the asking step's session. */
+  continues?: { request: string; resumed: boolean };
   /** The run context this step was dispatched with. */
   context: RunContext;
   protocol: Protocol;
@@ -281,9 +327,46 @@ export interface Run {
   /** When true the engine stops at the next step boundary and sets status 'paused'. */
   pauseRequested: boolean;
   history: StepRecord[];
+  /** Every request raised in this run, oldest first. At most one is open, and only while status is waiting. */
+  requests: Request[];
+  /** Id of the answered request the next dispatch continues; null otherwise. */
+  pendingAnswer: string | null;
   error?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Requests: what a waiting run asks for
+// ---------------------------------------------------------------------------
+
+export type RequestStatus = 'open' | 'answered' | 'cancelled';
+
+export interface Answer {
+  /** The chosen option, canonical spelling. Absent for a free-text request. */
+  option?: string;
+  text: string;
+  /** Who answered. `user` for the inbox. */
+  by: string;
+  at: string;
+}
+
+/**
+ * Raised when a step ends with an ASK line. Lives on its run. The answer re-dispatches the
+ * asking step as a continuation; declining fails the run; cancelling the run cancels it.
+ */
+export interface Request {
+  id: string;
+  runId: string;
+  /** Index in run.history of the step that asked. */
+  stepIndex: number;
+  stepName: string;
+  to: string;
+  title: string;
+  options: string[];
+  status: RequestStatus;
+  createdAt: string;
+  answer?: Answer;
 }
 
 // ---------------------------------------------------------------------------

@@ -11,15 +11,19 @@
 // Store, AgentAllocator, AgentCatalog, AgentRegistry, ScriptRunner, Executor and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 
+import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type {
   Agent,
   AgentId,
   AgentUsage,
+  Answer,
   Context,
+  Driver,
   ModelSettings,
   Prompt,
   Protocol,
   Report,
+  Request,
   Run,
   RunContext,
   Step,
@@ -59,7 +63,8 @@ export interface AgentCatalog {
   get(id: AgentId): Agent | undefined;
   /**
    * Settings for `agent` serving `step` (the resolved step, bindings applied). The model applies only when `agent` is
-   * the step's preferred agent; the effort applies only when `agent` lists it.
+   * the step's preferred agent; the effort applies only when `agent` lists it. For agent steps `driver` is always set:
+   * the step's when `agent` lists it, otherwise `agent`'s defaultDriver. Script steps get {}.
    */
   settingsFor(step: Step, agent: AgentId): ModelSettings;
 }
@@ -113,13 +118,25 @@ export interface AgentInvocation {
 export interface AgentAdapter {
   id: AgentId;
   /**
-   * A bash command line that runs the agent non-interactively on the prompt,
-   * writes raw output to logFile, and exits with the agent's exit code.
-   * Must not contain `cd`; the executor sets cwd. `settings` become agent-specific
+   * A bash command line that runs the agent on the prompt with the driver's `command` template
+   * (settings.driver, else the agent's default), writes raw output to logFile, and exits with the
+   * agent's exit code. Must not contain `cd`; the executor sets cwd. `settings` become agent-specific
    * flags in the template's {model_args}; throws when settings are given but the
    * template has no {model_args}, rather than silently running the default model.
+   * Throws when the agent has no such driver.
    */
   command(inv: AgentInvocation, settings: ModelSettings): string;
+  /**
+   * Like `command`, but continues the session `session` with the driver's `resume` template.
+   * Undefined when the driver has no resume template, or `session` is not a safe token
+   * (/^[A-Za-z0-9_-]+$/).
+   */
+  resumeCommand(inv: AgentInvocation, settings: ModelSettings, session: string): string | undefined;
+  /**
+   * The resume token of the session the finished command ran, read from its output files.
+   * Undefined when none can be found. Never throws for a missing file.
+   */
+  readSession(inv: AgentInvocation): Promise<string | undefined>;
   /**
    * Extracts the agent's final assistant message after the command finished.
    * Returns undefined when no message can be found.
@@ -196,6 +213,10 @@ export interface PromptInput {
   protocol: Protocol;
   /** The step that led here, if any. Its message is an artifact in context.artifacts. */
   previous?: { stepName: string; outcome?: string; messageArtifact: string };
+  /** Set on a continuation: the answered request and where the asking step's message is. */
+  answer?: { request: Request; answer: Answer; askedAt: { stepIndex: number; messageArtifact: string } };
+  /** With `answer`: the agent resumes the asking session, so the prompt carries only answer + protocol. */
+  resumed?: boolean;
 }
 
 export type Transition =
@@ -208,22 +229,26 @@ export interface Fsm {
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
    * Sections, in order: project (project.text, project.cwd), request (omitted when blank),
-   * task, previous (omitted for the first step), variables (omitted when empty),
-   * artifacts (omitted when empty), protocol.
+   * task, previous (omitted for the first step), answer (continuations only), variables
+   * (omitted when empty), artifacts (omitted when empty), protocol.
+   * A resumed continuation (answer and resumed) gets only answer and protocol.
    */
   composePrompt(input: PromptInput): Prompt;
   /**
    * Markdown: one `# Heading` per section. The protocol section explains the
-   * OUTCOME and VARS lines (including the reserved `cwd` key) and the artifacts
+   * OUTCOME, VARS (including the reserved `cwd` key) and ASK lines and the artifacts
    * directory; it lists the allowed outcomes and says whether OUTCOME is required.
    * Script steps never see this text; they get the same facts as environment variables.
    */
   renderPrompt(prompt: Prompt): string;
   /**
-   * Reads the LAST `OUTCOME:` and `VARS:` lines (keyword upper-case at line start
+   * Reads the LAST `OUTCOME:`, `VARS:` and `ASK:` lines (keyword upper-case at line start
    * after optional markdown decoration; backticks stripped). VARS values are
    * coerced with String(), objects JSON-stringified; invalid JSON yields {}.
    * Outcome is trimmed, original case, trailing '.' stripped; blank means absent.
+   * ASK is a JSON object with a non-blank title, or else the whole value as a plain title;
+   * options are trimmed, non-empty, de-duplicated ignoring case; `to` defaults to `user`.
+   * A blank ASK means absent. `outcome` is parsed next to `ask`; the engine ignores it then.
    */
   parseReport(output: string | undefined, protocol: Protocol): Report;
   /**
@@ -234,7 +259,7 @@ export interface Fsm {
    */
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext;
   /**
-   * Rules, in order. Rule 1 looks at the 'error' edge; rules 2 to 6 look only at the
+   * Not called for a step that asked (exit 0 and report.ask). Rules, in order. Rule 1 looks at the 'error' edge; rules 2 to 6 look only at the
    * step's other outgoing edges, so an error-only step that exits 0 is done:
    *  1. exitCode !== 0            -> 'error' edge if present, else fail("step exited <code>")
    *  2. no other edges            -> done
@@ -268,12 +293,24 @@ export interface RunService {
    * pendingStepId = initialStepId, status running. Does not dispatch.
    */
   start(opts: StartRunOptions): Promise<Run>;
-  /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running. */
+  /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running ("answer the open request" when waiting). */
   pause(runId: string): Promise<Run>;
-  /** Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. */
+  /** Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting. */
   resume(runId: string): Promise<Run>;
-  /** Kills the session, marks the running step failed, status cancelled. 409 if finished. */
+  /** Kills the session, marks the running step failed, cancels the open request, status cancelled. 409 if finished. */
   cancel(runId: string): Promise<Run>;
+  /**
+   * Answers an open request of a waiting run. 404 unknown id; 409 request not open or run not waiting;
+   * 400 when the request has options and `option` is not one of them (trimmed, case-insensitive; the
+   * canonical spelling is stored), or has none and `option` is given or `text` is blank.
+   * Sets answer { by: 'user', at }, status answered; run running, pendingStepId = the asking step,
+   * pendingAnswer = requestId. The next tick dispatches the continuation.
+   */
+  answer(requestId: string, input: AnswerInput): Promise<Run>;
+  /** Same 404/409 as answer. Request cancelled; the run fails with "request declined: <title>". */
+  decline(requestId: string): Promise<Run>;
+  /** Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). */
+  requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
   /**
    * One pass over all runs with status running or paused:
    *
@@ -285,7 +322,12 @@ export interface RunService {
    *        current.artifacts) with producedBy = this step -> record.artifactsOut;
    *      report = fsm.parseReport(output, record.protocol);
    *      current = fsm.applyReport(current, report, record.context.vars.cwd) + the new artifacts;
-   *      transition -> pendingStepId / done / failed; record status, exitCode, report.
+   *      agent steps: record.session = adapter.readSession;
+   *      exit 0 and report.ask: fail the run when a request is already open; else push an open
+   *        Request, record.asked, status waiting, pendingStepId null, no transition; after the
+   *        save, run config.onRequest detached (WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
+   *        WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is logged, never fails the run;
+   *      otherwise transition -> pendingStepId / done / failed; record status, exitCode, report.
    *
    *  - pendingStepId set and status running and !pauseRequested:
    *      fail if history.length >= config.maxStepsPerRun;
@@ -303,6 +345,13 @@ export interface RunService {
    *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command; recordUsage;
    *      script step: scriptRunner.command; no allocation; agent = preferredAgent; reason "script";
    *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
+   *
+   *  - continuation (pendingAnswer set): the asking record pins agent, driver, model and effort
+   *      (reason "continues step <i>"); no allocate, recordUsage still; adapter.resumeCommand when the
+   *      asking record has a session and cwd equals the asking cwd, else a fresh command; prompt with
+   *      `answer` (resumed: answer + protocol only); env + WF_ANSWER, WF_ANSWER_OPTION, WF_REQUEST_TITLE,
+   *      WF_REQUEST_JSON; record.continues = { request, resumed }; pendingAnswer = null. Script
+   *      continuations re-run the script with the extra env. Continuations count toward maxStepsPerRun.
    *
    *  - pendingStepId set and pauseRequested -> status paused.
    *
@@ -323,13 +372,22 @@ export interface RunService {
 // Config shape (config.json at repo root).
 // ---------------------------------------------------------------------------
 
+/**
+ * One way to run an agent's CLI. Bash command templates. Placeholders: {prompt_file} {log_file}
+ * {last_message_file} {cwd}, and {model_args} for the step's model and effort flags (empty when
+ * the step has none). `resume` continues a session and must also contain {session}.
+ */
+export interface DriverConfig {
+  command: string;
+  resume?: string;
+}
+
 export interface AgentConfig {
   label: string;
-  /**
-   * Bash command template. Placeholders: {prompt_file} {log_file} {last_message_file} {cwd},
-   * and {model_args} for the step's model and effort flags (empty when the step has none).
-   */
-  command: string;
+  /** Non-empty; keyed by known drivers. */
+  drivers: Partial<Record<Driver, DriverConfig>>;
+  /** One of `drivers`. */
+  defaultDriver: Driver;
   efforts: string[];
   /** Model ids, or { id, label } objects. */
   models: Array<string | { id: string; label?: string }>;
@@ -343,4 +401,9 @@ export interface AppConfig {
   maxStepsPerRun: number;
   agents: Record<AgentId, AgentConfig>;
   fallback: Partial<Record<AgentId, AgentId>>;
+  /**
+   * Bash run detached when a step raises a request, with WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
+   * WF_STEP_NAME and WF_WORKFLOW_NAME. Fire and forget: a failure is logged, never fails the run.
+   */
+  onRequest?: string;
 }
