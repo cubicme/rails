@@ -3,11 +3,17 @@ import { Link, useNavigate } from 'react-router-dom';
 import type { Context, Vars, Workflow } from '../../../shared/types';
 import { variableDefaults } from '../../../shared/variables';
 import { api, errorMessage } from '../api';
+import { contextToStart } from '../dispatch';
 import { useAgents } from '../hooks/useAgents';
 import { ErrorBanner } from './ErrorBanner';
 import { VariableValueInput } from './VariableValueInput';
 
-export function StartRunForm() {
+interface Props {
+  /** A context dispatched from the Contexts tab; picked over the first context when it exists. */
+  dispatchedContextId?: string;
+}
+
+export function StartRunForm({ dispatchedContextId }: Props) {
   const navigate = useNavigate();
   const [workflows, setWorkflows] = useState<Workflow[]>();
   const [contexts, setContexts] = useState<Context[]>();
@@ -28,10 +34,15 @@ export function StartRunForm() {
         setWorkflows(sortedWfs);
         setContexts(sortedCtxs);
         setWorkflowId((cur) => cur || sortedWfs[0]?.id || '');
-        setContextId((cur) => cur || sortedCtxs[0]?.id || '');
+        setContextId((cur) => cur || contextToStart(sortedCtxs, dispatchedContextId));
       })
       .catch((err) => setError(errorMessage(err)));
   }, []);
+
+  // A dispatch while the form is already open (another context's Dispatch) picks that context too.
+  useEffect(() => {
+    if (contexts && dispatchedContextId) setContextId(contextToStart(contexts, dispatchedContextId));
+  }, [contexts, dispatchedContextId]);
 
   const workflow = workflows?.find((w) => w.id === workflowId);
   const missingInitial = workflow !== undefined && !workflow.initialStepId;
@@ -118,6 +129,7 @@ export function StartRunForm() {
         <span>Request</span>
         <textarea
           rows={6}
+          autoFocus={dispatchedContextId !== undefined}
           value={request}
           placeholder="What this run should achieve. Every step sees it."
           onChange={(e) => setRequest(e.target.value)}

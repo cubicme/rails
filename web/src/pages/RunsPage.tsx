@@ -1,14 +1,16 @@
 import { useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { AgentUsageLine } from '../components/AgentUsageLine';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { RunsTable } from '../components/RunsTable';
 import { StartRunForm } from '../components/StartRunForm';
+import { dispatchedContextId } from '../dispatch';
 import { usePoll } from '../hooks/usePoll';
 
 export default function RunsPage() {
   const navigate = useNavigate();
+  const [search] = useSearchParams();
   const { data, error } = usePoll(api.listRuns, 3000, []);
   const runs = useMemo(
     () => [...(data ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
@@ -30,7 +32,7 @@ export default function RunsPage() {
           )}
         </section>
         <aside>
-          <StartRunForm />
+          <StartRunForm dispatchedContextId={dispatchedContextId(search)} />
           <AgentUsageLine />
         </aside>
       </div>

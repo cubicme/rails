@@ -1,13 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { useNavigate } from 'react-router-dom';
 import type { ContextInput } from '../../../shared/api';
 import type { Context } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { ContextsTable } from '../components/ContextsTable';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { dispatchPath } from '../dispatch';
 
 const EMPTY: ContextInput = { name: '', cwd: '', text: '' };
 
 export default function ContextsPage() {
+  const navigate = useNavigate();
   const [contexts, setContexts] = useState<Context[]>();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContextInput>(EMPTY);
@@ -78,7 +81,13 @@ export default function ContextsPage() {
           ) : contexts.length === 0 ? (
             <p className="muted">No contexts yet. Create one with the form.</p>
           ) : (
-            <ContextsTable contexts={contexts} editingId={editingId} onEdit={startEdit} onDelete={remove} />
+            <ContextsTable
+              contexts={contexts}
+              editingId={editingId}
+              onEdit={startEdit}
+              onDelete={remove}
+              onDispatch={(ctx) => navigate(dispatchPath(ctx.id))}
+            />
           )}
         </section>
 
