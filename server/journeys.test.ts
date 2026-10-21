@@ -554,3 +554,25 @@ test('journey: a reviewer raises the implementer effort for the retry, and a bad
   assert.match(stopped.error ?? '', /^step "Implement" cannot be dispatched with the current variables: .*effort "nope"/);
   assert.equal(stopped.history.length, 4);
 });
+
+test('journey: a multi-line script variable reaches the script line for line, as default and as override', async (t) => {
+  const { settle, dispatched, launch, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const checks = '#!/bin/bash\nnpm test';
+  const saved = await saveWorkflow({
+    name: 'Check',
+    initialStepId: 'check',
+    variables: [{ name: 'checks', type: 'string', default: checks }],
+    steps: [step('check', { name: 'Check', kind: 'script', script: 'echo literal', bindings: { script: 'checks' } })],
+    edges: [],
+  });
+  assert.equal(saved.variables[0].default, checks);
+
+  const script = async (variables?: Record<string, string>) => {
+    const run = await startRun(saved, context, '', variables);
+    await settle(run.id, dispatched(0), 'the script is dispatched');
+    return readFile(path.join(launch(run.id, 0).stepDir, 'script.sh'), 'utf8');
+  };
+  assert.equal(await script(), '#!/bin/bash\nnpm test\n');
+  assert.equal(await script({ checks: 'set -e\nnpm run lint\nnpm test' }), 'set -e\nnpm run lint\nnpm test\n');
+});

@@ -12,10 +12,20 @@ interface Props {
   id?: string;
 }
 
-/** A text input for string variables, a select of valid values for the others. */
+/** A textarea for string variables (they may hold a script or a dispatch), a select of valid values for the others. */
 export function VariableValueInput({ variable, value, agents, steps, onChange, id }: Props) {
   if (variable.type === 'string') {
-    return <input id={id} value={value} onChange={(e) => onChange(e.target.value)} />;
+    const script = steps.some((s) => s.kind === 'script' && s.bindings?.script === variable.name);
+    return (
+      <textarea
+        id={id}
+        className={script ? 'mono' : undefined}
+        rows={Math.min(12, Math.max(2, value.split('\n').length))}
+        spellCheck={!script}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    );
   }
   const options = variableOptions(variable, { steps }, agents ?? []);
   const groups = [...new Set(options.map((o) => o.group))];
