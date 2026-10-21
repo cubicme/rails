@@ -82,7 +82,11 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
   and refuses an unknown variable or a value its type does not allow (400 with problems).
 - At dispatch the engine checks the resolved step again. If a step set a value that the bound
   step cannot use, the run fails with `step "X" cannot be dispatched with the current variables`.
-- Names use letters, digits and `_`, are unique ignoring case, and `cwd` is reserved.
+- Names use letters, digits and `_`, are unique ignoring case, and `cwd` is reserved. The editor
+  renames a variable when you press Enter or leave its name field, and moves the steps bound to it
+  along. It refuses a name that breaks these rules and keeps the old one.
+- When a step's agent is bound, its model and effort menus offer what the variable's default agent
+  offers. Text variables are edited in a multi-line field, so a bound script keeps its lines.
 
 Example: "easy task - orbit" and "Simple task - orbit" differ only in Planning's effort. As one
 workflow, declare `planning_effort` (type `effort`, default `medium`) and bind Planning's effort to
@@ -145,4 +149,4 @@ server/api.ts          Express routes
 web/                   React + React Flow UI
 ```
 
-Tests: `npm test`. Typecheck: `npm run typecheck`. Module plan and ownership: `PLAN.md`.
+Tests: `npm test` (component tests, `*.test.tsx`, compile with `tsconfig.test.json`). Typecheck: `npm run typecheck`. Module plan and ownership: `PLAN.md`.

@@ -7,7 +7,7 @@ validation lives in one shared pure module.
 
 Contracts are final and live in `shared/types.ts`, `shared/api.ts`, `server/interfaces.ts`.
 Runtime: Node 22, TypeScript, ESM, `tsx`. Storage: JSON files under `data/`. Tests: `node:test`,
-`npm test` runs `server/**/*.test.ts` and `web/src/**/*.test.ts`. Baseline before this work:
+`npm test` runs `server/**/*.test.ts`, `shared/**/*.test.ts` and `web/src/**/*.test.ts(x)`. Baseline before this work:
 149 tests green.
 
 ## What changed in the contracts (read this before touching code)
