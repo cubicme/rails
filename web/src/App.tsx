@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   createBrowserRouter,
   isRouteErrorResponse,
@@ -7,6 +8,7 @@ import {
   RouterProvider,
   useLocation,
   useRouteError,
+  type RouteObject,
 } from 'react-router-dom';
 import { api } from './api';
 import { usePoll } from './hooks/usePoll';
@@ -76,35 +78,34 @@ function NotFound() {
   );
 }
 
-// A data router is required for useBlocker (unsaved-changes guard in the workflow editor).
-const router = createBrowserRouter(
-  [
-    {
-      path: '/',
-      element: <Layout />,
-      errorElement: <RouteError />,
-      children: [
-        { index: true, element: <WorkflowsPage /> },
-        { path: 'workflows/:id', element: <WorkflowEditorPage /> },
-        { path: 'contexts', element: <ContextsPage /> },
-        { path: 'runs', element: <RunsPage /> },
-        { path: 'runs/:id', element: <RunDetailPage /> },
-        { path: 'inbox', element: <InboxPage /> },
-        { path: '*', element: <NotFound /> },
-      ],
-    },
-  ],
+/** The app's pages under its layout. */
+export const routes: RouteObject[] = [
   {
-    future: {
-      v7_relativeSplatPath: true,
-      v7_fetcherPersist: true,
-      v7_normalizeFormMethod: true,
-      v7_partialHydration: true,
-      v7_skipActionErrorRevalidation: true,
-    },
+    path: '/',
+    element: <Layout />,
+    errorElement: <RouteError />,
+    children: [
+      { index: true, element: <WorkflowsPage /> },
+      { path: 'workflows/:id', element: <WorkflowEditorPage /> },
+      { path: 'contexts', element: <ContextsPage /> },
+      { path: 'runs', element: <RunsPage /> },
+      { path: 'runs/:id', element: <RunDetailPage /> },
+      { path: 'inbox', element: <InboxPage /> },
+      { path: '*', element: <NotFound /> },
+    ],
   },
-);
+];
+
+export const routerFuture = {
+  v7_relativeSplatPath: true,
+  v7_fetcherPersist: true,
+  v7_normalizeFormMethod: true,
+  v7_partialHydration: true,
+  v7_skipActionErrorRevalidation: true,
+};
 
 export default function App() {
+  // A data router is required for useBlocker (unsaved-changes guard in the workflow editor).
+  const [router] = useState(() => createBrowserRouter(routes, { future: routerFuture }));
   return <RouterProvider router={router} future={{ v7_startTransition: true }} />;
 }

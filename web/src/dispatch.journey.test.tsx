@@ -1,33 +1,66 @@
-// Journey: dispatch a run from the Contexts tab.
+// Journey: dispatch a run from the Contexts tab, in the mounted app.
 // Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/dispatch.journey.test.tsx
+import './testing/dom';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import type { Context } from '../../shared/types';
-import { ContextsTable } from './components/ContextsTable';
-import { buttonsLabelled } from './components/testing/rows';
-import { contextToStart, dispatchedContextId, dispatchPath } from './dispatch';
+import { afterEach, test } from 'node:test';
+import type { Context, Workflow } from '../../shared/types';
+import { button, click, field, mountApp, row, type, waitFor, type MountedApp } from './testing/app';
+import { serveFakeApi } from './testing/fakeApi';
 
-const rails: Context = { id: 'c1', name: 'rails', cwd: '/work/rails', text: '', createdAt: '', updatedAt: '' };
+const at = '2026-10-22T00:00:00.000Z';
+const rails: Context = { id: 'c1', name: 'rails', cwd: '/work/rails', text: '', createdAt: at, updatedAt: at };
 const orbit: Context = { ...rails, id: 'c2', name: 'orbit', cwd: '/work/orbit' };
+const build: Workflow = {
+  id: 'w1',
+  name: 'build',
+  version: 1,
+  initialStepId: 's1',
+  variables: [],
+  steps: [],
+  edges: [],
+  createdAt: at,
+  updatedAt: at,
+};
 
-test('Dispatch on a context row opens Runs with that context picked to start a run', () => {
-  // The Contexts page navigates to the dispatch path of the row's context.
-  const visited: string[] = [];
-  const edited: string[] = [];
-  const table = ContextsTable({
-    contexts: [rails, orbit],
-    editingId: null,
-    onEdit: (c) => edited.push(c.id),
-    onDelete: () => {},
-    onDispatch: (c) => visited.push(dispatchPath(c.id)),
+let app: MountedApp | undefined;
+afterEach(() => app?.unmount());
+
+test('Dispatch on a context row starts a run with that context from the Runs tab', async () => {
+  const api = serveFakeApi({
+    'GET /api/contexts': () => [rails, orbit],
+    'GET /api/workflows': () => [build],
+    'GET /api/runs': () => [],
+    'POST /api/runs': () => ({ id: 'r9' }),
   });
-  buttonsLabelled(table, 'Dispatch')[1].props.onClick();
-  assert.deepEqual(visited, ['/runs?context=c2']);
-  assert.deepEqual(edited, [], 'dispatching does not open the context for editing');
+  app = await mountApp('/contexts');
 
-  // The Runs page reads the context from its URL; Start a run picks it over the first context.
-  const url = new URL(visited[0], 'http://rails.test');
-  assert.equal(url.pathname, '/runs');
-  const dispatched = dispatchedContextId(url.searchParams);
-  assert.equal(contextToStart([orbit, rails].sort((a, b) => a.name.localeCompare(b.name)), dispatched), 'c2');
+  // orbit sorts first, so starting with rails shows the dispatched context wins over the first one.
+  const railsRow = await waitFor(() => row('/work/rails'), 'the rails row');
+  await click(button('Dispatch', railsRow)!);
+  assert.equal(app.location(), '/runs?context=c1');
+  assert.equal(document.querySelector('h1')?.textContent, 'Runs');
+
+  // The form loads its contexts after the page shows, then picks the dispatched one.
+  const context = await waitFor(() => field<HTMLSelectElement>('Context'), 'the Context field');
+  assert.equal(context.value, 'c1');
+  const request = field<HTMLTextAreaElement>('Request')!;
+  assert.equal(document.activeElement, request, 'the request is ready to type');
+
+  await type(request, 'Ship the dispatch button');
+  await click(button('Start')!);
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [
+    { workflowId: 'w1', contextId: 'c1', request: 'Ship the dispatch button', variables: {} },
+  ]);
+  assert.equal(app.location(), '/runs/r9');
+});
+
+test('a dispatched context that no longer exists falls back to the first context', async () => {
+  serveFakeApi({
+    'GET /api/contexts': () => [rails, orbit],
+    'GET /api/workflows': () => [build],
+    'GET /api/runs': () => [],
+  });
+  app = await mountApp('/runs?context=gone');
+  const context = await waitFor(() => field<HTMLSelectElement>('Context'), 'the Context field');
+  assert.equal(context.value, 'c2');
 });
