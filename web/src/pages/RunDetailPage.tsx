@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { Run } from '../../../shared/types';
 import { openRequest } from '../answer';
 import { api, errorMessage } from '../api';
 import { AnswerForm } from '../components/AnswerForm';
+import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
 import { ArtifactText } from '../components/ArtifactText';
 import { CopyText } from '../components/CopyText';
@@ -23,7 +24,6 @@ export default function RunDetailPage() {
   const [attach, setAttach] = useState<{ runId: string; command: string }>();
   const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
   const [viewing, setViewing] = useState<{ runId: string; name: string }>();
-  const viewerRef = useRef<HTMLDivElement>(null);
 
   // Ignore data left over from a previously viewed run until the new one loads.
   const run = poll.data?.id === id ? poll.data : undefined;
@@ -43,10 +43,6 @@ export default function RunDetailPage() {
       cancelled = true;
     };
   }, [id, hasSteps, attachCommand]);
-
-  useEffect(() => {
-    if (viewingName) viewerRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, [viewingName]);
 
   const viewArtifact = useCallback((name: string) => setViewing({ runId: id, name }), [id]);
 
@@ -210,15 +206,8 @@ export default function RunDetailPage() {
           <VarsTable vars={run.current.vars} />
           <h3>Artifacts</h3>
           <ArtifactsTable artifacts={artifacts} selected={viewingName} onSelect={viewArtifact} />
-          {viewingName && (
-            <div className="artifact-viewer card" ref={viewerRef}>
-              <ArtifactText key={viewingName} runId={run.id} name={viewingName} bytes={viewed?.bytes} />
-              <div className="panel-actions">
-                <button type="button" className="small" onClick={() => setViewing(undefined)}>
-                  Close
-                </button>
-              </div>
-            </div>
+          {viewed && (
+            <ArtifactModal key={viewed.name} runId={run.id} artifact={viewed} onClose={() => setViewing(undefined)} />
           )}
         </section>
       </div>
