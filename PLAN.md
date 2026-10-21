@@ -182,3 +182,26 @@ get the interactive tool set (`Artifact`). Contracts in `server/interfaces.ts` a
 - Acceptance: a real run with `--model haiku` and the prompt "Call ToolSearch with query 'select:Artifact'. Reply
   with exactly one line: FOUND or MISSING." leaves FOUND in the last-message file, exits 0 and closes the window.
 - Out of scope: pausing on `needs_user_input`, repeated-issues loop guard.
+
+## Round 4: run variables
+
+Goal: a workflow declares the variables a run exposes, and any bindable step field can take its value
+from one. "easy task - orbit" and "Simple task - orbit" become one workflow with a `planning_effort` variable.
+
+- `shared/types.ts`: `VariableDef { name, type: string|agent|model|effort, default, description? }`,
+  `Workflow.variables`, `Step.bindings` (`agent`, `model`, `effort`, `dispatch`, `script` -> variable name),
+  `Run.variables` (the values the run started with).
+- `shared/variables.ts` (pure): `resolveStep`, `runVariables`, `variableValueProblem`, `variableOptions`,
+  `bindableFields`, `BINDING_TYPES`. One strategy per variable type checks values and lists choices.
+- `shared/validate.ts`: variable rules, binding rules, and step rules on the step resolved with the
+  defaults (or the given values). `validateStep` checks one resolved step for the engine.
+- `server/engine.ts`: `start` checks the values (400 with problems), records them and seeds them into
+  `current.vars`. `dispatch` resolves the step with `current.vars` and fails the run when the result is invalid.
+- `server/api.ts`: shape checks for `variables` and `bindings`; `POST /runs` passes `variables` to `runs.start`.
+- `server/migrations.ts`: workflows without `variables` get `[]`, runs get `{}`; written back once.
+- Web: `VariablesPanel` (shown when nothing is selected), binding options in `StepPanel`, `$name` badges,
+  variable controls in `StartRunForm`, "Started with" on the run page. `web/src/flow/bindings.ts` holds the editing rules.
+- Tests: `shared/variables.test.ts`, `web/src/flow/bindings.test.ts`, additions to the validate, engine, api,
+  migrations and convert tests, and three journeys in `server/journeys.test.ts`.
+- Out of scope: variables without a default, number and boolean types, `{{var}}` inside dispatch text,
+  changing a run's variables after start.

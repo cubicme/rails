@@ -34,8 +34,10 @@ tmux attach -t wf-<run id>
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
   non-zero. Saving validates the workflow against the agent catalog, so a step cannot name a
   model or effort its agent does not provide.
-- **Run**: snapshots of the workflow and context, the request, and the live run context:
-  variables and artifacts. Each step record keeps the context it was dispatched with, the
+- **Run variable**: an input a workflow declares (name, type, default). A step field can be
+  bound to one. See [Run variables](#run-variables).
+- **Run**: snapshots of the workflow and context, the request, the variable values it started
+  with, and the live run context: variables and artifacts. Each step record keeps the context it was dispatched with, the
   protocol it was given, the prompt (agent steps) and the report it answered with.
 
 ## How steps talk to each other
@@ -53,11 +55,39 @@ VARS: {"pr": "431"}       # variables for later steps
 ```
 
 - The reserved variable `cwd` moves all later steps into that directory, for example a worktree.
+- Run variables are in the same list, so a step can change one with `VARS:` and a later step
+  bound to it uses the new value.
 - **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary. Cancel kills the tmux session.
 - `maxStepsPerRun` in config.json stops runaway loops.
+
+## Run variables
+
+A workflow declares the variables a run exposes. Each one has a name, a type and a default:
+
+| Type     | Values                                   | Binds          |
+|----------|------------------------------------------|----------------|
+| `string` | any text                                 | dispatch, script |
+| `agent`  | a configured agent id                    | agent          |
+| `model`  | a model of some agent, or empty (default) | model          |
+| `effort` | an effort level, or empty (default)      | effort         |
+
+- The start form asks for each variable, prefilled with its default. The run records the values
+  as `run.variables` and adds them to its variables next to `cwd`.
+- A step field bound to a variable ignores its own value. At dispatch it takes the variable's
+  current value. The editor and the step nodes show a bound field as `$name`.
+- Saving checks bound steps with the defaults. Starting a run checks them with the given values,
+  and refuses an unknown variable or a value its type does not allow (400 with problems).
+- At dispatch the engine checks the resolved step again. If a step set a value that the bound
+  step cannot use, the run fails with `step "X" cannot be dispatched with the current variables`.
+- Names use letters, digits and `_`, are unique ignoring case, and `cwd` is reserved.
+
+Example: "easy task - orbit" and "Simple task - orbit" differ only in Planning's effort. As one
+workflow, declare `planning_effort` (type `effort`, default `medium`) and bind Planning's effort to
+it. A hard task picks `xhigh` in the start form. A reviewer can also report
+`VARS: {"planning_effort": "max"}` before it sends the run back to Planning.
 
 ## Agents and models
 
@@ -102,6 +132,7 @@ Requirements and limits:
 shared/types.ts        domain model
 shared/api.ts          HTTP contract
 shared/validate.ts     workflow and context validation, used by API, engine and UI
+shared/variables.ts    run variables: start values, step bindings, value checks and choices
 server/interfaces.ts   module contracts
 server/store.ts        JSON files under data/, with read-time migration of old shapes
 server/allocator.ts    agent quota + fallback
