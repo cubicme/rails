@@ -7,6 +7,7 @@
   --muted: #6a737d;
   --accent: #2f6fde;
   --accent-soft: #e7effc;
+  --row-hover: #f3f6fb;
   --ok: #1f8a4c;
   --ok-soft: #e4f4ea;
   --warn: #b26a00;
@@ -353,6 +354,26 @@ textarea:focus {
 }
 
 .row-active td {
+  background: var(--accent-soft);
+}
+
+/* A row that opens with a click (OpenableRow). Its name cell may be a th, as in the artifacts table. */
+tr.row-link {
+  cursor: pointer;
+}
+
+tr.row-link > td,
+tr.row-link > th {
+  transition: background-color 80ms;
+}
+
+tr.row-link:hover > td,
+tr.row-link:hover > th {
+  background: var(--row-hover);
+}
+
+tr.row-link.row-active > td,
+tr.row-link.row-active > th {
   background: var(--accent-soft);
 }
 
