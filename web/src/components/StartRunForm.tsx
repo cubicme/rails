@@ -1,8 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { Context, Workflow } from '../../../shared/types';
+import type { Context, Vars, Workflow } from '../../../shared/types';
+import { variableDefaults } from '../../../shared/variables';
 import { api, errorMessage } from '../api';
+import { useAgents } from '../hooks/useAgents';
 import { ErrorBanner } from './ErrorBanner';
+import { VariableValueInput } from './VariableValueInput';
 
 export function StartRunForm() {
   const navigate = useNavigate();
@@ -11,6 +14,9 @@ export function StartRunForm() {
   const [workflowId, setWorkflowId] = useState('');
   const [contextId, setContextId] = useState('');
   const [request, setRequest] = useState('');
+  /** The run's variable values; reset to the workflow's defaults when another workflow is picked. */
+  const [values, setValues] = useState<Vars>({});
+  const { agents } = useAgents();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -30,13 +36,17 @@ export function StartRunForm() {
   const workflow = workflows?.find((w) => w.id === workflowId);
   const missingInitial = workflow !== undefined && !workflow.initialStepId;
 
+  useEffect(() => {
+    setValues(variableDefaults(workflow?.variables ?? []));
+  }, [workflow]);
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!workflowId || !contextId) return;
     setStarting(true);
     setError(undefined);
     try {
-      const run = await api.startRun({ workflowId, contextId, request });
+      const run = await api.startRun({ workflowId, contextId, request, variables: values });
       navigate(`/runs/${run.id}`);
     } catch (err) {
       setError(errorMessage(err));
@@ -79,6 +89,21 @@ export function StartRunForm() {
         </select>
         {missingInitial && <small className="help warn-text">This workflow has no initial step.</small>}
       </label>
+      {workflow?.variables.map((variable) => (
+        <label key={variable.name} className="field">
+          <span>
+            <code>{variable.name}</code>
+          </span>
+          <VariableValueInput
+            variable={variable}
+            value={values[variable.name] ?? variable.default}
+            agents={agents}
+            steps={workflow.steps}
+            onChange={(value) => setValues((cur) => ({ ...cur, [variable.name]: value }))}
+          />
+          {variable.description && <small className="help">{variable.description}</small>}
+        </label>
+      ))}
       <label className="field">
         <span>Context</span>
         <select value={contextId} onChange={(e) => setContextId(e.target.value)}>

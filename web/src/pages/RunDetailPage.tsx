@@ -175,6 +175,12 @@ export default function RunDetailPage() {
           ) : (
             <p className="muted">No request.</p>
           )}
+          {Object.keys(run.variables).length > 0 && (
+            <>
+              <h3>Started with</h3>
+              <VarsTable vars={run.variables} />
+            </>
+          )}
           <h3>Variables</h3>
           <VarsTable vars={run.current.vars} />
           <h3>Artifacts</h3>
