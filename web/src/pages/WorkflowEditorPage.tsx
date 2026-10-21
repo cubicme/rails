@@ -20,7 +20,7 @@ import { EdgePanel } from '../components/EdgePanel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StepPanel } from '../components/StepPanel';
 import { VariablesPanel } from '../components/VariablesPanel';
-import { renameBindings } from '../flow/bindings';
+import { renameVariable } from '../flow/bindings';
 import {
   connectionToEdge,
   flowToWorkflowInput,
@@ -220,8 +220,15 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
     markDirty();
   };
 
-  const renameVariable = (from: string, to: string) => {
-    setNodes((ns) => renameBindings(ns, from, to));
+  const commitVariableName = (index: number, name: string) => {
+    const renamed = renameVariable({ variables, nodes }, index, name);
+    if ('problem' in renamed) return renamed.problem;
+    if (renamed.variables !== variables) {
+      setVariables(renamed.variables);
+      setNodes(renamed.nodes);
+      markDirty();
+    }
+    return undefined;
   };
 
   const showVariables = () => {
@@ -385,7 +392,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             agents={agents}
             steps={steps}
             onChange={changeVariables}
-            onRename={renameVariable}
+            onRename={commitVariableName}
           />
         )}
       </div>

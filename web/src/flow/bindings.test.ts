@@ -1,9 +1,17 @@
 // Run with: node --import tsx --test web/src/flow/bindings.test.ts
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import type { Agent, VariableDef } from '../../../shared/types';
-import { bindableVariables, chooseFieldValue, fieldValue, isBinding, newVariable, renameBindings } from './bindings';
-import { stepToNode, type StepNodeData } from './convert';
+import {
+  bindableVariables,
+  chooseFieldValue,
+  fieldValue,
+  isBinding,
+  newVariable,
+  renameBindings,
+  renameVariable,
+} from './bindings';
+import { stepToNode, type StepNode, type StepNodeData } from './convert';
 
 const agents: Agent[] = [
   { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'opus' }] },
@@ -65,4 +73,43 @@ test('renaming a variable renames every binding to it', () => {
 test('a new variable gets the first free varN name and a string type', () => {
   assert.deepEqual(newVariable([]), { name: 'var1', type: 'string', default: '' });
   assert.deepEqual(newVariable([{ name: 'var1', type: 'string', default: '' }]).name, 'var2');
+});
+
+function boundNode(id: string, bindings: StepNodeData['bindings'], over: Partial<StepNodeData> = {}): StepNode {
+  const node = stepToNode({ id, name: id, kind: 'agent', agent: 'claude', dispatch: 'do', script: '', position: { x: 0, y: 0 } });
+  return { ...node, data: { ...node.data, ...over, bindings } };
+}
+
+describe('renaming a variable', () => {
+  const declared: VariableDef[] = [
+    { name: 'effort1', type: 'effort', default: 'medium' },
+    { name: 'effort', type: 'effort', default: 'high' },
+  ];
+  const nodes = [boundNode('a', { effort: 'effort1' }), boundNode('b', { effort: 'effort' })];
+
+  test('renames the variable and only the bindings to it', () => {
+    const renamed = renameVariable({ variables: declared, nodes }, 0, 'effort2');
+    assert.ok(!('problem' in renamed), JSON.stringify(renamed));
+    assert.deepEqual(renamed.variables.map((v) => v.name), ['effort2', 'effort']);
+    assert.deepEqual(renamed.nodes.map((n) => n.data.bindings.effort), ['effort2', 'effort']);
+  });
+
+  test("refuses another variable's name and changes nothing", () => {
+    const renamed = renameVariable({ variables: declared, nodes }, 0, 'effort');
+    assert.deepEqual(renamed, { problem: 'Another variable is already named "effort".' });
+  });
+
+  test('refuses an empty or invalid name, so clearing a name never unbinds its steps', () => {
+    assert.deepEqual(renameVariable({ variables: declared, nodes }, 0, '  '), { problem: 'A variable needs a name.' });
+    assert.match((renameVariable({ variables: declared, nodes }, 0, 'two words') as { problem: string }).problem, /letters, digits/);
+    assert.deepEqual(renameVariable({ variables: declared, nodes }, 0, 'CWD'), { problem: '"cwd" is reserved for the run directory.' });
+  });
+
+  test('trims the name, and keeping it changes nothing', () => {
+    const graph = { variables: declared, nodes };
+    assert.equal(renameVariable(graph, 1, ' effort '), graph);
+    const renamed = renameVariable(graph, 1, ' level ');
+    assert.ok(!('problem' in renamed));
+    assert.deepEqual(renamed.nodes.map((n) => n.data.bindings.effort), ['effort1', 'level']);
+  });
 });

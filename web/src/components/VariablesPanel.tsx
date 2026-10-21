@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { VARIABLE_TYPES, type Agent, type Step, type VariableDef, type VariableType } from '../../../shared/types';
 import { newVariable } from '../flow/bindings';
 import { VariableValueInput } from './VariableValueInput';
@@ -9,8 +10,8 @@ interface Props {
   /** The workflow's steps, so default choices fit the steps that bind each variable. */
   steps: Step[];
   onChange: (variables: VariableDef[]) => void;
-  /** A variable was renamed; steps bound to `from` should follow. */
-  onRename: (from: string, to: string) => void;
+  /** Renames variable `index` and the bindings to it; returns why the name was refused, if it was. */
+  onRename: (index: number, name: string) => string | undefined;
 }
 
 /** Declares the workflow's run variables: what a run exposes and the defaults it starts with. */
@@ -29,18 +30,8 @@ export function VariablesPanel({ variables, agents, steps, onChange, onRename }:
       </p>
       {variables.map((variable, index) => (
         <fieldset key={index} className="variable-row">
-          <label className="field">
-            <span>Name</span>
-            <input
-              className="mono"
-              value={variable.name}
-              onChange={(e) => {
-                const name = e.target.value;
-                update(index, { name });
-                if (variable.name && name) onRename(variable.name, name);
-              }}
-            />
-          </label>
+          {/* Keyed by name: a renamed or removed variable starts its row's draft afresh. */}
+          <VariableNameField key={variable.name} name={variable.name} onRename={(name) => onRename(index, name)} />
           <label className="field">
             <span>Type</span>
             <select
@@ -90,5 +81,39 @@ export function VariablesPanel({ variables, agents, steps, onChange, onRename }:
         a transition. Backspace or Delete removes the selection.
       </p>
     </aside>
+  );
+}
+
+/**
+ * The name is edited as a draft and renamed once, on Enter or leaving the field, so the names it
+ * passes through while typing never take over another variable's bindings. Escape or a refused
+ * name puts the saved name back.
+ */
+function VariableNameField({ name, onRename }: { name: string; onRename: (name: string) => string | undefined }) {
+  const [draft, setDraft] = useState(name);
+  const [problem, setProblem] = useState<string>();
+  const commit = () => {
+    const refused = onRename(draft);
+    setProblem(refused);
+    if (refused) setDraft(name);
+  };
+  return (
+    <label className="field">
+      <span>Name</span>
+      <input
+        className="mono"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+          if (e.key === 'Escape') {
+            setDraft(name);
+            setProblem(undefined);
+          }
+        }}
+      />
+      {problem && <small className="help warn-text">{problem}</small>}
+    </label>
   );
 }

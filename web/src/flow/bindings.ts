@@ -2,8 +2,8 @@
 //
 // A select for a bindable field offers both literal values and the variables it may bind.
 // A variable's option value is `var:<name>`, so one select value says which one was chosen.
-import type { Agent, AgentId, BindableStepField, Effort, VariableDef } from '../../../shared/types';
-import { BINDING_TYPES } from '../../../shared/variables';
+import { RESERVED_VARS, type Agent, type AgentId, type BindableStepField, type Effort, type VariableDef } from '../../../shared/types';
+import { BINDING_TYPES, VARIABLE_NAME } from '../../../shared/variables';
 import { changeAgent, type StepNode, type StepNodeData } from './convert';
 
 const BINDING_PREFIX = 'var:';
@@ -47,6 +47,34 @@ export function chooseFieldValue(
         ? { effort: value as Effort | '' }
         : { [field]: value };
   return { ...literal, bindings };
+}
+
+/** The variables and the step nodes bound to them, which a rename changes together. */
+export interface VariableGraph {
+  variables: VariableDef[];
+  nodes: StepNode[];
+}
+
+/**
+ * Renames variable `index` to the trimmed `to` and moves every binding to it along.
+ * Refused, with nothing changed, when the name is empty, invalid, reserved or another variable's (ignoring case).
+ * Keeping the name returns `graph` itself.
+ */
+export function renameVariable(graph: VariableGraph, index: number, to: string): VariableGraph | { problem: string } {
+  const from = graph.variables[index].name;
+  const name = to.trim();
+  if (name === from) return graph;
+  if (!name) return { problem: 'A variable needs a name.' };
+  if (!VARIABLE_NAME.test(name)) return { problem: 'Use letters, digits and _, starting with a letter or _.' };
+  const key = name.toLowerCase();
+  if (key === RESERVED_VARS.cwd) return { problem: `"${RESERVED_VARS.cwd}" is reserved for the run directory.` };
+  if (graph.variables.some((v, i) => i !== index && v.name.toLowerCase() === key)) {
+    return { problem: `Another variable is already named "${name}".` };
+  }
+  return {
+    variables: graph.variables.map((v, i) => (i === index ? { ...v, name } : v)),
+    nodes: renameBindings(graph.nodes, from, name),
+  };
 }
 
 /** Nodes with every binding to `from` pointing at `to`; nodes without one are returned as they are. */
