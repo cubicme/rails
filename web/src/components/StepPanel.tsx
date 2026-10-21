@@ -6,7 +6,14 @@ import {
   type VariableDef,
 } from '../../../shared/types';
 import { BINDING_TYPES } from '../../../shared/variables';
-import { bindableVariables, bindingValue, chooseFieldValue, effectiveAgent, fieldValue } from '../flow/bindings';
+import {
+  bindableVariables,
+  bindingValue,
+  chooseFieldValue,
+  effectiveAgent,
+  extractedVariableName,
+  fieldValue,
+} from '../flow/bindings';
 import type { StepNode, StepNodeData } from '../flow/convert';
 
 interface Props {
@@ -17,14 +24,19 @@ interface Props {
   variables: VariableDef[];
   isInitial: boolean;
   onChange: (patch: Partial<StepNodeData>) => void;
+  /** Declares a run variable from the field's current value and binds the field to it. */
+  onExtract: (field: BindableStepField) => void;
   onSetInitial: () => void;
   onDelete: () => void;
 }
 
-export function StepPanel({ node, agents, variables, isInitial, onChange, onSetInitial, onDelete }: Props) {
+export function StepPanel({ node, agents, variables, isInitial, onChange, onExtract, onSetInitial, onDelete }: Props) {
   const { data } = node;
   const choose = (field: BindableStepField, value: string) => onChange(chooseFieldValue(data, field, value, agents ?? []));
   const bindingOptions = (field: BindableStepField) => <BindingOptions field={field} data={data} variables={variables} />;
+  const head = (label: string, field: BindableStepField) => (
+    <FieldHead label={label} field={field} data={data} variables={variables} onExtract={onExtract} />
+  );
   // Model and effort choices follow the agent the step runs by default, which a bound agent takes from its variable.
   const agentId = effectiveAgent(data, variables);
   const agent = agents?.find((a) => a.id === agentId);
@@ -51,7 +63,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
       {data.kind === 'agent' ? (
         <>
           <label className="field">
-            <span>Agent</span>
+            {head('Agent', 'agent')}
             <select value={fieldValue(data, 'agent')} onChange={(e) => choose('agent', e.target.value)}>
               {agentIds.map((id) => (
                 <option key={id} value={id}>
@@ -66,7 +78,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
             <small className="help">Preferred agent; the allocator may substitute a fallback.</small>
           </label>
           <label className="field">
-            <span>Model</span>
+            {head('Model', 'model')}
             <select value={fieldValue(data, 'model')} disabled={!agents} onChange={(e) => choose('model', e.target.value)}>
               <option value="">default</option>
               {agent?.models.map((m) => (
@@ -84,7 +96,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
             </small>
           </label>
           <label className="field">
-            <span>Effort</span>
+            {head('Effort', 'effort')}
             <select value={fieldValue(data, 'effort')} disabled={!agents} onChange={(e) => choose('effort', e.target.value)}>
               <option value="">default</option>
               {agent?.efforts.map((level) => (
@@ -98,7 +110,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
             <small className="help">A fallback agent keeps this effort only when it lists it.</small>
           </label>
           <label className="field">
-            <span>Dispatch</span>
+            {head('Dispatch', 'dispatch')}
             <TextSource field="dispatch" data={data} variables={variables} onChoose={choose} />
             <textarea
               rows={12}
@@ -116,7 +128,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
         </>
       ) : (
         <label className="field">
-          <span>Script (bash)</span>
+          {head('Script (bash)', 'script')}
           <TextSource field="script" data={data} variables={variables} onChoose={choose} />
           <textarea
             className="mono"
@@ -145,6 +157,40 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
         </button>
       </div>
     </aside>
+  );
+}
+
+/**
+ * A field's title with, while the field is literal, a shortcut that declares a run variable from its
+ * value and binds the field to it. The variable's type follows the field and its name the step and the field.
+ */
+function FieldHead({
+  label,
+  field,
+  data,
+  variables,
+  onExtract,
+}: {
+  label: string;
+  field: BindableStepField;
+  data: StepNodeData;
+  variables: VariableDef[];
+  onExtract: (field: BindableStepField) => void;
+}) {
+  if (data.bindings[field]) return <span>{label}</span>;
+  const name = extractedVariableName(data.name, field, variables);
+  return (
+    <span className="field-head">
+      {label}
+      <button
+        type="button"
+        className="link-button extract"
+        title={`Declare the ${BINDING_TYPES[field]} run variable "${name}" with this value and bind this field to it`}
+        onClick={() => onExtract(field)}
+      >
+        Extract to variable
+      </button>
+    </span>
   );
 }
 

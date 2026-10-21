@@ -7,6 +7,8 @@ import {
   bindableVariables,
   chooseFieldValue,
   effectiveAgent,
+  extractVariable,
+  extractedVariableName,
   fieldValue,
   isBinding,
   newVariable,
@@ -75,6 +77,57 @@ test('renaming a variable renames every binding to it', () => {
 test('a new variable gets the first free varN name and a string type', () => {
   assert.deepEqual(newVariable([]), { name: 'var1', type: 'string', default: '' });
   assert.deepEqual(newVariable([{ name: 'var1', type: 'string', default: '' }]).name, 'var2');
+});
+
+describe('extracting a variable from a step field', () => {
+  const declared: VariableDef[] = [{ name: 'planning_effort', type: 'effort', default: 'medium' }];
+
+  test('is named <step>_<field>, from the step name lowered with other characters turned into _', () => {
+    assert.equal(extractedVariableName('Planning', 'effort', []), 'planning_effort');
+    assert.equal(extractedVariableName('Code review (final)', 'dispatch', []), 'code_review_final_dispatch');
+    assert.equal(extractedVariableName('Step 1', 'agent', []), 'step_1_agent');
+  });
+
+  test('a name that does not start with a letter gets a step_ prefix, an empty one is just step', () => {
+    assert.equal(extractedVariableName('2nd pass', 'model', []), 'step_2nd_pass_model');
+    assert.equal(extractedVariableName('', 'script', []), 'step_script');
+    assert.equal(extractedVariableName('  ', 'script', []), 'step_script');
+  });
+
+  test('a taken name gets a counter, ignoring case', () => {
+    assert.equal(extractedVariableName('Planning', 'effort', declared), 'planning_effort_2');
+    const two = [...declared, { name: 'PLANNING_EFFORT_2', type: 'effort', default: '' } as VariableDef];
+    assert.equal(extractedVariableName('Planning', 'effort', two), 'planning_effort_3');
+  });
+
+  test("declares a variable of the field's type with the field's value and binds the field to it", () => {
+    const nodes = [boundNode('a', {}, { name: 'Planning', effort: 'max' }), boundNode('b', {})];
+    const graph = extractVariable({ variables: declared, nodes }, 'a', 'effort');
+    assert.deepEqual(graph.variables, [...declared, { name: 'planning_effort_2', type: 'effort', default: 'max' }]);
+    assert.deepEqual(graph.nodes[0].data.bindings, { effort: 'planning_effort_2' });
+    assert.equal(graph.nodes[0].data.effort, 'max', 'the literal value stays for when the field is unbound');
+    assert.equal(graph.nodes[1], nodes[1], 'other nodes stay the same object');
+  });
+
+  test('every bindable field extracts to its own type', () => {
+    const nodes = [boundNode('a', { model: 'm' }, { name: 'A', agent: 'codex', model: '', dispatch: 'Do it.', script: 'echo' })];
+    const types = (['agent', 'dispatch', 'script'] as const).map((field) => {
+      const { variables } = extractVariable({ variables: [], nodes }, 'a', field);
+      return [variables[0].name, variables[0].type, variables[0].default];
+    });
+    assert.deepEqual(types, [
+      ['a_agent', 'agent', 'codex'],
+      ['a_dispatch', 'string', 'Do it.'],
+      ['a_script', 'string', 'echo'],
+    ]);
+  });
+
+  test('a bound field or an unknown node changes nothing', () => {
+    const nodes = [boundNode('a', { effort: 'planning_effort' })];
+    const graph = { variables: declared, nodes };
+    assert.equal(extractVariable(graph, 'a', 'effort'), graph);
+    assert.equal(extractVariable(graph, 'missing', 'model'), graph);
+  });
 });
 
 function boundNode(id: string, bindings: StepNodeData['bindings'], over: Partial<StepNodeData> = {}): StepNode {

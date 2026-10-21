@@ -94,6 +94,41 @@ export function renameBindings(nodes: StepNode[], from: string, to: string): Ste
   });
 }
 
+/**
+ * The name of a variable extracted from `field` of the step named `stepName`: `<step>_<field>`, the step
+ * name lowered with every other run of characters turned into `_` (so "Code review" gives
+ * `code_review_effort`). `_2`, `_3`... is added while a declared variable has the name (ignoring case).
+ */
+export function extractedVariableName(stepName: string, field: BindableStepField, existing: VariableDef[]): string {
+  const slug = stepName.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+  const step = /^[a-z_]/.test(slug) ? slug : slug ? `step_${slug}` : 'step';
+  const stem = `${step}_${field}`;
+  const taken = new Set(existing.map((v) => v.name.toLowerCase()));
+  let name = stem;
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem}_${n}`;
+  return name;
+}
+
+/**
+ * Declares a run variable from `field` of the step node `id` and binds the field to it. The variable
+ * takes the field's type, the field's current value as its default and a name after the step and the
+ * field (extractedVariableName). A field that is already bound, or an unknown node, returns `graph` itself.
+ */
+export function extractVariable(graph: VariableGraph, id: string, field: BindableStepField): VariableGraph {
+  const node = graph.nodes.find((n) => n.id === id);
+  if (!node || node.data.bindings[field]) return graph;
+  const variable: VariableDef = {
+    name: extractedVariableName(node.data.name, field, graph.variables),
+    type: BINDING_TYPES[field],
+    default: node.data[field],
+  };
+  const bound: StepNode = { ...node, data: { ...node.data, bindings: { ...node.data.bindings, [field]: variable.name } } };
+  return {
+    variables: [...graph.variables, variable],
+    nodes: graph.nodes.map((n) => (n === node ? bound : n)),
+  };
+}
+
 /** A string variable named `varN` with the smallest free N. */
 export function newVariable(existing: VariableDef[]): VariableDef {
   const taken = new Set(existing.map((v) => v.name));

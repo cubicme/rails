@@ -13,14 +13,14 @@ import {
 } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { EdgeRule, VariableDef, Workflow } from '../../../shared/types';
+import type { BindableStepField, EdgeRule, VariableDef, Workflow } from '../../../shared/types';
 import { validateWorkflow } from '../../../shared/validate';
 import { api, errorMessage } from '../api';
 import { EdgePanel } from '../components/EdgePanel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StepPanel } from '../components/StepPanel';
 import { VariablesPanel } from '../components/VariablesPanel';
-import { renameVariable } from '../flow/bindings';
+import { extractVariable, renameVariable } from '../flow/bindings';
 import {
   connectionToEdge,
   flowToWorkflowInput,
@@ -231,6 +231,14 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
     return undefined;
   };
 
+  const extractStepVariable = (id: string, field: BindableStepField) => {
+    const graph = extractVariable({ variables, nodes }, id, field);
+    if (graph.variables === variables) return;
+    setVariables(graph.variables);
+    setNodes(graph.nodes);
+    markDirty();
+  };
+
   const showVariables = () => {
     setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
     setEdges((es) => es.map((e) => (e.selected ? { ...e, selected: false } : e)));
@@ -374,6 +382,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             variables={variables}
             isInitial={selectedNode.id === initialStepId}
             onChange={(patch) => updateStep(selectedNode.id, patch)}
+            onExtract={(field) => extractStepVariable(selectedNode.id, field)}
             onSetInitial={() => setInitial(selectedNode.id)}
             onDelete={() => deleteStep(selectedNode.id)}
           />

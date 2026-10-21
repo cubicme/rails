@@ -274,6 +274,24 @@ textarea:focus {
   font-size: 12px;
 }
 
+/* A field title with the extract shortcut at its right end. */
+.field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.link-button.extract {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.link-button.extract:hover {
+  color: var(--accent);
+}
+
 .help {
   color: var(--muted);
   font-size: 12px;

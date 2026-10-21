@@ -87,10 +87,14 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
   along. It refuses a name that breaks these rules and keeps the old one.
 - When a step's agent is bound, its model and effort menus offer what the variable's default agent
   offers. Text variables are edited in a multi-line field, so a bound script keeps its lines.
+- **Extract to variable**, next to each literal field in the step panel, declares a variable from that
+  field in one click: the field's type, its current value as the default, and the name
+  `<step>_<field>` (the step name lowered, other characters turned into `_`, a counter when taken:
+  `planning_effort`, `code_review_dispatch`, `planning_effort_2`). The field is bound to it right away.
 
 Example: "easy task - orbit" and "Simple task - orbit" differ only in Planning's effort. As one
-workflow, declare `planning_effort` (type `effort`, default `medium`) and bind Planning's effort to
-it. A hard task picks `xhigh` in the start form. A reviewer can also report
+workflow, press "Extract to variable" next to Planning's effort: that declares `planning_effort`
+(type `effort`, default `medium`) and binds Planning's effort to it. A hard task picks `xhigh` in the start form. A reviewer can also report
 `VARS: {"planning_effort": "max"}` before it sends the run back to Planning.
 
 ## Agents and models

@@ -15,13 +15,22 @@ const variables: VariableDef[] = [{ name: 'worker', type: 'agent', default: 'cod
 
 function render(node: StepNode): string {
   return renderToStaticMarkup(
-    <StepPanel node={node} agents={agents} variables={variables} isInitial onChange={() => {}} onSetInitial={() => {}} onDelete={() => {}} />,
+    <StepPanel
+      node={node}
+      agents={agents}
+      variables={variables}
+      isInitial
+      onChange={() => {}}
+      onExtract={() => {}}
+      onSetInitial={() => {}}
+      onDelete={() => {}}
+    />,
   );
 }
 
-/** The option values of the select that follows the `<span>label</span>`. */
+/** The option values of the select that follows the field title `label` (with or without its extract button). */
 function options(html: string, label: string): string[] {
-  const select = new RegExp(`<span>${label}</span><select[^>]*>(.*?)</select>`).exec(html)?.[1];
+  const select = new RegExp(`<span[^>]*>${label}(?:<button.*?</button>)?</span><select[^>]*>(.*?)</select>`).exec(html)?.[1];
   assert.ok(select, `a ${label} select`);
   return [...select.matchAll(/<option value="([^"]*)"/g)].map((m) => m[1]);
 }
@@ -33,6 +42,24 @@ test('model and effort menus offer what the literal agent offers', () => {
   const html = render(literalClaude);
   assert.deepEqual(options(html, 'Model'), ['', 'opus']);
   assert.deepEqual(options(html, 'Effort'), ['', 'xhigh', 'max']);
+});
+
+/** The title attributes of the extract buttons, in field order. */
+function extractTitles(html: string): string[] {
+  return [...html.matchAll(/<button type="button" class="link-button extract" title="([^"]*)"/g)].map((m) => m[1].replace(/&quot;/g, '"'));
+}
+
+test('every literal field offers to extract a variable named after the step and the field', () => {
+  const titles = extractTitles(render(literalClaude));
+  assert.deepEqual(titles.map((t) => /"([^"]+)"/.exec(t)?.[1]), ['a_agent', 'a_model', 'a_effort', 'a_dispatch']);
+  assert.match(titles[2], /the effort run variable/);
+});
+
+test('a bound field has no extract button; a script step offers only its script', () => {
+  const bound = extractTitles(render(boundToWorker));
+  assert.deepEqual(bound.map((t) => /"([^"]+)"/.exec(t)?.[1]), ['a_model', 'a_effort', 'a_dispatch']);
+  const script: StepNode = { ...literalClaude, data: { ...literalClaude.data, kind: 'script' } };
+  assert.deepEqual(extractTitles(render(script)).map((t) => /"([^"]+)"/.exec(t)?.[1]), ['a_script']);
 });
 
 test("with the agent bound to a variable, the menus offer what the variable's default agent offers", () => {
