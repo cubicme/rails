@@ -1,6 +1,8 @@
 // User journeys over HTTP with every real module wired as in index.ts, except tmux:
 // a recording executor stands in for it, and the test plays each agent by leaving the
-// files its CLI would leave (the last-message file claude's Stop hook or codex -o writes).
+// files its CLI would leave: the stream-json log `claude -p` tees (batch), the last-message
+// and session files claude-step's Stop hook writes (interactive), or the -o file and the
+// JSONL log of `codex exec --json`.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -11,7 +13,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import type { PromptText } from '../shared/api';
+import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { Agent, Context, Run, Step, Workflow } from '../shared/types';
 import { createCatalog } from './agents/catalog';
 import { createAgentRegistry, createScriptRunner } from './agents/index';
@@ -147,7 +149,8 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
 
   const dispatched = (index: number) => (run: Run) =>
     run.history.length > index && executor.launched.some((l) => l.runId === run.id && l.stepIndex === index);
-  const ended = (run: Run) => run.status !== 'running' && run.status !== 'paused';
+  const ended = (run: Run) => run.status !== 'running' && run.status !== 'paused' && run.status !== 'waiting';
+  const waiting = (run: Run) => run.status === 'waiting';
 
   /** What the engine handed the executor for step `index` of a run. */
   function launch(runId: string, index: number): RunStepOptions {
@@ -156,18 +159,33 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
     return found;
   }
 
-  /** Makes the running agent step finish with `message`, as the real CLI would leave it. */
-  async function agentFinishes(runId: string, index: number, message: string): Promise<void> {
+  /**
+   * Makes the running agent step finish with `message`, as the real CLI would leave it, in the
+   * session `session` (a fresh id per step unless given; null: the CLI printed none).
+   */
+  async function agentFinishes(runId: string, index: number, message: string, session: string | null = `session-${index}`): Promise<void> {
     const { command, stepDir } = launch(runId, index);
-    const agent = (await getRun(runId)).history[index].agent;
-    if (agent === 'claude') {
-      const lastMessageFile = /claude-step "[^"]+" "([^"]+)"/.exec(command)?.[1];
-      assert.ok(lastMessageFile, `claude command names its last-message file: ${command}`);
-      await writeFile(lastMessageFile, message);
+    const { agent, driver } = (await getRun(runId)).history[index];
+    const named = (pattern: RegExp, what: string) => {
+      const file = pattern.exec(command)?.[1];
+      assert.ok(file, `${agent} ${driver} command names its ${what}: ${command}`);
+      return file;
+    };
+    if (agent === 'claude' && driver === 'interactive') {
+      await writeFile(named(/claude-step "[^"]+" "([^"]+)"/, 'last-message file'), message);
+      if (session !== null) await writeFile(path.join(stepDir, 'session'), `${session}\n`);
+    } else if (agent === 'claude') {
+      const events = [
+        ...(session !== null ? [{ type: 'system', subtype: 'init', session_id: session }] : []),
+        { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
+        { type: 'result', subtype: 'success', result: message, ...(session !== null && { session_id: session }) },
+      ];
+      await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     } else {
-      const lastMessageFile = / -o "([^"]+)"/.exec(command)?.[1];
-      assert.ok(lastMessageFile, `codex command names its last-message file: ${command}`);
-      await writeFile(lastMessageFile, message);
+      await writeFile(named(/ -o "([^"]+)"/, 'last-message file'), message);
+      const thread = session !== null ? [{ type: 'thread.started', thread_id: session }] : [];
+      const events = [...thread, { type: 'turn.completed' }];
+      await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     }
     await writeFile(path.join(stepDir, 'exit'), '0\n');
   }
@@ -201,6 +219,7 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
     settle,
     dispatched,
     ended,
+    waiting,
     launch,
     agentFinishes,
     createProject,
@@ -240,7 +259,10 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the planner is dispatched');
-  assert.match(launch(run.id, 0).command, /^\(\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --effort max\n\)$/);
+  assert.match(
+    launch(run.id, 0).command,
+    /^\(\nunset CLAUDECODE [^\n]+\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\nclaude -p --output-format stream-json --verbose --model 'opus' --effort max < "[^"]+" \| tee "[^"]+"\n\)$/,
+  );
 
   await agentFinishes(run.id, 0, 'Plan ready.');
   await settle(run.id, dispatched(1), 'the implementer is dispatched');
@@ -308,7 +330,7 @@ test('journey: steps left on defaults run their agents without model or effort f
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the claude step is dispatched');
-  assert.match(launch(run.id, 0).command, /^claude-step "[^"]+" "[^"]+" "[^"]+" $/m);
+  assert.match(launch(run.id, 0).command, /^claude -p --output-format stream-json --verbose +< "[^"]+" \| tee "[^"]+"$/m);
   assert.doesNotMatch(launch(run.id, 0).command, /--model|--effort/);
 
   await agentFinishes(run.id, 0, 'Done.');
@@ -451,13 +473,13 @@ test('journey: one workflow, two runs at different planning efforts', async (t) 
   assert.deepEqual(easy.variables, { planning_effort: 'medium', reviewer_model: '' });
   assert.deepEqual(easy.current.vars, { cwd: projectDir, planning_effort: 'medium', reviewer_model: '' });
   await settle(easy.id, dispatched(0), 'easy planning is dispatched');
-  assert.match(launch(easy.id, 0).command, / --effort medium\n/);
+  assert.match(launch(easy.id, 0).command, / --effort medium < /);
 
   // A hard task: the same workflow, Planning at xhigh, the reviewer on a chosen model.
   const hard = await startRun(saved, context, 'Rework notifications', { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
   assert.deepEqual(hard.variables, { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
   await settle(hard.id, dispatched(0), 'hard planning is dispatched');
-  assert.match(launch(hard.id, 0).command, / --effort xhigh\n/);
+  assert.match(launch(hard.id, 0).command, / --effort xhigh < /);
   const prompt = (await call<PromptText>('GET', `/runs/${hard.id}/steps/0/prompt`)).body.text;
   assert.match(prompt, /# Variables\n\n.*\n\nplanning_effort: xhigh\nreviewer_model: gpt-5\.5/);
 
@@ -536,13 +558,13 @@ test('journey: a reviewer raises the implementer effort for the retry, and a bad
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the first implementation is dispatched');
-  assert.match(launch(run.id, 0).command, / --effort medium\n/);
+  assert.match(launch(run.id, 0).command, / --effort medium < /);
   await agentFinishes(run.id, 0, 'Done.');
   await settle(run.id, dispatched(1), 'the review is dispatched');
   await agentFinishes(run.id, 1, 'Needs more care.\nOUTCOME: changes\nVARS: {"impl_effort": "xhigh"}');
 
   const retrying = await settle(run.id, dispatched(2), 'the retry is dispatched');
-  assert.match(launch(run.id, 2).command, / --effort xhigh\n/);
+  assert.match(launch(run.id, 2).command, / --effort xhigh < /);
   assert.equal(retrying.history[2].effort, 'xhigh');
   assert.equal(retrying.variables.impl_effort, 'medium', 'the run keeps the values it started with');
 
@@ -575,4 +597,228 @@ test('journey: a multi-line script variable reaches the script line for line, as
   };
   assert.equal(await script(), '#!/bin/bash\nnpm test\n');
   assert.equal(await script({ checks: 'set -e\nnpm run lint\nnpm test' }), 'set -e\nnpm run lint\nnpm test\n');
+});
+
+// ---------------------------------------------------------------------------
+// Runs that ask
+// ---------------------------------------------------------------------------
+
+function outcome(id: string, from: string, to: string, label: string) {
+  return { id, from, to, rule: { kind: 'outcome', label } };
+}
+
+/** An implementer that may ask, then a shipper once it reports done. */
+function implementThenShip(implement: Record<string, unknown> = {}) {
+  return {
+    name: 'Implement then ship',
+    initialStepId: 'implement',
+    steps: [step('implement', { name: 'Implement', ...implement }), step('ship', { name: 'Ship', agent: 'codex' })],
+    edges: [outcome('e1', 'implement', 'ship', 'done')],
+  };
+}
+
+const ASK_DEVICE = 'Built the login screen. Check it on the device.\nASK: {"title": "Does login work on the device?", "options": ["works", "broken"]}';
+
+test('journey: a claude batch implementer asks, the inbox answers broken, and the continuation resumes its session', async (t) => {
+  const { call, getRun, settle, dispatched, waiting, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow(implementThenShip());
+  const run = await startRun(saved, context, 'Add a login screen');
+
+  await settle(run.id, dispatched(0), 'the implementer is dispatched');
+  assert.match(launch(run.id, 0).command, /^claude -p .*\| tee "[^"]+"$/m, 'batch is the default claude driver');
+  await agentFinishes(run.id, 0, ASK_DEVICE, 'claude-session-1');
+  const asked = await settle(run.id, waiting, 'the run waits for the answer');
+  assert.equal(asked.pendingStepId, null);
+  assert.equal(asked.history[0].status, 'succeeded');
+  assert.equal(asked.history[0].driver, 'batch');
+  assert.equal(asked.history[0].session, 'claude-session-1');
+  const [request] = asked.requests;
+  assert.equal(asked.history[0].asked, request.id);
+  assert.deepEqual(
+    [request.status, request.title, request.options, request.to, request.stepName],
+    ['open', 'Does login work on the device?', ['works', 'broken'], 'user', 'Implement'],
+  );
+
+  // The inbox and the runs list both show it.
+  const inbox = await call<RequestSummary[]>('GET', '/requests?status=open');
+  assert.equal(inbox.status, 200, inbox.text);
+  assert.deepEqual(inbox.body, [
+    { request, workflowName: 'Implement then ship', contextName: 'Project', runStatus: 'waiting', messageArtifact: '0-implement.md' },
+  ]);
+  assert.deepEqual((await call<RequestSummary[]>('GET', '/requests')).body, inbox.body, 'open is the default');
+  const message = await call('GET', `/runs/${run.id}/artifacts/0-implement.md`);
+  assert.match(message.text, /Check it on the device\./, 'the inbox can show what to check');
+  const summaries = (await call<RunSummary[]>('GET', '/runs')).body;
+  assert.deepEqual(summaries[0].openRequest, { id: request.id, title: 'Does login work on the device?' });
+
+  // Answers the request cannot take are refused over HTTP; the run keeps waiting.
+  const notAnOption = await call('POST', `/requests/${request.id}/answer`, { option: 'maybe', text: '' });
+  assert.equal(notAnOption.status, 400, notAnOption.text);
+  assert.match(notAnOption.body.error, /works, broken/);
+  assert.equal((await call('POST', `/requests/${request.id}/answer`, { option: 'broken' })).status, 400, 'text is required');
+  assert.equal((await call('POST', `/runs/${run.id}/pause`)).status, 409, 'pause waits for the answer');
+  assert.equal((await getRun(run.id)).status, 'waiting');
+
+  const answered = await call<Run>('POST', `/requests/${request.id}/answer`, { option: ' BROKEN ', text: 'The button does nothing.' });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.body.status, 'running');
+  assert.deepEqual(answered.body.requests[0].answer && [answered.body.requests[0].answer.option, answered.body.requests[0].answer.text], ['broken', 'The button does nothing.']);
+  assert.equal((await call('POST', `/requests/${request.id}/answer`, { option: 'works', text: '' })).status, 409, 'answered once');
+  assert.deepEqual((await call('GET', '/requests')).body, []);
+  assert.equal((await call<RequestSummary[]>('GET', '/requests?status=answered')).body.length, 1);
+
+  // The continuation resumes the asking session with only the answer and the protocol.
+  const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
+  const continuation = launch(run.id, 1);
+  assert.match(continuation.command, /\nclaude -p --output-format stream-json --verbose +--resume "claude-session-1" < "[^"]+" \| tee "[^"]+"\n/);
+  assert.equal(continuation.env?.WF_ANSWER, 'The button does nothing.');
+  assert.equal(continuation.env?.WF_ANSWER_OPTION, 'broken');
+  assert.equal(continuation.env?.WF_REQUEST_TITLE, 'Does login work on the device?');
+  const rec = continuing.history[1];
+  assert.deepEqual(
+    [rec.stepName, rec.agent, rec.driver, rec.allocationReason, rec.continues],
+    ['Implement', 'claude', 'batch', 'continues step 0', { request: request.id, resumed: true }],
+  );
+  const prompt = (await call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`)).body.text;
+  assert.match(prompt, /^# Answer\n/);
+  assert.match(prompt, /Chosen option: broken\nAnswer:\nThe button does nothing\./);
+  assert.doesNotMatch(prompt, /# Task|# Request/, 'the resumed session already has them');
+
+  // It reports as usual and the run moves on.
+  await agentFinishes(run.id, 1, 'Fixed the button.\nOUTCOME: done', 'claude-session-1');
+  const shipping = await settle(run.id, dispatched(2), 'the shipper is dispatched');
+  assert.deepEqual(
+    shipping.history.map((r) => [r.stepName, r.status, r.asked !== undefined, r.continues?.resumed]),
+    [
+      ['Implement', 'succeeded', true, undefined],
+      ['Implement', 'succeeded', false, true],
+      ['Ship', 'running', false, undefined],
+    ],
+  );
+  assert.match(launch(run.id, 2).command, /^codex /);
+});
+
+test('journey: a codex step asks, and without a resume template the continuation starts fresh with the answer', async (t) => {
+  const noCodexResume: AppConfig = {
+    ...journeyConfig,
+    agents: {
+      ...journeyConfig.agents,
+      codex: { ...journeyConfig.agents.codex, drivers: { batch: { command: journeyConfig.agents.codex.drivers.batch!.command } } },
+    },
+  };
+  const { call, settle, dispatched, waiting, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t, noCodexResume);
+  const context = await createProject();
+  const saved = await saveWorkflow({
+    name: 'Release',
+    initialStepId: 'release',
+    steps: [step('release', { name: 'Release', agent: 'codex', dispatch: 'Cut the release.' })],
+    edges: [],
+  });
+  const run = await startRun(saved, context, 'Ship 1.2');
+
+  await settle(run.id, dispatched(0), 'the release step is dispatched');
+  await agentFinishes(run.id, 0, 'Tests pass; two branches could be released.\nASK: Which branch should I release?', 'codex-thread-1');
+  const asked = await settle(run.id, waiting, 'the run waits');
+  assert.equal(asked.history[0].session, 'codex-thread-1');
+  const [request] = asked.requests;
+  assert.deepEqual(request.options, [], 'a plain ASK line wants free text');
+
+  const withOption = await call('POST', `/requests/${request.id}/answer`, { option: 'main', text: 'main' });
+  assert.equal(withOption.status, 400, withOption.text);
+  assert.equal((await call('POST', `/requests/${request.id}/answer`, { text: '   ' })).status, 400, 'blank text');
+  assert.equal((await call('POST', `/requests/${request.id}/answer`, { text: 'release/1.2' })).status, 200);
+
+  const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
+  const command = launch(run.id, 1).command;
+  assert.match(command, /^codex --no-daemon exec --skip-git-repo-check --json /);
+  assert.doesNotMatch(command, /resume|codex-thread-1/);
+  assert.deepEqual(continuing.history[1].continues, { request: request.id, resumed: false });
+  assert.equal(continuing.history[1].agent, 'codex');
+
+  const prompt = (await call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`)).body.text;
+  assert.match(prompt, /# Task\n\nCut the release\./, 'a fresh session gets the whole prompt');
+  assert.match(prompt, /Ship 1\.2/);
+  assert.match(prompt, /# Previous step\n\nStep: Release\n[^]*0-release\.md/, 'the asking step is the previous step');
+  assert.match(prompt, /# Answer\n[^]*Question: Which branch should I release\?\nAnswer:\nrelease\/1\.2/);
+  assert.ok(prompt.indexOf('# Previous step') < prompt.indexOf('# Answer'), 'the answer comes after the previous step');
+
+  await agentFinishes(run.id, 1, 'Released release/1.2.');
+  const finished = await settle(run.id, ended, 'the run ends');
+  assert.equal(finished.status, 'done', finished.error);
+});
+
+test('journey: a step that asks and moves the cwd in the same message gets a fresh continuation in the new cwd', async (t) => {
+  const { call, settle, dispatched, waiting, launch, agentFinishes, createProject, saveWorkflow, startRun, projectDir } = await app(t);
+  const context = await createProject();
+  const worktree = path.join(projectDir, 'worktree');
+  await mkdir(worktree);
+  const saved = await saveWorkflow(implementThenShip());
+  const run = await startRun(saved, context);
+
+  await settle(run.id, dispatched(0), 'the implementer is dispatched');
+  await agentFinishes(run.id, 0, `Made a worktree.\nVARS: {"cwd": "worktree"}\n${ASK_DEVICE.split('\n')[1]}`);
+  const asked = await settle(run.id, waiting, 'the run waits');
+  assert.equal(asked.current.vars.cwd, worktree, 'the asking report still applies its vars');
+  await call('POST', `/requests/${asked.requests[0].id}/answer`, { option: 'works', text: '' });
+
+  const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
+  assert.equal(launch(run.id, 1).cwd, worktree);
+  assert.doesNotMatch(launch(run.id, 1).command, /--resume/);
+  assert.deepEqual(continuing.history[1].continues, { request: asked.requests[0].id, resumed: false });
+  assert.match((await call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`)).body.text, /# Task/);
+});
+
+test('journey: an interactive claude step runs claude-step and resumes with the session its Stop hook saved', async (t) => {
+  const { call, settle, dispatched, waiting, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow(implementThenShip({ driver: 'interactive', model: 'opus' }));
+  assert.equal(saved.steps[0].driver, 'interactive');
+  const run = await startRun(saved, context);
+
+  await settle(run.id, dispatched(0), 'the implementer is dispatched');
+  assert.match(launch(run.id, 0).command, /\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus'\n\)$/);
+  await agentFinishes(run.id, 0, ASK_DEVICE, 'interactive-session');
+  const asked = await settle(run.id, waiting, 'the run waits');
+  assert.equal(asked.history[0].driver, 'interactive');
+  await call('POST', `/requests/${asked.requests[0].id}/answer`, { option: 'works', text: 'Looks good.' });
+
+  const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
+  assert.match(launch(run.id, 1).command, /\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --resume "interactive-session"\n\)$/);
+  assert.deepEqual([continuing.history[1].driver, continuing.history[1].model], ['interactive', 'opus']);
+});
+
+test('journey: cancelling a waiting run cancels its request, and declining one fails the run', async (t) => {
+  const { call, getRun, settle, dispatched, waiting, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow(implementThenShip());
+
+  const cancelled = await startRun(saved, context, 'First');
+  await settle(cancelled.id, dispatched(0), 'the first run is dispatched');
+  await agentFinishes(cancelled.id, 0, ASK_DEVICE);
+  const firstAsk = (await settle(cancelled.id, waiting, 'the first run waits')).requests[0];
+  assert.equal((await call<Run>('POST', `/runs/${cancelled.id}/cancel`)).body.status, 'cancelled');
+
+  const all = (await call<RequestSummary[]>('GET', '/requests?status=all')).body;
+  assert.deepEqual(all.map((s) => [s.request.id, s.request.status, s.runStatus]), [[firstAsk.id, 'cancelled', 'cancelled']]);
+  assert.deepEqual((await call('GET', '/requests')).body, []);
+  const late = await call('POST', `/requests/${firstAsk.id}/answer`, { option: 'works', text: '' });
+  assert.equal(late.status, 409, late.text);
+  assert.equal((await call('GET', '/requests?status=closed')).status, 400);
+
+  const declined = await startRun(saved, context, 'Second');
+  await settle(declined.id, dispatched(0), 'the second run is dispatched');
+  await agentFinishes(declined.id, 0, ASK_DEVICE);
+  const secondAsk = (await settle(declined.id, waiting, 'the second run waits')).requests[0];
+  const failed = await call<Run>('POST', `/requests/${secondAsk.id}/decline`);
+  assert.equal(failed.status, 200, failed.text);
+  assert.equal(failed.body.status, 'failed');
+  assert.equal(failed.body.error, 'request declined: Does login work on the device?');
+  assert.equal(failed.body.requests[0].status, 'cancelled');
+  assert.equal((await call('POST', `/requests/${secondAsk.id}/decline`)).status, 409, 'declined once');
+  assert.equal((await call('POST', '/requests/no-such-request/answer', { text: 'x' })).status, 404);
+  assert.equal((await getRun(declined.id)).history.length, 1, 'nothing more is dispatched');
+
+  const newestFirst = (await call<RequestSummary[]>('GET', '/requests?status=all')).body;
+  assert.deepEqual(newestFirst.map((s) => s.request.id), [secondAsk.id, firstAsk.id]);
 });
