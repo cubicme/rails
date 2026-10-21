@@ -10,11 +10,12 @@
 //   claude-stop-hook.mjs --write-settings S <same options>
 //     Writes the claude settings file S with this hook as its one Stop hook.
 //
-//   claude-stop-hook.mjs --send-exit --pane P [--exit-delay-ms N]
-//     The detached sender: waits N ms, then `tmux send-keys -t P /exit Enter`.
+//   claude-stop-hook.mjs --send-exit --tmux-bin B --pane P [--exit-delay-ms N]
+//     The detached sender: waits N ms, then uses the captured tmux executable B.
 
 import { execFile, spawn } from 'node:child_process';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -75,9 +76,24 @@ function writeSettings(options) {
   writeAtomically(required(options, 'write-settings'), `${JSON.stringify(settings, null, 2)}\n`);
 }
 
+/** Resolve before detaching: if a test stub disappears, never fall through to real tmux. */
+function tmuxExecutable() {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    const candidate = path.resolve(dir, 'tmux');
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Try the next PATH entry while the hook's environment is still intact.
+    }
+  }
+  throw new Error('tmux executable not found on PATH');
+}
+
 /** Starts the detached /exit sender and lets this process exit without waiting for it. @param {string} pane @param {number} delay */
 function scheduleExit(pane, delay) {
-  spawn(process.execPath, [SELF, '--send-exit', '--pane', pane, '--exit-delay-ms', String(delay)], {
+  const tmuxBin = tmuxExecutable();
+  spawn(process.execPath, [SELF, '--send-exit', '--tmux-bin', tmuxBin, '--pane', pane, '--exit-delay-ms', String(delay)], {
     detached: true,
     stdio: 'ignore',
   }).unref();
@@ -86,8 +102,10 @@ function scheduleExit(pane, delay) {
 /** @param {Record<string, string | true>} options */
 function sendExit(options) {
   const pane = required(options, 'pane');
+  const tmuxBin = required(options, 'tmux-bin');
+  if (!path.isAbsolute(tmuxBin)) throw new Error('--tmux-bin must be an absolute path');
   setTimeout(() => {
-    execFile('tmux', ['send-keys', '-t', pane, '/exit', 'Enter'], (err) => {
+    execFile(tmuxBin, ['send-keys', '-t', pane, '/exit', 'Enter'], (err) => {
       if (err) process.exitCode = 1;
     });
   }, exitDelayMs(options));

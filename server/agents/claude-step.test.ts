@@ -16,8 +16,10 @@ const WRAPPER = path.join(BIN, 'claude-step');
 
 let tmp: string;
 let stubs: string;
+let senderScheduled: boolean;
 
 beforeEach(async () => {
+  senderScheduled = false;
   tmp = await mkdtemp(path.join(os.tmpdir(), "rails-claude-step 'q' "));
   stubs = path.join(tmp, 'stubs');
   await mkdir(stubs);
@@ -30,11 +32,22 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(tmp, { recursive: true, force: true });
+  try {
+    if (senderScheduled) assert.equal((await exitTyped()).length, 1, 'the detached sender finishes before its stub is removed');
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });
 
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  return { ...process.env, PATH: `${stubs}:${process.env.PATH}`, STUB_TMUX_CALLS: path.join(tmp, 'tmux-calls'), ...extra };
+  return {
+    ...process.env,
+    PATH: `${stubs}:${process.env.PATH}`,
+    // Even a regression that reaches real tmux must never connect to the user's server.
+    TMUX: `${path.join(tmp, 'unused-tmux.sock')},0,0`,
+    STUB_TMUX_CALLS: path.join(tmp, 'tmux-calls'),
+    ...extra,
+  };
 }
 
 async function tmuxCalls(): Promise<string[]> {
@@ -56,6 +69,7 @@ async function exitTyped(): Promise<string[]> {
 }
 
 function runHook(stdin: string, pane = '%7') {
+  senderScheduled = true;
   return spawnSync(
     process.execPath,
     [HOOK, '--last-message-file', path.join(tmp, 'last.md'), '--transcript-path-file', path.join(tmp, 'transcript-path'), '--pane', pane, '--exit-delay-ms', '0'],
@@ -86,6 +100,43 @@ describe('claude Stop hook', () => {
     assert.match(res.stderr, /claude-stop-hook/);
     assert.equal(existsSync(path.join(tmp, 'last.md')), false);
     assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
+  });
+
+  it('does not fall through to another tmux when the captured executable disappears before sending', async () => {
+    const fallback = path.join(tmp, 'fallback');
+    await mkdir(fallback);
+    await writeFile(path.join(fallback, 'tmux'), '#!/bin/bash\nprintf "fallback\\n" >> "$STUB_TMUX_CALLS"\n', { mode: 0o755 });
+    // Observe the real detached process ending, so a slow start cannot make this test pass.
+    const observer = path.join(tmp, 'observe-sender.cjs');
+    const finished = path.join(tmp, 'sender-exit');
+    await writeFile(observer, `
+      if (process.argv.includes('--send-exit')) {
+        process.on('exit', code => require('node:fs').writeFileSync(${JSON.stringify(finished)}, String(code)));
+      }
+    `);
+    const res = spawnSync(process.execPath, [
+      HOOK, '--last-message-file', path.join(tmp, 'last.md'),
+      '--transcript-path-file', path.join(tmp, 'transcript-path'), '--pane', '%9', '--exit-delay-ms', '300',
+    ], {
+      input: JSON.stringify({ last_assistant_message: 'done' }),
+      env: env({ PATH: `${stubs}:${fallback}`, NODE_OPTIONS: `--require ${JSON.stringify(observer)}` }),
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    await rm(path.join(stubs, 'tmux'));
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(finished) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(await readFile(finished, 'utf8'), '1', 'missing captured executable fails closed');
+    assert.deepEqual(await tmuxCalls(), [], 'no fallback executable receives keystrokes');
+  });
+
+  it('rejects a detached sender without an absolute captured executable', async () => {
+    for (const extra of [[], ['--tmux-bin', 'tmux']]) {
+      const res = spawnSync(process.execPath, [HOOK, '--send-exit', '--pane', '%9', ...extra], { env: env(), encoding: 'utf8' });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /--tmux-bin/);
+    }
+    assert.deepEqual(await tmuxCalls(), []);
   });
 
   it('writes a settings file whose one Stop hook command calls this hook with its arguments quoted', async () => {
@@ -161,7 +212,7 @@ describe('claude-step wrapper', () => {
   });
 
   function runWrapper(extraEnv: Record<string, string> = {}, args: string[] = [files.prompt, files.last, files.log, '--model', 'haiku', '--effort', 'low']) {
-    return spawnSync(WRAPPER, args, {
+    const res = spawnSync(WRAPPER, args, {
       env: env({
         TMUX_PANE: '%9',
         CLAUDE_STEP_NODE: process.execPath,
@@ -173,6 +224,8 @@ describe('claude-step wrapper', () => {
       }),
       encoding: 'utf8',
     });
+    senderScheduled = existsSync(path.join(tmp, 'claude-args')) && extraEnv.STUB_CLAUDE_STOP !== '0';
+    return res;
   }
 
   async function claudeArgs(): Promise<string[]> {
