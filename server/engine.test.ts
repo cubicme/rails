@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
-import { createEngine, EngineError, messageArtifactName, slug } from './engine';
+import { createEngine, EngineError } from './engine';
+import { messageArtifactName, slug, stepLabel } from './names';
 import type { AgentConfig, AppConfig } from './interfaces';
 import {
   FAKE_AGENTS,
@@ -205,6 +206,7 @@ describe('engine start', () => {
     assert.deepEqual(h.executor.steps[0], {
       runId: run.id,
       stepIndex: 0,
+      stepName: 'A',
       cwd: h.projectDir,
       command: `fake-claude < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`,
       env: {
@@ -1176,6 +1178,7 @@ describe('engine logs, prompts and attach', () => {
     assert.equal(slug('  Plan & Implement v2 '), 'plan-implement-v2');
     assert.equal(slug('CI'), 'ci');
     assert.equal(slug('---'), 'step');
+    assert.equal(stepLabel(3, 'Write PR'), '3-write-pr');
     assert.equal(messageArtifactName(3, 'Write PR'), '3-write-pr.md');
   });
 });

@@ -170,16 +170,17 @@ describe('tmux naming and arguments', () => {
     assert.equal(tmuxStartDir('/p/x#;'), '/p/x##\\;');
   });
 
-  test('session is wf-<runId>, window is step-<stepIndex>', () => {
+  test('session is wf-<runId>, window is the step label <stepIndex>-<slug(stepName)>', () => {
     assert.equal(sessionName('3f2a-9c_X'), 'wf-3f2a-9c_X');
     assert.equal(sessionName('0c6d1b7e-5a43-4b8e-9f0a-2d6c8e1f4a77'), 'wf-0c6d1b7e-5a43-4b8e-9f0a-2d6c8e1f4a77');
-    assert.equal(windowName(0), 'step-0');
-    assert.equal(windowName(12), 'step-12');
+    assert.equal(windowName(0, 'Setup'), '0-setup');
+    assert.equal(windowName(12, 'Review Code!'), '12-review-code');
+    assert.equal(windowName(3, '#;:.'), '3-step', 'a name without tmux-safe characters keeps its index');
     for (const bad of ['', 'a b', 'wf:a', 'a.b', 'a=b', "a'b", 'a;b', '$(x)', 'a\nb']) {
       assert.throws(() => sessionName(bad), /invalid run id/, JSON.stringify(bad));
     }
     for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      assert.throws(() => windowName(bad), /invalid step index/, String(bad));
+      assert.throws(() => windowName(bad, 'Setup'), /invalid step index/, String(bad));
     }
   });
 
@@ -188,9 +189,9 @@ describe('tmux naming and arguments', () => {
     const fake = await fakeTmux(dir);
     const ex = createExecutor({ tmuxBin: fake.bin });
     const stepDir = path.join(dir, 'step');
-    await assert.rejects(ex.runStep({ runId: 'wf:a', stepIndex: 1, cwd: dir, command: 'true', stepDir }), /invalid run id/);
-    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: -1, cwd: dir, command: 'true', stepDir }), /invalid step index/);
-    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: 0.5, cwd: dir, command: 'true', stepDir }), /invalid step index/);
+    await assert.rejects(ex.runStep({ runId: 'wf:a', stepIndex: 1, stepName: 'Setup', cwd: dir, command: 'true', stepDir }), /invalid run id/);
+    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: -1, stepName: 'Setup', cwd: dir, command: 'true', stepDir }), /invalid step index/);
+    await assert.rejects(ex.runStep({ runId: 'a', stepIndex: 0.5, stepName: 'Setup', cwd: dir, command: 'true', stepDir }), /invalid step index/);
     await assert.rejects(stat(stepDir), 'a refused step writes no run.sh');
     await assert.rejects(ex.ensureSession('a.b', dir), /invalid run id/);
     await assert.rejects(ex.killSession('a b'), /invalid run id/);
@@ -210,7 +211,7 @@ describe('tmux naming and arguments', () => {
     assert.equal(await ex.isSessionAlive('r1'), false);
     await ex.ensureSession('r1', cwd);
     assert.equal(await ex.isSessionAlive('r1'), true);
-    await ex.runStep({ runId: 'r1', stepIndex: 4, cwd, command: 'true', stepDir, env: { WF_STEP_INDEX: '4' } });
+    await ex.runStep({ runId: 'r1', stepIndex: 4, stepName: 'Code Review', cwd, command: 'true', stepDir, env: { WF_STEP_INDEX: '4' } });
     await ex.killSession('r1');
     assert.equal(await ex.isSessionAlive('r1'), false);
     await ex.killSession('r1'); // idempotent: no kill-session for a missing session
@@ -224,10 +225,10 @@ describe('tmux naming and arguments', () => {
       [...s, 'set-option', '-t', '=wf-r1:', 'remain-on-exit', 'on'],
       [...s, 'has-session', '-t', '=wf-r1'],
       [
-        ...s, 'new-window', '-d', '-t', '=wf-r1:', '-n', 'step-4', '-c', startDir,
+        ...s, 'new-window', '-d', '-t', '=wf-r1:', '-n', '4-code-review', '-c', startDir,
         'bash', path.join(stepDir, 'run.sh'),
         ';',
-        'set-option', '-w', '-t', '=wf-r1:=step-4', 'remain-on-exit', 'on',
+        'set-option', '-w', '-t', '=wf-r1:=4-code-review', 'remain-on-exit', 'on',
       ],
       [...s, 'has-session', '-t', '=wf-r1'],
       [...s, 'kill-session', '-t', '=wf-r1'],
@@ -275,6 +276,7 @@ describe('tmux smoke', () => {
       await ex.runStep({
         runId,
         stepIndex: 0,
+        stepName: 'Setup',
         cwd,
         stepDir,
         env: { WF_VAR_MSG: "hello 'tmux'" },
@@ -289,14 +291,14 @@ describe('tmux smoke', () => {
       assert.equal(await readFile(path.join(cwd, 'msg.txt'), 'utf8'), "hello 'tmux'\n");
       // An instantly exiting command must leave its window too.
       const stepDir1 = path.join(root, 'steps', '1');
-      await ex.runStep({ runId, stepIndex: 1, cwd, stepDir: stepDir1, command: 'true' });
+      await ex.runStep({ runId, stepIndex: 1, stepName: 'Planning', cwd, stepDir: stepDir1, command: 'true' });
       for (let i = 0; i < 100 && (await ex.stepExit(stepDir1)) === undefined; i++) await new Promise((r) => setTimeout(r, 100));
       assert.equal(await ex.stepExit(stepDir1), 0);
       await new Promise((r) => setTimeout(r, 300));
       // pane_dead_status is run.sh's own status; the step's code is the exit file's.
       const windows = tmux('list-windows', '-t', session, '-F', '#{window_name} #{pane_dead}');
-      assert.match(windows, /^step-0 1$/m, 'step window stays open after exit');
-      assert.match(windows, /^step-1 1$/m, 'fast step window stays open after exit');
+      assert.match(windows, /^0-setup 1$/m, 'step window stays open after exit');
+      assert.match(windows, /^1-planning 1$/m, 'fast step window stays open after exit');
 
       await ex.killSession(runId);
       assert.equal(await ex.isSessionAlive(runId), false);

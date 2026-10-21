@@ -16,6 +16,7 @@ import { resolveStep, runVariables } from '../shared/variables';
 import { continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
 import { EngineError } from './errors';
 import { runDetached } from './hooks';
+import { messageArtifactName } from './names';
 import type {
   AgentAllocator,
   AgentCatalog,
@@ -58,16 +59,6 @@ const TERMINAL: ReadonlySet<Run['status']> = new Set(['done', 'failed', 'cancell
 /** WF_VAR_<KEY>: key upper-cased, anything outside [A-Z0-9] replaced by `_`. */
 export function varEnvName(key: string): string {
   return `WF_VAR_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-}
-
-/** Lower-cased, every run of characters outside [a-z0-9] becomes one `-`, leading/trailing `-` trimmed. */
-export function slug(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'step';
-}
-
-/** File name of the artifact holding a step's final message. */
-export function messageArtifactName(index: number, stepName: string): string {
-  return `${index}-${slug(stepName)}.md`;
 }
 
 function nowIso(): string {
@@ -403,7 +394,7 @@ export function createEngine(deps: EngineDeps): RunService {
     await save(run);
 
     try {
-      await executor.runStep({ runId: run.id, stepIndex: index, cwd, command, env, stepDir });
+      await executor.runStep({ runId: run.id, stepIndex: index, stepName: step.name, cwd, command, env, stepDir });
     } catch (err) {
       rec.status = 'failed';
       rec.finishedAt = nowIso();

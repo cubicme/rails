@@ -1,6 +1,7 @@
 // Executor: runs step commands inside tmux and reports completion via an `exit` file.
 // The executor owns tmux naming: a run's session is `wf-<runId>` and a step's window is
-// `step-<stepIndex>`; callers only ever pass the run id and the step index.
+// its label `<stepIndex>-<slug(stepName)>`, like `1-planning`; callers pass only the run id
+// and the step's index and name.
 // All tmux calls go through execFile with an argv array, so no user data is ever
 // interpolated by a shell on the Node side. The only shell involved is the bash
 // that runs run.sh, whose dynamic parts are escaped below.
@@ -9,6 +10,7 @@ import { execFile } from 'node:child_process';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Executor, RunStepOptions } from './interfaces';
+import { stepLabel } from './names';
 
 export interface ExecutorOptions {
   /** tmux binary. Defaults to `tmux` on PATH. */
@@ -37,10 +39,13 @@ export function sessionName(runId: string): string {
   return `wf-${runId}`;
 }
 
-/** The step's tmux window name, `step-<stepIndex>`. Throws unless the index is a non-negative integer. */
-export function windowName(stepIndex: number): string {
+/**
+ * The step's tmux window name, its label `<stepIndex>-<slug(stepName)>`. The slug holds only
+ * [a-z0-9-], so the name is a safe tmux target. Throws unless the index is a non-negative integer.
+ */
+export function windowName(stepIndex: number, stepName: string): string {
   if (!Number.isSafeInteger(stepIndex) || stepIndex < 0) throw new Error(`invalid step index: ${String(stepIndex)}`);
-  return `step-${stepIndex}`;
+  return stepLabel(stepIndex, stepName);
 }
 
 /**
@@ -154,7 +159,7 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
     async runStep(opts) {
       // Both names are validated before anything is written to the step directory.
       const session = sessionName(opts.runId);
-      const window = windowName(opts.stepIndex);
+      const window = windowName(opts.stepIndex, opts.stepName);
       const script = await writeRunScript(opts);
       // One tmux invocation, two commands: the option is set in the same command queue as
       // the window is created, before tmux can reap even an instantly exiting command.

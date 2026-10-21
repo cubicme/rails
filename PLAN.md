@@ -82,7 +82,7 @@ Tests: one test per rule, plus a valid workflow returns `[]`.
 
 ### 5. executor — agent E
 Files: `server/executor.ts`, `server/executor.test.ts`.
-- All methods take `runId`; session name `wf-<runId>`, window `step-<index>`; otherwise unchanged (escaping, remain-on-exit,
+- All methods take `runId`; session name `wf-<runId>`, window `<index>-<slug(step name)>` (like `1-planning`, matching the message artifact); otherwise unchanged (escaping, remain-on-exit,
   run.sh shape, exit file).
 Tests: existing tests adapted; `attachCommand(runId)`; `runStep` derives the window name.
 

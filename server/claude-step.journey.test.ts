@@ -81,7 +81,7 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
       cwd,
     };
     await writeFile(inv.promptFile, 'Reply with FOUND or MISSING.\n');
-    await executor.runStep({ runId, stepIndex, cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, { model: 'haiku', driver: 'interactive' }) });
+    await executor.runStep({ runId, stepIndex, stepName: 'Implement', cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, { model: 'haiku', driver: 'interactive' }) });
     const code = await waitForExit(() => executor.stepExit(stepDir));
     return { inv, code };
   }
@@ -101,7 +101,7 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
 
   // The window stays (dead) for inspection, as for every step.
   const windows = execFileSync('tmux', ['-L', socketName, 'list-windows', '-t', `wf-${runId}`, '-F', '#{window_name} #{pane_dead}'], { encoding: 'utf8' });
-  assert.match(windows, /^step-0 1$/m);
+  assert.match(windows, /^0-implement 1$/m);
 
   // Claude gone without a Stop: the step fails instead of passing with an empty message.
   const crashed = await runClaudeStep(1, { STUB_CLAUDE_STOP: '0' });

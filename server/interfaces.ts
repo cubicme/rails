@@ -173,8 +173,10 @@ export interface ScriptRunner {
 
 export interface RunStepOptions {
   runId: string;
-  /** Step index; the executor derives the window name. */
+  /** Step index; with the step name the executor derives the window name. */
   stepIndex: number;
+  /** Step name; the window is named `<stepIndex>-<slug(stepName)>`. */
+  stepName: string;
   cwd: string;
   /** Bash command line from AgentAdapter.command or ScriptRunner.command. */
   command: string;
