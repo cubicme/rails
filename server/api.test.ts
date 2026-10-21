@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import express from 'express';
-import type { PromptText, RunSummary, StepLog } from '../shared/api';
+import type { AnswerInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, StepLog } from '../shared/api';
 import type {
   Agent,
   AgentId,
@@ -10,6 +10,7 @@ import type {
   Artifact,
   Context,
   ModelSettings,
+  Request,
   Run,
   RunContext,
   Step,
@@ -76,10 +77,19 @@ const AGENTS: Agent[] = [
   {
     id: 'claude',
     label: 'Claude Code',
+    drivers: ['batch', 'interactive'],
+    defaultDriver: 'batch',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
   },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'gpt-5.5' }] },
+  {
+    id: 'codex',
+    label: 'Codex',
+    drivers: ['batch'],
+    defaultDriver: 'batch',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    models: [{ id: 'gpt-5.5' }],
+  },
 ];
 
 class FakeCatalog implements AgentCatalog {
@@ -98,14 +108,17 @@ class FakeCatalog implements AgentCatalog {
 }
 
 type Action = 'pause' | 'resume' | 'cancel';
+type RequestAction = 'answer' | 'decline' | 'requests';
 
 class FakeRuns implements RunService {
   calls: Array<{ method: string; args: unknown[] }> = [];
   /** Error to throw from the next call of the given method. */
-  failNext: Partial<Record<Action | 'start', unknown>> = {};
+  failNext: Partial<Record<Action | RequestAction | 'start', unknown>> = {};
+  /** What requests() returns, whatever the filter. */
+  summaries: RequestSummary[] = [];
   constructor(private store: FakeStore) {}
 
-  private takeFailure(method: Action | 'start'): void {
+  private takeFailure(method: Action | RequestAction | 'start'): void {
     const err = this.failNext[method];
     if (err !== undefined) {
       delete this.failNext[method];
@@ -146,6 +159,21 @@ class FakeRuns implements RunService {
   }
   cancel(runId: string) {
     return this.act('cancel', runId, { status: 'cancelled' });
+  }
+  async answer(requestId: string, input: AnswerInput): Promise<Run> {
+    this.calls.push({ method: 'answer', args: [requestId, input] });
+    this.takeFailure('answer');
+    return makeRun({ pendingAnswer: requestId });
+  }
+  async decline(requestId: string): Promise<Run> {
+    this.calls.push({ method: 'decline', args: [requestId] });
+    this.takeFailure('decline');
+    return makeRun({ status: 'failed', error: `request declined: ${requestId}` });
+  }
+  async requests(status: RequestStatusFilter): Promise<RequestSummary[]> {
+    this.calls.push({ method: 'requests', args: [status] });
+    this.takeFailure('requests');
+    return structuredClone(this.summaries);
   }
   async tick(): Promise<void> {}
   async stepLog(runId: string, index: number, tailBytes?: number): Promise<string> {
@@ -233,8 +261,25 @@ function makeRun(over: Partial<Run> = {}): Run {
     pendingStepId: null,
     pauseRequested: false,
     history: [],
+    requests: [],
+    pendingAnswer: null,
     createdAt: T0,
     updatedAt: T0,
+    ...over,
+  };
+}
+
+function makeRequest(over: Partial<Request> = {}): Request {
+  return {
+    id: 'req-1',
+    runId: 'run-1',
+    stepIndex: 0,
+    stepName: 'Implement',
+    to: 'user',
+    title: 'Does it work on the device?',
+    options: ['works', 'broken'],
+    status: 'open',
+    createdAt: T0,
     ...over,
   };
 }
@@ -407,6 +452,7 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['bad position', { ...base, steps: [{ ...step0, position: { x: '1', y: 2 } }, step1] }, /steps\[0\]\.position/],
     ['model not a string', { ...base, steps: [{ ...step0, model: 5 }, step1] }, /steps\[0\]\.model must be a string/],
     ['effort not a string', { ...base, steps: [step0, { ...step1, effort: ['high'] }] }, /steps\[1\]\.effort must be a string/],
+    ['driver not a string', { ...base, steps: [{ ...step0, driver: true }, step1] }, /steps\[0\]\.driver must be a string/],
     ['edge not an object', { ...base, edges: [null] }, /edges\[0\] must be an object/],
     ['edge from not a string', { ...base, edges: [{ ...edge0, from: 3 }] }, /edges\[0\]\.from must be a step id/],
     ['v1 edge with outcome', { ...base, edges: [{ id: 'e1', from: 'implement', to: 'review', outcome: '' }] }, /edges\[0\]\.rule must be an object whose kind is one of: always, outcome, fallback, error/],
@@ -590,6 +636,24 @@ test('workflows: keeps a listed model and effort, and treats blank ones as the a
   assert.ok(!('model' in created.body.steps[1]) && !('effort' in created.body.steps[1]));
 });
 
+test('workflows: keeps a driver the agent lists, treats a blank one as the default, and refuses one it does not list', async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...input,
+    steps: [{ ...implement, driver: ' interactive ' }, { ...review, driver: '' }],
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.body.steps[0].driver, 'interactive');
+  assert.ok(!('driver' in created.body.steps[1]), JSON.stringify(created.body.steps[1]));
+
+  // codex has no interactive driver.
+  const refused = await call('POST', '/workflows', { ...input, steps: [implement, { ...review, driver: 'interactive' }] });
+  const problems = assertInvalid(refused, 400, 'codex interactive');
+  assert.ok(problems.some((p) => p.includes('Review') && p.includes('interactive')), String(problems));
+});
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
@@ -672,6 +736,36 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
   assert.equal(one.body.history.length, 2);
   assert.deepEqual(one.body.current, makeCurrent());
   assertError(await call('GET', '/runs/nope'), 404);
+});
+
+test('runs: GET /runs names the open request of a waiting run', async (t) => {
+  const { call, store } = await setup(t);
+  await store.runs.put(
+    makeRun({
+      id: 'waiting',
+      status: 'waiting',
+      history: [makeRecord({ index: 0, asked: 'req-2' })],
+      requests: [
+        makeRequest({ id: 'req-1', title: 'Old question', status: 'answered' }),
+        makeRequest({ id: 'req-2', title: 'Does it work on the device?' }),
+      ],
+      createdAt: '2026-10-02T00:00:00.000Z',
+    }),
+  );
+  await store.runs.put(
+    makeRun({ id: 'answered', requests: [makeRequest({ id: 'req-3', status: 'answered' })], createdAt: '2026-10-01T00:00:00.000Z' }),
+  );
+
+  const reply = await call<RunSummary[]>('GET', '/runs');
+  assert.equal(reply.status, 200);
+  assert.deepEqual(
+    reply.body.map((r) => [r.id, r.status, r.openRequest, r.currentStepName]),
+    [
+      ['waiting', 'waiting', { id: 'req-2', title: 'Does it work on the device?' }, null],
+      ['answered', 'running', undefined, null],
+    ],
+  );
+  assert.ok(!('openRequest' in reply.body[1]), 'no key when the run waits on nothing');
 });
 
 test('runs: POST /runs checks the body and the stored workflow, then calls runs.start with the request', async (t) => {
@@ -840,4 +934,78 @@ test('plumbing: malformed JSON and unknown routes return JSON errors', async (t)
   const { call } = await setup(t);
   assertError(await call('POST', '/contexts', undefined, '{"name": '), 400);
   assertError(await call('GET', '/nope'), 404, /No route for GET \/api\/nope/);
+});
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+test('requests: GET /requests filters by status, open by default, and refuses other values', async (t) => {
+  const { call, runs } = await setup(t);
+  const summary: RequestSummary = {
+    request: makeRequest(),
+    workflowName: 'Implement and review',
+    contextName: 'Rails repo',
+    runStatus: 'waiting',
+    messageArtifact: '0-implement.md',
+  };
+  runs.summaries = [summary];
+
+  const open = await call<RequestSummary[]>('GET', '/requests');
+  assert.equal(open.status, 200);
+  assert.deepEqual(open.body, [summary]);
+  await call('GET', '/requests?status=answered');
+  await call('GET', '/requests?status=all');
+  await call('GET', '/requests?status=open');
+  assert.deepEqual(runs.calls.map((c) => c.args[0]), ['open', 'answered', 'all', 'open']);
+
+  assertError(await call('GET', '/requests?status=cancelled'), 400, /status must be one of: open, answered, all/);
+  assertError(await call('GET', '/requests?status=open&status=all'), 400, /status must be one of/);
+  assertError(await call('GET', '/requests?status='), 400, /status must be one of/);
+  assert.equal(runs.calls.length, 4);
+});
+
+test('requests: POST /requests/:id/answer checks the body shape, then delegates', async (t) => {
+  const { call, runs } = await setup(t);
+
+  for (const [label, body, pattern] of [
+    ['no body', undefined, /^text must be a string$/],
+    ['an array', ['works'], /^Request body must be a JSON object$/],
+    ['no text', { option: 'works' }, /^text must be a string$/],
+    ['text not a string', { text: 3 }, /^text must be a string$/],
+    ['option not a string', { option: 1, text: '' }, /^option must be a string$/],
+    ['option null', { option: null, text: 'x' }, /^option must be a string$/],
+  ] as const) {
+    assertMalformed(await call('POST', '/requests/req-1/answer', body), pattern, label);
+  }
+  assert.equal(runs.calls.length, 0);
+
+  const answered = await call<Run>('POST', '/requests/req-1/answer', { option: 'broken', text: 'The button is grey.', extra: 1 });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.body.pendingAnswer, 'req-1');
+  await call('POST', '/requests/req-2/answer', { text: '  free text  ' });
+  assert.deepEqual(runs.calls, [
+    { method: 'answer', args: ['req-1', { option: 'broken', text: 'The button is grey.' }] },
+    { method: 'answer', args: ['req-2', { text: '  free text  ' }] },
+  ]);
+
+  // The service decides on options, blank text and state.
+  runs.failNext.answer = Object.assign(new Error('answer to "Q" must choose one of: works, broken'), { status: 400 });
+  assertError(await call('POST', '/requests/req-1/answer', { option: 'maybe', text: '' }), 400, /must choose one of/);
+  runs.failNext.answer = Object.assign(new Error('request ghost not found'), { status: 404 });
+  assertError(await call('POST', '/requests/ghost/answer', { text: 'x' }), 404, /not found/);
+  runs.failNext.answer = Object.assign(new Error('request "Q" is answered'), { status: 409 });
+  assertError(await call('POST', '/requests/req-1/answer', { text: 'x' }), 409, /is answered/);
+});
+
+test('requests: POST /requests/:id/decline delegates and passes service errors through', async (t) => {
+  const { call, runs } = await setup(t);
+  const declined = await call<Run>('POST', '/requests/req-1/decline');
+  assert.equal(declined.status, 200, declined.text);
+  assert.equal(declined.body.status, 'failed');
+  assert.deepEqual(runs.calls, [{ method: 'decline', args: ['req-1'] }]);
+
+  runs.failNext.decline = Object.assign(new Error('run run-1 is running, not waiting'), { status: 409 });
+  assertError(await call('POST', '/requests/req-1/decline'), 409, /not waiting/);
+  assertError(await call('GET', '/requests/req-1'), 404, /No route for GET/);
 });

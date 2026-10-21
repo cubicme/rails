@@ -5,14 +5,25 @@
 //   1. shape: types and required fields, checked here -> 400 { error }
 //   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
 // Run variable values are checked against the workflow by runs.start, whose 400 { error, problems }
-// passes through.
+// passes through. Answers are checked against their request by runs.answer (400/404/409 pass through).
 
 import { randomUUID } from 'node:crypto';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } from 'express';
-import type { ContextInput, PromptText, RunSummary, StartRunInput, StepLog, WorkflowInput } from '../shared/api';
+import { REQUEST_STATUS_FILTERS } from '../shared/api';
+import type {
+  AnswerInput,
+  ContextInput,
+  PromptText,
+  RequestStatusFilter,
+  RunSummary,
+  StartRunInput,
+  StepLog,
+  WorkflowInput,
+} from '../shared/api';
 import type {
   Context,
+  Driver,
   Edge,
   EdgeRule,
   Effort,
@@ -138,10 +149,10 @@ function failIfInvalid(problems: string[], subject: string, status = 400): void 
 }
 
 /**
- * Optional model/effort: absent, null or blank means "agent default" (undefined).
+ * Optional model/effort/driver: absent, null or blank means "agent default" (undefined).
  * Anything else must be a string; it is trimmed. Membership is a validation rule.
  */
-function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problems: string[]): string | undefined {
+function optionalSetting(raw: Json, key: 'model' | 'effort' | 'driver', at: string, problems: string[]): string | undefined {
   const value = raw[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') {
@@ -220,6 +231,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
+  const driver = optionalSetting(raw, 'driver', at, problems);
   const bindings = optionalBindings(raw, at, problems);
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
@@ -235,6 +247,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     agent: raw.agent as Step['agent'],
     ...(model !== undefined && { model }),
     ...(effort !== undefined && { effort: effort as Effort }),
+    ...(driver !== undefined && { driver: driver as Driver }),
     dispatch: raw.dispatch as string,
     script: raw.script as string,
     ...(bindings && { bindings }),
@@ -345,6 +358,28 @@ function parseStartRunInput(rawBody: unknown): StartRunInput {
   };
 }
 
+/** `option` is a string or absent; `text` is a string. Whether they fit the request is the service's rule. */
+function parseAnswerInput(rawBody: unknown): AnswerInput {
+  const body = requireObjectBody(rawBody);
+  const problems: string[] = [];
+  if (body.option !== undefined && typeof body.option !== 'string') problems.push('option must be a string');
+  if (typeof body.text !== 'string') problems.push('text must be a string');
+  failIfMalformed(problems);
+  return {
+    ...(body.option !== undefined && { option: body.option as string }),
+    text: body.text as string,
+  };
+}
+
+/** The `status` query of GET /requests: one of REQUEST_STATUS_FILTERS, `open` when absent. */
+function parseRequestStatus(value: unknown): RequestStatusFilter {
+  if (value === undefined) return 'open';
+  if (typeof value !== 'string' || !REQUEST_STATUS_FILTERS.includes(value as RequestStatusFilter)) {
+    throw new HttpError(400, `status must be one of: ${REQUEST_STATUS_FILTERS.join(', ')}`);
+  }
+  return value as RequestStatusFilter;
+}
+
 function parseNonNegativeInt(value: string, label: string): number {
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
     throw new HttpError(400, `${label} must be a non-negative integer`);
@@ -392,6 +427,7 @@ function currentStepName(run: Run): string | null {
 }
 
 export function toRunSummary(run: Run): RunSummary {
+  const open = run.requests.find((r) => r.status === 'open');
   return {
     id: run.id,
     workflowId: run.workflowId,
@@ -401,6 +437,7 @@ export function toRunSummary(run: Run): RunSummary {
     status: run.status,
     currentStepName: currentStepName(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
+    ...(open && { openRequest: { id: open.id, title: open.title } }),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
   };
@@ -607,6 +644,21 @@ export function createApi(deps: {
     const text = await runs.artifact(run.id, name, tail);
     res.set('X-Content-Type-Options', 'nosniff');
     res.type('text/plain').send(text);
+  }));
+
+  // Requests ----------------------------------------------------------------
+
+  router.get('/requests', wrap(async (req, res) => {
+    res.json(await runs.requests(parseRequestStatus(req.query.status)));
+  }));
+
+  router.post('/requests/:id/answer', wrap(async (req, res) => {
+    const input = parseAnswerInput(req.body);
+    res.json(await runs.answer(req.params.id, input));
+  }));
+
+  router.post('/requests/:id/decline', wrap(async (req, res) => {
+    res.json(await runs.decline(req.params.id));
   }));
 
   // Fallthrough -------------------------------------------------------------
