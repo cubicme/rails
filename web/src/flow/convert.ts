@@ -5,6 +5,7 @@ import type { WorkflowInput } from '../../../shared/api';
 import type {
   Agent,
   AgentId,
+  Driver,
   Edge,
   EdgeRule,
   Effort,
@@ -21,7 +22,7 @@ export const STEP_NODE_TYPE = 'step';
 
 /**
  * Everything of a Step except id and position, which live on the React Flow node.
- * Model and effort are form values: '' means the agent's default. Bindings are always
+ * Model, effort and driver are form values: '' means the agent's default. Bindings are always
  * present ({} when every field is literal); a blank variable name means unbound.
  */
 export type StepNodeData = {
@@ -31,6 +32,7 @@ export type StepNodeData = {
   dispatch: string;
   model: string;
   effort: Effort | '';
+  driver: Driver | '';
   script: string;
   bindings: StepBindings;
 };
@@ -91,6 +93,7 @@ export function stepToNode(step: Step): StepNode {
       dispatch: step.dispatch,
       model: step.model ?? '',
       effort: step.effort ?? '',
+      driver: step.driver ?? '',
       script: step.script,
       bindings: { ...step.bindings },
     },
@@ -121,7 +124,7 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 
 export function nodeToStep(node: StepNode): Step {
   const model = node.data.model.trim();
-  const { effort } = node.data;
+  const { effort, driver } = node.data;
   const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
@@ -131,6 +134,7 @@ export function nodeToStep(node: StepNode): Step {
     dispatch: node.data.dispatch,
     ...(model && { model }),
     ...(effort && { effort }),
+    ...(driver && { driver }),
     script: node.data.script,
     ...(Object.keys(bindings).length > 0 && { bindings }),
     position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
@@ -214,17 +218,19 @@ export function updateNodeData(
 }
 
 /**
- * Patch for choosing another preferred agent. The model and effort are kept only when the new
+ * Patch for choosing another preferred agent. The model, effort and driver are kept only when the new
  * agent lists them (a model belongs to one agent); otherwise they go back to the agent's default.
  */
 export function changeAgent(data: StepNodeData, agentId: AgentId, agents: Agent[]): Partial<StepNodeData> {
   const agent = agents.find((a) => a.id === agentId);
   const keepModel = !!agent && agent.models.some((m) => m.id === data.model);
   const keepEffort = !!agent && data.effort !== '' && agent.efforts.includes(data.effort);
+  const keepDriver = !!agent && data.driver !== '' && agent.drivers.includes(data.driver);
   return {
     agent: agentId,
     model: keepModel ? data.model : '',
     effort: keepEffort ? data.effort : '',
+    driver: keepDriver ? data.driver : '',
   };
 }
 

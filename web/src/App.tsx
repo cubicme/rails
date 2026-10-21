@@ -8,7 +8,10 @@ import {
   useLocation,
   useRouteError,
 } from 'react-router-dom';
+import { api } from './api';
+import { usePoll } from './hooks/usePoll';
 import ContextsPage from './pages/ContextsPage';
+import InboxPage from './pages/InboxPage';
 import RunDetailPage from './pages/RunDetailPage';
 import RunsPage from './pages/RunsPage';
 import WorkflowEditorPage from './pages/WorkflowEditorPage';
@@ -17,6 +20,8 @@ import WorkflowsPage from './pages/WorkflowsPage';
 function Layout() {
   const { pathname } = useLocation();
   const workflowsActive = pathname === '/' || pathname.startsWith('/workflows');
+  // Informational only: a failed poll shows no count.
+  const openRequests = usePoll(() => api.listRequests('open'), 5000, []).data?.length ?? 0;
   return (
     <div className="app">
       <header className="topbar">
@@ -29,6 +34,14 @@ function Layout() {
           </NavLink>
           <NavLink to="/contexts">Contexts</NavLink>
           <NavLink to="/runs">Runs</NavLink>
+          <NavLink to="/inbox">
+            Inbox
+            {openRequests > 0 && (
+              <span className="badge status-waiting" title={`${openRequests} open request${openRequests === 1 ? '' : 's'}`}>
+                {openRequests}
+              </span>
+            )}
+          </NavLink>
         </nav>
       </header>
       <main className="main">
@@ -76,6 +89,7 @@ const router = createBrowserRouter(
         { path: 'contexts', element: <ContextsPage /> },
         { path: 'runs', element: <RunsPage /> },
         { path: 'runs/:id', element: <RunDetailPage /> },
+        { path: 'inbox', element: <InboxPage /> },
         { path: '*', element: <NotFound /> },
       ],
     },

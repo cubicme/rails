@@ -50,7 +50,13 @@ export default function RunsPage() {
                       <span className="muted">v{run.workflowVersion}</span>
                     </td>
                     <td>{run.contextName}</td>
-                    <td>{run.currentStepName ?? <span className="muted">-</span>}</td>
+                    <td>
+                      {run.openRequest ? (
+                        <Link to={`/runs/${run.id}`}>Waiting: {run.openRequest.title}</Link>
+                      ) : (
+                        (run.currentStepName ?? <span className="muted">-</span>)
+                      )}
+                    </td>
                     <td>{run.stepsCompleted}</td>
                     <td className="nowrap">{formatDateTime(run.createdAt)}</td>
                     <td className="nowrap">{formatDateTime(run.updatedAt)}</td>

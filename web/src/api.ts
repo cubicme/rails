@@ -1,8 +1,11 @@
 // Typed client for the HTTP contract in shared/api.ts. Base path: /api (proxied by Vite).
 import type {
   AgentUsageResponse,
+  AnswerInput,
   ContextInput,
   PromptText,
+  RequestStatusFilter,
+  RequestSummary,
   RunSummary,
   StartRunInput,
   StepLog,
@@ -116,4 +119,11 @@ export const api = {
   /** Text of an artifact file, or its last `tailBytes` bytes. */
   artifact: (id: string, name: string, tailBytes?: number) =>
     requestText(`/runs/${enc(id)}/artifacts/${enc(name)}${tail(tailBytes)}`),
+
+  // Requests
+  listRequests: (status: RequestStatusFilter) => request<RequestSummary[]>('GET', `/requests?status=${status}`),
+  /** Answers the request; its run continues the asking step. */
+  answerRequest: (id: string, input: AnswerInput) => request<Run>('POST', `/requests/${enc(id)}/answer`, input),
+  /** Declines the request, which fails its run. */
+  declineRequest: (id: string) => request<Run>('POST', `/requests/${enc(id)}/decline`),
 };

@@ -404,6 +404,8 @@ textarea:focus {
 }
 
 .badge.status-paused,
+.badge.status-waiting,
+.badge.status-open,
 .badge.warn,
 .badge.pending {
   background: var(--warn-soft);
@@ -411,7 +413,8 @@ textarea:focus {
 }
 
 .badge.status-done,
-.badge.status-succeeded {
+.badge.status-succeeded,
+.badge.status-answered {
   background: var(--ok-soft);
   color: var(--ok);
 }
@@ -991,4 +994,72 @@ textarea:focus {
 .prompt-section .message {
   margin-top: 2px;
   max-height: 240px;
+}
+
+/* Requests: inbox and the waiting banner ---------------------------------- */
+
+.topbar nav a .badge {
+  font-weight: 600;
+}
+
+.requests {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 900px;
+}
+
+.request-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.request-message {
+  margin: 8px 0;
+}
+
+.request-message > summary,
+.closed-requests > summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.closed-requests {
+  margin-top: 16px;
+}
+
+.closed-requests .requests {
+  margin-top: 12px;
+}
+
+.request-answer {
+  margin: 8px 0 0;
+}
+
+.answer-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.answer-options {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.answer-form textarea {
+  width: 100%;
+  font: inherit;
+}
+
+.waiting-banner {
+  border: 2px solid var(--warn);
+  background: var(--warn-soft);
 }

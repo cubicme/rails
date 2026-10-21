@@ -29,7 +29,7 @@ const workflow: Workflow = {
   initialStepId: 'a',
   variables: [{ name: 'impl_effort', type: 'effort', default: 'high', description: 'How hard to think' }],
   steps: [
-    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
+    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', driver: 'interactive', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
     { id: 'b', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
     { id: 'c', name: 'Test', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
@@ -45,8 +45,8 @@ const workflow: Workflow = {
 };
 
 const agents: Agent[] = [
-  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }] },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'gpt-6.1-sol' }] },
+  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
+  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'gpt-6.1-sol' }], drivers: ['batch'], defaultDriver: 'batch' },
 ];
 
 test('round-trips a workflow through React Flow', () => {
@@ -145,13 +145,24 @@ test('model and effort are form values, and blank means the agent default', () =
   assert.deepEqual([fresh.data.model, fresh.data.effort], ['', '']);
 });
 
-test('changing the agent keeps only the model and effort the new agent lists', () => {
+test('a driver is a form value too, and blank means the agent default', () => {
+  const { nodes, edges } = workflowToFlow(workflow);
+  assert.deepEqual(nodes.map((n) => n.data.driver), ['interactive', '', '']);
+  const edited = updateNodeData(nodes, 'b', { driver: 'batch' });
+  const cleared = updateNodeData(edited, 'a', { driver: '' });
+  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: cleared, edges }).steps;
+  assert.ok(!('driver' in a));
+  assert.equal(b.driver, 'batch');
+  assert.equal(newStepNode('n', { x: 0, y: 0 }, []).data.driver, '');
+});
+
+test('changing the agent keeps only the model, effort and driver the new agent lists', () => {
   const { nodes } = workflowToFlow(workflow);
   const opusMax = nodes[0].data;
-  assert.deepEqual(changeAgent(opusMax, 'codex', agents), { agent: 'codex', model: '', effort: '' });
-  assert.deepEqual(changeAgent({ ...opusMax, effort: 'high' }, 'codex', agents), { agent: 'codex', model: '', effort: 'high' });
-  assert.deepEqual(changeAgent(opusMax, 'claude', agents), { agent: 'claude', model: 'opus', effort: 'max' });
-  assert.deepEqual(changeAgent(opusMax, 'claude', []), { agent: 'claude', model: '', effort: '' });
+  assert.deepEqual(changeAgent(opusMax, 'codex', agents), { agent: 'codex', model: '', effort: '', driver: '' });
+  assert.deepEqual(changeAgent({ ...opusMax, effort: 'high', driver: 'batch' }, 'codex', agents), { agent: 'codex', model: '', effort: 'high', driver: 'batch' });
+  assert.deepEqual(changeAgent(opusMax, 'claude', agents), { agent: 'claude', model: 'opus', effort: 'max', driver: 'interactive' });
+  assert.deepEqual(changeAgent(opusMax, 'claude', []), { agent: 'claude', model: '', effort: '', driver: '' });
 });
 
 test('drops dangling edges and a missing initial step', () => {

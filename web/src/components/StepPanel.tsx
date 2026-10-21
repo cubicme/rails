@@ -2,6 +2,7 @@ import {
   AGENT_IDS,
   type Agent,
   type BindableStepField,
+  type Driver,
   type StepKind,
   type VariableDef,
 } from '../../../shared/types';
@@ -37,12 +38,13 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onExtr
   const head = (label: string, field: BindableStepField) => (
     <FieldHead label={label} field={field} data={data} variables={variables} onExtract={onExtract} />
   );
-  // Model and effort choices follow the agent the step runs by default, which a bound agent takes from its variable.
+  // Model, effort and driver choices follow the agent the step runs by default, which a bound agent takes from its variable.
   const agentId = effectiveAgent(data, variables);
   const agent = agents?.find((a) => a.id === agentId);
   const agentIds = agents ? agents.map((a) => a.id) : AGENT_IDS;
   const unknownModel = data.model !== '' && !agent?.models.some((m) => m.id === data.model);
   const unknownEffort = data.effort !== '' && !agent?.efforts.includes(data.effort);
+  const unknownDriver = data.driver !== '' && !agent?.drivers.includes(data.driver);
   const agentName = agent?.label ?? agentId;
 
   return (
@@ -109,6 +111,26 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onExtr
             </select>
             <small className="help">A fallback agent keeps this effort only when it lists it.</small>
           </label>
+          {/* Literal only: a driver is not bindable, so this field has no extract button. */}
+          <label className="field">
+            <span>Driver</span>
+            <select
+              value={data.driver}
+              disabled={!agents}
+              onChange={(e) => onChange({ driver: e.target.value as Driver | '' })}
+            >
+              <option value="">default{agent ? ` (${agent.defaultDriver})` : ''}</option>
+              {agent?.drivers.map((driver) => (
+                <option key={driver} value={driver}>
+                  {driver}
+                </option>
+              ))}
+              {unknownDriver && <option value={data.driver}>{data.driver} (not offered by {agentName})</option>}
+            </select>
+            <small className="help">
+              interactive runs claude in the step's tmux pane (Artifact tool); batch runs it to completion.
+            </small>
+          </label>
           <label className="field">
             {head('Dispatch', 'dispatch')}
             <TextSource field="dispatch" data={data} variables={variables} onChoose={choose} />
@@ -122,7 +144,8 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onExtr
             <small className="help">
               The prompt also carries the project context, the run request, the previous step, variables (run
               variables included), artifacts and how to report with <code>OUTCOME:</code> and <code>VARS:</code>{' '}
-              lines. Setting the <code>cwd</code> var moves later steps.
+              lines, or how to ask the user with an <code>ASK:</code> line. Setting the <code>cwd</code> var moves
+              later steps.
             </small>
           </label>
         </>
@@ -143,7 +166,8 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onExtr
             Runs in the run's cwd with WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST, WF_ARTIFACTS_DIR,
             WF_ARTIFACTS_JSON, WF_VARS_JSON and WF_VAR_&lt;KEY&gt; (run variables included). Files written to WF_ARTIFACTS_DIR become
             artifacts. Output may end with <code>OUTCOME:</code> and <code>VARS:</code> lines; a <code>cwd</code> var
-            moves later steps.
+            moves later steps. An <code>ASK:</code> line waits for an answer, after which the script runs again with
+            WF_ANSWER, WF_ANSWER_OPTION, WF_REQUEST_TITLE and WF_REQUEST_JSON.
           </small>
         </label>
       )}

@@ -18,8 +18,8 @@ import {
 import { nodeToStep, stepToNode, type StepNode, type StepNodeData } from './convert';
 
 const agents: Agent[] = [
-  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'opus' }] },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }] },
+  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
+  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }], drivers: ['batch'], defaultDriver: 'batch' },
 ];
 
 const variables: VariableDef[] = [
@@ -61,7 +61,7 @@ test('choosing a value unbinds the field and sets it', () => {
 
 test('choosing an agent value goes through changeAgent', () => {
   const patch = chooseFieldValue(data({ bindings: { agent: 'worker' } }), 'agent', 'codex', agents);
-  assert.deepEqual(patch, { agent: 'codex', model: '', effort: '', bindings: {} });
+  assert.deepEqual(patch, { agent: 'codex', model: '', effort: '', driver: '', bindings: {} });
 });
 
 test('renaming a variable renames every binding to it', () => {
@@ -171,8 +171,8 @@ describe('renaming a variable', () => {
 
 describe('the effective agent of a step', () => {
   const split: Agent[] = [
-    { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }] },
-    { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }] },
+    { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
+    { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }], drivers: ['batch'], defaultDriver: 'batch' },
   ];
   const worker: VariableDef[] = [{ name: 'worker', type: 'agent', default: 'codex' }];
 

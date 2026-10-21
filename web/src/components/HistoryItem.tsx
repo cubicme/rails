@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { RESERVED_VARS, type Artifact, type StepRecord } from '../../../shared/types';
+import { RESERVED_VARS, type Artifact, type Request, type StepRecord } from '../../../shared/types';
 import { elapsed, formatDateTime } from '../format';
 import { ArtifactText } from './ArtifactText';
 import { PromptView } from './PromptView';
@@ -10,6 +10,8 @@ import { VarsTable } from './VarsTable';
 interface Props {
   runId: string;
   record: StepRecord;
+  /** The run's requests, for the titles of what a step asked or continues. */
+  requests: Request[];
   /** The run's artifacts, for sizes. */
   artifacts: Artifact[];
   onViewArtifact?: (name: string) => void;
@@ -18,7 +20,7 @@ interface Props {
 
 type Panel = 'message' | 'prompt' | 'log';
 
-export function HistoryItem({ runId, record, artifacts, onViewArtifact, onAttachCommand }: Props) {
+export function HistoryItem({ runId, record, requests, artifacts, onViewArtifact, onAttachCommand }: Props) {
   const [open, setOpen] = useState<Record<Panel, boolean>>({ message: false, prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
@@ -28,6 +30,8 @@ export function HistoryItem({ runId, record, artifacts, onViewArtifact, onAttach
   const varsOutCount = Object.keys(varsOut).length;
   const ranIn = record.context.vars[RESERVED_VARS.cwd];
   const sizeOf = (name: string) => artifacts.find((a) => a.name === name)?.bytes;
+  const titleOf = (id: string) => requests.find((r) => r.id === id)?.title ?? id;
+  const asked = record.asked ? requests.find((r) => r.id === record.asked) : undefined;
 
   return (
     <li className={`history-item status-border-${record.status}`}>
@@ -62,12 +66,40 @@ export function HistoryItem({ runId, record, artifacts, onViewArtifact, onAttach
             <dd>{record.model ? <code>{record.model}</code> : <span className="muted">default</span>}</dd>
             <dt>Effort</dt>
             <dd>{record.effort ?? <span className="muted">default</span>}</dd>
+            <dt>Driver</dt>
+            <dd>{record.driver ?? <span className="muted">default</span>}</dd>
+          </>
+        )}
+        {record.continues && (
+          <>
+            <dt>Continues</dt>
+            <dd>
+              {titleOf(record.continues.request)}{' '}
+              <span className="muted">({record.continues.resumed ? 'resumed' : 'fresh'})</span>
+            </dd>
           </>
         )}
         <dt>Exit code</dt>
         <dd>{record.exitCode ?? '-'}</dd>
-        <dt>Outcome</dt>
-        <dd>{report?.outcome ? <code>{report.outcome}</code> : '-'}</dd>
+        {record.asked ? (
+          <>
+            <dt>Asked</dt>
+            <dd>
+              {asked?.title ?? record.asked} {asked && <StatusBadge status={asked.status} />}
+              {asked?.answer && (
+                <span className="muted">
+                  {' '}
+                  {[asked.answer.option, asked.answer.text.trim()].filter(Boolean).join(': ')}
+                </span>
+              )}
+            </dd>
+          </>
+        ) : (
+          <>
+            <dt>Outcome</dt>
+            <dd>{report?.outcome ? <code>{report.outcome}</code> : '-'}</dd>
+          </>
+        )}
         <dt>Duration</dt>
         <dd title={`${formatDateTime(record.startedAt)} - ${formatDateTime(record.finishedAt)}`}>
           {elapsed(record.startedAt, record.finishedAt)}

@@ -56,6 +56,7 @@ export const PROMPT_HEADINGS = [
   'Request',
   'Task',
   'Previous step',
+  'Answer',
   'Variables',
   'Artifacts',
   'How to finish',

@@ -8,8 +8,8 @@ import { StepPanel } from './StepPanel';
 
 // Disjoint catalogs, so a menu built for the wrong agent is plain to see.
 const agents: Agent[] = [
-  { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }] },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }] },
+  { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
+  { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }], drivers: ['batch'], defaultDriver: 'batch' },
 ];
 const variables: VariableDef[] = [{ name: 'worker', type: 'agent', default: 'codex' }];
 
@@ -38,10 +38,18 @@ function options(html: string, label: string): string[] {
 const literalClaude = stepToNode({ id: 'a', name: 'A', kind: 'agent', agent: 'claude', dispatch: '', script: '', position: { x: 0, y: 0 } });
 const boundToWorker: StepNode = { ...literalClaude, data: { ...literalClaude.data, bindings: { agent: 'worker' } } };
 
-test('model and effort menus offer what the literal agent offers', () => {
+test('model, effort and driver menus offer what the literal agent offers', () => {
   const html = render(literalClaude);
   assert.deepEqual(options(html, 'Model'), ['', 'opus']);
   assert.deepEqual(options(html, 'Effort'), ['', 'xhigh', 'max']);
+  assert.deepEqual(options(html, 'Driver'), ['', 'batch', 'interactive']);
+});
+
+test('a driver the agent does not offer stays visible as not offered', () => {
+  const stale: StepNode = { ...literalClaude, data: { ...literalClaude.data, agent: 'codex', driver: 'interactive' } };
+  const html = render(stale);
+  assert.deepEqual(options(html, 'Driver'), ['', 'batch', 'interactive']);
+  assert.match(html, /interactive \(not offered by Codex\)/);
 });
 
 /** The title attributes of the extract buttons, in field order. */
@@ -66,5 +74,6 @@ test("with the agent bound to a variable, the menus offer what the variable's de
   const html = render(boundToWorker);
   assert.deepEqual(options(html, 'Model'), ['', 'gpt-5.5']);
   assert.deepEqual(options(html, 'Effort'), ['', 'low', 'medium']);
+  assert.deepEqual(options(html, 'Driver'), ['', 'batch']);
   assert.match(html, /Only for Codex/);
 });

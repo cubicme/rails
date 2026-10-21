@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { Run } from '../../../shared/types';
+import { openRequest } from '../answer';
 import { api, errorMessage } from '../api';
+import { AnswerForm } from '../components/AnswerForm';
 import { ArtifactsTable } from '../components/ArtifactsTable';
 import { ArtifactText } from '../components/ArtifactText';
 import { CopyText } from '../components/CopyText';
@@ -10,7 +12,7 @@ import { HistoryItem } from '../components/HistoryItem';
 import { StatusBadge } from '../components/StatusBadge';
 import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
-import { formatDateTime } from '../format';
+import { elapsed, formatDateTime } from '../format';
 import { usePoll } from '../hooks/usePoll';
 
 export default function RunDetailPage() {
@@ -72,9 +74,11 @@ export default function RunDetailPage() {
   };
 
   const { status, pauseRequested } = run;
+  // A waiting run can only be answered (below) or cancelled.
   const canPause = status === 'running' && !pauseRequested;
   const canResume = status === 'paused' || (status === 'running' && pauseRequested);
-  const canCancel = status === 'running' || status === 'paused';
+  const canCancel = status === 'running' || status === 'paused' || status === 'waiting';
+  const waitingOn = openRequest(run);
   const current = currentStep(run);
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
@@ -102,7 +106,14 @@ export default function RunDetailPage() {
             type="button"
             className="danger"
             disabled={busy || !canCancel}
-            onClick={() => act(api.cancelRun, 'Cancel this run? A running step is stopped.')}
+            onClick={() =>
+              act(
+                api.cancelRun,
+                waitingOn
+                  ? 'Cancel this run? Its open request is cancelled.'
+                  : 'Cancel this run? A running step is stopped.',
+              )
+            }
           >
             Cancel
           </button>
@@ -134,6 +145,19 @@ export default function RunDetailPage() {
           <strong>Run error:</strong> {run.error}
         </div>
       )}
+      {waitingOn && (
+        <div className="waiting-banner card" role="status">
+          <div className="request-title">
+            <strong>Waiting for you:</strong> {waitingOn.title}
+            <span className="spacer" />
+            <span className="muted" title={formatDateTime(waitingOn.createdAt)}>
+              asked by #{waitingOn.stepIndex} {waitingOn.stepName}, {elapsed(waitingOn.createdAt)} ago
+            </span>
+          </div>
+          <AskingMessage run={run} stepIndex={waitingOn.stepIndex} />
+          <AnswerForm key={waitingOn.id} request={waitingOn} onDone={poll.setData} />
+        </div>
+      )}
       <ErrorBanner error={actionError} onDismiss={() => setActionError(undefined)} />
       {poll.error && <ErrorBanner error={`Refresh failed: ${poll.error}`} />}
 
@@ -159,6 +183,7 @@ export default function RunDetailPage() {
                   key={record.index}
                   runId={run.id}
                   record={record}
+                  requests={run.requests}
                   artifacts={artifacts}
                   onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
@@ -201,7 +226,22 @@ export default function RunDetailPage() {
   );
 }
 
+/** The asking step's final message, which says what to check. */
+function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
+  const name = run.history[stepIndex]?.messageArtifact;
+  if (!name) return null;
+  const bytes = run.current.artifacts.find((a) => a.name === name)?.bytes;
+  return (
+    <details className="request-message" open>
+      <summary>Message from the step</summary>
+      <ArtifactText runId={run.id} name={name} bytes={bytes} />
+    </details>
+  );
+}
+
 function currentStep(run: Run): string | undefined {
+  const waitingOn = openRequest(run);
+  if (waitingOn) return `${waitingOn.stepName} (waiting for an answer)`;
   const last = run.history[run.history.length - 1];
   if (last?.status === 'running') return `${last.stepName} (running)`;
   if (run.pendingStepId) {
