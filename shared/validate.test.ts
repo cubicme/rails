@@ -1,6 +1,6 @@
-import type { Agent, Edge, EdgeRule, Step } from './types';
+import type { Agent, Edge, EdgeRule, Step, VariableDef } from './types';
 import type { ContextInput, WorkflowInput } from './api';
-import { validateContextInput, validateWorkflow } from './validate';
+import { validateContextInput, validateStep, validateWorkflow } from './validate';
 
 // web/tsconfig.json includes ../shared without Node types, so a static `node:test`
 // import would fail the web typecheck. Loading by a non-literal specifier keeps this
@@ -50,7 +50,7 @@ function edge(from: string, to: string, rule: EdgeRule, id = `e${++edgeSeq}`): E
 }
 
 function workflow(steps: Step[], edges: Edge[] = [], over: Partial<WorkflowInput> = {}): WorkflowInput {
-  return { name: 'Ship a feature', initialStepId: steps[0]?.id ?? null, steps, edges, ...over };
+  return { name: 'Ship a feature', initialStepId: steps[0]?.id ?? null, variables: [], steps, edges, ...over };
 }
 
 /** plan -> implement -> review, with review looping back on "changes". */
@@ -277,6 +277,7 @@ describe('validateWorkflow', () => {
     const input: WorkflowInput = {
       name: '',
       initialStepId: 'nope',
+      variables: [],
       steps: [agentStep('a', 'Plan', { dispatch: '', model: 'gpt-5.5' }), scriptStep('b', 'Build', { script: '' })],
       edges: [edge('a', 'b', outcome('ok')), edge('a', 'b', outcome('OK'))],
     };
@@ -287,6 +288,111 @@ describe('validateWorkflow', () => {
       '"Build" has no script; a script step needs bash source.',
       '"Plan" has 2 outcome edges labelled "ok"; outcome labels must be unique (ignoring case).',
       'The initial step id "nope" does not match any step.',
+    ]);
+  });
+});
+
+describe('validateWorkflow with run variables', () => {
+  const effortVar: VariableDef = { name: 'planning_effort', type: 'effort', default: 'medium' };
+  const withVars = (variables: VariableDef[], steps: Step[]) => workflow(steps, [], { variables });
+
+  it('accepts declared variables and steps bound to them', () => {
+    const input = withVars(
+      [
+        effortVar,
+        { name: 'reviewer', type: 'agent', default: 'codex', description: 'Who reviews' },
+        { name: 'reviewer_model', type: 'model', default: '' },
+        { name: 'task', type: 'string', default: 'Review it.' },
+        { name: 'check', type: 'string', default: 'npm test' },
+      ],
+      [
+        agentStep('plan', 'Plan', { bindings: { effort: 'planning_effort' } }),
+        agentStep('review', 'Review', { bindings: { agent: 'reviewer', model: 'reviewer_model', dispatch: 'task' } }),
+        scriptStep('test', 'Test', { script: '', bindings: { script: 'check' } }),
+      ],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), []);
+  });
+
+  it('requires variable names that are valid, unreserved and unique ignoring case', () => {
+    const input = withVars(
+      [
+        { name: ' ', type: 'string', default: '' },
+        { name: '2nd-try', type: 'string', default: '' },
+        { name: 'cwd', type: 'string', default: '' },
+        { name: 'ticket', type: 'string', default: '' },
+        { name: 'Ticket', type: 'string', default: '' },
+      ],
+      [],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'Variable 1 has no name.',
+      'Variable "2nd-try" has an invalid name; use letters, digits and _, starting with a letter or _.',
+      'Variable "cwd" uses a reserved name.',
+      'Variable "Ticket" repeats the name "ticket" (ignoring case); variable names must be unique.',
+    ]);
+  });
+
+  it('requires a known type and a default valid for it', () => {
+    const input = withVars(
+      [
+        { name: 'size', type: loose<VariableDef['type']>('number'), default: '3' },
+        { name: 'effort', type: 'effort', default: 'turbo' },
+        { name: 'who', type: 'agent', default: '' },
+        { name: 'text', type: 'string', default: loose<string>(undefined) },
+      ],
+      [],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      'Variable "size" has unknown type "number"; it must be string, agent, model or effort.',
+      'Variable "effort" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
+      'Variable "who" must name a configured agent, not "" (available: claude, codex).',
+      'Variable "text" has a default that is not text.',
+    ]);
+  });
+
+  it('requires bindings to name a declared variable of the matching type', () => {
+    const input = withVars(
+      [effortVar, { name: 'task', type: 'string', default: 'Go.' }],
+      [
+        agentStep('plan', 'Plan', {
+          bindings: loose<Step['bindings']>({ effort: 'task', model: 'missing', dispatch: ' ', name: 'task' }),
+        }),
+      ],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Plan" binds "name", which cannot be bound (bindable: agent, model, effort, dispatch).',
+      '"Plan" binds model to variable "missing", which the workflow does not declare.',
+      '"Plan" binds effort to variable "task" of type string; effort needs a variable of type effort.',
+      '"Plan" binds dispatch to a variable with no name.',
+    ]);
+  });
+
+  it('ignores bindings of fields the step kind ignores', () => {
+    const input = withVars([], [scriptStep('a', 'Build', { bindings: { effort: 'nope', agent: 'nope' } })]);
+    assert.deepEqual(validateWorkflow(input, agents), []);
+  });
+
+  it('checks bound steps as a run with the defaults would dispatch them', () => {
+    const input = withVars(
+      [
+        { name: 'impl_effort', type: 'effort', default: 'max' },
+        { name: 'task', type: 'string', default: '' },
+      ],
+      [agentStep('impl', 'Implement', { agent: 'codex', bindings: { effort: 'impl_effort', dispatch: 'task' } })],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), [
+      '"Implement" has no dispatch; an agent step needs instructions. (bound to variable "task")',
+      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high). (bound to variable "impl_effort")',
+    ]);
+  });
+});
+
+describe('validateStep', () => {
+  it('reports the problems of one step as it would be dispatched', () => {
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { effort: 'high' }), agents), []);
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { agent: 'codex', effort: 'max' }), agents), [
+      '"Plan" uses effort "max", which Codex does not accept (available: low, medium, high).',
     ]);
   });
 });

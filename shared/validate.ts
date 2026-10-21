@@ -6,9 +6,14 @@
 //
 // Input shape (strings, arrays, objects) is checked by the API before this runs;
 // these functions still never throw on odd values, they report them.
+//
+// Steps are checked as a run with the variables' defaults would dispatch them: bound
+// fields take the default of their variable, and a problem with a bound field names it.
 
-import type { Agent, Edge, EdgeRule, Step } from './types';
+import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
+import type { Agent, BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef } from './types';
 import type { ContextInput, WorkflowInput } from './api';
+import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
 const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'];
 /** Rule kinds a step may have at most one outgoing edge of. */
@@ -31,8 +36,20 @@ export function validateWorkflow(input: WorkflowInput, agents: Agent[]): string[
     if (same.length > 1) problems.push(`${joinAnd(same)} share the step id "${id}"; step ids must be unique.`);
   }
 
+  const variables = Array.isArray(input.variables) ? input.variables : [];
+  problems.push(...variableProblems(variables, agents));
+  const defaults = variableDefaults(variables);
+
   input.steps.forEach((step, index) => {
-    problems.push(...stepProblems(step, stepLabel(step, index), agents));
+    const label = stepLabel(step, index);
+    const binding = bindingProblems(step, label, variables);
+    problems.push(...binding.problems);
+    const resolved = resolveStep({ ...step, bindings: binding.valid }, defaults);
+    for (const { field, text } of stepProblems(resolved, label, agents)) {
+      if (field && binding.reported.has(field)) continue;
+      const name = field && binding.valid[field];
+      problems.push(name ? `${text} (bound to variable "${name}")` : text);
+    }
   });
 
   problems.push(...edgeProblems(input.edges, labels));
@@ -62,51 +79,149 @@ export function validateContextInput(input: ContextInput): string[] {
   return problems;
 }
 
+/**
+ * Problems of one step as it would be dispatched: literal values, bindings ignored.
+ * The engine runs it on the step resolved with the run's current variables.
+ */
+export function validateStep(step: Step, agents: Agent[]): string[] {
+  return stepProblems(step, stepLabel(step, 0), agents).map((p) => p.text);
+}
+
+// ---------------------------------------------------------------------------
+// Variables
+// ---------------------------------------------------------------------------
+
+function variableProblems(variables: VariableDef[], agents: Agent[]): string[] {
+  const problems: string[] = [];
+  const firstByKey = new Map<string, string>();
+  variables.forEach((def, index) => {
+    const name: unknown = def.name;
+    if (isBlank(name)) {
+      problems.push(`Variable ${index + 1} has no name.`);
+      return;
+    }
+    const label = `Variable "${String(name)}"`;
+    const key = (name as string).toLowerCase();
+    if (!VARIABLE_NAME.test(name as string)) {
+      problems.push(`${label} has an invalid name; use letters, digits and _, starting with a letter or _.`);
+    } else if (key === RESERVED_VARS.cwd) {
+      problems.push(`${label} uses a reserved name.`);
+    } else if (firstByKey.has(key)) {
+      problems.push(`${label} repeats the name "${firstByKey.get(key)}" (ignoring case); variable names must be unique.`);
+    } else {
+      firstByKey.set(key, name as string);
+    }
+
+    if (!VARIABLE_TYPES.includes(def.type)) {
+      problems.push(`${label} has unknown type "${String(def.type)}"; it must be ${joinOr(VARIABLE_TYPES)}.`);
+    } else if (typeof def.default !== 'string') {
+      problems.push(`${label} has a default that is not text.`);
+    } else {
+      const problem = variableValueProblem(def, def.default, agents);
+      if (problem) problems.push(problem);
+    }
+  });
+  return problems;
+}
+
+interface BindingCheck {
+  problems: string[];
+  /** Bindings that name a declared variable of the right type. */
+  valid: StepBindings;
+  /** Fields whose binding was reported; their value problems are not reported again. */
+  reported: Set<BindableStepField>;
+}
+
+/** Bindings of the fields the step's kind reads; others are ignored like the literal values. */
+function bindingProblems(step: Step, label: string, variables: VariableDef[]): BindingCheck {
+  const check: BindingCheck = { problems: [], valid: {}, reported: new Set() };
+  const bindings: Record<string, unknown> = step.bindings ?? {};
+  const readable = bindableFields(step.kind);
+  for (const key of Object.keys(bindings)) {
+    if (!BINDABLE_STEP_FIELDS.includes(key as BindableStepField)) {
+      check.problems.push(`${label} binds "${key}", which cannot be bound (bindable: ${readable.join(', ')}).`);
+    }
+  }
+  for (const field of readable) {
+    if (!(field in bindings)) continue;
+    const name = bindings[field];
+    const def = variables.find((v) => v.name === name);
+    let problem: string | undefined;
+    if (isBlank(name)) problem = `${label} binds ${field} to a variable with no name.`;
+    else if (!def) problem = `${label} binds ${field} to variable "${String(name)}", which the workflow does not declare.`;
+    else if (def.type !== BINDING_TYPES[field]) {
+      problem = `${label} binds ${field} to variable "${def.name}" of type ${def.type}; ${field} needs a variable of type ${BINDING_TYPES[field]}.`;
+    }
+    if (problem) {
+      check.problems.push(problem);
+      check.reported.add(field);
+    } else {
+      check.valid[field] = name as string;
+    }
+  }
+  return check;
+}
+
 // ---------------------------------------------------------------------------
 // Steps
 // ---------------------------------------------------------------------------
 
-function stepProblems(step: Step, label: string, agents: Agent[]): string[] {
-  const problems: string[] = [];
-  if (isBlank(step.name)) problems.push(`${label} has no name.`);
+/** A step problem and the field it is about, so a bound field's problem can name its variable. */
+interface StepProblem {
+  field?: BindableStepField;
+  text: string;
+}
+
+function stepProblems(step: Step, label: string, agents: Agent[]): StepProblem[] {
+  const problems: StepProblem[] = [];
+  if (isBlank(step.name)) problems.push({ text: `${label} has no name.` });
   if (step.kind === 'agent') {
-    if (isBlank(step.dispatch)) problems.push(`${label} has no dispatch; an agent step needs instructions.`);
+    if (isBlank(step.dispatch)) {
+      problems.push({ field: 'dispatch', text: `${label} has no dispatch; an agent step needs instructions.` });
+    }
     problems.push(...agentSettingProblems(step, label, agents));
   } else if (step.kind === 'script') {
     // Agent, model and effort are ignored for script steps, so they are not checked.
-    if (isBlank(step.script)) problems.push(`${label} has no script; a script step needs bash source.`);
+    if (isBlank(step.script)) {
+      problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
+    }
   } else {
-    problems.push(`${label} has unknown kind "${String(step.kind)}"; it must be agent or script.`);
+    problems.push({ text: `${label} has unknown kind "${String(step.kind)}"; it must be agent or script.` });
   }
   return problems;
 }
 
-function agentSettingProblems(step: Step, label: string, agents: Agent[]): string[] {
+function agentSettingProblems(step: Step, label: string, agents: Agent[]): StepProblem[] {
   const agent = agents.find((a) => a.id === step.agent);
   if (!agent) {
     return [
-      `${label} uses agent "${String(step.agent)}", which is not configured (available: ${listOrNone(agents.map((a) => a.id))}).`,
+      {
+        field: 'agent',
+        text: `${label} uses agent "${String(step.agent)}", which is not configured (available: ${listOrNone(agents.map((a) => a.id))}).`,
+      },
     ];
   }
-  const problems: string[] = [];
+  const problems: StepProblem[] = [];
   const model: unknown = step.model;
   if (model !== undefined) {
     if (isBlank(model)) {
-      problems.push(`${label} has a blank model; leave it unset to use ${agent.label}'s default.`);
+      problems.push({ field: 'model', text: `${label} has a blank model; leave it unset to use ${agent.label}'s default.` });
     } else if (!agent.models.some((m) => m.id === model)) {
-      problems.push(
-        `${label} uses model "${String(model)}", which ${agent.label} does not offer (available: ${listOrNone(agent.models.map((m) => m.id))}).`,
-      );
+      problems.push({
+        field: 'model',
+        text: `${label} uses model "${String(model)}", which ${agent.label} does not offer (available: ${listOrNone(agent.models.map((m) => m.id))}).`,
+      });
     }
   }
   const effort: unknown = step.effort;
   if (effort !== undefined) {
     if (isBlank(effort)) {
-      problems.push(`${label} has a blank effort; leave it unset to use ${agent.label}'s default.`);
+      problems.push({ field: 'effort', text: `${label} has a blank effort; leave it unset to use ${agent.label}'s default.` });
     } else if (!agent.efforts.some((e) => e === effort)) {
-      problems.push(
-        `${label} uses effort "${String(effort)}", which ${agent.label} does not accept (available: ${listOrNone(agent.efforts)}).`,
-      );
+      problems.push({
+        field: 'effort',
+        text: `${label} uses effort "${String(effort)}", which ${agent.label} does not accept (available: ${listOrNone(agent.efforts)}).`,
+      });
     }
   }
   return problems;
@@ -217,6 +332,15 @@ function listOrNone(values: string[]): string {
 
 /** "a", "a and b", "a, b and c". */
 function joinAnd(values: string[]): string {
+  return joinLast(values, 'and');
+}
+
+/** "a", "a or b", "a, b or c". */
+function joinOr(values: string[]): string {
+  return joinLast(values, 'or');
+}
+
+function joinLast(values: string[], word: string): string {
   if (values.length <= 1) return values.join('');
-  return `${values.slice(0, -1).join(', ')} and ${values[values.length - 1]}`;
+  return `${values.slice(0, -1).join(', ')} ${word} ${values[values.length - 1]}`;
 }
