@@ -27,8 +27,9 @@ const workflow: Workflow = {
   name: 'Build',
   version: 2,
   initialStepId: 'a',
+  variables: [{ name: 'impl_effort', type: 'effort', default: 'high', description: 'How hard to think' }],
   steps: [
-    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', script: '', position: { x: 0, y: 0 } },
+    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
     { id: 'b', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
     { id: 'c', name: 'Test', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
@@ -52,14 +53,23 @@ test('round-trips a workflow through React Flow', () => {
   const { nodes, edges } = workflowToFlow(workflow);
   assert.equal(nodes.length, 3);
   assert.deepEqual(edges.map((e) => e.data?.rule), workflow.edges.map((e) => e.rule));
-  const input = flowToWorkflowInput({ name: 'Build', initialStepId: 'a', nodes, edges });
+  const input = flowToWorkflowInput({ name: 'Build', initialStepId: 'a', variables: workflow.variables, nodes, edges });
   assert.deepEqual(input.edges, workflow.edges);
+  assert.deepEqual(input.variables, workflow.variables);
   assert.equal(input.initialStepId, 'a');
   assert.deepEqual(input.steps[1].position, { x: 10, y: 201 });
   assert.deepEqual(
     input.steps.map(({ position: _p, ...rest }) => rest),
     workflow.steps.map(({ position: _p, ...rest }) => rest),
   );
+});
+
+test('a step saves bindings only when it binds a field to a non-blank variable', () => {
+  const { nodes, edges } = workflowToFlow(workflow);
+  const unbound = updateNodeData(nodes, 'a', { bindings: { effort: '', model: ' ' } });
+  const input = flowToWorkflowInput({ name: 'Build', initialStepId: 'a', variables: [], nodes: unbound, edges });
+  assert.equal('bindings' in input.steps[0], false);
+  assert.equal('bindings' in input.steps[1], false);
 });
 
 test('edges draw the outcome label, or the rule kind for always, fallback and error', () => {
@@ -126,7 +136,7 @@ test('model and effort are form values, and blank means the agent default', () =
 
   const edited = updateNodeData(nodes, 'b', { model: 'gpt-6.1-sol', effort: 'high' });
   const cleared = updateNodeData(edited, 'a', { model: '', effort: '' });
-  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', nodes: cleared, edges }).steps;
+  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: cleared, edges }).steps;
   assert.ok(!('model' in a) && !('effort' in a));
   assert.equal(b.model, 'gpt-6.1-sol');
   assert.equal(b.effort, 'high');
@@ -146,7 +156,7 @@ test('changing the agent keeps only the model and effort the new agent lists', (
 
 test('drops dangling edges and a missing initial step', () => {
   const { nodes, edges } = workflowToFlow(workflow);
-  const input = flowToWorkflowInput({ name: 'x', initialStepId: 'gone', nodes: nodes.slice(1), edges });
+  const input = flowToWorkflowInput({ name: 'x', initialStepId: 'gone', variables: [], nodes: nodes.slice(1), edges });
   assert.equal(input.initialStepId, null);
   assert.deepEqual(input.edges.map((e) => e.id), ['e3']);
 });

@@ -8,6 +8,10 @@
 //               and no `request` / `current`
 //   StepRecord  { outcome?, lastMessage?, varsOut? } and no kind/context/protocol/artifactsOut
 //
+// v2 shapes before run variables:
+//   Workflow    no `variables` (becomes [])
+//   Run         no `variables` (becomes {})
+//
 // Both functions return their input object itself (same reference) when it is already in the
 // current shape, so callers can tell whether anything changed with `!==`. They never mutate
 // their input.
@@ -127,13 +131,18 @@ function migrateEdge(edge: unknown): unknown {
   return { ...rest, rule: isObject(rule) ? rule : ruleFromOutcome(outcome) };
 }
 
-/** v1 edges `outcome` -> `rule`. Throws when `raw` is not a JSON object. */
-export function migrateWorkflow(raw: unknown): Workflow {
-  const wf = expectObject(raw, 'workflow');
-  if (!Array.isArray(wf.edges)) return wf as unknown as Workflow;
+function migrateEdges(wf: Obj): Obj {
+  if (!Array.isArray(wf.edges)) return wf;
   const edges = wf.edges.map(migrateEdge);
-  if (edges.every((edge, i) => edge === (wf.edges as unknown[])[i])) return wf as unknown as Workflow;
-  return { ...wf, edges } as unknown as Workflow;
+  if (edges.every((edge, i) => edge === (wf.edges as unknown[])[i])) return wf;
+  return { ...wf, edges };
+}
+
+/** v1 edges `outcome` -> `rule`; missing `variables` -> []. Throws when `raw` is not a JSON object. */
+export function migrateWorkflow(raw: unknown): Workflow {
+  const wf = migrateEdges(expectObject(raw, 'workflow'));
+  if (Array.isArray(wf.variables)) return wf as unknown as Workflow;
+  return withKeyAfter(wf, 'initialStepId', 'variables', []) as unknown as Workflow;
 }
 
 // ---------------------------------------------------------------------------
@@ -141,7 +150,12 @@ export function migrateWorkflow(raw: unknown): Workflow {
 // ---------------------------------------------------------------------------
 
 function isLegacyRun(run: Obj): boolean {
-  return typeof run.request !== 'string' || !isObject(run.current) || LEGACY_RUN_KEYS.some((k) => k in run);
+  return (
+    typeof run.request !== 'string' ||
+    !isObject(run.variables) ||
+    !isObject(run.current) ||
+    LEGACY_RUN_KEYS.some((k) => k in run)
+  );
 }
 
 function isLegacyRecord(rec: unknown): rec is Obj {
@@ -243,6 +257,7 @@ async function migrateRecord(rec: Obj, position: number, m: RecordMigration): Pr
 
 /**
  * v1 run -> v2 run: the workflow snapshot's edges get rules; initialDispatch becomes `request`;
+ * a missing `variables` becomes {};
  * vars become `current` (see seedCurrent); tmuxSession is dropped; each step record gains kind,
  * context, protocol, artifactsOut and a report, and its lastMessage is written to
  * `<artifactsDir>/<index>-<slug>.md` and registered as the record's messageArtifact.
@@ -278,5 +293,7 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
   if (Array.isArray(run.history)) rest.history = migratedHistory;
   const request = typeof run.request === 'string' ? run.request : str(run.initialDispatch);
   const withRequest = withKeyAfter(rest, 'context', 'request', request);
-  return withKeyAfter(withRequest, 'request', 'current', current) as unknown as Run;
+  const variables = isObject(run.variables) ? run.variables : {};
+  const withVariables = withKeyAfter(withRequest, 'request', 'variables', variables);
+  return withKeyAfter(withVariables, 'variables', 'current', current) as unknown as Run;
 }

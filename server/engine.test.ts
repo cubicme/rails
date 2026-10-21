@@ -55,7 +55,7 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
   await store.contexts.put(context);
 
   async function addWorkflow(steps: Step[], edges: Edge[], initialStepId: string | null = steps[0]?.id ?? null) {
-    const wf: Workflow = { id: `wf-${steps.map((s) => s.id).join('-')}`, name: 'wf', version: 1, initialStepId, steps, edges, createdAt: now, updatedAt: now };
+    const wf: Workflow = { id: `wf-${steps.map((s) => s.id).join('-')}`, name: 'wf', version: 1, initialStepId, variables: [], steps, edges, createdAt: now, updatedAt: now };
     await store.workflows.put(wf);
     return wf;
   }

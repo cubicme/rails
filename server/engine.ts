@@ -485,6 +485,7 @@ export function createEngine(deps: EngineDeps): RunService {
       contextId: context.id,
       context: structuredClone(context),
       request: opts.request ?? '',
+      variables: {},
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd }, artifacts: [] },
       status: 'running',
       pendingStepId: initial,

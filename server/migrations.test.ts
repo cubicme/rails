@@ -129,11 +129,21 @@ describe('migrateWorkflow', () => {
       { id: 'e5', from: 'check', to: 'review', rule: { kind: 'error' } },
       { id: 'e6', from: 'review', to: 'plan', rule: { kind: 'outcome', label: 'NEEDS_WORK' } },
     ]);
-    // Everything else is untouched and the input is not mutated.
+    // Everything else is untouched apart from the added variables, and the input is not mutated.
     const { edges: _e, ...rest } = wf;
     const { edges: _b, ...restBefore } = before;
-    assert.deepEqual(rest, restBefore);
+    assert.deepEqual(rest, { ...restBefore, variables: [] });
     assert.deepEqual(raw, before);
+  });
+
+  it('gives a workflow without variables an empty list, right after initialStepId', () => {
+    const v2 = JSON.parse(JSON.stringify(migrateWorkflow(v1Workflow()))) as Record<string, unknown>;
+    delete v2.variables;
+    const wf = migrateWorkflow(v2);
+    assert.notEqual(wf, v2);
+    assert.deepEqual(wf.variables, []);
+    assert.deepEqual(Object.keys(wf).slice(3, 5), ['initialStepId', 'variables']);
+    assert.equal('variables' in v2, false, 'input not mutated');
   });
 
   it('returns a workflow already in the new shape as the same object', () => {
@@ -143,6 +153,9 @@ describe('migrateWorkflow', () => {
 
     const noEdges = { ...roundTripped, edges: [] };
     assert.equal(migrateWorkflow(noEdges), noEdges);
+
+    const withVariables = { ...roundTripped, variables: [{ name: 'effort', type: 'effort', default: 'high' }] };
+    assert.equal(migrateWorkflow(withVariables), withVariables);
   });
 
   it('converts only the edges still in the v1 shape', () => {
@@ -242,6 +255,7 @@ describe('migrateRun', () => {
       contextId: 'c1',
       context: before.context,
       request: 'Add dark mode',
+      variables: {},
       current: { vars, artifacts: [art0, art1] },
       status: 'running',
       pendingStepId: null,
@@ -251,7 +265,7 @@ describe('migrateRun', () => {
       updatedAt: T(6),
     };
     assert.deepEqual(run, expected);
-    assert.deepEqual(Object.keys(run).slice(0, 7), ['id', 'workflowId', 'workflow', 'contextId', 'context', 'request', 'current']);
+    assert.deepEqual(Object.keys(run).slice(0, 8), ['id', 'workflowId', 'workflow', 'contextId', 'context', 'request', 'variables', 'current']);
 
     // Message artifacts are on disk with the exact message, and nothing else is.
     assert.deepEqual((await readdir(artifactsDir)).sort(), ['0-plan.md', '1-review-fix-api-v2.md']);
@@ -320,6 +334,17 @@ describe('migrateRun', () => {
     const run = await migrateRun(mixed, artifactsDir);
     assert.notEqual(run, mixed);
     assert.deepEqual(run, migrated);
+  });
+
+  it('gives a v2 run without variables an empty map, and its snapshot an empty list', async () => {
+    const v2 = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Record<string, unknown>;
+    delete v2.variables;
+    delete (v2.workflow as Record<string, unknown>).variables;
+    const run = await migrateRun(v2, artifactsDir);
+    assert.notEqual(run, v2);
+    assert.deepEqual(run.variables, {});
+    assert.deepEqual(run.workflow.variables, []);
+    assert.deepEqual(Object.keys(run).slice(5, 8), ['request', 'variables', 'current']);
   });
 
   it('rejects non-objects', async () => {

@@ -247,6 +247,7 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
   return {
     name: (body.name as string).trim(),
     initialStepId: (initial as string | null | undefined) ?? null,
+    variables: [],
     steps,
     edges,
   };
@@ -434,6 +435,7 @@ export function createApi(deps: {
       name: `${source.name} (copy)`,
       version: 1,
       initialStepId: source.initialStepId,
+      variables: structuredClone(source.variables),
       steps: structuredClone(source.steps),
       edges: structuredClone(source.edges),
       createdAt: at,

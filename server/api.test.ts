@@ -177,6 +177,7 @@ function makeWorkflow(over: Partial<Workflow> = {}): Workflow {
     name: 'Implement and review',
     version: 3,
     initialStepId: 'implement',
+    variables: [],
     steps: [
       { id: 'implement', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
       { id: 'review', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'Check it', script: '', position: { x: 200, y: 0 } },
@@ -226,6 +227,7 @@ function makeRun(over: Partial<Run> = {}): Run {
     contextId: 'ctx-1',
     context: makeContext(),
     request: '',
+    variables: {},
     current: makeCurrent(),
     status: 'running',
     pendingStepId: null,

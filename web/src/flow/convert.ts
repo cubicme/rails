@@ -10,8 +10,10 @@ import type {
   Effort,
   Run,
   Step,
+  StepBindings,
   StepKind,
   StepRecord,
+  VariableDef,
   Workflow,
 } from '../../../shared/types';
 
@@ -19,7 +21,8 @@ export const STEP_NODE_TYPE = 'step';
 
 /**
  * Everything of a Step except id and position, which live on the React Flow node.
- * Model and effort are form values: '' means the agent's default.
+ * Model and effort are form values: '' means the agent's default. Bindings are always
+ * present ({} when every field is literal); a blank variable name means unbound.
  */
 export type StepNodeData = {
   name: string;
@@ -29,6 +32,7 @@ export type StepNodeData = {
   model: string;
   effort: Effort | '';
   script: string;
+  bindings: StepBindings;
 };
 export type StepNode = FlowNode<StepNodeData, typeof STEP_NODE_TYPE>;
 
@@ -88,6 +92,7 @@ export function stepToNode(step: Step): StepNode {
       model: step.model ?? '',
       effort: step.effort ?? '',
       script: step.script,
+      bindings: { ...step.bindings },
     },
   };
 }
@@ -117,6 +122,7 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 export function nodeToStep(node: StepNode): Step {
   const model = node.data.model.trim();
   const { effort } = node.data;
+  const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
     name: node.data.name,
@@ -126,8 +132,18 @@ export function nodeToStep(node: StepNode): Step {
     ...(model && { model }),
     ...(effort && { effort }),
     script: node.data.script,
+    ...(Object.keys(bindings).length > 0 && { bindings }),
     position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
   };
+}
+
+/** Bindings with a non-blank variable name, trimmed. */
+function boundFields(bindings: StepBindings | undefined): StepBindings {
+  const bound: StepBindings = {};
+  for (const [field, name] of Object.entries(bindings ?? {}) as [keyof StepBindings, string | undefined][]) {
+    if (name?.trim()) bound[field] = name.trim();
+  }
+  return bound;
 }
 
 /** The saved edge; an outcome label is trimmed, other kinds carry no label. */
@@ -148,6 +164,7 @@ export function flowEdgeToEdge(edge: TransitionEdge): Edge {
 export function flowToWorkflowInput(args: {
   name: string;
   initialStepId: string | null;
+  variables: VariableDef[];
   nodes: StepNode[];
   edges: TransitionEdge[];
 }): WorkflowInput {
@@ -155,6 +172,7 @@ export function flowToWorkflowInput(args: {
   return {
     name: args.name,
     initialStepId: args.initialStepId && ids.has(args.initialStepId) ? args.initialStepId : null,
+    variables: args.variables,
     steps: args.nodes.map(nodeToStep),
     edges: args.edges
       .filter((e) => ids.has(e.source) && ids.has(e.target))

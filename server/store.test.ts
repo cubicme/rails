@@ -28,6 +28,7 @@ function workflow(id: string): Workflow {
     name: 'Implement and review',
     version: 1,
     initialStepId: 's1',
+    variables: [],
     steps: [
       { id: 's1', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
       { id: 's2', name: 'Check', kind: 'script', agent: 'codex', dispatch: '', script: 'npm test', position: { x: 200, y: 0 } },
@@ -48,6 +49,7 @@ function run(id: string, createdAt = '2026-10-14T09:00:00.000Z'): Run {
     contextId: ctx.id,
     context: ctx,
     request: 'Add a feature',
+    variables: {},
     current: { vars: { cwd: '/tmp/worktree' }, artifacts: [] },
     status: 'running',
     pendingStepId: 's1',

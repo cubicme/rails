@@ -25,6 +25,7 @@ function wf(edges: [string, string, EdgeRule][], steps = ['a', 'b', 'c', 'd']): 
     name: 'w',
     version: 1,
     initialStepId: steps[0],
+    variables: [],
     steps: steps.map((s) => step(s)),
     edges: edges.map(([from, to, rule], i): Edge => ({ id: `e${i}`, from, to, rule })),
     createdAt: now,

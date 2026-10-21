@@ -13,7 +13,7 @@ import {
 } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { EdgeRule, Workflow } from '../../../shared/types';
+import type { EdgeRule, VariableDef, Workflow } from '../../../shared/types';
 import { validateWorkflow } from '../../../shared/validate';
 import { api, errorMessage } from '../api';
 import { EdgePanel } from '../components/EdgePanel';
@@ -67,6 +67,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   const [name, setName] = useState('');
   const [version, setVersion] = useState<number | null>(null);
   const [initialStepId, setInitialStepId] = useState<string | null>(null);
+  const [variables, setVariables] = useState<VariableDef[]>([]);
   const [nodes, setNodes, applyNodeChanges] = useNodesState<StepNode>([]);
   const [edges, setEdges, applyEdgeChanges] = useEdgesState<TransitionEdge>([]);
   const [saving, setSaving] = useState(false);
@@ -94,6 +95,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       setName(wf?.name ?? 'Untitled workflow');
       setVersion(wf?.version ?? null);
       setInitialStepId(wf?.initialStepId ?? null);
+      setVariables(wf?.variables ?? []);
       setNodes(graph.nodes);
       setEdges(graph.edges);
       setRev(revRef.current);
@@ -221,7 +223,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       setError('The workflow needs a name.');
       return;
     }
-    const input = flowToWorkflowInput({ name: trimmed, initialStepId, nodes, edges });
+    const input = flowToWorkflowInput({ name: trimmed, initialStepId, variables, nodes, edges });
     const savingRev = revRef.current;
     setSaving(true);
     setError(undefined);
@@ -252,8 +254,8 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   // so there are no warnings until it has loaded.
   const warnings = useMemo(
     () =>
-      agents ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, nodes, edges }), agents) : [],
-    [agents, name, initialStepId, nodes, edges],
+      agents ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), agents) : [],
+    [agents, name, initialStepId, variables, nodes, edges],
   );
   const selectedNode = nodes.find((n) => n.selected);
   const selectedEdge = selectedNode ? undefined : edges.find((e) => e.selected);

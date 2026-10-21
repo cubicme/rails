@@ -1,6 +1,6 @@
 // Domain types shared by server and web. No logic here.
 //
-// Entities:   Agent, Model, Context, Workflow (Step, Edge), Run (RunContext, Artifact, StepRecord)
+// Entities:   Agent, Model, Context, Workflow (Step, Edge, VariableDef), Run (RunContext, Artifact, StepRecord)
 // Values:     Prompt, Protocol, Report — what we tell a step, how it must answer, what it answered.
 
 // ---------------------------------------------------------------------------
@@ -75,6 +75,8 @@ export interface Step {
   dispatch: string;
   /** Bash source. Ignored for agent steps. See Protocol for the environment it gets. */
   script: string;
+  /** Fields bound to run variables; see resolveStep. Absent or empty means every field is literal. */
+  bindings?: StepBindings;
   /** Canvas position for the editor. */
   position: { x: number; y: number };
 }
@@ -99,12 +101,38 @@ export interface Edge {
   rule: EdgeRule;
 }
 
+/** What a run variable holds. The start form picks a control from it; validation checks values against it. */
+export type VariableType = 'string' | 'agent' | 'model' | 'effort';
+export const VARIABLE_TYPES: VariableType[] = ['string', 'agent', 'model', 'effort'];
+
+/**
+ * A run input declared by the workflow. Its value seeds run.current.vars[name] at start, so every
+ * step sees it (prompt, WF_VAR_<NAME>) and a step may bind a field to it (Step.bindings).
+ *   name     /^[A-Za-z_][A-Za-z0-9_]*$/, unique ignoring case, never the reserved `cwd`
+ *   default  used when the run does not give a value; for model and effort '' means the agent's default
+ */
+export interface VariableDef {
+  name: string;
+  type: VariableType;
+  default: string;
+  description?: string;
+}
+
+/** Step fields that may take their value from a run variable at dispatch. */
+export type BindableStepField = 'agent' | 'model' | 'effort' | 'dispatch' | 'script';
+export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['agent', 'model', 'effort', 'dispatch', 'script'];
+
+/** Field -> variable name. A bound field's literal value is ignored; the variable's value at dispatch is used. */
+export type StepBindings = Partial<Record<BindableStepField, string>>;
+
 export interface Workflow {
   id: string;
   name: string;
   /** Incremented on every save. A run snapshots the workflow it started with. */
   version: number;
   initialStepId: string | null;
+  /** Inputs a run of this workflow exposes. Steps bind fields to them by name. */
+  variables: VariableDef[];
   steps: Step[];
   edges: Edge[];
   createdAt: string;
@@ -116,7 +144,8 @@ export interface Workflow {
 // ---------------------------------------------------------------------------
 
 /**
- * Flat string key/values a step passes to later steps.
+ * Flat string key/values a step passes to later steps. The workflow's declared
+ * variables are seeded here at start with the run's values.
  * Reserved key:
  *   cwd  the directory the next step runs in. Seeded from Context.cwd at start.
  *        A step may set it (absolute, or relative to its own cwd) to move later
@@ -239,6 +268,8 @@ export interface Run {
   context: Context;
   /** The run-level request given at start. Visible to every step. Immutable. */
   request: string;
+  /** Values of the workflow's variables this run started with, defaults applied. Immutable. */
+  variables: Vars;
   /** The live run context: vars (cwd seeded from context.cwd) and artifacts. */
   current: RunContext;
   status: RunStatus;

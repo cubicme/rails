@@ -22,7 +22,9 @@
 // Runs
 //   GET    /runs                          -> RunSummary[]
 //   GET    /runs/:id                      -> Run
-//   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid)
+//   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid; 400 with problems
+//                                                                when a variable value is unknown, invalid for its type
+//                                                                or makes a bound step invalid)
 //   POST   /runs/:id/pause                -> Run
 //   POST   /runs/:id/resume               -> Run
 //   POST   /runs/:id/cancel               -> Run
@@ -36,13 +38,15 @@ import type { Agent, AgentId, AgentUsage, Context, Run, RunStatus, Workflow } fr
 
 export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
 
-export type WorkflowInput = Pick<Workflow, 'name' | 'initialStepId' | 'steps' | 'edges'>;
+export type WorkflowInput = Pick<Workflow, 'name' | 'initialStepId' | 'steps' | 'edges' | 'variables'>;
 
 export interface StartRunInput {
   workflowId: string;
   contextId: string;
   /** Becomes RunContext.request. */
   request: string;
+  /** Values for the workflow's variables by name; missing ones take their default. */
+  variables?: Record<string, string>;
 }
 
 export interface RunSummary {
