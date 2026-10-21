@@ -1,5 +1,6 @@
 import type { Artifact } from '../../../shared/types';
 import { formatBytes, formatDateTime } from '../format';
+import { OpenableRow } from './OpenableRow';
 
 interface Props {
   artifacts: Artifact[];
@@ -21,7 +22,7 @@ export function ArtifactsTable({ artifacts, selected, onSelect }: Props) {
       </thead>
       <tbody>
         {artifacts.map((a) => (
-          <tr key={a.name} className={a.name === selected ? 'row-active' : undefined}>
+          <OpenableRow key={a.name} active={a.name === selected} onOpen={() => onSelect(a.name)}>
             <th>
               <button
                 type="button"
@@ -36,7 +37,7 @@ export function ArtifactsTable({ artifacts, selected, onSelect }: Props) {
               <span className="muted">#{a.producedBy.stepIndex}</span> {a.producedBy.stepName}
             </td>
             <td className="nowrap">{formatBytes(a.bytes)}</td>
-          </tr>
+          </OpenableRow>
         ))}
       </tbody>
     </table>
