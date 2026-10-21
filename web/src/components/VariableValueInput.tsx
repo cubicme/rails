@@ -1,0 +1,49 @@
+import type { Agent, Step, VariableDef } from '../../../shared/types';
+import { variableOptions } from '../../../shared/variables';
+
+interface Props {
+  variable: VariableDef;
+  value: string;
+  /** The catalog from `GET /agents`; undefined while loading or when it failed. */
+  agents: Agent[] | undefined;
+  /** The workflow's steps; choices are narrowed to what the steps binding the variable accept. */
+  steps: Step[];
+  onChange: (value: string) => void;
+  id?: string;
+}
+
+/** A text input for string variables, a select of valid values for the others. */
+export function VariableValueInput({ variable, value, agents, steps, onChange, id }: Props) {
+  if (variable.type === 'string') {
+    return <input id={id} value={value} onChange={(e) => onChange(e.target.value)} />;
+  }
+  const options = variableOptions(variable, { steps }, agents ?? []);
+  const groups = [...new Set(options.map((o) => o.group))];
+  const known = options.some((o) => o.value === value);
+  return (
+    <select id={id} value={value} disabled={!agents} onChange={(e) => onChange(e.target.value)}>
+      {!known && <option value={value}>{value || '(none)'} (not available)</option>}
+      {groups.map((group) =>
+        group === undefined ? (
+          options
+            .filter((o) => o.group === undefined)
+            .map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))
+        ) : (
+          <optgroup key={group} label={group}>
+            {options
+              .filter((o) => o.group === group)
+              .map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+          </optgroup>
+        ),
+      )}
+    </select>
+  );
+}

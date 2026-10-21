@@ -438,6 +438,11 @@ textarea:focus {
   border-style: dashed;
 }
 
+.badge.bound {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+}
+
 .badge.reserved {
   font-family: inherit;
   font-weight: 400;
@@ -547,6 +552,16 @@ textarea:focus {
 
 .side-panel p {
   margin: 0;
+}
+
+.variable-row {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .preset-row {

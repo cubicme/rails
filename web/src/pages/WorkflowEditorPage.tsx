@@ -19,10 +19,13 @@ import { api, errorMessage } from '../api';
 import { EdgePanel } from '../components/EdgePanel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StepPanel } from '../components/StepPanel';
+import { VariablesPanel } from '../components/VariablesPanel';
+import { renameBindings } from '../flow/bindings';
 import {
   connectionToEdge,
   flowToWorkflowInput,
   newStepNode,
+  nodeToStep,
   removeSteps,
   setEdgeRule,
   updateNodeData,
@@ -212,6 +215,20 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
     markDirty();
   };
 
+  const changeVariables = (next: VariableDef[]) => {
+    setVariables(next);
+    markDirty();
+  };
+
+  const renameVariable = (from: string, to: string) => {
+    setNodes((ns) => renameBindings(ns, from, to));
+  };
+
+  const showVariables = () => {
+    setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
+    setEdges((es) => es.map((e) => (e.selected ? { ...e, selected: false } : e)));
+  };
+
   const deleteEdge = (id: string) => {
     setEdges((es) => es.filter((e) => e.id !== id));
     markDirty();
@@ -257,6 +274,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       agents ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), agents) : [],
     [agents, name, initialStepId, variables, nodes, edges],
   );
+  const steps = useMemo(() => nodes.map(nodeToStep), [nodes]);
   const selectedNode = nodes.find((n) => n.selected);
   const selectedEdge = selectedNode ? undefined : edges.find((e) => e.selected);
   const stepName = (id: string) => nodes.find((n) => n.id === id)?.data.name || '(unnamed)';
@@ -289,6 +307,9 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
         {dirty && <span className="badge warn">unsaved changes</span>}
         {notice && <span className="notice">{notice}</span>}
         <span className="spacer" />
+        <button type="button" onClick={showVariables} disabled={loading}>
+          Variables ({variables.length})
+        </button>
         <button type="button" onClick={addStep} disabled={loading}>
           Add step
         </button>
@@ -343,6 +364,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             key={selectedNode.id}
             node={selectedNode}
             agents={agents}
+            variables={variables}
             isInitial={selectedNode.id === initialStepId}
             onChange={(patch) => updateStep(selectedNode.id, patch)}
             onSetInitial={() => setInitial(selectedNode.id)}
@@ -358,13 +380,13 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             onDelete={() => deleteEdge(selectedEdge.id)}
           />
         ) : (
-          <aside className="side-panel">
-            <h3>Editing</h3>
-            <p className="muted">
-              Select a step or a transition to edit it. Drag from a step's right handle to another
-              step's left handle to add a transition. Backspace or Delete removes the selection.
-            </p>
-          </aside>
+          <VariablesPanel
+            variables={variables}
+            agents={agents}
+            steps={steps}
+            onChange={changeVariables}
+            onRename={renameVariable}
+          />
         )}
       </div>
     </div>

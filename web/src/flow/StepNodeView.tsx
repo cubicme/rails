@@ -7,6 +7,12 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
   const run = runStates?.[id];
   const initial = id === initialStepId;
   const isAgent = data.kind === 'agent';
+  // A bound field shows its variable: the value is only known once a run dispatches the step.
+  const shown = (field: 'agent' | 'model' | 'effort') => {
+    const name = data.bindings?.[field];
+    return name ? `$${name}` : data[field];
+  };
+  const bound = (field: 'agent' | 'model' | 'effort') => (data.bindings?.[field] ? ' bound' : '');
   const classes = [
     'step-node',
     selected && 'selected',
@@ -32,15 +38,15 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
       </div>
       <div className="step-node-meta">
         <span className={`badge kind-${data.kind}`}>{data.kind}</span>
-        {isAgent && <span className="badge agent">{data.agent}</span>}
-        {isAgent && data.model && (
-          <span className="badge model" title={`Model: ${data.model}`}>
-            {data.model}
+        {isAgent && <span className={`badge agent${bound('agent')}`}>{shown('agent')}</span>}
+        {isAgent && shown('model') && (
+          <span className={`badge model${bound('model')}`} title={`Model: ${shown('model')}`}>
+            {shown('model')}
           </span>
         )}
-        {isAgent && data.effort && (
-          <span className="badge effort" title={`Effort: ${data.effort}`}>
-            {data.effort}
+        {isAgent && shown('effort') && (
+          <span className={`badge effort${bound('effort')}`} title={`Effort: ${shown('effort')}`}>
+            {shown('effort')}
           </span>
         )}
         {run?.running && <span className="badge status-running">running</span>}

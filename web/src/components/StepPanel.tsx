@@ -1,18 +1,30 @@
-import { AGENT_IDS, type Agent, type AgentId, type Effort, type StepKind } from '../../../shared/types';
-import { changeAgent, type StepNode, type StepNodeData } from '../flow/convert';
+import {
+  AGENT_IDS,
+  type Agent,
+  type BindableStepField,
+  type StepKind,
+  type VariableDef,
+} from '../../../shared/types';
+import { BINDING_TYPES } from '../../../shared/variables';
+import { bindableVariables, bindingValue, chooseFieldValue, fieldValue } from '../flow/bindings';
+import type { StepNode, StepNodeData } from '../flow/convert';
 
 interface Props {
   node: StepNode;
   /** The catalog from `GET /agents`; undefined while loading or when it failed. */
   agents: Agent[] | undefined;
+  /** The workflow's run variables; a field may bind one of the type it takes. */
+  variables: VariableDef[];
   isInitial: boolean;
   onChange: (patch: Partial<StepNodeData>) => void;
   onSetInitial: () => void;
   onDelete: () => void;
 }
 
-export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onDelete }: Props) {
+export function StepPanel({ node, agents, variables, isInitial, onChange, onSetInitial, onDelete }: Props) {
   const { data } = node;
+  const choose = (field: BindableStepField, value: string) => onChange(chooseFieldValue(data, field, value, agents ?? []));
+  const bindingOptions = (field: BindableStepField) => <BindingOptions field={field} data={data} variables={variables} />;
   const agent = agents?.find((a) => a.id === data.agent);
   const agentIds = agents ? agents.map((a) => a.id) : AGENT_IDS;
   const unknownModel = data.model !== '' && !agent?.models.some((m) => m.id === data.model);
@@ -38,10 +50,7 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
         <>
           <label className="field">
             <span>Agent</span>
-            <select
-              value={data.agent}
-              onChange={(e) => onChange(changeAgent(data, e.target.value as AgentId, agents ?? []))}
-            >
+            <select value={fieldValue(data, 'agent')} onChange={(e) => choose('agent', e.target.value)}>
               {agentIds.map((id) => (
                 <option key={id} value={id}>
                   {agents?.find((a) => a.id === id)?.label ?? id}
@@ -50,16 +59,13 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
               {!agentIds.includes(data.agent) && (
                 <option value={data.agent}>{data.agent} (unknown)</option>
               )}
+              {bindingOptions('agent')}
             </select>
             <small className="help">Preferred agent; the allocator may substitute a fallback.</small>
           </label>
           <label className="field">
             <span>Model</span>
-            <select
-              value={data.model}
-              disabled={!agents}
-              onChange={(e) => onChange({ model: e.target.value })}
-            >
+            <select value={fieldValue(data, 'model')} disabled={!agents} onChange={(e) => choose('model', e.target.value)}>
               <option value="">default</option>
               {agent?.models.map((m) => (
                 <option key={m.id} value={m.id} title={m.id}>
@@ -67,6 +73,7 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
                 </option>
               ))}
               {unknownModel && <option value={data.model}>{data.model} (not offered by {agentName})</option>}
+              {bindingOptions('model')}
             </select>
             <small className="help">
               {agents
@@ -76,11 +83,7 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
           </label>
           <label className="field">
             <span>Effort</span>
-            <select
-              value={data.effort}
-              disabled={!agents}
-              onChange={(e) => onChange({ effort: e.target.value as Effort | '' })}
-            >
+            <select value={fieldValue(data, 'effort')} disabled={!agents} onChange={(e) => choose('effort', e.target.value)}>
               <option value="">default</option>
               {agent?.efforts.map((level) => (
                 <option key={level} value={level}>
@@ -88,38 +91,43 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
                 </option>
               ))}
               {unknownEffort && <option value={data.effort}>{data.effort} (not offered by {agentName})</option>}
+              {bindingOptions('effort')}
             </select>
             <small className="help">A fallback agent keeps this effort only when it lists it.</small>
           </label>
           <label className="field">
             <span>Dispatch</span>
+            <TextSource field="dispatch" data={data} variables={variables} onChoose={choose} />
             <textarea
               rows={12}
               value={data.dispatch}
+              disabled={!!data.bindings.dispatch}
               onChange={(e) => onChange({ dispatch: e.target.value })}
               placeholder="Plain-text instructions for the agent."
             />
             <small className="help">
-              The prompt also carries the project context, the run request, the previous step, variables, artifacts
-              and how to report with <code>OUTCOME:</code> and <code>VARS:</code> lines. Setting the{' '}
-              <code>cwd</code> var moves later steps.
+              The prompt also carries the project context, the run request, the previous step, variables (run
+              variables included), artifacts and how to report with <code>OUTCOME:</code> and <code>VARS:</code>{' '}
+              lines. Setting the <code>cwd</code> var moves later steps.
             </small>
           </label>
         </>
       ) : (
         <label className="field">
           <span>Script (bash)</span>
+          <TextSource field="script" data={data} variables={variables} onChoose={choose} />
           <textarea
             className="mono"
             rows={14}
             spellCheck={false}
+            disabled={!!data.bindings.script}
             value={data.script}
             onChange={(e) => onChange({ script: e.target.value })}
             placeholder={'#!/bin/bash\necho "OUTCOME: ok"'}
           />
           <small className="help">
             Runs in the run's cwd with WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST, WF_ARTIFACTS_DIR,
-            WF_ARTIFACTS_JSON, WF_VARS_JSON and WF_VAR_&lt;KEY&gt;. Files written to WF_ARTIFACTS_DIR become
+            WF_ARTIFACTS_JSON, WF_VARS_JSON and WF_VAR_&lt;KEY&gt; (run variables included). Files written to WF_ARTIFACTS_DIR become
             artifacts. Output may end with <code>OUTCOME:</code> and <code>VARS:</code> lines; a <code>cwd</code> var
             moves later steps.
           </small>
@@ -135,5 +143,56 @@ export function StepPanel({ node, agents, isInitial, onChange, onSetInitial, onD
         </button>
       </div>
     </aside>
+  );
+}
+
+/** The variables a field may bind, as an option group of its select. */
+function BindingOptions({ field, data, variables }: { field: BindableStepField; data: StepNodeData; variables: VariableDef[] }) {
+  const choices = bindableVariables(field, variables);
+  const bound = data.bindings[field];
+  const missing = bound && !choices.some((v) => v.name === bound);
+  if (choices.length === 0 && !missing) return null;
+  return (
+    <optgroup label="Run variable">
+      {choices.map((v) => (
+        <option key={v.name} value={bindingValue(v.name)}>
+          ${v.name}
+        </option>
+      ))}
+      {missing && <option value={bindingValue(bound)}>${bound} (not declared as {BINDING_TYPES[field]})</option>}
+    </optgroup>
+  );
+}
+
+/** Whether a text field (dispatch, script) is written here or taken from a string run variable. */
+function TextSource({
+  field,
+  data,
+  variables,
+  onChoose,
+}: {
+  field: 'dispatch' | 'script';
+  data: StepNodeData;
+  variables: VariableDef[];
+  onChoose: (field: BindableStepField, value: string) => void;
+}) {
+  const bound = data.bindings[field];
+  if (!bound && bindableVariables(field, variables).length === 0) return null;
+  return (
+    <>
+      <select
+        aria-label={`${field} source`}
+        value={bound ? fieldValue(data, field) : ''}
+        onChange={(e) => onChoose(field, e.target.value || data[field])}
+      >
+        <option value="">Written here</option>
+        <BindingOptions field={field} data={data} variables={variables} />
+      </select>
+      {bound && (
+        <small className="help">
+          Bound to run variable <code>{bound}</code>; its value at dispatch is used instead of the text below.
+        </small>
+      )}
+    </>
   );
 }
