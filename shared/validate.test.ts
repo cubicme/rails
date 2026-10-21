@@ -18,8 +18,17 @@ const agents: Agent[] = [
     label: 'Claude',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     models: [{ id: 'opus', label: 'Opus' }, { id: 'sonnet' }],
+    drivers: ['batch', 'interactive'],
+    defaultDriver: 'batch',
   },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }] },
+  {
+    id: 'codex',
+    label: 'Codex',
+    efforts: ['low', 'medium', 'high'],
+    models: [{ id: 'gpt-5.5' }],
+    drivers: ['batch'],
+    defaultDriver: 'batch',
+  },
 ];
 
 function agentStep(id: string, name: string, over: Partial<Step> = {}): Step {
@@ -153,6 +162,31 @@ describe('validateWorkflow', () => {
     assert.deepEqual(validateWorkflow(blank, agents), [
       `"Plan" has a blank effort; leave it unset to use Claude's default.`,
     ]);
+  });
+
+  it("requires the driver to be one of the agent's drivers", () => {
+    const accepted = workflow([
+      agentStep('a', 'Plan', { driver: 'interactive' }),
+      agentStep('b', 'Implement', { agent: 'codex', driver: 'batch' }),
+    ]);
+    assert.deepEqual(validateWorkflow(accepted, agents), []);
+    const unlisted = workflow([agentStep('a', 'Implement', { agent: 'codex', driver: 'interactive' })]);
+    assert.deepEqual(validateWorkflow(unlisted, agents), [
+      '"Implement" uses driver "interactive", which Codex does not offer (available: batch).',
+    ]);
+    const unknown = workflow([agentStep('a', 'Plan', { driver: loose<Step['driver']>('pty') })]);
+    assert.deepEqual(validateWorkflow(unknown, agents), [
+      '"Plan" uses driver "pty", which Claude does not offer (available: batch, interactive).',
+    ]);
+    const blank = workflow([agentStep('a', 'Plan', { driver: loose<Step['driver']>(' ') })]);
+    assert.deepEqual(validateWorkflow(blank, agents), [
+      `"Plan" has a blank driver; leave it unset to use Claude's default.`,
+    ]);
+  });
+
+  it('ignores the driver on script steps', () => {
+    const input = workflow([scriptStep('a', 'Build', { agent: 'codex', driver: loose<Step['driver']>('pty') })]);
+    assert.deepEqual(validateWorkflow(input, agents), []);
   });
 
   it('ignores agent, model and effort on script steps', () => {
@@ -312,6 +346,17 @@ describe('validateWorkflow with run variables', () => {
       ],
     );
     assert.deepEqual(validateWorkflow(input, agents), []);
+  });
+
+  it('checks the driver against the agent a bound agent resolves to', () => {
+    const input = withVars(
+      [{ name: 'reviewer', type: 'agent', default: 'claude' }],
+      [agentStep('review', 'Review', { driver: 'interactive', bindings: { agent: 'reviewer' } })],
+    );
+    assert.deepEqual(validateWorkflow(input, agents), []);
+    assert.deepEqual(validateWorkflow(input, agents, { reviewer: 'codex' }), [
+      '"Review" uses driver "interactive", which Codex does not offer (available: batch).',
+    ]);
   });
 
   it('requires variable names that are valid, unreserved and unique ignoring case', () => {

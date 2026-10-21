@@ -27,8 +27,17 @@ const agents: Agent[] = [
     label: 'Claude',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     models: [{ id: 'opus', label: 'Opus' }, { id: 'fable' }],
+    drivers: ['batch', 'interactive'],
+    defaultDriver: 'batch',
   },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }] },
+  {
+    id: 'codex',
+    label: 'Codex',
+    efforts: ['low', 'medium', 'high'],
+    models: [{ id: 'gpt-5.5' }],
+    drivers: ['batch'],
+    defaultDriver: 'batch',
+  },
 ];
 
 function agentStep(over: Partial<Step> = {}): Step {

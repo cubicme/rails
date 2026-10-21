@@ -182,7 +182,7 @@ function stepProblems(step: Step, label: string, agents: Agent[]): StepProblem[]
     }
     problems.push(...agentSettingProblems(step, label, agents));
   } else if (step.kind === 'script') {
-    // Agent, model and effort are ignored for script steps, so they are not checked.
+    // Agent, model, effort and driver are ignored for script steps, so they are not checked.
     if (isBlank(step.script)) {
       problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
     }
@@ -222,6 +222,17 @@ function agentSettingProblems(step: Step, label: string, agents: Agent[]): StepP
       problems.push({
         field: 'effort',
         text: `${label} uses effort "${String(effort)}", which ${agent.label} does not accept (available: ${listOrNone(agent.efforts)}).`,
+      });
+    }
+  }
+  // No `field`: the driver is a literal, never bound.
+  const driver: unknown = step.driver;
+  if (driver !== undefined) {
+    if (isBlank(driver)) {
+      problems.push({ text: `${label} has a blank driver; leave it unset to use ${agent.label}'s default.` });
+    } else if (!agent.drivers.some((d) => d === driver)) {
+      problems.push({
+        text: `${label} uses driver "${String(driver)}", which ${agent.label} does not offer (available: ${listOrNone(agent.drivers)}).`,
       });
     }
   }
