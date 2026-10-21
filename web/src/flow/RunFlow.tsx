@@ -2,7 +2,7 @@ import { Background, Controls, ReactFlow } from '@xyflow/react';
 import { useMemo } from 'react';
 import type { Run } from '../../../shared/types';
 import { runStepStates, workflowToFlow } from './convert';
-import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes } from './flowConfig';
+import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes, viewportGestures } from './flowConfig';
 import { FlowDisplayContext, type FlowDisplay } from './FlowDisplayContext';
 
 /** Read-only canvas of the run's workflow snapshot with progress overlaid on the nodes. */
@@ -29,6 +29,7 @@ export function RunFlow({ run }: { run: Run }) {
         elementsSelectable={false}
         fitView
         fitViewOptions={fitViewOptions}
+        {...viewportGestures}
       >
         <Background />
         <Controls showInteractive={false} />

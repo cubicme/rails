@@ -17,3 +17,6 @@ export const defaultEdgeOptions: DefaultEdgeOptions = {
 };
 
 export const fitViewOptions = { padding: 0.2, maxZoom: 1 };
+
+// Trackpad friendly: a two-finger scroll pans the canvas; a pinch (or Cmd/Ctrl + wheel) zooms it.
+export const viewportGestures = { panOnScroll: true, zoomOnScroll: false, zoomOnPinch: true } as const;

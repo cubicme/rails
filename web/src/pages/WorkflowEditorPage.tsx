@@ -34,7 +34,7 @@ import {
   type StepNode,
   type StepNodeData,
 } from '../flow/convert';
-import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes } from '../flow/flowConfig';
+import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes, viewportGestures } from '../flow/flowConfig';
 import { FlowDisplayContext, type FlowDisplay } from '../flow/FlowDisplayContext';
 import { useAgents } from '../hooks/useAgents';
 import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
@@ -366,6 +366,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
                 deleteKeyCode={['Backspace', 'Delete']}
                 fitView
                 fitViewOptions={fitViewOptions}
+                {...viewportGestures}
               >
                 <Background />
                 <Controls />
