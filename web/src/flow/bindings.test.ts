@@ -2,16 +2,18 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Agent, VariableDef } from '../../../shared/types';
+import { validateWorkflow } from '../../../shared/validate';
 import {
   bindableVariables,
   chooseFieldValue,
+  effectiveAgent,
   fieldValue,
   isBinding,
   newVariable,
   renameBindings,
   renameVariable,
 } from './bindings';
-import { stepToNode, type StepNode, type StepNodeData } from './convert';
+import { nodeToStep, stepToNode, type StepNode, type StepNodeData } from './convert';
 
 const agents: Agent[] = [
   { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'opus' }] },
@@ -111,5 +113,25 @@ describe('renaming a variable', () => {
     const renamed = renameVariable(graph, 1, ' level ');
     assert.ok(!('problem' in renamed));
     assert.deepEqual(renamed.nodes.map((n) => n.data.bindings.effort), ['effort1', 'level']);
+  });
+});
+
+describe('the effective agent of a step', () => {
+  const split: Agent[] = [
+    { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }] },
+    { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }] },
+  ];
+  const worker: VariableDef[] = [{ name: 'worker', type: 'agent', default: 'codex' }];
+
+  test('is the default of the agent variable it binds, else its literal agent', () => {
+    assert.equal(effectiveAgent(data(), worker), 'claude');
+    assert.equal(effectiveAgent(data({ bindings: { agent: 'worker' } }), worker), 'codex');
+    assert.equal(effectiveAgent(data({ bindings: { agent: 'missing' } }), worker), 'claude');
+  });
+
+  test("a model and effort of the bound agent's default save cleanly", () => {
+    const node = boundNode('a', { agent: 'worker' }, { model: 'gpt-5.5', effort: 'medium' });
+    const workflow = { name: 'W', initialStepId: 'a', variables: worker, steps: [nodeToStep(node)], edges: [] };
+    assert.deepEqual(validateWorkflow(workflow, split), []);
   });
 });

@@ -49,6 +49,13 @@ export function chooseFieldValue(
   return { ...literal, bindings };
 }
 
+/** The agent a step runs when the run keeps its defaults: the default of the agent variable it binds, else its literal agent. */
+export function effectiveAgent(data: StepNodeData, variables: VariableDef[]): AgentId {
+  const name = data.bindings.agent;
+  const bound = name ? variables.find((v) => v.name === name && v.type === 'agent')?.default : undefined;
+  return (bound as AgentId | undefined) || data.agent;
+}
+
 /** The variables and the step nodes bound to them, which a rename changes together. */
 export interface VariableGraph {
   variables: VariableDef[];

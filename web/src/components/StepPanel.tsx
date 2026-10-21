@@ -6,7 +6,7 @@ import {
   type VariableDef,
 } from '../../../shared/types';
 import { BINDING_TYPES } from '../../../shared/variables';
-import { bindableVariables, bindingValue, chooseFieldValue, fieldValue } from '../flow/bindings';
+import { bindableVariables, bindingValue, chooseFieldValue, effectiveAgent, fieldValue } from '../flow/bindings';
 import type { StepNode, StepNodeData } from '../flow/convert';
 
 interface Props {
@@ -25,11 +25,13 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
   const { data } = node;
   const choose = (field: BindableStepField, value: string) => onChange(chooseFieldValue(data, field, value, agents ?? []));
   const bindingOptions = (field: BindableStepField) => <BindingOptions field={field} data={data} variables={variables} />;
-  const agent = agents?.find((a) => a.id === data.agent);
+  // Model and effort choices follow the agent the step runs by default, which a bound agent takes from its variable.
+  const agentId = effectiveAgent(data, variables);
+  const agent = agents?.find((a) => a.id === agentId);
   const agentIds = agents ? agents.map((a) => a.id) : AGENT_IDS;
   const unknownModel = data.model !== '' && !agent?.models.some((m) => m.id === data.model);
   const unknownEffort = data.effort !== '' && !agent?.efforts.includes(data.effort);
-  const agentName = agent?.label ?? data.agent;
+  const agentName = agent?.label ?? agentId;
 
   return (
     <aside className="side-panel">
@@ -77,7 +79,7 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onSetI
             </select>
             <small className="help">
               {agents
-                ? `Only for ${agentName}; a fallback agent runs its own default model.`
+                ? `Only for ${agentName}${data.bindings.agent ? `, the default of $${data.bindings.agent}` : ''}; a fallback agent runs its own default model.`
                 : 'Waiting for the agent list.'}
             </small>
           </label>
