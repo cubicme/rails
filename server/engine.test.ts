@@ -25,10 +25,17 @@ after(async () => {
 
 function agentConfig(id: 'claude' | 'codex'): AgentConfig {
   const agent = FAKE_AGENTS.find((a) => a.id === id)!;
-  return { label: agent.label, command: '', efforts: [...agent.efforts], models: agent.models.map((m) => m.id), weeklyQuota: 10 };
+  return {
+    label: agent.label,
+    drivers: Object.fromEntries(agent.drivers.map((d) => [d, { command: '' }])),
+    defaultDriver: agent.defaultDriver,
+    efforts: [...agent.efforts],
+    models: agent.models.map((m) => m.id),
+    weeklyQuota: 10,
+  };
 }
 
-async function harness(opts: { maxStepsPerRun?: number } = {}) {
+async function harness(opts: { maxStepsPerRun?: number; onRequest?: string } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
   roots.push(root);
   const projectDir = path.join(root, 'project');
@@ -46,8 +53,19 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
     agents: { claude: agentConfig('claude'), codex: agentConfig('codex') },
     fallback: { claude: 'codex', codex: 'claude' },
+    ...(opts.onRequest !== undefined ? { onRequest: opts.onRequest } : {}),
   };
-  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config };
+  /** onRequest calls, with the run as stored at the moment of the call. */
+  const notified: { command: string; env: Record<string, string>; stored?: Run }[] = [];
+  let notifyError: string | undefined;
+  const notify = (command: string, env: Record<string, string>) => {
+    notified.push({ command, env, stored: structuredClone(store.runs.items.get(env.WF_RUN_ID)) });
+    if (notifyError) throw new Error(notifyError);
+  };
+  const failNotify = (message: string) => {
+    notifyError = message;
+  };
+  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config, notify };
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
@@ -90,7 +108,28 @@ async function harness(opts: { maxStepsPerRun?: number } = {}) {
     return readFile(path.join(store.stepDir(runId, index), 'prompt.md'), 'utf8');
   }
 
-  return { root, projectDir, store, allocator, catalog, agents, scripts, executor, fsm, config, deps, engine, context, addWorkflow, start, getRun, finishCurrent, promptOf };
+  return {
+    root,
+    projectDir,
+    store,
+    allocator,
+    catalog,
+    agents,
+    scripts,
+    executor,
+    fsm,
+    config,
+    deps,
+    engine,
+    context,
+    notified,
+    failNotify,
+    addWorkflow,
+    start,
+    getRun,
+    finishCurrent,
+    promptOf,
+  };
 }
 
 function agentStep(id: string, extra: Partial<Step> = {}): Step {
@@ -131,6 +170,8 @@ describe('engine start', () => {
     assert.equal(run.request, 'Fix bug #12');
     assert.deepEqual(run.current, { vars: { cwd: h.projectDir }, artifacts: [] });
     assert.deepEqual(run.history, []);
+    assert.deepEqual(run.requests, []);
+    assert.equal(run.pendingAnswer, null);
     assert.deepEqual(await h.getRun(run.id), run);
     assert.equal(h.executor.steps.length, 0);
 
@@ -259,10 +300,28 @@ describe('engine model settings', () => {
     const run = await h.start(wf);
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.claude.settings, [{ model: 'opus', effort: 'high' }]);
+    assert.deepEqual(h.agents.adapters.claude.settings, [{ model: 'opus', effort: 'high', driver: 'batch' }]);
     const rec = (await h.getRun(run.id)).history[0];
     assert.equal(rec.model, 'opus');
     assert.equal(rec.effort, 'high');
+    assert.equal(rec.driver, 'batch');
+  });
+
+  test('a step driver reaches the adapter and the record; a fallback agent that lacks it gets its default', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a', { driver: 'interactive' }), agentStep('b', { driver: 'interactive' })], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.allocator.exhausted.add('claude');
+    await h.finishCurrent(run.id, 0, 'ok');
+    await h.engine.tick();
+
+    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'interactive' }]);
+    assert.deepEqual(h.agents.adapters.codex.settings, [{ driver: 'batch' }]);
+    const [a, b] = (await h.getRun(run.id)).history;
+    assert.equal(a.driver, 'interactive');
+    assert.equal(b.agent, 'codex');
+    assert.equal(b.driver, 'batch');
   });
 
   test('a fallback agent drops the model and keeps only an effort it lists', async () => {
@@ -277,7 +336,7 @@ describe('engine model settings', () => {
     await h.finishCurrent(run.id, 0, 'ok');
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.codex.settings, [{}, { effort: 'high' }]);
+    assert.deepEqual(h.agents.adapters.codex.settings, [{ driver: 'batch' }, { effort: 'high', driver: 'batch' }]);
     const [a, b] = (await h.getRun(run.id)).history;
     assert.equal(a.agent, 'codex');
     assert.ok(!('model' in a) && !('effort' in a));
@@ -291,9 +350,10 @@ describe('engine model settings', () => {
     const run = await h.start(wf);
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.claude.settings, [{}]);
+    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'batch' }]);
     const rec = (await h.getRun(run.id)).history[0];
     assert.ok(!('model' in rec) && !('effort' in rec));
+    assert.equal(rec.driver, 'batch');
   });
 
   test('fails the run with the adapter error when settings cannot be applied', async () => {
@@ -364,7 +424,7 @@ describe('engine run variables', () => {
     await h.engine.tick();
 
     assert.deepEqual(h.allocator.requests, [{ preferred: 'codex', runId: run.id, stepId: 'a' }]);
-    assert.deepEqual(h.agents.adapters.codex.settings, [{ model: 'gpt-5', effort: 'xhigh' }]);
+    assert.deepEqual(h.agents.adapters.codex.settings, [{ model: 'gpt-5', effort: 'xhigh', driver: 'batch' }]);
     const rec = (await h.getRun(run.id)).history[0];
     assert.equal(rec.preferredAgent, 'codex');
     assert.equal(rec.model, 'gpt-5');
@@ -377,7 +437,7 @@ describe('engine run variables', () => {
     const wf = await boundWorkflow(h, [agentStep('a', { effort: 'max', bindings: { effort: 'planning_effort' } })]);
     const run = await h.start(wf, '', { planning_effort: '' });
     await h.engine.tick();
-    assert.deepEqual(h.agents.adapters.claude.settings, [{}]);
+    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'batch' }]);
     assert.ok(!('effort' in (await h.getRun(run.id)).history[0]));
   });
 
@@ -1117,5 +1177,401 @@ describe('engine logs, prompts and attach', () => {
     assert.equal(slug('CI'), 'ci');
     assert.equal(slug('---'), 'step');
     assert.equal(messageArtifactName(3, 'Write PR'), '3-write-pr.md');
+  });
+});
+
+describe('engine requests: a step that asks', () => {
+  const ASK_WORKS = 'Rotate the device and check the layout.\nASK: {"title": "Does it work?", "options": ["works", "broken"]}';
+
+  /** Starts a two-step run (a -> b) whose first step asks with `message`; returns it waiting. */
+  async function asked(h: Awaited<ReturnType<typeof harness>>, message = ASK_WORKS, steps = [agentStep('a'), agentStep('b')]) {
+    const wf = await h.addWorkflow(steps, [edge(steps[0].id, steps[1].id)]);
+    const run = await h.start(wf, 'ship the screen');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, message);
+    await h.engine.tick();
+    return h.getRun(run.id);
+  }
+
+  test('ASK makes the run wait with an open request; vars apply, the outcome is ignored, nothing transitions', async () => {
+    const h = await harness();
+    const r = await asked(h, 'Check it.\nOUTCOME: done\nVARS: {"build": "42"}\nASK: {"title": "Does it work?", "options": ["works", "broken"], "to": "qa"}');
+
+    assert.equal(r.status, 'waiting');
+    assert.equal(r.pendingStepId, null);
+    assert.equal(r.pendingAnswer, null);
+    assert.equal(r.history.length, 1);
+    const rec = r.history[0];
+    assert.equal(rec.status, 'succeeded');
+    assert.equal(rec.report?.outcome, 'done');
+    assert.deepEqual(r.current.vars, { cwd: h.projectDir, build: '42' });
+    assert.equal(r.requests.length, 1);
+    const req = r.requests[0];
+    assert.equal(rec.asked, req.id);
+    assert.deepEqual(req, {
+      id: req.id,
+      runId: r.id,
+      stepIndex: 0,
+      stepName: 'A',
+      to: 'qa',
+      title: 'Does it work?',
+      options: ['works', 'broken'],
+      status: 'open',
+      createdAt: req.createdAt,
+    });
+
+    // A waiting run is left alone by the tick.
+    await h.engine.tick();
+    assert.deepEqual(await h.getRun(r.id), r);
+    assert.equal(h.executor.steps.length, 1);
+  });
+
+  test('a step that asks and exits non-zero raises no request and transitions as usual', async () => {
+    const h = await harness();
+    const r = await asked(h, 'ASK: Should I retry?');
+    assert.equal(r.status, 'waiting', 'sanity: exit 0 asks');
+
+    const h2 = await harness();
+    const wf = await h2.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h2.start(wf);
+    await h2.engine.tick();
+    await h2.finishCurrent(run.id, 1, 'ASK: Should I retry?');
+    await h2.engine.tick();
+    const failed = await h2.getRun(run.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, 'step exited 1');
+    assert.deepEqual(failed.requests, []);
+    assert.equal(failed.history[0].asked, undefined);
+  });
+
+  test('the adapter session is recorded for every finished agent step; a failing read is not an error', async () => {
+    const h = await harness();
+    h.agents.adapters.claude.session = 'sess-1';
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), scriptStep('c', 'true')], [edge('a', 'b'), edge('b', 'c')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ok');
+    await h.engine.tick();
+    h.agents.adapters.claude.sessionError = 'log is gone';
+    await h.finishCurrent(run.id, 0, 'ok');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ok');
+    await h.engine.tick();
+    const [a, b, c] = (await h.getRun(run.id)).history;
+    assert.equal(a.session, 'sess-1');
+    assert.ok(!('session' in b));
+    assert.equal(b.error, undefined);
+    assert.ok(!('session' in c));
+  });
+
+  test('answer validates option and text; unknown ids are 404 and closed requests 409', async () => {
+    const h = await harness();
+    const r = await asked(h);
+    const id = r.requests[0].id;
+    await rejectsWithStatus(h.engine.answer(id, { text: 'x' }), 400);
+    await rejectsWithStatus(h.engine.answer(id, { option: 'maybe', text: 'x' }), 400);
+    await rejectsWithStatus(h.engine.answer('missing', { option: 'works', text: '' }), 404);
+    assert.equal((await h.getRun(r.id)).status, 'waiting', 'a rejected answer changes nothing');
+
+    const answered = await h.engine.answer(id, { option: 'BROKEN', text: 'Overlaps on rotate.' });
+    assert.equal(answered.status, 'running');
+    assert.equal(answered.pendingStepId, 'a');
+    assert.equal(answered.pendingAnswer, id);
+    assert.equal(answered.requests[0].status, 'answered');
+    assert.deepEqual(answered.requests[0].answer, { option: 'broken', text: 'Overlaps on rotate.', by: 'user', at: answered.requests[0].answer?.at });
+    assert.deepEqual(await h.getRun(r.id), answered);
+    await rejectsWithStatus(h.engine.answer(id, { option: 'works', text: '' }), 409);
+
+    const h2 = await harness();
+    const free = await asked(h2, 'ASK: What should the button say?');
+    await rejectsWithStatus(h2.engine.answer(free.requests[0].id, { text: '   ' }), 400);
+    await rejectsWithStatus(h2.engine.answer(free.requests[0].id, { option: 'x', text: 'Save' }), 400);
+    const ok = await h2.engine.answer(free.requests[0].id, { text: 'Save' });
+    assert.deepEqual(ok.requests[0].answer?.text, 'Save');
+  });
+
+  test('the answer resumes the asking session: pinned agent and settings, answer + protocol prompt, answer env', async () => {
+    const h = await harness();
+    h.allocator.exhausted.add('claude');
+    h.agents.adapters.codex.session = 'thread-9';
+    h.agents.adapters.codex.resumeTemplate = true;
+    const r = await asked(h, ASK_WORKS, [agentStep('a', { model: 'opus', effort: 'high' }), agentStep('b')]);
+    const asking = r.history[0];
+    assert.equal(asking.agent, 'codex');
+    assert.equal(asking.session, 'thread-9');
+    h.allocator.exhausted.delete('claude'); // the continuation must not move back to claude
+    const requestId = r.requests[0].id;
+    await h.engine.answer(requestId, { option: 'broken', text: 'Overlaps on rotate.' });
+    await h.engine.tick();
+
+    const after = await h.getRun(r.id);
+    assert.equal(after.status, 'running');
+    assert.equal(after.pendingAnswer, null);
+    assert.equal(after.history.length, 2);
+    const rec = after.history[1];
+    assert.equal(rec.stepId, 'a');
+    assert.equal(rec.preferredAgent, 'claude');
+    assert.equal(rec.agent, 'codex');
+    assert.equal(rec.allocationReason, 'continues step 0');
+    assert.equal(rec.effort, 'high');
+    assert.equal(rec.driver, 'batch');
+    assert.ok(!('model' in rec));
+    assert.deepEqual(rec.continues, { request: requestId, resumed: true });
+    assert.equal(h.allocator.requests.length, 1, 'no allocation for the continuation');
+    assert.deepEqual(h.allocator.recorded.map((x) => x.agent), ['codex', 'codex'], 'usage is still recorded');
+
+    const stepDir = h.store.stepDir(r.id, 1);
+    assert.deepEqual(h.agents.adapters.codex.resumes.map((x) => [x.session, x.settings]), [['thread-9', { effort: 'high', driver: 'batch' }]]);
+    const launched = h.executor.launched(r.id, 1);
+    assert.equal(launched?.command, `fake-codex --resume thread-9 < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`);
+    const request = after.requests[0];
+    assert.equal(request.status, 'answered');
+    assert.equal(launched?.env?.WF_ANSWER, 'Overlaps on rotate.');
+    assert.equal(launched?.env?.WF_ANSWER_OPTION, 'broken');
+    assert.equal(launched?.env?.WF_REQUEST_TITLE, 'Does it work?');
+    assert.deepEqual(JSON.parse(launched?.env?.WF_REQUEST_JSON ?? ''), request);
+    assert.equal(launched?.env?.WF_RUN_ID, r.id);
+
+    assert.deepEqual(rec.prompt?.sections.map((s) => s.kind), ['answer', 'protocol']);
+    const composed = h.fsm.composed.at(-1);
+    assert.equal(composed?.resumed, true);
+    assert.deepEqual(composed?.answer, { request, answer: request.answer, askedAt: { stepIndex: 0, messageArtifact: '0-a.md' } });
+    const prompt = await h.promptOf(r.id, 1);
+    assert.match(prompt, /Chosen option: broken/);
+    assert.match(prompt, /Answer: Overlaps on rotate\./);
+
+    // The continuation reports as usual and the run moves on.
+    await h.finishCurrent(r.id, 0, 'Fixed the overlap.\nOUTCOME: done');
+    await h.engine.tick();
+    const moved = await h.getRun(r.id);
+    assert.equal(moved.history[2].stepId, 'b');
+    assert.equal(moved.history[2].continues, undefined);
+    assert.equal(moved.history[2].allocationReason, 'preferred');
+  });
+
+  test('without a session or a resume template the continuation starts fresh with every section and the answer after previous', async () => {
+    for (const setup of ['no session', 'no template'] as const) {
+      const h = await harness();
+      if (setup === 'no template') h.agents.adapters.claude.session = 'sess-1';
+      else h.agents.adapters.claude.resumeTemplate = true;
+      const r = await asked(h);
+      await h.engine.answer(r.requests[0].id, { option: 'works', text: '' });
+      await h.engine.tick();
+      const rec = (await h.getRun(r.id)).history[1];
+      assert.deepEqual(rec.continues, { request: r.requests[0].id, resumed: false }, setup);
+      assert.equal(h.agents.adapters.claude.resumes.length, 0, setup);
+      assert.match(h.executor.launched(r.id, 1)?.command ?? '', /^fake-claude < /, setup);
+      assert.deepEqual(rec.prompt?.sections.map((s) => s.kind), ['project', 'request', 'task', 'previous', 'answer', 'variables', 'artifacts', 'protocol'], setup);
+      const composed = h.fsm.composed.at(-1);
+      assert.equal(composed?.resumed, false);
+      assert.deepEqual(composed?.previous, { stepName: 'A', messageArtifact: '0-a.md' });
+    }
+  });
+
+  test('a step that asks and moves cwd gets a fresh continuation in the new directory', async () => {
+    const h = await harness();
+    await mkdir(path.join(h.projectDir, 'wt'));
+    h.agents.adapters.claude.session = 'sess-1';
+    h.agents.adapters.claude.resumeTemplate = true;
+    const r = await asked(h, 'VARS: {"cwd": "wt"}\nASK: Which branch?');
+    await h.engine.answer(r.requests[0].id, { text: 'main' });
+    await h.engine.tick();
+    const rec = (await h.getRun(r.id)).history[1];
+    assert.equal(rec.continues?.resumed, false);
+    assert.equal(rec.context.vars.cwd, path.join(h.projectDir, 'wt'));
+    assert.equal(h.agents.adapters.claude.resumes.length, 0);
+  });
+
+  test('a script continuation re-runs the script with the answer environment', async () => {
+    const h = await harness();
+    const r = await asked(h, 'ASK: {"title": "Deploy to which env?", "options": ["staging", "prod"]}', [scriptStep('s', 'deploy.sh'), agentStep('b')]);
+    assert.equal(r.status, 'waiting');
+    await h.engine.answer(r.requests[0].id, { option: 'Prod', text: 'go' });
+    await h.engine.tick();
+    const rec = (await h.getRun(r.id)).history[1];
+    assert.equal(rec.kind, 'script');
+    assert.equal(rec.allocationReason, 'continues step 0');
+    assert.deepEqual(rec.continues, { request: r.requests[0].id, resumed: false });
+    assert.equal(rec.prompt, undefined);
+    assert.deepEqual(h.scripts.calls.map((c) => c.source), ['deploy.sh', 'deploy.sh']);
+    const env = h.executor.launched(r.id, 1)?.env;
+    assert.equal(env?.WF_ANSWER, 'go');
+    assert.equal(env?.WF_ANSWER_OPTION, 'prod');
+    assert.equal(env?.WF_REQUEST_TITLE, 'Deploy to which env?');
+    assert.equal(h.allocator.recorded.length, 0);
+  });
+
+  test('a continuation that asks again raises a second request; the first stays answered', async () => {
+    const h = await harness();
+    const r = await asked(h);
+    await h.engine.answer(r.requests[0].id, { option: 'broken', text: '' });
+    await h.engine.tick();
+    await h.finishCurrent(r.id, 0, 'ASK: {"title": "And now?", "options": ["works", "broken"]}');
+    await h.engine.tick();
+    const again = await h.getRun(r.id);
+    assert.equal(again.status, 'waiting');
+    assert.deepEqual(again.requests.map((q) => [q.title, q.status, q.stepIndex]), [
+      ['Does it work?', 'answered', 0],
+      ['And now?', 'open', 1],
+    ]);
+    assert.equal(again.history[1].asked, again.requests[1].id);
+    await h.engine.answer(again.requests[1].id, { option: 'works', text: '' });
+    await h.engine.tick();
+    const third = (await h.getRun(r.id)).history[2];
+    assert.equal(third.allocationReason, 'continues step 1');
+    assert.equal(third.continues?.request, again.requests[1].id);
+  });
+
+  test('a step that asks while another request is open fails the run', async () => {
+    const h = await harness();
+    const r = await asked(h);
+    await h.engine.answer(r.requests[0].id, { option: 'broken', text: '' });
+    await h.engine.tick();
+    // Corrupt state: the first request is open again while its continuation runs.
+    const stored = await h.getRun(r.id);
+    stored.requests[0].status = 'open';
+    await h.store.runs.put(stored);
+    await h.finishCurrent(r.id, 0, 'ASK: Again?');
+    await h.engine.tick();
+    const failed = await h.getRun(r.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error ?? '', /step "A" asked while request "Does it work\?" is still open/);
+    assert.equal(failed.requests.length, 1);
+  });
+
+  test('decline cancels the request and fails the run; it needs an open request on a waiting run', async () => {
+    const h = await harness();
+    const r = await asked(h);
+    const id = r.requests[0].id;
+    await rejectsWithStatus(h.engine.decline('missing'), 404);
+    const declined = await h.engine.decline(id);
+    assert.equal(declined.status, 'failed');
+    assert.equal(declined.error, 'request declined: Does it work?');
+    assert.equal(declined.requests[0].status, 'cancelled');
+    assert.equal(declined.pendingStepId, null);
+    assert.equal(declined.pendingAnswer, null);
+    assert.deepEqual(await h.getRun(r.id), declined);
+    await rejectsWithStatus(h.engine.decline(id), 409);
+    await rejectsWithStatus(h.engine.answer(id, { option: 'works', text: '' }), 409);
+  });
+
+  test('cancel closes the open request; pause and resume answer 409 while the run waits', async () => {
+    const h = await harness();
+    const r = await asked(h);
+    await assert.rejects(h.engine.pause(r.id), (err: unknown) => err instanceof EngineError && err.status === 409 && /answer the open request/.test(err.message));
+    await assert.rejects(h.engine.resume(r.id), (err: unknown) => err instanceof EngineError && err.status === 409 && /answer the open request/.test(err.message));
+    const cancelled = await h.engine.cancel(r.id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.requests[0].status, 'cancelled');
+    assert.equal(cancelled.pendingAnswer, null);
+    await rejectsWithStatus(h.engine.answer(r.requests[0].id, { option: 'works', text: '' }), 409);
+  });
+
+  test('a pause requested during the asking step holds the answered run before its continuation', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await h.finishCurrent(run.id, 0, 'ASK: Which colour?');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    assert.equal(r.pauseRequested, true);
+
+    await h.engine.answer(r.requests[0].id, { text: 'blue' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'paused');
+    assert.equal(r.pendingStepId, 'a');
+    assert.equal(r.pendingAnswer, r.requests[0].id);
+    assert.equal(r.history.length, 1);
+
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.history.length, 2);
+    assert.equal(r.history[1].continues?.request, r.requests[0].id);
+  });
+
+  test('continuations count toward maxStepsPerRun', async () => {
+    const h = await harness({ maxStepsPerRun: 1 });
+    const r = await asked(h);
+    await h.engine.answer(r.requests[0].id, { option: 'works', text: '' });
+    await h.engine.tick();
+    const failed = await h.getRun(r.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, 'step limit reached');
+    assert.equal(failed.pendingAnswer, null);
+    assert.equal(failed.history.length, 1);
+  });
+
+  test('onRequest runs after the save with the request environment; without it nothing runs', async () => {
+    const h = await harness({ onRequest: 'notify-me' });
+    const r = await asked(h);
+    const req = r.requests[0];
+    assert.equal(h.notified.length, 1);
+    const call = h.notified[0];
+    assert.equal(call.command, 'notify-me');
+    assert.deepEqual(call.env, {
+      WF_RUN_ID: r.id,
+      WF_REQUEST_ID: req.id,
+      WF_REQUEST_TITLE: 'Does it work?',
+      WF_STEP_NAME: 'A',
+      WF_WORKFLOW_NAME: 'wf',
+    });
+    assert.equal(call.stored?.requests[0]?.id, req.id, 'the store already has the request');
+    await h.engine.tick();
+    assert.equal(h.notified.length, 1, 'announced once');
+
+    const quiet = await harness();
+    await asked(quiet);
+    assert.equal(quiet.notified.length, 0);
+  });
+
+  test('a failing onRequest hook does not fail the run', async () => {
+    const h = await harness({ onRequest: 'notify-me' });
+    h.failNotify('boom');
+    const errors: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void errors.push(args);
+    let r: Run;
+    try {
+      r = await asked(h);
+    } finally {
+      console.error = original;
+    }
+    assert.equal(r.status, 'waiting');
+    assert.equal(h.notified.length, 1);
+    assert.equal(errors.length, 1);
+  });
+
+  test('requests lists requests across runs newest first, filtered by status', async () => {
+    const h = await harness();
+    const first = await asked(h);
+    await new Promise((res) => setTimeout(res, 5));
+    const wf2 = await h.addWorkflow([agentStep('x')], []);
+    const run2 = await h.start(wf2);
+    await h.engine.tick();
+    await h.finishCurrent(run2.id, 0, 'ASK: Second?');
+    await h.engine.tick();
+    await h.engine.answer(first.requests[0].id, { option: 'works', text: '' });
+
+    const open = await h.engine.requests('open');
+    assert.deepEqual(open.map((s) => s.request.title), ['Second?']);
+    assert.deepEqual(open[0], {
+      request: (await h.getRun(run2.id)).requests[0],
+      workflowName: 'wf',
+      contextName: 'proj',
+      runStatus: 'waiting',
+      messageArtifact: '0-x.md',
+    });
+    assert.deepEqual((await h.engine.requests('answered')).map((s) => [s.request.title, s.runStatus]), [['Does it work?', 'running']]);
+    await h.engine.decline(open[0].request.id);
+    assert.deepEqual((await h.engine.requests('all')).map((s) => [s.request.title, s.request.status]), [
+      ['Second?', 'cancelled'],
+      ['Does it work?', 'answered'],
+    ]);
+    await rejectsWithStatus(h.engine.requests('closed' as 'all'), 400);
   });
 });

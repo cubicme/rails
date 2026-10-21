@@ -12,6 +12,7 @@ import type {
   Agent,
   AgentId,
   AgentUsage,
+  Ask,
   Context,
   ModelSettings,
   Prompt,
@@ -142,11 +143,18 @@ export class FakeCatalog implements AgentCatalog {
     const agent = this.agents.find((a) => a.id === id);
     return agent && structuredClone(agent);
   }
-  /** The model only for the preferred agent; the effort only when `agent` lists it. */
+  /**
+   * The model only for the preferred agent; the effort only when `agent` lists it. Agent steps always get a
+   * driver: the step's when `agent` lists it, else `agent`'s default. Script steps get {}.
+   */
   settingsFor(step: Step, agent: AgentId): ModelSettings {
+    if (step.kind === 'script') return {};
+    const served = this.get(agent);
     const settings: ModelSettings = {};
     if (step.model && agent === step.agent) settings.model = step.model;
-    if (step.effort && this.get(agent)?.efforts.includes(step.effort)) settings.effort = step.effort;
+    if (step.effort && served?.efforts.includes(step.effort)) settings.effort = step.effort;
+    const driver = step.driver && served?.drivers.includes(step.driver) ? step.driver : served?.defaultDriver;
+    if (driver) settings.driver = driver;
     return settings;
   }
 }
@@ -178,27 +186,45 @@ export class FakeAllocator implements AgentAllocator {
   }
 }
 
-/** Adapter whose "agent" leaves its final message in lastMessageFile (written by the test). */
+/**
+ * Adapter whose "agent" leaves its final message in lastMessageFile (written by the test).
+ * `readSession` returns `session` (the token every finished step "ran"); `resumeCommand` renders
+ * only when `resumeTemplate` is on, like a driver with a `resume` template.
+ */
 export class FakeAdapter implements AgentAdapter {
   readonly commands: AgentInvocation[] = [];
   readonly settings: ModelSettings[] = [];
-  /** When set, `command` throws this message for any non-empty settings. */
+  readonly resumes: { inv: AgentInvocation; settings: ModelSettings; session: string }[] = [];
+  /** When set, `command` and `resumeCommand` throw this message for a model or an effort. */
   rejectSettings?: string;
+  /** The resume token `readSession` reports. */
+  session?: string;
+  /** When set, `readSession` rejects with this message. */
+  sessionError?: string;
+  /** Whether the driver has a resume template. */
+  resumeTemplate = false;
   constructor(readonly id: AgentId) {}
+  private checkSettings(settings: ModelSettings): void {
+    if (this.rejectSettings && (settings.model !== undefined || settings.effort !== undefined)) throw new Error(this.rejectSettings);
+  }
   command(inv: AgentInvocation, settings: ModelSettings): string {
-    if (this.rejectSettings && Object.keys(settings).length > 0) throw new Error(this.rejectSettings);
+    this.checkSettings(settings);
     this.commands.push(inv);
     this.settings.push(settings);
     return `fake-${this.id} < "${inv.promptFile}" | tee "${inv.logFile}"`;
   }
-  resumeCommand(_inv: AgentInvocation, _settings: ModelSettings, _session: string): string | undefined {
-    return undefined;
+  resumeCommand(inv: AgentInvocation, settings: ModelSettings, session: string): string | undefined {
+    if (!this.resumeTemplate) return undefined;
+    this.checkSettings(settings);
+    this.resumes.push({ inv, settings, session });
+    return `fake-${this.id} --resume ${session} < "${inv.promptFile}" | tee "${inv.logFile}"`;
   }
   async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
     return readIfExists(inv.lastMessageFile);
   }
   async readSession(_inv: AgentInvocation): Promise<string | undefined> {
-    return undefined;
+    if (this.sessionError) throw new Error(this.sessionError);
+    return this.session;
   }
 }
 
@@ -286,6 +312,7 @@ const HEADINGS: Record<PromptSection['kind'], string> = {
   request: 'Request',
   task: 'Task',
   previous: 'Previous step',
+  answer: 'Answer',
   variables: 'Variables',
   artifacts: 'Artifacts',
   protocol: 'How to finish',
@@ -301,6 +328,14 @@ function renderSection(s: PromptSection): string {
       return s.dispatch;
     case 'previous':
       return [`Step: ${s.stepName}`, ...(s.outcome ? [`Outcome: ${s.outcome}`] : []), `Message: ${s.messageArtifact}`].join('\n');
+    case 'answer':
+      return [
+        `Asked by step ${s.askedAt.stepIndex} "${s.request.stepName}" (message: ${s.askedAt.messageArtifact})`,
+        `Question: ${s.request.title}`,
+        ...(s.request.options.length ? [`Options: ${s.request.options.join(', ')}`] : []),
+        ...(s.answer.option !== undefined ? [`Chosen option: ${s.answer.option}`] : []),
+        `Answer: ${s.answer.text || '(no text)'}`,
+      ].join('\n');
     case 'variables':
       return Object.entries(s.vars).map(([k, v]) => `${k}: ${v}`).join('\n');
     case 'artifacts':
@@ -312,12 +347,35 @@ function renderSection(s: PromptSection): string {
         lines.push(`End with \`OUTCOME: <label>\` (${p.outcomeRequired ? 'required' : 'optional'}), one of: ${p.outcomes.join(', ')}`);
       }
       lines.push('Optionally `VARS: {"key": "value"}`; the `cwd` key moves later steps.');
+      lines.push('To ask the user instead, end with `ASK: <question>` or `ASK: {"title": "<question>", "options": ["a", "b"]}`.');
       return lines.join('\n');
     }
   }
 }
 
-const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
+const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS|ASK)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
+
+/** ASK value -> Ask: a JSON object with a non-blank title, else the whole value as a plain title; blank -> none. */
+function parseAsk(value: string): Ask | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const { title, options, to } = parsed as Record<string, unknown>;
+      if (typeof title === 'string' && title.trim()) {
+        const opts: string[] = [];
+        for (const o of Array.isArray(options) ? options : []) {
+          const t = typeof o === 'string' ? o.trim() : '';
+          if (t && !opts.some((x) => x.toLowerCase() === t.toLowerCase())) opts.push(t);
+        }
+        return { title: title.trim(), options: opts, to: typeof to === 'string' && to.trim() ? to.trim() : 'user' };
+      }
+    }
+  } catch {
+    // not JSON: a plain title
+  }
+  return { title: value, options: [], to: 'user' };
+}
 
 export class FakeFsm implements Fsm {
   readonly composed: PromptInput[] = [];
@@ -330,11 +388,14 @@ export class FakeFsm implements Fsm {
 
   composePrompt(input: PromptInput): Prompt {
     this.composed.push(structuredClone(input));
-    const { step, project, request, context, protocol, previous } = input;
+    const { step, project, request, context, protocol, previous, answer, resumed } = input;
+    const answerSection: PromptSection[] = answer ? [{ kind: 'answer', ...structuredClone(answer) }] : [];
+    if (answer && resumed) return { sections: [...answerSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
     const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
     if (request.trim()) sections.push({ kind: 'request', text: request });
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
+    sections.push(...answerSection);
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
     if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });
     sections.push({ kind: 'protocol', protocol: structuredClone(protocol) });
@@ -347,6 +408,7 @@ export class FakeFsm implements Fsm {
 
   parseReport(output: string | undefined): Report {
     let outcome: string | undefined;
+    let ask: Ask | undefined;
     let vars: Vars = {};
     for (const raw of (output ?? '').split('\n')) {
       const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
@@ -354,6 +416,8 @@ export class FakeFsm implements Fsm {
       const value = m[2].trim();
       if (m[1] === 'OUTCOME') {
         outcome = value.replace(/\.$/, '').trim() || undefined;
+      } else if (m[1] === 'ASK') {
+        ask = parseAsk(value);
       } else {
         vars = {};
         try {
@@ -366,7 +430,7 @@ export class FakeFsm implements Fsm {
         }
       }
     }
-    return { ...(outcome !== undefined ? { outcome } : {}), vars };
+    return { ...(outcome !== undefined ? { outcome } : {}), vars, ...(ask ? { ask } : {}) };
   }
 
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {

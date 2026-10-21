@@ -1,14 +1,21 @@
 // Engine (RunService): owns run lifecycle. tick() advances every active run one boundary
-// at a time; start/pause/resume/cancel are the only other mutations. All mutations of one
-// run are serialized through a per-run lock so a tick never overwrites an API change.
+// at a time; start/pause/resume/cancel and answer/decline are the only other mutations. All
+// mutations of one run are serialized through a per-run lock so a tick never overwrites an API change.
+// The rules of a run that asks live in requests.ts, and how an answered step runs again in
+// continuation.ts; this module orchestrates them with the store, the agents and the executor.
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, ModelSettings, Prompt, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { AgentId, Artifact, ModelSettings, Prompt, Request, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { resolveStep, runVariables } from '../shared/variables';
+import { continuationCommand, continuationEnv, pinnedSettings, promptAnswer } from './continuation';
+import { EngineError } from './errors';
+import { runDetached } from './hooks';
 import type {
   AgentAllocator,
   AgentCatalog,
@@ -23,6 +30,7 @@ import type {
   StartRunOptions,
   Store,
 } from './interfaces';
+import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
 
 export interface EngineDeps {
   store: Store;
@@ -33,20 +41,11 @@ export interface EngineDeps {
   executor: Executor;
   fsm: Fsm;
   config: AppConfig;
+  /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
+  notify?: (command: string, env: Record<string, string>) => void;
 }
 
-/** Error with an HTTP-ish status: 404 unknown run/workflow/context/step/artifact, 409 invalid state. */
-export class EngineError extends Error {
-  readonly status: number;
-  /** Validation problems, when the error is an invalid workflow. */
-  readonly problems?: string[];
-  constructor(status: number, message: string, problems?: string[]) {
-    super(message);
-    this.name = 'EngineError';
-    this.status = status;
-    if (problems) this.problems = problems;
-  }
-}
+export { EngineError };
 
 export const DEFAULT_LOG_TAIL_BYTES = 20_000;
 export const DEFAULT_ARTIFACT_TAIL_BYTES = 1_000_000;
@@ -122,6 +121,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 
 export function createEngine(deps: EngineDeps): RunService {
   const { store, allocator, catalog, agents, scripts, executor, fsm, config } = deps;
+  const notify = deps.notify ?? runDetached;
 
   // ---- per-run serialization ------------------------------------------------
 
@@ -205,6 +205,7 @@ export function createEngine(deps: EngineDeps): RunService {
   function endRun(run: Run, status: 'done' | 'failed', error?: string): void {
     run.status = status;
     run.pendingStepId = null;
+    run.pendingAnswer = null;
     run.pauseRequested = false;
     if (error !== undefined) run.error = error;
   }
@@ -274,6 +275,15 @@ export function createEngine(deps: EngineDeps): RunService {
     known.add(messageName);
     const produced = await newArtifacts(artifactsDir, known, producedBy);
 
+    if (rec.kind === 'agent') {
+      // A session that cannot be read only means the continuation starts fresh.
+      const session = await agents
+        .get(rec.agent)
+        .readSession(inv)
+        .catch(() => undefined);
+      if (session) rec.session = session;
+    }
+
     const report = fsm.parseReport(output, rec.protocol);
     const next = fsm.applyReport(run.current, report, stepCwd);
     const kept = run.current.artifacts.filter((a) => a.name !== messageName);
@@ -286,6 +296,12 @@ export function createEngine(deps: EngineDeps): RunService {
     if (message) rec.messageArtifact = messageName;
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
+
+    // A step that asks ends its turn without an outcome: the run waits for the answer.
+    if (exitCode === 0 && report.ask) {
+      raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
+      return;
+    }
 
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
     if (t.kind === 'next') run.pendingStepId = t.stepId;
@@ -315,20 +331,33 @@ export function createEngine(deps: EngineDeps): RunService {
     const context: RunContext = structuredClone(run.current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    const env = buildEnv(run, index, stepDir, cwd, artifactsDir);
+    // An answered request makes this dispatch a continuation of the step that asked.
+    const continuation = continuationOf(run);
+    const env = { ...buildEnv(run, index, stepDir, cwd, artifactsDir), ...(continuation ? continuationEnv(continuation) : {}) };
 
+    let preferredAgent: AgentId = step.agent;
     let agent = step.agent;
-    let allocationReason = 'script';
+    let allocationReason = continuation ? `continues step ${continuation.asking.index}` : 'script';
     let settings: ModelSettings = {};
     let prompt: Prompt | undefined;
+    let resumed = false;
     let command: string;
     if (step.kind === 'script') {
       command = await scripts.command(inv, step.script);
     } else {
-      const allocation = await allocator.allocate({ preferred: step.agent, runId: run.id, stepId: step.id });
-      agent = allocation.agent;
-      allocationReason = allocation.reason;
-      settings = catalog.settingsFor(step, agent);
+      if (continuation) {
+        // Pinned to the asking record: a fallback agent cannot resume another agent's session.
+        ({ preferredAgent, agent } = continuation.asking);
+        settings = pinnedSettings(continuation.asking);
+      } else {
+        const allocation = await allocator.allocate({ preferred: step.agent, runId: run.id, stepId: step.id });
+        agent = allocation.agent;
+        allocationReason = allocation.reason;
+        settings = catalog.settingsFor(step, agent);
+      }
+      const adapter = agents.get(agent);
+      if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, settings, continuation));
+      else command = adapter.command(inv, settings);
       prompt = fsm.composePrompt({
         step,
         project: { text: run.context.text, cwd },
@@ -336,9 +365,9 @@ export function createEngine(deps: EngineDeps): RunService {
         context,
         protocol,
         previous: previousOf(run),
+        ...(continuation ? { answer: promptAnswer(continuation), resumed } : {}),
       });
       await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
-      command = agents.get(agent).command(inv, settings);
       await allocator.recordUsage(agent, run.id);
     }
 
@@ -349,11 +378,13 @@ export function createEngine(deps: EngineDeps): RunService {
       stepId: step.id,
       stepName: step.name,
       kind: step.kind,
-      preferredAgent: step.agent,
+      preferredAgent,
       agent,
       allocationReason,
       ...(settings.model !== undefined ? { model: settings.model } : {}),
       ...(settings.effort !== undefined ? { effort: settings.effort } : {}),
+      ...(settings.driver !== undefined ? { driver: settings.driver } : {}),
+      ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -363,6 +394,7 @@ export function createEngine(deps: EngineDeps): RunService {
     };
     run.history.push(rec);
     run.pendingStepId = null;
+    run.pendingAnswer = null;
     // Persist before launching: after a crash a recorded-but-unstarted step is recoverable
     // (cancel), whereas an unrecorded-but-started one would be dispatched twice.
     await save(run);
@@ -436,9 +468,31 @@ export function createEngine(deps: EngineDeps): RunService {
     const run = await store.runs.get(runId);
     if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
     try {
-      if (await advance(run)) await save(run);
+      if (!(await advance(run))) return;
+      await save(run);
     } catch (err) {
       await failFromError(run, err);
+      return;
+    }
+    // An active run has an open request only when a step just asked. Announce it after the
+    // save, so a hook that reads GET /requests sees the request.
+    announce(run);
+  }
+
+  /** Runs config.onRequest for the run's open request, if it has one. Never fails the run. */
+  function announce(run: Run): void {
+    const request = openRequestOf(run);
+    if (!config.onRequest || !request) return;
+    try {
+      notify(config.onRequest, {
+        WF_RUN_ID: run.id,
+        WF_REQUEST_ID: request.id,
+        WF_REQUEST_TITLE: request.title,
+        WF_STEP_NAME: request.stepName,
+        WF_WORKFLOW_NAME: run.workflow.name,
+      });
+    } catch (err) {
+      console.error(`[engine] run ${run.id}: onRequest hook failed:`, err);
     }
   }
 
@@ -515,6 +569,8 @@ export function createEngine(deps: EngineDeps): RunService {
       pendingStepId: initial,
       pauseRequested: false,
       history: [],
+      requests: [],
+      pendingAnswer: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -525,6 +581,7 @@ export function createEngine(deps: EngineDeps): RunService {
   function pause(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      if (run.status === 'waiting') throw new EngineError(409, 'cannot pause a waiting run: answer the open request');
       if (run.status !== 'running') throw new EngineError(409, `cannot pause a ${run.status} run`);
       if (!run.pauseRequested) {
         run.pauseRequested = true;
@@ -538,6 +595,7 @@ export function createEngine(deps: EngineDeps): RunService {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
+      if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
       if (run.status === 'running' && !run.pauseRequested) return run;
       run.pauseRequested = false;
       run.status = 'running';
@@ -562,6 +620,7 @@ export function createEngine(deps: EngineDeps): RunService {
         rec.finishedAt = nowIso();
         rec.error = 'cancelled';
       }
+      cancelOpenRequest(run);
       run.status = 'cancelled';
       run.pendingStepId = null;
       run.pauseRequested = false;
@@ -569,6 +628,57 @@ export function createEngine(deps: EngineDeps): RunService {
       await save(run);
       return run;
     });
+  }
+
+  // ---- requests ----------------------------------------------------------------
+
+  /** Runs `fn` on the run that holds request `requestId`, under that run's lock, and saves it. 404 when no run has it. */
+  async function withRequestRun(requestId: string, fn: (run: Run) => void): Promise<Run> {
+    const holder = (await store.runs.list()).find((r) => r.requests.some((q) => q.id === requestId));
+    if (!holder) throw new EngineError(404, `request ${requestId} not found`);
+    return withLock(holder.id, async () => {
+      const run = await loadRun(holder.id);
+      fn(run);
+      await save(run);
+      return run;
+    });
+  }
+
+  function answer(requestId: string, input: AnswerInput): Promise<Run> {
+    return withRequestRun(requestId, (run) => {
+      answerRequest(run, requestId, input, nowIso());
+    });
+  }
+
+  function decline(requestId: string): Promise<Run> {
+    return withRequestRun(requestId, (run) => {
+      const request = declineRequest(run, requestId);
+      endRun(run, 'failed', `request declined: ${request.title}`);
+    });
+  }
+
+  function summaryOf(run: Run, request: Request): RequestSummary {
+    const messageArtifact = run.history[request.stepIndex]?.messageArtifact;
+    return {
+      request,
+      workflowName: run.workflow.name,
+      contextName: run.context.name,
+      runStatus: run.status,
+      ...(messageArtifact !== undefined ? { messageArtifact } : {}),
+    };
+  }
+
+  async function requests(status: RequestStatusFilter): Promise<RequestSummary[]> {
+    if (!REQUEST_STATUS_FILTERS.includes(status)) {
+      throw new EngineError(400, `unknown request status "${status}" (expected one of: ${REQUEST_STATUS_FILTERS.join(', ')})`);
+    }
+    const summaries: RequestSummary[] = [];
+    for (const run of await store.runs.list()) {
+      for (const request of run.requests) {
+        if (status === 'all' || request.status === status) summaries.push(summaryOf(run, request));
+      }
+    }
+    return summaries.sort((a, b) => b.request.createdAt.localeCompare(a.request.createdAt));
   }
 
   async function recordAt(runId: string, index: number): Promise<StepRecord> {
@@ -609,5 +719,5 @@ export function createEngine(deps: EngineDeps): RunService {
     return executor.attachCommand(runId);
   }
 
-  return { start, pause, resume, cancel, tick, stepLog, stepPrompt, artifact, attachCommand };
+  return { start, pause, resume, cancel, answer, decline, requests, tick, stepLog, stepPrompt, artifact, attachCommand };
 }
