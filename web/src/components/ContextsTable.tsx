@@ -1,0 +1,47 @@
+import type { Context } from '../../../shared/types';
+import { formatDateTime } from '../format';
+import { OpenableRow } from './OpenableRow';
+
+interface Props {
+  contexts: Context[];
+  /** The context in the edit form, if any. */
+  editingId: string | null;
+  onEdit: (context: Context) => void;
+  onDelete: (context: Context) => void;
+}
+
+/** The contexts, one row each; a click on a row opens the context in the edit form. */
+export function ContextsTable({ contexts, editingId, onEdit, onDelete }: Props) {
+  return (
+    <table className="table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Working directory</th>
+          <th>Text</th>
+          <th>Updated</th>
+          <th />
+        </tr>
+      </thead>
+      <tbody>
+        {contexts.map((ctx) => (
+          <OpenableRow key={ctx.id} active={ctx.id === editingId} onOpen={() => onEdit(ctx)}>
+            <td>{ctx.name}</td>
+            <td>
+              <code>{ctx.cwd}</code>
+            </td>
+            <td className="truncate" title={ctx.text}>
+              {ctx.text}
+            </td>
+            <td className="nowrap">{formatDateTime(ctx.updatedAt)}</td>
+            <td className="actions">
+              <button type="button" className="small danger" onClick={() => onDelete(ctx)}>
+                Delete
+              </button>
+            </td>
+          </OpenableRow>
+        ))}
+      </tbody>
+    </table>
+  );
+}

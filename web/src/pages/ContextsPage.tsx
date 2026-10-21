@@ -2,8 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import type { ContextInput } from '../../../shared/api';
 import type { Context } from '../../../shared/types';
 import { api, errorMessage } from '../api';
+import { ContextsTable } from '../components/ContextsTable';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { formatDateTime } from '../format';
 
 const EMPTY: ContextInput = { name: '', cwd: '', text: '' };
 
@@ -78,39 +78,7 @@ export default function ContextsPage() {
           ) : contexts.length === 0 ? (
             <p className="muted">No contexts yet. Create one with the form.</p>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Working directory</th>
-                  <th>Text</th>
-                  <th>Updated</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {contexts.map((ctx) => (
-                  <tr key={ctx.id} className={ctx.id === editingId ? 'row-active' : undefined}>
-                    <td>{ctx.name}</td>
-                    <td>
-                      <code>{ctx.cwd}</code>
-                    </td>
-                    <td className="truncate" title={ctx.text}>
-                      {ctx.text}
-                    </td>
-                    <td className="nowrap">{formatDateTime(ctx.updatedAt)}</td>
-                    <td className="actions">
-                      <button type="button" className="small" onClick={() => startEdit(ctx)}>
-                        Edit
-                      </button>
-                      <button type="button" className="small danger" onClick={() => remove(ctx)}>
-                        Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <ContextsTable contexts={contexts} editingId={editingId} onEdit={startEdit} onDelete={remove} />
           )}
         </section>
 
