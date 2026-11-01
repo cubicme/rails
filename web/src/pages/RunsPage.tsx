@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { AgentUsageLine } from '../components/AgentUsageLine';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -12,6 +12,8 @@ import { rerunOf, rerunPath } from '../rerun';
 export default function RunsPage() {
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const location = useLocation();
+  const rerun = rerunOf(search);
   const { data, error } = usePoll(api.listRuns, 3000, []);
   const runs = useMemo(
     () => [...(data ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
@@ -37,7 +39,12 @@ export default function RunsPage() {
           )}
         </section>
         <aside>
-          <StartRunForm dispatchedContextId={dispatchedContextId(search)} rerunOf={rerunOf(search)} />
+          {/* Each Re-run click is a new location (key), even for the same run: the form fills again. */}
+          <StartRunForm
+            dispatchedContextId={dispatchedContextId(search)}
+            rerunOf={rerun}
+            rerunKey={rerun ? location.key : undefined}
+          />
           <AgentUsageLine />
         </aside>
       </div>

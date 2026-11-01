@@ -13,89 +13,134 @@ interface Props {
   dispatchedContextId?: string;
   /** A failed run to re-run: the form is filled with its workflow, context, request and start variables. */
   rerunOf?: string;
+  /** Changes on each Re-run click, so a click on the same run fills the form again from the stored workflows. */
+  rerunKey?: string;
 }
 
-export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
+/** What Start sends, apart from the variable values (derived from the workflow and the re-run). */
+interface Draft {
+  workflowId: string;
+  contextId: string;
+  request: string;
+  /** The re-run the draft is filled from. */
+  prefill?: RerunPrefill;
+}
+
+/** Nothing picked: Start is off until the workflows and contexts are read. */
+const BLANK: Draft = { workflowId: '', contextId: '', request: '' };
+
+/** A new run: the first workflow, the dispatched (or first) context, no request. */
+function freshDraft(workflows: Workflow[], contexts: Context[], dispatchedContextId?: string): Draft {
+  return { workflowId: workflows[0]?.id ?? '', contextId: contextToStart(contexts, dispatchedContextId), request: '' };
+}
+
+/** The draft filled from `prefill`, against the workflows and contexts stored now, and what it could not keep. */
+function filledDraft(prefill: RerunPrefill, runId: string, workflows: Workflow[], contexts: Context[]) {
+  const warnings: string[] = [];
+  if (prefill.missingWorkflow) warnings.push(`The workflow of run ${runId} no longer exists; pick one.`);
+  if (!contexts.some((c) => c.id === prefill.contextId)) {
+    warnings.push(`The context of run ${runId} no longer exists; pick one.`);
+  }
+  const draft: Draft = {
+    workflowId: prefill.missingWorkflow ? (workflows[0]?.id ?? '') : prefill.workflowId,
+    contextId: contextToStart(contexts, prefill.contextId),
+    request: prefill.request,
+    prefill,
+  };
+  return { draft, warnings };
+}
+
+export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) {
   const navigate = useNavigate();
   const [workflows, setWorkflows] = useState<Workflow[]>();
   const [contexts, setContexts] = useState<Context[]>();
-  const [workflowId, setWorkflowId] = useState('');
-  const [contextId, setContextId] = useState('');
-  const [request, setRequest] = useState('');
+  const [draft, setDraft] = useState<Draft>(BLANK);
+  const { workflowId, contextId, request, prefill } = draft;
   /** The run's variable values; reset to the workflow's defaults (and the re-run's values) when another workflow is picked. */
   const [values, setValues] = useState<Vars>({});
   const requestField = useRef<HTMLTextAreaElement>(null);
-  /** The re-run the form is filled from, once its run is read. */
-  const [prefill, setPrefill] = useState<RerunPrefill>();
+  /** Bumped when a fill is applied; Request takes the focus once the filled form is on screen. */
+  const [filledCount, setFilledCount] = useState(0);
   const [filling, setFilling] = useState(false);
+  /** Why the workflows and contexts, or the re-run's run, could not be read. Try again reads them again. */
   const [fillError, setFillError] = useState<string>();
   /** What the re-run could not keep: a workflow or context that is gone. */
   const [fillWarnings, setFillWarnings] = useState<string[]>([]);
-  /** Bumped by Try again to read the run once more. */
+  /** Bumped by Try again to read once more. */
   const [fillAttempt, setFillAttempt] = useState(0);
   const { agents } = useAgents();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
 
-  // The workflows and contexts are read when the form opens, and again for each re-run (and its
+  // The workflows and contexts are read when the form opens, and again for each Re-run click (and
   // Try again), so a re-run fills from them as stored now, not as they were when the page opened.
+  // The run is read at the same time. A new fill starts from a blank draft, so no part of an
+  // earlier fill can be started while this one is read.
   useEffect(() => {
     let current = true;
     const read = rerunOf ? readRun(rerunOf) : undefined;
+    setFillError(undefined);
     if (rerunOf) {
       setFilling(true);
-      setPrefill(undefined);
-      setFillError(undefined);
+      setDraft(BLANK);
       setFillWarnings([]);
     }
-    // The form shows as soon as the workflows and contexts are read; the run (read at the same
-    // time) fills it when it arrives.
-    Promise.all([api.listWorkflows(), api.listContexts()])
-      .then(async ([wfs, ctxs]) => {
+    const fail = (what: string, err: unknown) => {
+      console.warn(rerunOf ? `Re-run of ${rerunOf}: could not read ${what}` : `Start a run: could not read ${what}`, err);
+    };
+    void readLists().then(async (lists) => {
+      if (!current) return;
+      if ('error' in lists) {
+        fail('the workflows and contexts', lists.error);
+        const run = read && (await read);
+        if (run && 'error' in run) fail('the run', run.error);
         if (!current) return;
-        const sortedWfs = [...wfs].sort((a, b) => a.name.localeCompare(b.name));
-        const sortedCtxs = [...ctxs].sort((a, b) => a.name.localeCompare(b.name));
-        setWorkflows(sortedWfs);
-        setContexts(sortedCtxs);
-        setWorkflowId((cur) => cur || sortedWfs[0]?.id || '');
-        setContextId((cur) => cur || contextToStart(sortedCtxs, dispatchedContextId));
-        if (!read) return;
-        const result = await read;
-        if (!current) return;
-        if ('error' in result) {
-          console.warn(`Re-run of ${rerunOf}: could not read the run`, result.error);
-          setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(result.error)}`);
-          // A failed fill leaves a fresh form, not part of an earlier fill.
-          setWorkflowId(sortedWfs[0]?.id ?? '');
-          setContextId(contextToStart(sortedCtxs, dispatchedContextId));
-          setRequest('');
-          return;
-        }
-        const { run } = result;
-        const filled = rerunPrefill(run, sortedWfs);
-        const warnings: string[] = [];
-        if (filled.missingWorkflow) warnings.push(`The workflow of run ${run.id} no longer exists; pick one.`);
-        if (!sortedCtxs.some((c) => c.id === filled.contextId)) {
-          warnings.push(`The context of run ${run.id} no longer exists; pick one.`);
-        }
-        warnings.forEach((warning) => console.warn(`Re-run of ${run.id}: ${warning}`));
-        setPrefill(filled);
-        setFillWarnings(warnings);
-        setWorkflowId(filled.missingWorkflow ? (sortedWfs[0]?.id ?? '') : filled.workflowId);
-        setContextId(contextToStart(sortedCtxs, filled.contextId));
-        setRequest(filled.request);
-        requestField.current?.focus();
-      })
-      .catch((err) => current && setError(errorMessage(err)))
-      .finally(() => current && setFilling(false));
+        // Without the lists nothing can be filled or picked: the form waits for Try again.
+        setWorkflows(undefined);
+        setContexts(undefined);
+        setDraft(BLANK);
+        setFillError(
+          rerunOf
+            ? `Could not fill from run ${rerunOf}: ${errorMessage(lists.error)}`
+            : `Could not read the workflows and contexts: ${errorMessage(lists.error)}`,
+        );
+        setFilling(false);
+        return;
+      }
+      const { workflows: wfs, contexts: ctxs } = lists;
+      setWorkflows(wfs);
+      setContexts(ctxs);
+      // A form opened without a re-run keeps what the user picked; a re-run starts fresh.
+      setDraft((cur) => (cur.workflowId ? cur : freshDraft(wfs, ctxs, dispatchedContextId)));
+      if (!read) return;
+      const result = await read;
+      if (!current) return;
+      setFilling(false);
+      if ('error' in result) {
+        fail('the run', result.error);
+        setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(result.error)}`);
+        return;
+      }
+      const { draft: filled, warnings } = filledDraft(rerunPrefill(result.run, wfs), result.run.id, wfs, ctxs);
+      warnings.forEach((warning) => console.warn(`Re-run of ${result.run.id}: ${warning}`));
+      setDraft(filled);
+      setFillWarnings(warnings);
+      setFilledCount((n) => n + 1);
+    });
     return () => {
       current = false;
     };
-  }, [rerunOf, fillAttempt]);
+  }, [rerunOf, rerunKey, fillAttempt]);
+
+  useEffect(() => {
+    if (filledCount) requestField.current?.focus();
+  }, [filledCount]);
 
   // A dispatch while the form is already open (another context's Dispatch) picks that context too.
   useEffect(() => {
-    if (contexts && dispatchedContextId) setContextId(contextToStart(contexts, dispatchedContextId));
+    if (contexts && dispatchedContextId) {
+      setDraft((cur) => ({ ...cur, contextId: contextToStart(contexts, dispatchedContextId) }));
+    }
   }, [contexts, dispatchedContextId]);
 
   const workflow = workflows?.find((w) => w.id === workflowId);
@@ -119,12 +164,25 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
     }
   };
 
-  if (!workflows || !contexts) {
+  // Without the lists the banner stays, so Try again stays in reach.
+  const listsRead = workflows !== undefined && contexts !== undefined;
+  const tryAgain = fillError && (
+    <>
+      <ErrorBanner error={fillError} onDismiss={listsRead ? () => setFillError(undefined) : undefined} />
+      <div className="panel-actions">
+        <button type="button" className="small" onClick={() => setFillAttempt((n) => n + 1)}>
+          Try again
+        </button>
+      </div>
+    </>
+  );
+
+  if (!listsRead) {
     return (
       <div className="card">
         <h3>Start a run</h3>
-        <ErrorBanner error={error} />
-        {!error && <p className="muted">Loading...</p>}
+        {tryAgain}
+        {!fillError && <p className="muted">Loading...</p>}
       </div>
     );
   }
@@ -138,16 +196,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
           Filling from run <code>{rerunOf}</code>...
         </p>
       )}
-      {fillError && (
-        <>
-          <ErrorBanner error={fillError} onDismiss={() => setFillError(undefined)} />
-          <div className="panel-actions">
-            <button type="button" className="small" onClick={() => setFillAttempt((n) => n + 1)}>
-              Try again
-            </button>
-          </div>
-        </>
-      )}
+      {tryAgain}
       {fillWarnings.map((warning) => (
         <ErrorBanner
           key={warning}
@@ -172,7 +221,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
       )}
       <label className="field">
         <span>Workflow</span>
-        <select value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
+        <select value={workflowId} onChange={(e) => setDraft((cur) => ({ ...cur, workflowId: e.target.value }))}>
           {workflows.map((w) => (
             <option key={w.id} value={w.id}>
               {w.name} (v{w.version})
@@ -198,7 +247,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
       ))}
       <label className="field">
         <span>Context</span>
-        <select value={contextId} onChange={(e) => setContextId(e.target.value)}>
+        <select value={contextId} onChange={(e) => setDraft((cur) => ({ ...cur, contextId: e.target.value }))}>
           {contexts.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name}
@@ -214,7 +263,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
           autoFocus={dispatchedContextId !== undefined}
           value={request}
           placeholder="What this run should achieve. Every step sees it."
-          onChange={(e) => setRequest(e.target.value)}
+          onChange={(e) => setDraft((cur) => ({ ...cur, request: e.target.value }))}
         />
       </label>
       <div className="panel-actions">
@@ -227,6 +276,15 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
         </button>
       </div>
     </form>
+  );
+}
+
+/** The workflows and contexts as stored now, sorted by name, or why they could not be read. */
+function readLists(): Promise<{ workflows: Workflow[]; contexts: Context[] } | { error: unknown }> {
+  const byName = <T extends { name: string }>(items: T[]) => [...items].sort((a, b) => a.name.localeCompare(b.name));
+  return Promise.all([api.listWorkflows(), api.listContexts()]).then(
+    ([workflows, contexts]) => ({ workflows: byName(workflows), contexts: byName(contexts) }),
+    (error: unknown) => ({ error }),
   );
 }
 

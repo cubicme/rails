@@ -82,11 +82,13 @@ interface Store {
   missing: Set<string>;
   /** Routes whose answer waits until their promise settles. */
   held: Map<string, Promise<void>>;
+  /** Routes whose request fails before reaching the server (a network error), until removed. */
+  broken: Set<string>;
 }
 
 /** The runs API: two failed runs and a done run, workflows `build` (v2) and its copy, two contexts. */
 function fakeRuns(store: Partial<Store> = {}) {
-  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map() } = store;
+  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map(), broken = new Set<string>() } = store;
   const run = (r: Run) => () => r;
   const api = serveFakeApi({
     'GET /api/runs': () => [summary(failed), summary(otherFailed), summary(done)],
@@ -103,6 +105,7 @@ function fakeRuns(store: Partial<Store> = {}) {
   globalThis.fetch = async (input, init) => {
     const route = `${init?.method ?? 'GET'} ${new URL(String(input), 'http://rails.test').pathname}`;
     await held.get(route);
+    if (broken.has(route)) throw new TypeError(`${route}: network error`);
     if (missing.has(route)) return new Response(JSON.stringify({ error: `${route} not found` }), { status: 404 });
     return fetch(input, init);
   };
@@ -308,4 +311,113 @@ test('a slow read of an earlier Re-run does not overwrite a later one', async ()
   assert.ok(filledFrom('r4'), 'the note still links r4');
   assert.ok(!filledFrom('r1'), 'the r1 reply is dropped');
   assert.equal(document.body.textContent?.includes('Filling from run'), false);
+});
+
+/** Records console.warn calls until restored. */
+function recordWarnings() {
+  const warn = console.warn;
+  const warned: string[] = [];
+  console.warn = (...args: unknown[]) => warned.push(args.map(String).join(' '));
+  return { warned, restore: () => (console.warn = warn) };
+}
+
+test('while a second Re-run is read, the form is fresh, not part of the first fill', async () => {
+  let release!: () => void;
+  const held = new Map([['GET /api/runs/r4', new Promise<void>((resolve) => (release = resolve))]]);
+  const api = fakeRuns({ held });
+  app = await mountApp('/runs?rerun=r1');
+
+  await filledWith('Fix #12');
+  await click(button('Re-run', await waitFor(() => row('deploy'), 'the deploy row'))!);
+  await waitFor(() => document.body.textContent?.includes('Filling from run r4'), 'the r4 read');
+  const form = await filledWith('');
+  assert.equal(form.workflow.value, 'w1', 'the first workflow');
+  assert.equal(form.context, 'c2', 'the first context, not r1\'s');
+  assert.equal(form.ticket, '', 'the workflow default, not r1\'s value');
+  assert.ok(!filledFrom('r1'), 'r1 is no longer named as the source');
+  await click(button('Start')!);
+  await waitFor(isAt('/runs/r9'), 'the new run to open');
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [
+    { workflowId: 'w1', contextId: 'c2', request: '', variables: { ticket: '', fresh: 'new' } },
+  ]);
+  release();
+});
+
+for (const route of ['GET /api/workflows', 'GET /api/contexts']) {
+  test(`a second Re-run whose ${route.split('/').pop()} cannot be read clears the first fill, logs, and Try again fills`, async () => {
+    const broken = new Set<string>();
+    const api = fakeRuns({ broken });
+    app = await mountApp('/runs?rerun=r1');
+    await filledWith('Fix #12');
+
+    const warnings = recordWarnings();
+    try {
+      broken.add(route);
+      await click(button('Re-run', await waitFor(() => row('deploy'), 'the deploy row'))!);
+      await waitFor(bannerWith('Could not fill from run r4'), 'the fill failure');
+      assert.ok(warnings.warned.some((w) => w.includes('Re-run of r4') && w.includes('network error')), 'the failure is logged');
+      assert.equal(field('Request'), undefined, 'no part of the r1 fill is left to start');
+      assert.equal(button('Start'), undefined);
+    } finally {
+      warnings.restore();
+    }
+
+    broken.clear();
+    await click(button('Try again')!);
+    await filledWith('Fix #14');
+    assert.ok(filledFrom('r4'));
+    assert.equal(bannerWith('Could not fill')(), undefined, 'the failure is cleared');
+    assert.deepEqual(api.bodiesSentTo('POST /api/runs'), []);
+  });
+}
+
+test('a Re-run opened directly whose lists and run both fail logs both, and Try again fills', async () => {
+  const broken = new Set(['GET /api/workflows', 'GET /api/runs/r1']);
+  fakeRuns({ broken });
+  const warnings = recordWarnings();
+  try {
+    app = await mountApp('/runs?rerun=r1');
+    await waitFor(bannerWith('Could not fill from run r1'), 'the fill failure');
+    await waitFor(() => warnings.warned.some((w) => w.includes('GET /api/runs/r1')), 'the run failure logged');
+    assert.ok(warnings.warned.some((w) => w.includes('GET /api/workflows')), 'the list failure is logged');
+  } finally {
+    warnings.restore();
+  }
+  broken.clear();
+  await click(button('Try again')!);
+  await filledWith('Fix #12');
+});
+
+for (const [entry, open] of [
+  ['a direct link', async () => (app = await mountApp('/runs?rerun=r1'))],
+  [
+    'the run page',
+    async () => {
+      app = await mountApp('/runs/r1');
+      await click(await waitFor(() => button('Re-run'), 'the Re-run button'));
+    },
+  ],
+] as const) {
+  test(`Re-run from ${entry} puts the cursor in Request once filled`, async () => {
+    fakeRuns();
+    await open();
+    const form = await filledWith('Fix #12');
+    await waitFor(() => document.activeElement === form.request, 'the Request focus');
+  });
+}
+
+test('Re-run on the same run again reads the stored workflow again and fills afresh', async () => {
+  const workflows = [failed.workflow, copy];
+  fakeRuns({ workflows });
+  app = await mountApp('/runs?rerun=r1');
+  const first = await filledWith('Fix #12');
+  assert.equal(first.workflow.text, 'build (v1)');
+  await type(first.request, 'edited');
+
+  workflows[0] = build; // saved as v2 in another tab
+  await click(button('Re-run', await waitFor(() => row('build'), 'the failed row'))!);
+  const form = await filledWith('Fix #12');
+  assert.deepEqual(form.workflow, { value: 'w1', text: 'build (v2)' });
+  assert.equal(form.fresh, 'new');
+  assert.equal(form.old, undefined);
 });
