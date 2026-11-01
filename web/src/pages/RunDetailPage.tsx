@@ -15,7 +15,7 @@ import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
 import { elapsed, formatDateTime } from '../format';
 import { usePoll } from '../hooks/usePoll';
-import { canRerun, rerunInput } from '../rerun';
+import { canRerun, rerunPath } from '../rerun';
 
 export default function RunDetailPage() {
   const { id = '' } = useParams();
@@ -71,20 +71,6 @@ export default function RunDetailPage() {
     }
   };
 
-  const rerun = async () => {
-    setBusy(true);
-    setActionError(undefined);
-    try {
-      const workflow = await api.getWorkflow(run.workflowId);
-      const started = await api.startRun(rerunInput(run, workflow));
-      navigate(`/runs/${started.id}`);
-    } catch (err) {
-      setActionError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const { status, pauseRequested } = run;
   // A waiting run can only be answered (below) or cancelled.
   const canPause = status === 'running' && !pauseRequested;
@@ -133,8 +119,8 @@ export default function RunDetailPage() {
             <button
               type="button"
               disabled={busy}
-              title="Start a new run with the same workflow, context, request and variables"
-              onClick={rerun}
+              title="Fill Start a run with this run's workflow, context, request and variables"
+              onClick={() => navigate(rerunPath(run.id))}
             >
               Re-run
             </button>

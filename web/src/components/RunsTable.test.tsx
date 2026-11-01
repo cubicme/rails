@@ -35,26 +35,11 @@ test('only the failed row has a Re-run button', () => {
   assert.deepEqual(rows, [false, false, false, true], 'header, running, waiting, failed');
 });
 
-test('Re-run re-runs that run and does not open it', () => {
+test('Re-run hands that run on and does not open it', () => {
   const rerun: string[] = [];
   const opened: string[] = [];
   const table = RunsTable({ runs: [run, failed], onOpen: (r) => opened.push(r.id), onRerun: (r) => rerun.push(r.id) });
   buttonsLabelled(table, 'Re-run')[0].props.onClick();
   assert.deepEqual(rerun, ['r3']);
   assert.deepEqual(opened, []);
-});
-
-test('the run being re-run shows it and cannot be clicked again', () => {
-  const html = renderToStaticMarkup(
-    <MemoryRouter><RunsTable runs={[failed]} onOpen={noop} onRerun={noop} rerunning="r3" /></MemoryRouter>,
-  );
-  assert.match(html, /<button[^>]*disabled=""[^>]*>Re-running\.\.\.<\/button>/);
-});
-
-test('while one run is being re-run, no other failed row can start a re-run', () => {
-  const other: RunSummary = { ...failed, id: 'r4' };
-  const html = renderToStaticMarkup(
-    <MemoryRouter><RunsTable runs={[failed, other]} onOpen={noop} onRerun={noop} rerunning="r3" /></MemoryRouter>,
-  );
-  assert.match(html, /<button[^>]*disabled=""[^>]*>Re-run<\/button>/);
 });

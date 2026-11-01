@@ -1,27 +1,38 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type { Context, Vars, Workflow } from '../../../shared/types';
-import { variableDefaults } from '../../../shared/variables';
 import { api, errorMessage } from '../api';
 import { contextToStart } from '../dispatch';
 import { useAgents } from '../hooks/useAgents';
+import { rerunPrefill, startValues, type RerunPrefill } from '../rerun';
 import { ErrorBanner } from './ErrorBanner';
 import { VariableValueInput } from './VariableValueInput';
 
 interface Props {
   /** A context dispatched from the Contexts tab; picked over the first context when it exists. */
   dispatchedContextId?: string;
+  /** A failed run to re-run: the form is filled with its workflow, context, request and start variables. */
+  rerunOf?: string;
 }
 
-export function StartRunForm({ dispatchedContextId }: Props) {
+export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
   const navigate = useNavigate();
   const [workflows, setWorkflows] = useState<Workflow[]>();
   const [contexts, setContexts] = useState<Context[]>();
   const [workflowId, setWorkflowId] = useState('');
   const [contextId, setContextId] = useState('');
   const [request, setRequest] = useState('');
-  /** The run's variable values; reset to the workflow's defaults when another workflow is picked. */
+  /** The run's variable values; reset to the workflow's defaults (and the re-run's values) when another workflow is picked. */
   const [values, setValues] = useState<Vars>({});
+  const requestField = useRef<HTMLTextAreaElement>(null);
+  /** The re-run the form is filled from, once its run is read. */
+  const [prefill, setPrefill] = useState<RerunPrefill>();
+  const [filling, setFilling] = useState(false);
+  const [fillError, setFillError] = useState<string>();
+  /** What the re-run could not keep: a workflow or context that is gone. */
+  const [fillWarnings, setFillWarnings] = useState<string[]>([]);
+  /** Bumped by Try again to read the run once more. */
+  const [fillAttempt, setFillAttempt] = useState(0);
   const { agents } = useAgents();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
@@ -44,12 +55,49 @@ export function StartRunForm({ dispatchedContextId }: Props) {
     if (contexts && dispatchedContextId) setContextId(contextToStart(contexts, dispatchedContextId));
   }, [contexts, dispatchedContextId]);
 
+  // A re-run (on load, or another row's Re-run while the form is open) fills the form from that run.
+  useEffect(() => {
+    if (!rerunOf || !workflows || !contexts) return;
+    let current = true;
+    setFilling(true);
+    setPrefill(undefined);
+    setFillError(undefined);
+    setFillWarnings([]);
+    api
+      .getRun(rerunOf)
+      .then((run) => {
+        if (!current) return;
+        const filled = rerunPrefill(run, workflows);
+        const warnings: string[] = [];
+        if (filled.missingWorkflow) warnings.push(`The workflow of run ${run.id} no longer exists; pick one.`);
+        if (!contexts.some((c) => c.id === filled.contextId)) {
+          warnings.push(`The context of run ${run.id} no longer exists; pick one.`);
+        }
+        warnings.forEach((warning) => console.warn(`Re-run of ${run.id}: ${warning}`));
+        setPrefill(filled);
+        setFillWarnings(warnings);
+        setWorkflowId(filled.missingWorkflow ? (workflows[0]?.id ?? '') : filled.workflowId);
+        setContextId(contextToStart(contexts, filled.contextId));
+        setRequest(filled.request);
+        requestField.current?.focus();
+      })
+      .catch((err) => {
+        if (!current) return;
+        console.warn(`Re-run of ${rerunOf}: could not read the run`, err);
+        setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(err)}`);
+      })
+      .finally(() => current && setFilling(false));
+    return () => {
+      current = false;
+    };
+  }, [rerunOf, workflows, contexts, fillAttempt]);
+
   const workflow = workflows?.find((w) => w.id === workflowId);
   const missingInitial = workflow !== undefined && !workflow.initialStepId;
 
   useEffect(() => {
-    setValues(variableDefaults(workflow?.variables ?? []));
-  }, [workflow]);
+    setValues(startValues(workflow, prefill));
+  }, [workflow, prefill]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -79,6 +127,33 @@ export function StartRunForm({ dispatchedContextId }: Props) {
     <form className="card form" onSubmit={submit}>
       <h3>Start a run</h3>
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
+      {rerunOf && filling && (
+        <p className="muted">
+          Filling from run <code>{rerunOf}</code>...
+        </p>
+      )}
+      {fillError && (
+        <>
+          <ErrorBanner error={fillError} onDismiss={() => setFillError(undefined)} />
+          <div className="panel-actions">
+            <button type="button" className="small" onClick={() => setFillAttempt((n) => n + 1)}>
+              Try again
+            </button>
+          </div>
+        </>
+      )}
+      {fillWarnings.map((warning) => (
+        <ErrorBanner
+          key={warning}
+          error={warning}
+          onDismiss={() => setFillWarnings((cur) => cur.filter((w) => w !== warning))}
+        />
+      ))}
+      {prefill && rerunOf && (
+        <p className="muted">
+          Filled from failed run <Link to={`/runs/${rerunOf}`}>{rerunOf}</Link>. Start uses the workflow as stored now.
+        </p>
+      )}
       {workflows.length === 0 && (
         <p className="muted">
           No workflows yet. <Link to="/workflows/new">Create one</Link>.
@@ -128,6 +203,7 @@ export function StartRunForm({ dispatchedContextId }: Props) {
       <label className="field">
         <span>Request</span>
         <textarea
+          ref={requestField}
           rows={6}
           autoFocus={dispatchedContextId !== undefined}
           value={request}

@@ -8,14 +8,12 @@ import { StatusBadge } from './StatusBadge';
 interface Props {
   runs: RunSummary[];
   onOpen: (run: RunSummary) => void;
-  /** Starts a new run like `run`; offered on failed runs only. */
+  /** Fills Start a run from `run`; offered on failed runs only. */
   onRerun: (run: RunSummary) => void;
-  /** The id of the run being re-run now, if any. One re-run at a time: while set, every Re-run button waits. */
-  rerunning?: string;
 }
 
 /** The runs, one row each; a click on a row opens the run. A failed run can be re-run from its row. */
-export function RunsTable({ runs, onOpen, onRerun, rerunning }: Props) {
+export function RunsTable({ runs, onOpen, onRerun }: Props) {
   return (
     <table className="table">
       <thead>
@@ -56,11 +54,10 @@ export function RunsTable({ runs, onOpen, onRerun, rerunning }: Props) {
                 <button
                   type="button"
                   className="small"
-                  title="Start a new run with the same workflow, context, request and variables"
-                  disabled={rerunning !== undefined}
+                  title="Fill Start a run with this run's workflow, context, request and variables"
                   onClick={() => onRerun(run)}
                 >
-                  {rerunning === run.id ? 'Re-running...' : 'Re-run'}
+                  Re-run
                 </button>
               )}
             </td>
