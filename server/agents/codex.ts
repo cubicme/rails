@@ -4,7 +4,7 @@
 // `thread.started` event of the JSONL log.
 
 import { readFile } from 'node:fs/promises';
-import type { ModelSettings } from '../../shared/types';
+import type { AgentFailure, ModelSettings } from '../../shared/types';
 import type { AgentAdapter } from '../interfaces';
 import { singleQuote } from './shell';
 
@@ -39,12 +39,45 @@ export function extractCodexThread(log: string): string | undefined {
   return undefined;
 }
 
+/** Only the latest turn's terminal failure counts; warnings and tool output do not. */
+export function extractCodexFailure(log: string): AgentFailure | undefined {
+  let failure: AgentFailure | undefined;
+  for (const line of log.split('\n')) {
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) continue;
+    const { type, error } = event as Record<string, unknown>;
+    if (type === 'turn.started' || type === 'turn.completed') failure = undefined;
+    if (type !== 'turn.failed') continue;
+    failure = undefined;
+    if (!error || typeof error !== 'object' || Array.isArray(error)) continue;
+    const { message: rawMessage, codex_error_info: code } = error as Record<string, unknown>;
+    const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+    if (code === 'server_overloaded' || message === 'Selected model is at capacity. Please try a different model.') {
+      failure = { kind: 'capacity', message: message || 'Selected model is at capacity.' };
+    }
+  }
+  return failure;
+}
+
 /** `templates` render the configured driver templates (see createAgentRegistry). */
 export function createCodexAdapter(templates: Pick<AgentAdapter, 'command' | 'resumeCommand'>): AgentAdapter {
   return {
     id: 'codex',
     command: templates.command,
     resumeCommand: templates.resumeCommand,
+    async readFailure(inv) {
+      try {
+        return extractCodexFailure(await readFile(inv.logFile, 'utf8'));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw err;
+      }
+    },
     async readSession(inv) {
       try {
         return extractCodexThread(await readFile(inv.logFile, 'utf8'));

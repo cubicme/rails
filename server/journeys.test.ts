@@ -84,7 +84,7 @@ class RecordingExecutor implements Executor {
   }
 }
 
-async function app(t: TestContext, config: AppConfig = journeyConfig) {
+async function app(t: TestContext, config: AppConfig = journeyConfig, now: () => number = Date.now) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'rails-journey-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const projectDir = path.join(root, 'project');
@@ -104,6 +104,7 @@ async function app(t: TestContext, config: AppConfig = journeyConfig) {
     executor,
     fsm: createFsm(),
     config,
+    now,
   });
 
   const server = express()
@@ -237,6 +238,49 @@ function step(id: string, extra: Record<string, unknown> = {}): Step {
 function always(id: string, from: string, to: string) {
   return { id, from, to, rule: { kind: 'always' } };
 }
+
+test('journey: a capacity retry persists its deadline, respects Pause, and resumes the Codex session', async (t) => {
+  let time = Date.now();
+  const h = await app(t, journeyConfig, () => time);
+  const context = await h.createProject();
+  const workflow = await h.saveWorkflow({
+    name: 'Review', initialStepId: 'review',
+    steps: [step('review', { agent: 'codex', model: 'gpt-5.5', effort: 'high' })], edges: [],
+  });
+  const run = await h.startRun(workflow, context, 'Review the existing changes');
+  await h.settle(run.id, h.dispatched(0), 'the first attempt starts');
+  const first = h.launch(run.id, 0);
+  const message = 'Selected model is at capacity. Please try a different model.';
+  await writeFile(path.join(first.stepDir, 'log.txt'), [
+    { type: 'thread.started', thread_id: 'capacity-thread' },
+    { type: 'error', message },
+    { type: 'turn.failed', error: { message } },
+  ].map((event) => JSON.stringify(event)).join('\n'));
+  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  const scheduled = await h.settle(run.id, (r) => !!r.pendingRetry, 'the retry is scheduled');
+  assert.equal(scheduled.status, 'running');
+  assert.equal(scheduled.history[0].error, message);
+  const persisted = JSON.parse(await readFile(path.resolve(first.stepDir, '../../run.json'), 'utf8')) as Run;
+  assert.deepEqual(persisted.pendingRetry, {
+    stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: new Date(time + 30_000).toISOString(),
+  });
+  assert.equal((await h.call('POST', `/runs/${run.id}/pause`)).status, 200);
+  const paused = await h.settle(run.id, (r) => r.status === 'paused', 'the scheduled retry pauses');
+  assert.deepEqual(paused.pendingRetry, persisted.pendingRetry);
+  time += 30_000;
+  assert.equal((await h.call('POST', `/runs/${run.id}/resume`)).status, 200);
+  const retried = await h.settle(run.id, h.dispatched(1), 'the retry starts');
+  assert.equal(retried.pendingRetry, undefined);
+  assert.deepEqual(retried.history[1].retry, { of: 0, attempt: 1, resumed: true });
+  assert.match(h.launch(run.id, 1).command, /exec resume .* -m 'gpt-5\.5'.*"capacity-thread" -/);
+  const prompt = await h.call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`);
+  assert.match(prompt.body.text, /Review the existing changes/);
+  assert.match(prompt.body.text, /Do not repeat completed actions/);
+  await h.agentFinishes(run.id, 1, 'Reviewed.\nOUTCOME: PASS', 'capacity-thread');
+  const finished = await h.settle(run.id, h.ended, 'the run completes');
+  assert.equal(finished.status, 'done');
+  assert.deepEqual(finished.history.map((r) => r.status), ['failed', 'succeeded']);
+});
 
 test('journey: a planner on opus at max effort hands over to an implementer on codex at high effort', async (t) => {
   const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);

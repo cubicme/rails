@@ -192,6 +192,7 @@ export class FakeAllocator implements AgentAllocator {
  * only when `resumeTemplate` is on, like a driver with a `resume` template.
  */
 export class FakeAdapter implements AgentAdapter {
+  readFailure?: AgentAdapter['readFailure'];
   readonly commands: AgentInvocation[] = [];
   readonly settings: ModelSettings[] = [];
   readonly resumes: { inv: AgentInvocation; settings: ModelSettings; session: string }[] = [];

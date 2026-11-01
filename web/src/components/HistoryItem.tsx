@@ -77,6 +77,15 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
             </dd>
           </>
         )}
+        {record.retry && (
+          <>
+            <dt>Capacity retry</dt>
+            <dd>
+              {record.retry.attempt} of step #{record.retry.of}{' '}
+              <span className="muted">({record.retry.resumed ? 'resumed session' : 'fresh session'})</span>
+            </dd>
+          </>
+        )}
         <dt>Exit code</dt>
         <dd>{record.exitCode ?? '-'}</dd>
         {record.asked ? (

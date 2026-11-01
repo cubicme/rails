@@ -5,7 +5,7 @@
 // and the prompt carries the answer next to the asking step's message. Both paths must work.
 
 import { RESERVED_VARS } from '../shared/types';
-import type { ModelSettings, Step } from '../shared/types';
+import type { ModelSettings, Step, StepRecord } from '../shared/types';
 import type { AgentAdapter, AgentInvocation, PromptInput } from './interfaces';
 import type { Continuation } from './requests';
 
@@ -40,7 +40,17 @@ export function continuationCommand(
   settings: ModelSettings,
   c: Continuation,
 ): { command: string; resumed: boolean } {
-  const { session, context } = c.asking;
+  return commandForSession(adapter, inv, settings, c.asking);
+}
+
+/** Resume a completed attempt when its session and working directory still match. */
+export function commandForSession(
+  adapter: AgentAdapter,
+  inv: AgentInvocation,
+  settings: ModelSettings,
+  record: StepRecord,
+): { command: string; resumed: boolean } {
+  const { session, context } = record;
   const sameCwd = inv.cwd === (context.vars[RESERVED_VARS.cwd] ?? '');
   const resume = session && sameCwd ? adapter.resumeCommand(inv, settings, session) : undefined;
   return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, settings), resumed: false };

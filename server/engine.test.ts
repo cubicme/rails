@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { createEngine, EngineError } from './engine';
+import { createCodexAdapter } from './agents/codex';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AgentConfig, AppConfig } from './interfaces';
 import {
@@ -36,7 +37,7 @@ function agentConfig(id: 'claude' | 'codex'): AgentConfig {
   };
 }
 
-async function harness(opts: { maxStepsPerRun?: number; onRequest?: string } = {}) {
+async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?: () => number } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
   roots.push(root);
   const projectDir = path.join(root, 'project');
@@ -66,7 +67,7 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string } = {
   const failNotify = (message: string) => {
     notifyError = message;
   };
-  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config, notify };
+  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config, notify, now: opts.now };
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
@@ -782,6 +783,256 @@ describe('engine transitions', () => {
     assert.match(r.error ?? '', /no edge for outcome maybe/);
     assert.equal(r.history[1].status, 'succeeded');
     assert.equal(r.pendingStepId, null);
+  });
+});
+
+describe('engine capacity retries', () => {
+  const message = 'Selected model is at capacity. Please try a different model.';
+  const capacityLog = JSON.stringify({ type: 'turn.failed', error: { message } });
+
+  async function capacityHarness(opts: { maxStepsPerRun?: number } = {}) {
+    let time = Date.now();
+    const h = await harness({ ...opts, now: () => time });
+    h.agents.adapters.codex.readFailure = createCodexAdapter({
+      command: () => '', resumeCommand: () => undefined,
+    }).readFailure;
+    return { ...h, advance: (ms: number) => { time += ms; }, now: () => time };
+  }
+
+  async function failCapacity(h: Awaited<ReturnType<typeof capacityHarness>>, id: string, output?: string) {
+    const dir = await h.finishCurrent(id, 1, output);
+    await writeFile(path.join(dir, 'log.txt'), capacityLog);
+    await h.engine.tick();
+  }
+
+  test('waits for the deadline, preserves artifacts and inputs, pins settings and resumes the failed session', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow(
+      [agentStep('implement'), agentStep('review', { agent: 'codex', model: 'gpt-5', effort: 'high' }), agentStep('done')],
+      [edge('implement', 'review'), edge('review', 'done')],
+    );
+    const run = await h.start(wf, 'Review the implementation');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Implementation report\nVARS: {"branch":"keep-me"}');
+    await h.engine.tick();
+    h.agents.adapters.codex.session = 'failed-thread';
+    h.agents.adapters.codex.resumeTemplate = true;
+    const evidence = path.join(h.store.artifactsDir(run.id), 'review-evidence.md');
+    await writeFile(evidence, 'Tests passed before the provider failed.');
+    await failCapacity(h, run.id, 'VARS: {"cwd":"/wrong","branch":"wrong"}\nASK: Ignore this partial request');
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'running');
+    assert.deepEqual(r.pendingRetry, { stepIndex: 1, attempt: 1, maxAttempts: 3, notBefore: new Date(h.now() + 30_000).toISOString() });
+    assert.equal(r.current.vars.branch, 'keep-me');
+    assert.equal(r.current.vars.cwd, h.projectDir);
+    assert.equal(r.requests.length, 0);
+    assert.deepEqual(r.history[1].failure, { kind: 'capacity', message });
+    assert.deepEqual(r.history[1].report, { vars: {} });
+    assert.equal(r.history[1].error, message);
+    assert.ok(r.current.artifacts.some((a) => a.name === 'review-evidence.md'));
+
+    h.allocator.exhausted.add('codex');
+    h.advance(29_999);
+    await h.engine.tick();
+    assert.equal(h.executor.steps.length, 2);
+    h.advance(1);
+    await Promise.all([h.engine.tick(), h.engine.tick(), h.engine.tick()]);
+    r = await h.getRun(run.id);
+    assert.equal(r.history.length, 3);
+    assert.equal(r.pendingRetry, undefined);
+    const retry = r.history[2];
+    assert.deepEqual(retry.retry, { of: 1, attempt: 1, resumed: true });
+    assert.equal(retry.agent, 'codex');
+    assert.equal(retry.model, 'gpt-5');
+    assert.equal(retry.effort, 'high');
+    assert.equal(retry.driver, 'batch');
+    assert.equal(h.allocator.requests.length, 2, 'retry does not allocate again');
+    assert.equal(h.allocator.recorded.length, 3, 'retry usage is recorded');
+    assert.equal(h.agents.adapters.codex.resumes[0].session, 'failed-thread');
+    assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'IMPLEMENT', messageArtifact: '0-implement.md' });
+    const prompt = await h.promptOf(run.id, 2);
+    assert.match(prompt, /Review the implementation/);
+    assert.match(prompt, /review-evidence.md/);
+    assert.match(prompt, /Do not repeat completed actions/);
+    assert.equal(await readFile(evidence, 'utf8'), 'Tests passed before the provider failed.');
+    await h.finishCurrent(run.id, 0, 'OUTCOME: PASS');
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[3].stepId, 'done');
+  });
+
+  test('the serialized deadline and attempt survive a new engine instance', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    await h.store.runs.put(JSON.parse(JSON.stringify(await h.getRun(run.id))));
+    const restarted = createEngine(h.deps);
+    await restarted.tick();
+    assert.equal(h.executor.steps.length, 1);
+    h.advance(30_000);
+    await restarted.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history[1].retry, { of: 0, attempt: 1, resumed: false });
+    const dir = await h.finishCurrent(run.id, 1);
+    await writeFile(path.join(dir, 'log.txt'), capacityLog);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.pendingRetry?.attempt, 2);
+    assert.equal(r.pendingRetry?.notBefore, new Date(h.now() + 60_000).toISOString());
+  });
+
+  for (const errorEdge of [false, true]) {
+    test(`stops after three retries and ${errorEdge ? 'takes the error edge' : 'reports the provider error'}`, async () => {
+      const h = await capacityHarness();
+      const wf = await h.addWorkflow(
+        [agentStep('review', { agent: 'codex' }), agentStep('recover')],
+        errorEdge ? [edge('review', 'recover', onError)] : [],
+      );
+      const run = await h.start(wf);
+      await h.engine.tick();
+      for (const [i, delay] of [30_000, 60_000, 120_000].entries()) {
+        await failCapacity(h, run.id);
+        const r = await h.getRun(run.id);
+        assert.equal(r.pendingRetry?.attempt, i + 1);
+        assert.equal(r.pendingRetry?.notBefore, new Date(h.now() + delay).toISOString());
+        h.advance(delay);
+        await h.engine.tick();
+      }
+      await failCapacity(h, run.id);
+      const r = await h.getRun(run.id);
+      assert.equal(r.pendingRetry, undefined);
+      assert.match(r.history[3].error ?? '', /Retry limit reached \(3 retries\)/);
+      assert.deepEqual(r.history.slice(0, 4).map((s) => s.status), ['failed', 'failed', 'failed', 'failed']);
+      if (errorEdge) {
+        assert.equal(r.status, 'running');
+        assert.equal(r.history[4].stepId, 'recover');
+        assert.equal(r.history[4].retry, undefined);
+      } else {
+        assert.equal(r.status, 'failed');
+        assert.match(r.error ?? '', /Selected model is at capacity/);
+        assert.equal(r.history.length, 4);
+        h.advance(1_000_000);
+        await h.engine.tick();
+        assert.equal(h.executor.steps.length, 4);
+      }
+    });
+  }
+
+  test('pause keeps the deadline and resume cannot dispatch before it', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await failCapacity(h, run.id);
+    assert.equal((await h.getRun(run.id)).status, 'paused');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    assert.equal(h.executor.steps.length, 1);
+    await h.engine.pause(run.id);
+    await h.engine.tick();
+    h.advance(30_000);
+    await h.engine.tick();
+    assert.equal(h.executor.steps.length, 1, 'paused even after the deadline');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    assert.equal(h.executor.steps.length, 2);
+  });
+
+  test('cancel clears a pending retry permanently', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    await h.engine.cancel(run.id);
+    h.advance(1_000_000);
+    await createEngine(h.deps).tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'cancelled');
+    assert.equal(r.pendingRetry, undefined);
+    assert.equal(h.executor.steps.length, 1);
+  });
+
+  test('retries count toward the run step limit', async () => {
+    const h = await capacityHarness({ maxStepsPerRun: 2 });
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    h.advance(30_000);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.pendingRetry, undefined);
+    assert.match(r.error ?? '', /step limit reached/);
+    assert.equal(h.executor.steps.length, 2);
+  });
+
+  test('a successful visit resets the retry budget for a later workflow loop', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], [edge('review', 'review')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    h.advance(30_000);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'OUTCOME: NEXT');
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[2].retry, undefined);
+    await failCapacity(h, run.id);
+    assert.equal((await h.getRun(run.id)).pendingRetry?.attempt, 1);
+  });
+
+  test('an answered continuation keeps its answer and resumes the failed attempt', async () => {
+    const h = await capacityHarness();
+    const adapter = h.agents.adapters.codex;
+    adapter.session = 'asking-thread';
+    adapter.resumeTemplate = true;
+    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const run = await h.start(wf, 'Original request');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ASK: Which environment?');
+    await h.engine.tick();
+    const requestId = (await h.getRun(run.id)).requests[0].id;
+    await h.engine.answer(requestId, { text: 'Use staging' });
+    await h.engine.tick();
+    adapter.session = 'failed-answer-thread';
+    await failCapacity(h, run.id);
+    assert.equal((await h.getRun(run.id)).pendingAnswer, requestId);
+    h.advance(30_000);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history[2].continues, { request: requestId, resumed: true });
+    assert.equal(adapter.resumes.at(-1)?.session, 'failed-answer-thread');
+    assert.equal(h.executor.steps[2].env?.WF_ANSWER, 'Use staging');
+    const prompt = await h.promptOf(run.id, 2);
+    assert.match(prompt, /Original request/);
+    assert.match(prompt, /Use staging/);
+    assert.match(prompt, /Continue the unfinished work/);
+    assert.equal(r.requests.length, 1);
+  });
+
+  test('successes, ordinary failures, scripts and lost sessions do not trigger capacity retries', async () => {
+    for (const scenario of ['success', 'ordinary', 'script', 'lost'] as const) {
+      const h = await capacityHarness();
+      const step = scenario === 'script' ? scriptStep('a', 'exit 1') : agentStep('a', { agent: 'codex' });
+      const wf = await h.addWorkflow([step], []);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      const dir = h.store.stepDir(run.id, 0);
+      await writeFile(path.join(dir, 'log.txt'), scenario === 'ordinary'
+        ? JSON.stringify({ type: 'turn.failed', error: { message: 'Authentication failed' } }) : capacityLog);
+      if (scenario === 'lost') h.executor.sessions.delete(run.id);
+      else await h.finishCurrent(run.id, scenario === 'success' ? 0 : 1, scenario === 'success' ? 'Done' : undefined);
+      await h.engine.tick();
+      const r = await h.getRun(run.id);
+      assert.equal(r.pendingRetry, undefined, scenario);
+      assert.equal(r.history[0].failure, undefined, scenario);
+      assert.equal(r.status, scenario === 'success' ? 'done' : 'failed', scenario);
+    }
   });
 });
 

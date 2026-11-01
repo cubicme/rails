@@ -13,7 +13,7 @@ import { RESERVED_VARS } from '../shared/types';
 import type { AgentId, Artifact, ModelSettings, Prompt, Request, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { resolveStep, runVariables } from '../shared/variables';
-import { continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
+import { commandForSession, continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
 import { EngineError } from './errors';
 import { runDetached } from './hooks';
 import { messageArtifactName } from './names';
@@ -31,8 +31,8 @@ import type {
   StartRunOptions,
   Store,
 } from './interfaces';
-import type { Continuation } from './requests';
 import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { nextCapacityRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
   store: Store;
@@ -45,6 +45,8 @@ export interface EngineDeps {
   config: AppConfig;
   /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
   notify?: (command: string, env: Record<string, string>) => void;
+  /** Clock for retry deadlines. Tests advance it without sleeping. */
+  now?: () => number;
 }
 
 export { EngineError };
@@ -114,6 +116,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 export function createEngine(deps: EngineDeps): RunService {
   const { store, allocator, catalog, agents, scripts, executor, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
+  const now = deps.now ?? Date.now;
 
   // ---- per-run serialization ------------------------------------------------
 
@@ -184,11 +187,10 @@ export function createEngine(deps: EngineDeps): RunService {
     return step;
   }
 
-  /** The step as it will run: bound fields take the run's current variables, then the result is checked. */
-  /** The step resolved against the current variables; a continuation keeps the asking record's agent and settings. */
-  function stepToDispatch(run: Run, stepId: string, continuation: Continuation | undefined): Step {
+  /** Resolve variables, pin any continuation or retry settings, then validate the step. */
+  function stepToDispatch(run: Run, stepId: string, pinned: StepRecord | undefined): Step {
     const resolved = resolveStep(findStep(run, stepId), run.current.vars);
-    const step = continuation ? pinStep(resolved, continuation.asking) : resolved;
+    const step = pinned ? pinStep(resolved, pinned) : resolved;
     const problems = validateStep(step, catalog.all());
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
@@ -200,13 +202,14 @@ export function createEngine(deps: EngineDeps): RunService {
     run.status = status;
     run.pendingStepId = null;
     run.pendingAnswer = null;
+    delete run.pendingRetry;
     run.pauseRequested = false;
     if (error !== undefined) run.error = error;
   }
 
   /** The finished step that led to the next dispatch, as the prompt names it. */
-  function previousOf(run: Run): PromptInput['previous'] {
-    for (let i = run.history.length - 1; i >= 0; i--) {
+  function previousOf(run: Run, before = run.history.length): PromptInput['previous'] {
+    for (let i = before - 1; i >= 0; i--) {
       const rec = run.history[i];
       if (rec.status === 'running') continue;
       if (!rec.messageArtifact) return undefined;
@@ -276,9 +279,21 @@ export function createEngine(deps: EngineDeps): RunService {
         .readSession(inv)
         .catch(() => undefined);
       if (session) rec.session = session;
+      if (exitCode !== 0 && !lostSession) {
+        try {
+          const failure = await agents.get(rec.agent).readFailure?.(inv);
+          if (failure) {
+            rec.failure = failure;
+            errors.push(failure.message);
+          }
+        } catch (err) {
+          errors.push(`could not read failure: ${errorText(err)}`);
+        }
+      }
     }
 
-    const report = fsm.parseReport(output, rec.protocol);
+    // An interrupted attempt cannot change variables or report a workflow outcome.
+    const report = fsm.parseReport(rec.failure ? undefined : output, rec.protocol);
     const next = fsm.applyReport(run.current, report, stepCwd);
     const kept = run.current.artifacts.filter((a) => a.name !== messageName);
     run.current = { ...next, artifacts: [...kept, ...(message ? [message] : []), ...produced] };
@@ -291,6 +306,17 @@ export function createEngine(deps: EngineDeps): RunService {
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
 
+    const retry = nextCapacityRetry(rec, now());
+    if (retry && run.history.length < config.maxStepsPerRun) {
+      run.pendingStepId = rec.stepId;
+      run.pendingRetry = retry;
+      run.pendingAnswer = rec.continues?.request ?? null;
+      return;
+    }
+    if (rec.failure) {
+      rec.error += retry ? ' Retry stopped: step limit reached.' : ` Retry limit reached (${rec.retry?.attempt ?? 0} retries).`;
+    }
+
     // A step that asks ends its turn without an outcome: the run waits for the answer.
     if (exitCode === 0 && report.ask) {
       raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
@@ -300,7 +326,7 @@ export function createEngine(deps: EngineDeps): RunService {
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
     if (t.kind === 'next') run.pendingStepId = t.stepId;
     else if (t.kind === 'done') endRun(run, 'done');
-    else endRun(run, 'failed', t.reason);
+    else endRun(run, 'failed', rec.failure ? `${t.reason}: ${rec.error}` : t.reason);
   }
 
   // ---- step dispatch ---------------------------------------------------------
@@ -312,7 +338,12 @@ export function createEngine(deps: EngineDeps): RunService {
     }
     // An answered request makes this dispatch a continuation of the step that asked.
     const continuation = continuationOf(run);
-    const step = stepToDispatch(run, stepId, continuation);
+    const retry = run.pendingRetry;
+    const failed = retry ? run.history[retry.stepIndex] : undefined;
+    if (retry && (!failed || failed.stepId !== stepId || failed.status !== 'failed' || failed.failure?.kind !== 'capacity')) {
+      throw new Error('pending retry does not name a failed capacity attempt');
+    }
+    const step = stepToDispatch(run, stepId, failed ?? continuation?.asking);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -339,10 +370,12 @@ export function createEngine(deps: EngineDeps): RunService {
     if (step.kind === 'script') {
       command = await scripts.command(inv, step.script);
     } else {
-      if (continuation) {
-        // Pinned to the asking record: a fallback agent cannot resume another agent's session.
-        ({ preferredAgent, agent } = continuation.asking);
-        settings = pinnedSettings(continuation.asking);
+      if (failed || continuation) {
+        // Keep the actual agent and settings: a fallback cannot resume another agent's session.
+        const pinned = failed ?? continuation!.asking;
+        ({ preferredAgent, agent } = pinned);
+        settings = pinnedSettings(pinned);
+        if (retry) allocationReason = `capacity retry ${retry.attempt}/${retry.maxAttempts} of step ${failed!.index}`;
       } else {
         const allocation = await allocator.allocate({ preferred: step.agent, runId: run.id, stepId: step.id });
         agent = allocation.agent;
@@ -350,16 +383,18 @@ export function createEngine(deps: EngineDeps): RunService {
         settings = catalog.settingsFor(step, agent);
       }
       const adapter = agents.get(agent);
-      if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, settings, continuation));
+      if (failed) ({ command, resumed } = commandForSession(adapter, inv, settings, failed));
+      else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, settings, continuation));
       else command = adapter.command(inv, settings);
       prompt = fsm.composePrompt({
-        step,
+        step: failed ? stepForRetry(step, failed) : step,
         project: { text: run.context.text, cwd },
         request: run.request,
         context,
         protocol,
-        previous: previousOf(run),
-        ...(continuation ? { answer: promptAnswer(continuation), resumed } : {}),
+        previous: previousOf(run, failed ? failed.retry?.of ?? failed.index : undefined),
+        // Retry prompts retain full context and any user answer, even when resuming a session.
+        ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
       });
       await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       await allocator.recordUsage(agent, run.id);
@@ -379,6 +414,7 @@ export function createEngine(deps: EngineDeps): RunService {
       ...(settings.effort !== undefined ? { effort: settings.effort } : {}),
       ...(settings.driver !== undefined ? { driver: settings.driver } : {}),
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
+      ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -389,6 +425,7 @@ export function createEngine(deps: EngineDeps): RunService {
     run.history.push(rec);
     run.pendingStepId = null;
     run.pendingAnswer = null;
+    delete run.pendingRetry;
     // Persist before launching: after a crash a recorded-but-unstarted step is recoverable
     // (cancel), whereas an unrecorded-but-started one would be dispatched twice.
     await save(run);
@@ -431,6 +468,7 @@ export function createEngine(deps: EngineDeps): RunService {
 
     if (run.pendingStepId) {
       if (run.pauseRequested) run.status = 'paused';
+      else if (run.pendingRetry && now() < Date.parse(run.pendingRetry.notBefore)) return changed;
       else await dispatch(run, run.pendingStepId);
       return true;
     }
@@ -618,6 +656,7 @@ export function createEngine(deps: EngineDeps): RunService {
       run.status = 'cancelled';
       run.pendingStepId = null;
       run.pauseRequested = false;
+      delete run.pendingRetry;
       if (killError) run.error = killError;
       await save(run);
       return run;

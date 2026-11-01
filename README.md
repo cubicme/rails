@@ -79,6 +79,27 @@ ASK: <question>           # instead of OUTCOME: wait for an answer, then continu
   Start variables the workflow no longer declares are left out. The failed run is not changed.
 - `maxStepsPerRun` in config.json stops runaway loops.
 
+### Model capacity retries
+
+When Codex exits with a terminal model-capacity error, the engine retries the step up to three times.
+The delays are 30, 60 and 120 seconds. Each retry keeps the same agent, model, effort and driver.
+If the failed session can resume, the retry continues that session. Otherwise, it starts a new session with the task context.
+The prompt tells the agent to inspect existing work and avoid repeated external actions. Retries cannot guarantee exactly-once external actions.
+
+The run stores the retry count and deadline, so a server restart keeps the schedule.
+Pause and Cancel work during the delay. Resume keeps the original deadline.
+Each attempt has separate logs and a history record. The run page shows the pending retry and its earliest start time.
+Retries count toward usage and `maxStepsPerRun`.
+
+The Codex adapter detects the terminal `turn.failed` event in the step log.
+It accepts the exact capacity message, or `server_overloaded` when the event includes that code.
+Warnings, failed tool commands, ordinary errors and lost sessions do not trigger retries.
+After the last retry fails, the engine takes the workflow's error edge. Without an error edge, the run fails with the capacity message.
+The engine preserves artifacts from capacity failures but ignores their partial `VARS`, `ASK` and `OUTCOME` reports.
+
+The policy lives in `server/retries.ts`. The engine schedules and dispatches retries through its normal tick loop.
+Existing failed runs stay failed; this policy applies when a running step finishes.
+
 ## Run variables
 
 A workflow declares the variables a run exposes. Each one has a name, a type and a default:

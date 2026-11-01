@@ -264,6 +264,20 @@ export interface Report {
 export type RunStatus = 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
+/** A provider failure that the engine can retry. */
+export interface AgentFailure {
+  kind: 'capacity';
+  message: string;
+}
+
+/** A delayed retry, saved with the run so a server restart keeps the deadline. */
+export interface PendingRetry {
+  stepIndex: number;
+  attempt: number;
+  maxAttempts: number;
+  notBefore: string;
+}
+
 /** One executed (or executing) step of a run. */
 export interface StepRecord {
   /** 0-based position in run.history. Also the step dir name. */
@@ -286,6 +300,9 @@ export interface StepRecord {
   asked?: string;
   /** Set on a continuation: the request it answers, and whether it resumed the asking step's session. */
   continues?: { request: string; resumed: boolean };
+  /** `of` is the original attempt's index; attempt counts retries, starting at 1. */
+  retry?: { of: number; attempt: number; resumed: boolean };
+  failure?: AgentFailure;
   /** The run context this step was dispatched with. */
   context: RunContext;
   protocol: Protocol;
@@ -331,6 +348,8 @@ export interface Run {
   requests: Request[];
   /** Id of the answered request the next dispatch continues; null otherwise. */
   pendingAnswer: string | null;
+  /** Present only while a capacity retry is pending. Older runs have no retry state. */
+  pendingRetry?: PendingRetry;
   error?: string;
   createdAt: string;
   updatedAt: string;

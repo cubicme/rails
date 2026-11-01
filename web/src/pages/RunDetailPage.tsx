@@ -167,6 +167,14 @@ export default function RunDetailPage() {
           <strong>Run error:</strong> {run.error}
         </div>
       )}
+      {run.pendingRetry && (
+        <div className="waiting-banner card" role="status">
+          <strong>Model at capacity.</strong>{' '}
+          Retry {run.pendingRetry.attempt} of {run.pendingRetry.maxAttempts}{' '}
+          {status === 'paused' || pauseRequested ? 'is paused.' : 'is scheduled.'}{' '}
+          Earliest start: {formatDateTime(run.pendingRetry.notBefore)}.
+        </div>
+      )}
       {waitingOn && (
         <div className="waiting-banner card" role="status">
           <div className="request-title">

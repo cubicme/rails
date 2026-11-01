@@ -14,6 +14,7 @@
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type {
   Agent,
+  AgentFailure,
   AgentId,
   AgentUsage,
   Answer,
@@ -142,6 +143,8 @@ export interface AgentAdapter {
    * Returns undefined when no message can be found.
    */
   readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
+  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
+  readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
 }
 
 export interface AgentRegistry {
@@ -325,6 +328,11 @@ export interface RunService {
    *      report = fsm.parseReport(output, record.protocol);
    *      current = fsm.applyReport(current, report, record.context.vars.cwd) + the new artifacts;
    *      agent steps: record.session = adapter.readSession;
+   *      nonzero agent exit: readFailure classifies terminal provider errors. Capacity failures
+   *        keep artifacts but do not apply partial reports. Schedule up to three retries with
+   *        delays of 30, 60 and 120 seconds before evaluating error edges. Save the deadline
+   *        and retry count in the run; each attempt keeps its own history record and files.
+   *        On exhaustion, take the normal error edge or fail with the provider's message.
    *      exit 0 and report.ask: fail the run when a request is already open; else push an open
    *        Request, record.asked, status waiting, pendingStepId null, no transition; after the
    *        save, run config.onRequest detached (WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
@@ -332,6 +340,9 @@ export interface RunService {
    *      otherwise transition -> pendingStepId / done / failed; record status, exitCode, report.
    *
    *  - pendingStepId set and status running and !pauseRequested:
+   *      if pendingRetry exists, wait for its deadline; pin the failed attempt's agent and
+   *        settings, resume its session when possible, retain any user answer, then clear
+   *        pendingRetry at dispatch. Retries count toward maxStepsPerRun and usage.
    *      fail if history.length >= config.maxStepsPerRun;
    *      step = resolveStep(snapshot step, current.vars); fail the run when validateStep reports
    *        problems ('step "X" cannot be dispatched with the current variables: ...');

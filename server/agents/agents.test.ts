@@ -11,6 +11,7 @@ import { loadConfig } from '../config';
 import type { AgentInvocation, AppConfig } from '../interfaces';
 import { createCatalog } from './catalog';
 import { extractClaudeResult, extractClaudeSession, withClaudeStepEnvironment } from './claude';
+import { extractCodexFailure } from './codex';
 import { createAgentRegistry, createScriptRunner, renderCommand } from './index';
 
 let tmp: string;
@@ -595,6 +596,50 @@ describe('codex adapter sessions', () => {
     assert.equal(await codex.readSession(inv), undefined);
     await writeFile(inv.logFile, 'codex\nthread.started thread_id: x\n{"type":"thread.started"}\n');
     assert.equal(await codex.readSession(inv), undefined);
+  });
+});
+
+describe('codex capacity failures', () => {
+  const message = 'Selected model is at capacity. Please try a different model.';
+  const failed = JSON.stringify({ type: 'turn.failed', error: { message } });
+
+  it('reads the observed terminal capacity error from the step log', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    await writeFile(inv.logFile, `noise\n${JSON.stringify({ type: 'error', message })}\n${failed}\n`);
+    assert.deepEqual(await codex.readFailure?.(inv), { kind: 'capacity', message });
+  });
+
+  it('accepts a structured server_overloaded code when the CLI includes one', () => {
+    assert.deepEqual(extractCodexFailure(JSON.stringify({
+      type: 'turn.failed', error: { codex_error_info: 'server_overloaded', message: 'Try later.' },
+    })), { kind: 'capacity', message: 'Try later.' });
+  });
+
+  it('ignores warnings, tool output, ordinary failures and incomplete JSON', () => {
+    for (const log of [
+      message,
+      JSON.stringify({ type: 'error', message }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'error', message } }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', aggregated_output: failed, exit_code: 1 } }),
+      JSON.stringify({ type: 'turn.failed', error: { message: 'Rate limit exceeded' } }),
+      JSON.stringify({ type: 'turn.failed', error: { message: `Test fixture: ${message}` } }),
+      'null\n42\n[]\n{"type":"turn.failed"}\n{"type":"turn.fa',
+    ]) assert.equal(extractCodexFailure(log), undefined, log);
+  });
+
+  it('uses the latest turn result, not an earlier capacity failure', () => {
+    for (const event of [
+      { type: 'turn.completed' },
+      { type: 'turn.started' },
+      { type: 'turn.failed', error: { message: 'Authentication failed' } },
+    ]) assert.equal(extractCodexFailure(`${failed}\n${JSON.stringify(event)}`), undefined);
+  });
+
+  it('returns undefined for a missing or empty log', async () => {
+    const codex = createAgentRegistry(repoConfig).get('codex');
+    assert.equal(await codex.readFailure?.(inv), undefined);
+    await writeFile(inv.logFile, '');
+    assert.equal(await codex.readFailure?.(inv), undefined);
   });
 });
 
