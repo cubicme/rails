@@ -157,6 +157,12 @@ step's message and the answer. A script step runs its script again with `WF_ANSW
 A run has at most one open request. Pause and resume answer 409 while a run waits; answer the request.
 There are no timeouts.
 
+The message a step writes above its `ASK:` line is read by someone with ADHD. The `How to finish`
+section of the prompt tells every agent to shape it after the i-have-adhd rules: the one thing to do
+first, numbered steps of one bounded action each (at most five), exactly what to report back, a time
+estimate in concrete units, one line on what works and one on what is unverified, and no preamble,
+recap or tangent.
+
 **Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
 answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
 `onRequest` in config.json is a bash line that runs detached each time a step asks, with `WF_RUN_ID`,

@@ -168,6 +168,20 @@ function renderArtifacts(s: Extract<PromptSection, { kind: 'artifacts' }>): stri
   return `# Artifacts\n\n${intro}\n\n${items}`;
 }
 
+/**
+ * How the message above an ASK line must read. The person who answers has ADHD, so the message
+ * follows the i-have-adhd output rules: action first, numbered bounded steps, one thing to report,
+ * a concrete time estimate, no preamble and no tangents. Rendered under the ASK bullet.
+ */
+const ASK_MESSAGE_SHAPE: readonly string[] = [
+  '  The person who answers has ADHD and reads your message in the inbox. Shape the message above the lines so it can be acted on:',
+  '  - First line: the one thing to do, as a command, a path or a concrete action. No preamble.',
+  '  - Steps: a numbered list, one bounded action per step, at most five.',
+  '  - Say exactly what to report back: the options you offered, or the one fact you need.',
+  '  - A time estimate in concrete units, such as "about 10 minutes".',
+  '  - One line on what already works, one on what is unverified. Nothing unrelated to the question: no recap, no closer.',
+];
+
 function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string {
   const { outcomes, outcomeRequired, artifactsDir } = s.protocol;
   const files = [
@@ -203,6 +217,7 @@ function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string
       'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
       'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
       "Never ask through your harness's own question tool: nobody is watching the terminal.",
+    ...ASK_MESSAGE_SHAPE,
   );
 
   return `# How to finish\n\n${files}\n\n${intro}\n\n${lines.join('\n')}`;

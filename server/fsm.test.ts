@@ -336,7 +336,7 @@ describe('renderPrompt', () => {
     assert.match(finish, /every file in it is passed on to the steps after you/);
   });
 
-  test('protocol: ASK is explained, with the inbox and both forms', () => {
+  test('protocol: ASK is explained, with the inbox, both forms and the shape of the message', () => {
     const finish = section(full(), 'How to finish');
     assert.ok(
       finish.includes(
@@ -350,6 +350,17 @@ describe('renderPrompt', () => {
       finish,
     );
     assert.ok(finish.indexOf('- ASK') > finish.indexOf('reserved VARS key'), 'ASK comes after the VARS lines');
+    for (const rule of [
+      'The person who answers has ADHD and reads your message in the inbox.',
+      '- First line: the one thing to do, as a command, a path or a concrete action. No preamble.',
+      '- Steps: a numbered list, one bounded action per step, at most five.',
+      '- Say exactly what to report back: the options you offered, or the one fact you need.',
+      '- A time estimate in concrete units, such as "about 10 minutes".',
+      '- One line on what already works, one on what is unverified. Nothing unrelated to the question: no recap, no closer.',
+    ]) {
+      assert.ok(finish.includes(rule), rule);
+    }
+    assert.ok(finish.indexOf('The person who answers has ADHD') > finish.indexOf('- ASK'), 'the shape follows the ASK bullet');
   });
 
   test('the rendered prompt contains no reporting lines of its own', () => {
