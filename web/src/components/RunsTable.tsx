@@ -10,7 +10,7 @@ interface Props {
   onOpen: (run: RunSummary) => void;
   /** Starts a new run like `run`; offered on failed runs only. */
   onRerun: (run: RunSummary) => void;
-  /** The id of the run being re-run now, if any. */
+  /** The id of the run being re-run now, if any. One re-run at a time: while set, every Re-run button waits. */
   rerunning?: string;
 }
 
@@ -57,7 +57,7 @@ export function RunsTable({ runs, onOpen, onRerun, rerunning }: Props) {
                   type="button"
                   className="small"
                   title="Start a new run with the same workflow, context, request and variables"
-                  disabled={rerunning === run.id}
+                  disabled={rerunning !== undefined}
                   onClick={() => onRerun(run)}
                 >
                   {rerunning === run.id ? 'Re-running...' : 'Re-run'}

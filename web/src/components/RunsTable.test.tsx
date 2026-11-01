@@ -50,3 +50,11 @@ test('the run being re-run shows it and cannot be clicked again', () => {
   );
   assert.match(html, /<button[^>]*disabled=""[^>]*>Re-running\.\.\.<\/button>/);
 });
+
+test('while one run is being re-run, no other failed row can start a re-run', () => {
+  const other: RunSummary = { ...failed, id: 'r4' };
+  const html = renderToStaticMarkup(
+    <MemoryRouter><RunsTable runs={[failed, other]} onOpen={noop} onRerun={noop} rerunning="r3" /></MemoryRouter>,
+  );
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Re-run<\/button>/);
+});
