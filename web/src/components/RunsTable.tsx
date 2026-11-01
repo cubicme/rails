@@ -1,16 +1,21 @@
 import { Link } from 'react-router-dom';
 import type { RunSummary } from '../../../shared/api';
 import { formatDateTime } from '../format';
+import { canRerun } from '../rerun';
 import { OpenableRow } from './OpenableRow';
 import { StatusBadge } from './StatusBadge';
 
 interface Props {
   runs: RunSummary[];
   onOpen: (run: RunSummary) => void;
+  /** Starts a new run like `run`; offered on failed runs only. */
+  onRerun: (run: RunSummary) => void;
+  /** The id of the run being re-run now, if any. */
+  rerunning?: string;
 }
 
-/** The runs, one row each; a click on a row opens the run. */
-export function RunsTable({ runs, onOpen }: Props) {
+/** The runs, one row each; a click on a row opens the run. A failed run can be re-run from its row. */
+export function RunsTable({ runs, onOpen, onRerun, rerunning }: Props) {
   return (
     <table className="table">
       <thead>
@@ -22,6 +27,7 @@ export function RunsTable({ runs, onOpen }: Props) {
           <th>Steps done</th>
           <th>Started</th>
           <th>Updated</th>
+          <th />
         </tr>
       </thead>
       <tbody>
@@ -45,6 +51,19 @@ export function RunsTable({ runs, onOpen }: Props) {
             <td>{run.stepsCompleted}</td>
             <td className="nowrap">{formatDateTime(run.createdAt)}</td>
             <td className="nowrap">{formatDateTime(run.updatedAt)}</td>
+            <td className="actions">
+              {canRerun(run.status) && (
+                <button
+                  type="button"
+                  className="small"
+                  title="Start a new run with the same workflow, context, request and variables"
+                  disabled={rerunning === run.id}
+                  onClick={() => onRerun(run)}
+                >
+                  {rerunning === run.id ? 'Re-running...' : 'Re-run'}
+                </button>
+              )}
+            </td>
           </OpenableRow>
         ))}
       </tbody>
