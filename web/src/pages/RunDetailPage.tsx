@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { Run } from '../../../shared/types';
 import { openRequest } from '../answer';
 import { api, errorMessage } from '../api';
@@ -15,9 +15,11 @@ import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
 import { elapsed, formatDateTime } from '../format';
 import { usePoll } from '../hooks/usePoll';
+import { canRerun, rerunInput } from '../rerun';
 
 export default function RunDetailPage() {
   const { id = '' } = useParams();
+  const navigate = useNavigate();
   const poll = usePoll(() => api.getRun(id), 2000, [id]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
@@ -69,6 +71,20 @@ export default function RunDetailPage() {
     }
   };
 
+  const rerun = async () => {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      const workflow = await api.getWorkflow(run.workflowId);
+      const started = await api.startRun(rerunInput(run, workflow));
+      navigate(`/runs/${started.id}`);
+    } catch (err) {
+      setActionError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const { status, pauseRequested } = run;
   // A waiting run can only be answered (below) or cancelled.
   const canPause = status === 'running' && !pauseRequested;
@@ -113,6 +129,16 @@ export default function RunDetailPage() {
           >
             Cancel
           </button>
+          {canRerun(status) && (
+            <button
+              type="button"
+              disabled={busy}
+              title="Start a new run with the same workflow, context, request and variables"
+              onClick={rerun}
+            >
+              Re-run
+            </button>
+          )}
         </div>
         <dl className="facts">
           <dt>Context</dt>
