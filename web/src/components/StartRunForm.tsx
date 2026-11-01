@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { Context, Vars, Workflow } from '../../../shared/types';
+import type { Context, Run, Vars, Workflow } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { contextToStart } from '../dispatch';
 import { useAgents } from '../hooks/useAgents';
@@ -37,60 +37,66 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
 
+  // The workflows and contexts are read when the form opens, and again for each re-run (and its
+  // Try again), so a re-run fills from them as stored now, not as they were when the page opened.
   useEffect(() => {
+    let current = true;
+    const read = rerunOf ? readRun(rerunOf) : undefined;
+    if (rerunOf) {
+      setFilling(true);
+      setPrefill(undefined);
+      setFillError(undefined);
+      setFillWarnings([]);
+    }
+    // The form shows as soon as the workflows and contexts are read; the run (read at the same
+    // time) fills it when it arrives.
     Promise.all([api.listWorkflows(), api.listContexts()])
-      .then(([wfs, ctxs]) => {
+      .then(async ([wfs, ctxs]) => {
+        if (!current) return;
         const sortedWfs = [...wfs].sort((a, b) => a.name.localeCompare(b.name));
         const sortedCtxs = [...ctxs].sort((a, b) => a.name.localeCompare(b.name));
         setWorkflows(sortedWfs);
         setContexts(sortedCtxs);
         setWorkflowId((cur) => cur || sortedWfs[0]?.id || '');
         setContextId((cur) => cur || contextToStart(sortedCtxs, dispatchedContextId));
-      })
-      .catch((err) => setError(errorMessage(err)));
-  }, []);
-
-  // A dispatch while the form is already open (another context's Dispatch) picks that context too.
-  useEffect(() => {
-    if (contexts && dispatchedContextId) setContextId(contextToStart(contexts, dispatchedContextId));
-  }, [contexts, dispatchedContextId]);
-
-  // A re-run (on load, or another row's Re-run while the form is open) fills the form from that run.
-  useEffect(() => {
-    if (!rerunOf || !workflows || !contexts) return;
-    let current = true;
-    setFilling(true);
-    setPrefill(undefined);
-    setFillError(undefined);
-    setFillWarnings([]);
-    api
-      .getRun(rerunOf)
-      .then((run) => {
+        if (!read) return;
+        const result = await read;
         if (!current) return;
-        const filled = rerunPrefill(run, workflows);
+        if ('error' in result) {
+          console.warn(`Re-run of ${rerunOf}: could not read the run`, result.error);
+          setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(result.error)}`);
+          // A failed fill leaves a fresh form, not part of an earlier fill.
+          setWorkflowId(sortedWfs[0]?.id ?? '');
+          setContextId(contextToStart(sortedCtxs, dispatchedContextId));
+          setRequest('');
+          return;
+        }
+        const { run } = result;
+        const filled = rerunPrefill(run, sortedWfs);
         const warnings: string[] = [];
         if (filled.missingWorkflow) warnings.push(`The workflow of run ${run.id} no longer exists; pick one.`);
-        if (!contexts.some((c) => c.id === filled.contextId)) {
+        if (!sortedCtxs.some((c) => c.id === filled.contextId)) {
           warnings.push(`The context of run ${run.id} no longer exists; pick one.`);
         }
         warnings.forEach((warning) => console.warn(`Re-run of ${run.id}: ${warning}`));
         setPrefill(filled);
         setFillWarnings(warnings);
-        setWorkflowId(filled.missingWorkflow ? (workflows[0]?.id ?? '') : filled.workflowId);
-        setContextId(contextToStart(contexts, filled.contextId));
+        setWorkflowId(filled.missingWorkflow ? (sortedWfs[0]?.id ?? '') : filled.workflowId);
+        setContextId(contextToStart(sortedCtxs, filled.contextId));
         setRequest(filled.request);
         requestField.current?.focus();
       })
-      .catch((err) => {
-        if (!current) return;
-        console.warn(`Re-run of ${rerunOf}: could not read the run`, err);
-        setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(err)}`);
-      })
+      .catch((err) => current && setError(errorMessage(err)))
       .finally(() => current && setFilling(false));
     return () => {
       current = false;
     };
-  }, [rerunOf, workflows, contexts, fillAttempt]);
+  }, [rerunOf, fillAttempt]);
+
+  // A dispatch while the form is already open (another context's Dispatch) picks that context too.
+  useEffect(() => {
+    if (contexts && dispatchedContextId) setContextId(contextToStart(contexts, dispatchedContextId));
+  }, [contexts, dispatchedContextId]);
 
   const workflow = workflows?.find((w) => w.id === workflowId);
   const missingInitial = workflow !== undefined && !workflow.initialStepId;
@@ -221,5 +227,13 @@ export function StartRunForm({ dispatchedContextId, rerunOf }: Props) {
         </button>
       </div>
     </form>
+  );
+}
+
+/** The run `runId`, or why it could not be read: the form shows the reason instead of filling. */
+function readRun(runId: string): Promise<{ run: Run } | { error: unknown }> {
+  return api.getRun(runId).then(
+    (run) => ({ run }),
+    (error: unknown) => ({ error }),
   );
 }

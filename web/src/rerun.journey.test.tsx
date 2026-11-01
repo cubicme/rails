@@ -80,11 +80,13 @@ interface Store {
   contexts: Run['context'][];
   /** Routes that answer 404 with `{ error }` instead, until removed. */
   missing: Set<string>;
+  /** Routes whose answer waits until their promise settles. */
+  held: Map<string, Promise<void>>;
 }
 
 /** The runs API: two failed runs and a done run, workflows `build` (v2) and its copy, two contexts. */
 function fakeRuns(store: Partial<Store> = {}) {
-  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>() } = store;
+  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map() } = store;
   const run = (r: Run) => () => r;
   const api = serveFakeApi({
     'GET /api/runs': () => [summary(failed), summary(otherFailed), summary(done)],
@@ -100,6 +102,7 @@ function fakeRuns(store: Partial<Store> = {}) {
   const fetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const route = `${init?.method ?? 'GET'} ${new URL(String(input), 'http://rails.test').pathname}`;
+    await held.get(route);
     if (missing.has(route)) return new Response(JSON.stringify({ error: `${route} not found` }), { status: 404 });
     return fetch(input, init);
   };
@@ -257,3 +260,52 @@ for (const run of [done, cancelled]) {
     assert.equal(button('Re-run'), undefined);
   });
 }
+
+test('Re-run reads the workflows again, so a version saved after the page opened is used', async () => {
+  const workflows = [failed.workflow, copy];
+  fakeRuns({ workflows });
+  app = await mountApp('/runs');
+  await waitFor(() => field<HTMLSelectElement>('Workflow')?.selectedOptions[0]?.textContent === 'build (v1)', 'v1');
+
+  workflows[0] = build; // saved as v2 in another tab
+  await click(button('Re-run', await waitFor(() => row('build'), 'the failed row'))!);
+  const form = await filledWith('Fix #12');
+  assert.deepEqual(form.workflow, { value: 'w1', text: 'build (v2)' });
+  assert.equal(form.old, undefined, 'a variable v2 dropped is not shown');
+  assert.equal(form.fresh, 'new', 'a variable v2 added takes its default');
+});
+
+test('a second Re-run that cannot be read clears the first fill', async () => {
+  const missing = new Set(['GET /api/runs/r4']);
+  const api = fakeRuns({ missing });
+  app = await mountApp('/runs?rerun=r1');
+
+  await filledWith('Fix #12');
+  await click(button('Re-run', await waitFor(() => row('deploy'), 'the deploy row'))!);
+  await waitFor(bannerWith('Could not fill from run r4'), 'the read failure');
+  const form = await filledWith('');
+  assert.equal(form.ticket, '', 'the workflow default, not r1\'s value');
+  assert.ok(!filledFrom('r1'), 'r1 is no longer named as the source');
+  await click(button('Start')!);
+  await waitFor(isAt('/runs/r9'), 'the new run to open');
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [
+    { workflowId: 'w1', contextId: 'c2', request: '', variables: { ticket: '', fresh: 'new' } },
+  ]);
+});
+
+test('a slow read of an earlier Re-run does not overwrite a later one', async () => {
+  let release!: () => void;
+  const held = new Map([['GET /api/runs/r1', new Promise<void>((resolve) => (release = resolve))]]);
+  fakeRuns({ held });
+  app = await mountApp('/runs?rerun=r1');
+
+  await waitFor(() => document.body.textContent?.includes('Filling from run r1'), 'the r1 read');
+  await click(button('Re-run', await waitFor(() => row('deploy'), 'the deploy row'))!);
+  await filledWith('Fix #14');
+  await act(async () => release());
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(field<HTMLTextAreaElement>('Request')?.value, 'Fix #14');
+  assert.ok(filledFrom('r4'), 'the note still links r4');
+  assert.ok(!filledFrom('r1'), 'the r1 reply is dropped');
+  assert.equal(document.body.textContent?.includes('Filling from run'), false);
+});
