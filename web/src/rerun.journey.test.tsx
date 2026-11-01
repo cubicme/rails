@@ -84,11 +84,13 @@ interface Store {
   held: Map<string, Promise<void>>;
   /** Routes whose request fails before reaching the server (a network error), until removed. */
   broken: Set<string>;
+  /** Routes the server refuses with this status and `{ error }`, until removed. */
+  refused: Map<string, number>;
 }
 
 /** The runs API: two failed runs and a done run, workflows `build` (v2) and its copy, two contexts. */
 function fakeRuns(store: Partial<Store> = {}) {
-  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map(), broken = new Set<string>() } = store;
+  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map(), broken = new Set<string>(), refused = new Map<string, number>() } = store;
   const run = (r: Run) => () => r;
   const api = serveFakeApi({
     'GET /api/runs': () => [summary(failed), summary(otherFailed), summary(done)],
@@ -106,6 +108,8 @@ function fakeRuns(store: Partial<Store> = {}) {
     const route = `${init?.method ?? 'GET'} ${new URL(String(input), 'http://rails.test').pathname}`;
     await held.get(route);
     if (broken.has(route)) throw new TypeError(`${route}: network error`);
+    const status = refused.get(route);
+    if (status) return new Response(JSON.stringify({ error: `${route} refused` }), { status });
     if (missing.has(route)) return new Response(JSON.stringify({ error: `${route} not found` }), { status: 404 });
     return fetch(input, init);
   };
@@ -420,4 +424,43 @@ test('Re-run on the same run again reads the stored workflow again and fills afr
   assert.deepEqual(form.workflow, { value: 'w1', text: 'build (v2)' });
   assert.equal(form.fresh, 'new');
   assert.equal(form.old, undefined);
+});
+
+test('a run read that fails is logged when it fails, even if the user leaves before the lists are read', async () => {
+  let release!: () => void;
+  const held = new Map([['GET /api/workflows', new Promise<void>((resolve) => (release = resolve))]]);
+  fakeRuns({ held, broken: new Set(['GET /api/runs/r1']) });
+  const warnings = recordWarnings();
+  try {
+    app = await mountApp('/runs?rerun=r1');
+    await waitFor(() => warnings.warned.some((w) => w.includes('Re-run of r1') && w.includes('GET /api/runs/r1')), 'the run failure logged while the lists are read');
+    await click(document.querySelector<HTMLElement>('nav a[href="/runs"]')!);
+    assert.equal(app.location(), '/runs');
+    await act(async () => release());
+    await waitFor(() => field('Request'), 'the plain form');
+    assert.equal(bannerWith('Could not fill')(), undefined, 'the left Re-run shows nothing on the plain form');
+  } finally {
+    warnings.restore();
+    release();
+  }
+});
+
+test('lists that cannot be read show Try again at once, while the run is still read', async () => {
+  let release!: () => void;
+  const held = new Map([['GET /api/runs/r1', new Promise<void>((resolve) => (release = resolve))]]);
+  const broken = new Set(['GET /api/workflows']);
+  fakeRuns({ held, broken });
+  const warnings = recordWarnings();
+  try {
+    app = await mountApp('/runs?rerun=r1');
+    await waitFor(bannerWith('Could not fill from run r1'), 'the list failure, before the run answers');
+    assert.ok(button('Try again'), 'Try again is offered');
+    assert.ok(warnings.warned.some((w) => w.includes('Re-run of r1') && w.includes('GET /api/workflows')), 'the list failure is logged');
+  } finally {
+    warnings.restore();
+  }
+  broken.clear();
+  release();
+  await click(button('Try again')!);
+  await filledWith('Fix #12');
 });

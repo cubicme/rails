@@ -74,59 +74,57 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
 
   // The workflows and contexts are read when the form opens, and again for each Re-run click (and
   // Try again), so a re-run fills from them as stored now, not as they were when the page opened.
-  // The run is read at the same time. A new fill starts from a blank draft, so no part of an
-  // earlier fill can be started while this one is read.
+  // The run is read at the same time. Each read logs its own failure when it fails; only the
+  // screen waits for this attempt to be the current one. A new fill starts from a blank draft, so
+  // no part of an earlier fill can be started while this one is read.
   useEffect(() => {
     let current = true;
-    const read = rerunOf ? readRun(rerunOf) : undefined;
+    const who = rerunOf ? `Re-run of ${rerunOf}` : 'Start a run';
+    const lists = readLists(who);
+    const run = rerunOf ? readRun(rerunOf, who) : undefined;
     setFillError(undefined);
     if (rerunOf) {
       setFilling(true);
       setDraft(BLANK);
       setFillWarnings([]);
     }
-    const fail = (what: string, err: unknown) => {
-      console.warn(rerunOf ? `Re-run of ${rerunOf}: could not read ${what}` : `Start a run: could not read ${what}`, err);
-    };
-    void readLists().then(async (lists) => {
+    void lists.then((read) => {
       if (!current) return;
-      if ('error' in lists) {
-        fail('the workflows and contexts', lists.error);
-        const run = read && (await read);
-        if (run && 'error' in run) fail('the run', run.error);
-        if (!current) return;
+      if ('error' in read) {
         // Without the lists nothing can be filled or picked: the form waits for Try again.
         setWorkflows(undefined);
         setContexts(undefined);
         setDraft(BLANK);
         setFillError(
           rerunOf
-            ? `Could not fill from run ${rerunOf}: ${errorMessage(lists.error)}`
-            : `Could not read the workflows and contexts: ${errorMessage(lists.error)}`,
+            ? `Could not fill from run ${rerunOf}: ${errorMessage(read.error)}`
+            : `Could not read the workflows and contexts: ${errorMessage(read.error)}`,
         );
         setFilling(false);
         return;
       }
-      const { workflows: wfs, contexts: ctxs } = lists;
-      setWorkflows(wfs);
-      setContexts(ctxs);
+      setWorkflows(read.workflows);
+      setContexts(read.contexts);
       // A form opened without a re-run keeps what the user picked; a re-run starts fresh.
-      setDraft((cur) => (cur.workflowId ? cur : freshDraft(wfs, ctxs, dispatchedContextId)));
-      if (!read) return;
-      const result = await read;
-      if (!current) return;
-      setFilling(false);
-      if ('error' in result) {
-        fail('the run', result.error);
-        setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(result.error)}`);
-        return;
-      }
-      const { draft: filled, warnings } = filledDraft(rerunPrefill(result.run, wfs), result.run.id, wfs, ctxs);
-      warnings.forEach((warning) => console.warn(`Re-run of ${result.run.id}: ${warning}`));
-      setDraft(filled);
-      setFillWarnings(warnings);
-      setFilledCount((n) => n + 1);
+      setDraft((cur) => (cur.workflowId ? cur : freshDraft(read.workflows, read.contexts, dispatchedContextId)));
     });
+    if (run) {
+      void Promise.all([lists, run]).then(([read, result]) => {
+        // A list failure is already on screen; the run cannot be filled without the lists.
+        if (!current || 'error' in read) return;
+        setFilling(false);
+        if ('error' in result) {
+          setFillError(`Could not fill from run ${rerunOf}: ${errorMessage(result.error)}`);
+          return;
+        }
+        const { workflows: wfs, contexts: ctxs } = read;
+        const { draft: filled, warnings } = filledDraft(rerunPrefill(result.run, wfs), result.run.id, wfs, ctxs);
+        warnings.forEach((warning) => console.warn(`Re-run of ${result.run.id}: ${warning}`));
+        setDraft(filled);
+        setFillWarnings(warnings);
+        setFilledCount((n) => n + 1);
+      });
+    }
     return () => {
       current = false;
     };
@@ -279,19 +277,24 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
   );
 }
 
-/** The workflows and contexts as stored now, sorted by name, or why they could not be read. */
-function readLists(): Promise<{ workflows: Workflow[]; contexts: Context[] } | { error: unknown }> {
+/** The reason `what` could not be read, logged for `who` as soon as the read fails. */
+function failed(who: string, what: string) {
+  return (error: unknown) => {
+    console.warn(`${who}: could not read ${what}`, error);
+    return { error };
+  };
+}
+
+/** The workflows and contexts as stored now, sorted by name, or why they could not be read (logged). */
+function readLists(who: string): Promise<{ workflows: Workflow[]; contexts: Context[] } | { error: unknown }> {
   const byName = <T extends { name: string }>(items: T[]) => [...items].sort((a, b) => a.name.localeCompare(b.name));
   return Promise.all([api.listWorkflows(), api.listContexts()]).then(
     ([workflows, contexts]) => ({ workflows: byName(workflows), contexts: byName(contexts) }),
-    (error: unknown) => ({ error }),
+    failed(who, 'the workflows and contexts'),
   );
 }
 
-/** The run `runId`, or why it could not be read: the form shows the reason instead of filling. */
-function readRun(runId: string): Promise<{ run: Run } | { error: unknown }> {
-  return api.getRun(runId).then(
-    (run) => ({ run }),
-    (error: unknown) => ({ error }),
-  );
+/** The run `runId`, or why it could not be read (logged): the form shows the reason instead of filling. */
+function readRun(runId: string, who: string): Promise<{ run: Run } | { error: unknown }> {
+  return api.getRun(runId).then((run) => ({ run }), failed(who, 'the run'));
 }
