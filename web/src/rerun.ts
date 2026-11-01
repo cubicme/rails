@@ -15,14 +15,13 @@ export function canRerun(status: RunStatus): boolean {
  */
 export function rerunInput(run: Run, workflow: Workflow): StartRunInput {
   const declared = new Set(workflow.variables.map((v) => v.name));
-  const variables: Record<string, string> = {};
-  for (const [name, value] of Object.entries(run.variables)) {
-    if (!declared.has(name)) continue;
-    if (typeof value !== 'string') {
-      console.warn(`Re-run of ${run.id}: start variable "${name}" is not text; it takes its default.`, value);
-      continue;
-    }
-    variables[name] = value;
-  }
+  const kept = Object.entries(run.variables).filter(([name, value]) => {
+    if (!declared.has(name)) return false;
+    if (typeof value === 'string') return true;
+    console.warn(`Re-run of ${run.id}: start variable "${name}" is not text; it takes its default.`, value);
+    return false;
+  });
+  // fromEntries defines own properties, so a variable named like an Object property (__proto__) is kept.
+  const variables: Record<string, string> = Object.fromEntries(kept);
   return { workflowId: run.workflowId, contextId: run.contextId, request: run.request, variables };
 }

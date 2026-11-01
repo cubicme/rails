@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunStatus, Workflow } from '../../shared/types';
+import { runVariables } from '../../shared/variables';
 import { canRerun, rerunInput } from './rerun';
 
 const at = '2026-10-22T00:00:00.000Z';
@@ -59,6 +60,16 @@ test('a start variable that is not text is dropped, the others are kept', () => 
     console.warn = warn;
   }
   assert.equal(warned.length, 1, 'the dropped value is logged');
+});
+
+test('a start variable named __proto__ keeps its value through the start request', () => {
+  const definitions = [{ name: '__proto__', type: 'string' as const, default: 'default' }];
+  const started = runVariables(definitions, JSON.parse('{"__proto__":"original"}'), []);
+  assert.deepEqual(started.problems, []);
+  const input = rerunInput({ ...failed, variables: started.vars }, { ...stored, variables: definitions });
+  const sent = JSON.parse(JSON.stringify(input.variables));
+  assert.equal(Object.hasOwn(sent, '__proto__'), true, 'the name is sent');
+  assert.equal(runVariables(definitions, sent, []).vars.__proto__, 'original', 'the server keeps the value');
 });
 
 test('only a failed run can be re-run', () => {
