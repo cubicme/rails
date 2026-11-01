@@ -51,6 +51,7 @@ const summary = (run: Run): RunSummary => ({
   updatedAt: run.updatedAt,
 });
 const done: Run = { ...failed, id: 'r2', status: 'done', error: undefined, request: 'Ship #11' };
+const cancelled: Run = { ...done, id: 'r3', status: 'cancelled' };
 const sameRun = { workflowId: 'w1', contextId: 'c1', request: 'Fix #12', variables: { ticket: 'T-1' } };
 
 /** The runs API with one failed and one done run; POST /api/runs answers with `started`. */
@@ -59,6 +60,7 @@ function fakeRuns(started: { status: number; body: unknown }) {
     'GET /api/runs': () => [summary(failed), summary(done)],
     'GET /api/runs/r1': () => failed,
     'GET /api/runs/r2': () => done,
+    'GET /api/runs/r3': () => cancelled,
     'GET /api/runs/r9': () => ({ ...failed, id: 'r9', status: 'running', error: undefined }),
     'GET /api/workflows/w1': () => build,
     'GET /api/workflows': () => [build],
@@ -102,3 +104,21 @@ test('a refused re-run shows why and keeps the user on the list', async () => {
   const again = button('Re-run', row('failed')!);
   assert.ok(again && !again.disabled, 'the button can be clicked again');
 });
+
+test('Re-run in the header of a failed run starts the same run again and opens it', async () => {
+  const api = fakeRuns({ status: 201, body: { id: 'r9' } });
+  app = await mountApp('/runs/r1');
+
+  await click(await waitFor(() => button('Re-run'), 'the Re-run button'));
+  await waitFor(isAt('/runs/r9'), 'the new run to open');
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [sameRun]);
+});
+
+for (const run of [done, cancelled]) {
+  test(`the page of a ${run.status} run offers no Re-run`, async () => {
+    fakeRuns({ status: 201, body: { id: 'r9' } });
+    app = await mountApp(`/runs/${run.id}`);
+    await waitFor(() => button('Cancel'), 'the run header');
+    assert.equal(button('Re-run'), undefined);
+  });
+}
