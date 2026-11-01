@@ -426,6 +426,29 @@ test('Re-run on the same run again reads the stored workflow again and fills afr
   assert.equal(form.old, undefined);
 });
 
+test('a refused Start keeps the filled form, and Start again starts it', async () => {
+  const refused = new Map([['POST /api/runs', 409]]);
+  const api = fakeRuns({ refused });
+  app = await mountApp('/runs?rerun=r1');
+
+  const form = await filledWith('Fix #12');
+  await type(form.request, 'Fix #12 again');
+  await click(button('Start')!);
+  await waitFor(bannerWith('POST /api/runs refused'), 'the refusal');
+  assert.equal(app.location(), '/runs?rerun=r1', 'the form stays open');
+  const kept = await filledWith('Fix #12 again');
+  assert.equal(kept.ticket, 'T-1', 'the filled values are kept');
+  assert.ok(filledFrom('r1'));
+  assert.equal(button('Start')?.disabled, false, 'Start is on again');
+
+  refused.clear();
+  await click(button('Start')!);
+  await waitFor(isAt('/runs/r9'), 'the new run to open');
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [
+    { workflowId: 'w1', contextId: 'c1', request: 'Fix #12 again', variables: { ticket: 'T-1', fresh: 'new' } },
+  ]);
+});
+
 test('a run read that fails is logged when it fails, even if the user leaves before the lists are read', async () => {
   let release!: () => void;
   const held = new Map([['GET /api/workflows', new Promise<void>((resolve) => (release = resolve))]]);
