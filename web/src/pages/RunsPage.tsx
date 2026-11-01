@@ -1,39 +1,24 @@
-import { useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import type { RunSummary } from '../../../shared/api';
-import { api, errorMessage } from '../api';
+import { useMemo } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { api } from '../api';
 import { AgentUsageLine } from '../components/AgentUsageLine';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { RunsTable } from '../components/RunsTable';
 import { StartRunForm } from '../components/StartRunForm';
 import { dispatchedContextId } from '../dispatch';
 import { usePoll } from '../hooks/usePoll';
-import { rerunInput } from '../rerun';
+import { rerunOf, rerunPath } from '../rerun';
 
 export default function RunsPage() {
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const location = useLocation();
+  const rerun = rerunOf(search);
   const { data, error } = usePoll(api.listRuns, 3000, []);
   const runs = useMemo(
     () => [...(data ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [data],
   );
-  const [rerunning, setRerunning] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
-
-  const rerun = async (summary: RunSummary) => {
-    setRerunning(summary.id);
-    setActionError(undefined);
-    try {
-      const run = await api.getRun(summary.id);
-      const workflow = await api.getWorkflow(run.workflowId);
-      const started = await api.startRun(rerunInput(run, workflow));
-      navigate(`/runs/${started.id}`);
-    } catch (err) {
-      setActionError(errorMessage(err));
-      setRerunning(undefined);
-    }
-  };
 
   return (
     <div className="page">
@@ -41,7 +26,6 @@ export default function RunsPage() {
       <div className="two-col runs-layout">
         <section>
           <ErrorBanner error={error} />
-          <ErrorBanner error={actionError} onDismiss={() => setActionError(undefined)} />
           {!data ? (
             <p className="muted">Loading...</p>
           ) : runs.length === 0 ? (
@@ -50,13 +34,17 @@ export default function RunsPage() {
             <RunsTable
               runs={runs}
               onOpen={(run) => navigate(`/runs/${run.id}`)}
-              onRerun={rerun}
-              rerunning={rerunning}
+              onRerun={(run) => navigate(rerunPath(run.id))}
             />
           )}
         </section>
         <aside>
-          <StartRunForm dispatchedContextId={dispatchedContextId(search)} />
+          {/* Each Re-run click is a new location (key), even for the same run: the form fills again. */}
+          <StartRunForm
+            dispatchedContextId={dispatchedContextId(search)}
+            rerunOf={rerun}
+            rerunKey={rerun ? location.key : undefined}
+          />
           <AgentUsageLine />
         </aside>
       </div>

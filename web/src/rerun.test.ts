@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunStatus, Workflow } from '../../shared/types';
 import { runVariables } from '../../shared/variables';
-import { canRerun, rerunInput } from './rerun';
+import { canRerun, rerunOf, rerunPath, rerunPrefill, startValues } from './rerun';
 
 const at = '2026-10-22T00:00:00.000Z';
 const stored: Workflow = {
@@ -40,12 +40,23 @@ const failed: Run = {
   updatedAt: at,
 };
 
-test('a re-run starts from the failed run, with the start variables the stored workflow still declares', () => {
-  assert.deepEqual(rerunInput(failed, stored), {
+test('a re-run fills the form from the failed run, with the start variables the stored workflow still declares', () => {
+  assert.deepEqual(rerunPrefill(failed, [stored]), {
     workflowId: 'w1',
     contextId: 'c1',
     request: 'Fix #12',
     variables: { ticket: 'T-1' },
+    missingWorkflow: false,
+  });
+});
+
+test('a re-run whose workflow is gone keeps the context and request, and fills no variables', () => {
+  assert.deepEqual(rerunPrefill(failed, []), {
+    workflowId: 'w1',
+    contextId: 'c1',
+    request: 'Fix #12',
+    variables: {},
+    missingWorkflow: true,
   });
 });
 
@@ -55,21 +66,41 @@ test('a start variable that is not text is dropped, the others are kept', () => 
   const warned: unknown[][] = [];
   console.warn = (...args: unknown[]) => warned.push(args);
   try {
-    assert.deepEqual(rerunInput(odd, stored).variables, { ticket: 'T-1' });
+    assert.deepEqual(rerunPrefill(odd, [stored]).variables, { ticket: 'T-1' });
   } finally {
     console.warn = warn;
   }
   assert.equal(warned.length, 1, 'the dropped value is logged');
 });
 
-test('a start variable named __proto__ keeps its value through the start request', () => {
+test('a start variable named __proto__ keeps its value through the form and the start request', () => {
   const definitions = [{ name: '__proto__', type: 'string' as const, default: 'default' }];
   const started = runVariables(definitions, JSON.parse('{"__proto__":"original"}'), []);
   assert.deepEqual(started.problems, []);
-  const input = rerunInput({ ...failed, variables: started.vars }, { ...stored, variables: definitions });
-  const sent = JSON.parse(JSON.stringify(input.variables));
+  const workflow = { ...stored, variables: definitions };
+  const prefill = rerunPrefill({ ...failed, variables: started.vars }, [workflow]);
+  const sent = JSON.parse(JSON.stringify(startValues(workflow, prefill)));
   assert.equal(Object.hasOwn(sent, '__proto__'), true, 'the name is sent');
   assert.equal(runVariables(definitions, sent, []).vars.__proto__, 'original', 'the server keeps the value');
+});
+
+test('the prefilled workflow takes the run values over its defaults; a new variable takes its default', () => {
+  const prefill = rerunPrefill(failed, [stored]);
+  assert.deepEqual(startValues(stored, prefill), { ticket: 'T-1', fresh: 'new' });
+});
+
+test('another workflow, or no prefill, takes only its defaults', () => {
+  const copy = { ...stored, id: 'w2', name: 'build (copy)' };
+  assert.deepEqual(startValues(copy, rerunPrefill(failed, [stored, copy])), { ticket: '', fresh: 'new' });
+  assert.deepEqual(startValues(stored, undefined), { ticket: '', fresh: 'new' });
+  assert.deepEqual(startValues(undefined, undefined), {});
+});
+
+test('the Runs tab is the handoff: the path carries the run, and the search gives it back', () => {
+  const path = rerunPath('r 1');
+  assert.equal(path, '/runs?rerun=r%201');
+  assert.equal(rerunOf(new URLSearchParams(path.split('?')[1])), 'r 1');
+  assert.equal(rerunOf(new URLSearchParams('context=c1')), undefined);
 });
 
 test('only a failed run can be re-run', () => {
