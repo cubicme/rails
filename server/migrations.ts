@@ -29,8 +29,9 @@
 //               agent's default (LEGACY_AGENT_MODEL of the agent its agent binding named, else of its
 //               literal agent). One model for all of them becomes the default; different models leave
 //               the default '' and each step drops the binding and names its model. A run's '' value of
-//               a model variable takes the bound steps' model (agent bindings read with the run's start
-//               values), or the variable's own default when no step binds it
+//               a model variable takes the bound steps' model, or the variable's own default when no step
+//               binds it. run.variables and current.vars are filled apart, each reading agent bindings and
+//               blanks from its own values; the snapshot follows current.vars (what the next steps use)
 //   StepRecord  { preferredAgent, agent, allocationReason, model?, effort?, driver? } becomes
 //               `runner` (agent records only) with the account the agent ran with (LEGACY_AGENT_ACCOUNT)
 // The workflow version is not bumped: a migration is not a save.
@@ -300,19 +301,23 @@ function boundVariableNames(steps: unknown[]): Set<string> {
 
 interface WorkflowParts {
   workflow: Workflow;
-  /** Model variable -> the model a '' value of it becomes in a run (see the header). */
-  fills: Map<string, string>;
+  /**
+   * Model variable -> the model a '' value of it becomes in a run whose values are `values` (see the
+   * header). Empty for a workflow already in the new shape.
+   */
+  fillsFor(values?: Obj): Map<string, string>;
   /** Old agent variables no step binds any more; removed, and their values go too. */
   dropped: Set<string>;
 }
 
 /**
- * The migrated workflow. `values` are a run's start values when `raw` is that run's snapshot: they say
- * which model variables the run left blank and which agent a bound agent variable named.
+ * The migrated workflow. `values` are a run's live values (current.vars) when `raw` is that run's
+ * snapshot: they say which model variables are blank now and which agent a bound agent variable names,
+ * so the snapshot's steps keep the models they would run next.
  */
 function migrateWorkflowParts(raw: unknown, values?: Obj): WorkflowParts {
   let wf = migrateEdges(expectObject(raw, 'workflow'));
-  const parts: WorkflowParts = { workflow: wf as unknown as Workflow, fills: new Map(), dropped: new Set() };
+  const parts: WorkflowParts = { workflow: wf as unknown as Workflow, fillsFor: () => new Map(), dropped: new Set() };
   const rawSteps: unknown[] = Array.isArray(wf.steps) ? wf.steps : [];
   let steps = mapSame(rawSteps, migrateStep);
   const stepsChanged = steps !== rawSteps;
@@ -326,28 +331,38 @@ function migrateWorkflowParts(raw: unknown, values?: Obj): WorkflowParts {
   let variables = mapSame(rawVariables, migrateVariable);
   // Only a workflow written before round 7: a new one keeps a blank default for the editor to ask about.
   if (stepsChanged || variables !== rawVariables) {
+    const migratedSteps = steps;
     const models = variables.filter(
       (def): def is Obj => isObject(def) && def.type === 'model' && typeof def.name === 'string',
     );
-    const valueOf = (def: Obj): unknown =>
-      values && Object.hasOwn(values, def.name as string) ? values[def.name as string] : def.default;
-    const blank = new Set(models.filter((def) => valueOf(def) === '').map((def) => def.name as string));
-    const settled = settleBlankModelVariables(rawSteps, steps, rawVariables, blank, values);
+    /** The blank model variables under `vals` (a missing value is the default), settled. */
+    const settleFor = (vals?: Obj) => {
+      const valueOf = (def: Obj): unknown =>
+        vals && Object.hasOwn(vals, def.name as string) ? vals[def.name as string] : def.default;
+      const blank = new Set(models.filter((def) => valueOf(def) === '').map((def) => def.name as string));
+      return { blank, settled: settleBlankModelVariables(rawSteps, migratedSteps, rawVariables, blank, vals) };
+    };
+    // A '' value: the bound steps' model; with no bound step, the variable's own default.
+    parts.fillsFor = (vals?: Obj) => {
+      const { blank, settled } = settleFor(vals);
+      const fills = new Map<string, string>();
+      for (const def of models) {
+        const name = def.name as string;
+        if (!blank.has(name) || settled.split.has(name)) continue;
+        const own = typeof def.default === 'string' && def.default.trim() !== '' ? def.default : undefined;
+        const fill = settled.agreed.get(name) ?? own;
+        if (fill !== undefined) fills.set(name, fill);
+      }
+      return fills;
+    };
+
+    const { settled } = settleFor(values);
     steps = settled.steps;
     variables = mapSame(variables, (def) =>
       isObject(def) && def.default === '' && settled.agreed.has(def.name as string)
         ? { ...def, default: settled.agreed.get(def.name as string) }
         : def,
     );
-
-    // A '' value: the bound steps' model; with no bound step, the variable's own default.
-    for (const def of models) {
-      const name = def.name as string;
-      if (!blank.has(name) || settled.split.has(name)) continue;
-      const own = typeof def.default === 'string' && def.default.trim() !== '' ? def.default : undefined;
-      const fill = settled.agreed.get(name) ?? own;
-      if (fill !== undefined) parts.fills.set(name, fill);
-    }
 
     // An old agent variable that no step binds any more (its step bound the model already) is dropped.
     const bound = boundVariableNames(steps);
@@ -570,9 +585,13 @@ function migrateValues(
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {
   const run = expectObject(raw, 'run');
-  const { workflow, fills, dropped } = isObject(run.workflow)
-    ? migrateWorkflowParts(run.workflow, isObject(run.variables) ? run.variables : undefined)
-    : { workflow: run.workflow, fills: new Map<string, string>(), dropped: new Set<string>() };
+  // The live values shape the snapshot: they are what the run's next steps resolve with.
+  const live = isObject(run.current) && isObject(run.current.vars) ? run.current.vars : undefined;
+  const start = isObject(run.variables) ? run.variables : undefined;
+  const parts: WorkflowParts = isObject(run.workflow)
+    ? migrateWorkflowParts(run.workflow, live)
+    : { workflow: run.workflow as Workflow, fillsFor: () => new Map(), dropped: new Set() };
+  const { workflow, dropped } = parts;
   const history = Array.isArray(run.history) ? run.history : [];
   if (
     workflow === run.workflow &&
@@ -587,7 +606,8 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
     ? (structuredClone(run.current) as unknown as RunContext)
     : seedCurrent(run);
   if (!Array.isArray(current.artifacts)) current.artifacts = [];
-  current.vars = migrateValues(current.vars, agentVariables, fills, dropped) as Vars;
+  // Live and start values are migrated apart, each with its own agent bindings and blank models.
+  current.vars = migrateValues(current.vars, agentVariables, parts.fillsFor(live), dropped) as Vars;
 
   const m: RecordMigration = {
     workflow,
@@ -611,7 +631,7 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
   const withAnswer = withKeyAfter(withRequests, 'requests', 'pendingAnswer', 'pendingAnswer' in run ? run.pendingAnswer : null);
   const request = typeof run.request === 'string' ? run.request : str(run.initialDispatch);
   const withRequest = withKeyAfter(withAnswer, 'context', 'request', request);
-  const variables = isObject(run.variables) ? migrateValues(run.variables, agentVariables, fills, dropped) : {};
+  const variables = start ? migrateValues(start, agentVariables, parts.fillsFor(start), dropped) : {};
   const withVariables = withKeyAfter(withRequest, 'request', 'variables', variables);
   return withKeyAfter(withVariables, 'variables', 'current', current) as unknown as Run;
 }

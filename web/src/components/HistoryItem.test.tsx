@@ -84,6 +84,9 @@ test('an attempt the broker could not serve shows its error', () => {
   assert.ok(html.includes(`<div class="error-banner">${error}</div>`), html);
   assert.equal(new Map(facts(html)).get('Runner'), 'none');
   assert.doesNotMatch(html, /badge harness|<dt>Harness<\/dt>/);
+  // Nothing ran, so there is no prompt and no log to open.
+  assert.doesNotMatch(html, />\s*Prompt\s*</);
+  assert.doesNotMatch(html, />\s*(Log|Hide log)\s*</);
 });
 
 test('a script step names no runner', () => {

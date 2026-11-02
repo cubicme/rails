@@ -749,6 +749,56 @@ describe('round 7: models instead of agents', () => {
     assert.equal(await migrateRun(fresh, artifactsDir), fresh);
   });
 
+  it('a run whose step blanked a model variable mid-run fills the live value from the live bindings', async () => {
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const snapshot = {
+      ...round6Workflow(),
+      variables: [{ name: 'm', type: 'model', default: 'sonnet' }],
+      steps: [
+        { id: 'review', name: 'Review', kind: 'agent', agent: 'claude', dispatch: 'Review', script: '', bindings: { model: 'm' }, position: { x: 0, y: 0 } },
+      ],
+    };
+    // Started with sonnet; a step then set m to '' (the agent default) for the steps after it.
+    const raw = {
+      ...migrated,
+      workflow: snapshot,
+      variables: { m: 'sonnet' },
+      current: { ...migrated.current, vars: { ...migrated.current.vars, m: '' } },
+    };
+    const run = await migrateRun(raw, artifactsDir);
+    assert.deepEqual(run.variables, { m: 'sonnet' }, 'the start value stays');
+    assert.equal(run.current.vars.m, 'opus', "the live value is the bound claude step's default");
+    assert.equal(resolveStep(run.workflow.steps[0], run.current.vars).model, 'opus');
+    assert.deepEqual(run.workflow.variables, [{ name: 'm', type: 'model', default: 'sonnet' }]);
+  });
+
+  it("a run whose step switched the bound agent mid-run gets that agent's model in the live value", async () => {
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const snapshot = {
+      ...round6Workflow(),
+      variables: [
+        { name: 'worker', type: 'agent', default: 'claude' },
+        { name: 'm', type: 'model', default: '' },
+      ],
+      steps: [
+        { id: 'build', name: 'Build', kind: 'agent', agent: 'claude', dispatch: 'Build', script: '', bindings: { agent: 'worker', model: 'm' }, position: { x: 0, y: 0 } },
+      ],
+    };
+    // Started on claude with the agent default; a step then switched worker to codex.
+    const raw = {
+      ...migrated,
+      workflow: snapshot,
+      variables: { worker: 'claude', m: '' },
+      current: { ...migrated.current, vars: { ...migrated.current.vars, worker: 'codex', m: '' } },
+    };
+    const run = await migrateRun(raw, artifactsDir);
+    // The step bound its model, so worker is no longer bound and goes; each map keeps its own agent.
+    assert.deepEqual(run.variables, { m: 'opus' });
+    assert.deepEqual(run.current.vars, { ...migrated.current.vars, m: 'gpt-6-astra' });
+    assert.deepEqual(run.workflow.variables, [{ name: 'm', type: 'model', default: 'gpt-6-astra' }]);
+    assert.equal(resolveStep(run.workflow.steps[0], run.current.vars).model, 'gpt-6-astra');
+  });
+
   it("an old step bound to an agent variable maps its model from that variable's default", () => {
     const position = { x: 0, y: 0 };
     const wf = migrateWorkflow({
