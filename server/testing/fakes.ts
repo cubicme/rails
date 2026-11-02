@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { Assignment, AttemptReport, Catalog, Effort, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
+import type { Assignment, AttemptReport, Catalog, Driver, Effort, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
 import { RESERVED_VARS } from '../../shared/types';
 import type {
   Agent,
@@ -521,15 +521,23 @@ export const FAKE_CATALOG: Catalog = {
   ],
 };
 
-/** The batch templates of testConfig(), by harness kind. */
-const FAKE_BATCH: Record<'claude' | 'codex', { run: string; resume: string }> = {
+/** The command templates of testConfig(), by harness kind and driver. */
+const FAKE_TEMPLATES: Partial<Record<HarnessKind, Partial<Record<Driver, { run: string; resume: string }>>>> = {
   claude: {
-    run: 'claude -p --output-format stream-json --verbose {model_args} < "{prompt_file}" | tee "{log_file}"',
-    resume: 'claude -p --output-format stream-json --verbose {model_args} --resume "{session}" < "{prompt_file}" | tee "{log_file}"',
+    batch: {
+      run: 'claude -p --output-format stream-json --verbose {model_args} < "{prompt_file}" | tee "{log_file}"',
+      resume: 'claude -p --output-format stream-json --verbose {model_args} --resume "{session}" < "{prompt_file}" | tee "{log_file}"',
+    },
+    interactive: {
+      run: 'claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args}',
+      resume: 'claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args} --resume "{session}"',
+    },
   },
   codex: {
-    run: 'codex exec --json {model_args} -o "{last_message_file}" - < "{prompt_file}" | tee "{log_file}"',
-    resume: 'codex exec resume --json {model_args} -o "{last_message_file}" "{session}" - < "{prompt_file}" | tee "{log_file}"',
+    batch: {
+      run: 'codex exec --json {model_args} -o "{last_message_file}" - < "{prompt_file}" | tee "{log_file}"',
+      resume: 'codex exec resume --json {model_args} -o "{last_message_file}" "{session}" - < "{prompt_file}" | tee "{log_file}"',
+    },
   },
 };
 
@@ -537,20 +545,31 @@ function bashQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** The {model_args} of broker/application/commands.ts. */
+function fakeModelArgs(kind: HarnessKind, harnessModel: string, effort: Effort | undefined): string {
+  const model = `${kind === 'codex' ? '-m' : '--model'} ${bashQuote(harnessModel)}`;
+  if (effort === undefined) return model;
+  if (kind === 'claude') return `${model} --effort ${effort}`;
+  if (kind === 'codex') return `${model} -c ${bashQuote(`model_reasoning_effort="${effort}"`)}`;
+  return `${model} --thinking ${effort}`;
+}
+
 /**
- * A broker in memory. `requestRunner` records every request, then answers from `answers` (by key)
- * when the test set one, else with `decide`. Like the broker, the same key gets the same answer again.
+ * A broker in memory. `requestRunner` records every request. The first answer for a key sticks, as with
+ * the broker: it comes from `answers` when the test set one for the key, else from `decide`, and a later
+ * change of `answers` does not change it.
  */
 export class FakeBrokerClient implements BrokerClient {
-  /** What `catalog()` serves; a test may replace or change it. */
+  /** What `catalog()` serves and `decide` reads; a test may replace or change it. */
   catalogValue: Catalog;
-  /** Answers set by the test, by request key. They win over `decide`. */
+  /** Answers set by the test, by request key. They win over `decide` for a key not yet answered. */
   readonly answers = new Map<string, Assignment>();
   readonly requests: RunnerRequest[] = [];
   readonly reports: Array<{ assignmentId: string; report: AttemptReport }> = [];
   /** When set, the next `catalog()` or `requestRunner()` throws it, then it is cleared. `report()` never throws, as the port says. */
   failNext?: Error;
-  private readonly decided = new Map<string, Assignment>();
+  /** The first answer given for each key. */
+  private readonly given = new Map<string, Assignment>();
   private assignments = 0;
 
   constructor(catalog: Catalog = FAKE_CATALOG) {
@@ -572,10 +591,11 @@ export class FakeBrokerClient implements BrokerClient {
   async requestRunner(request: RunnerRequest): Promise<Assignment> {
     this.requests.push(structuredClone(request));
     this.throwIfFailing();
-    const known = this.answers.get(request.key) ?? this.decided.get(request.key);
-    if (known !== undefined) return structuredClone(known);
-    const assignment = this.decide(request);
-    this.decided.set(request.key, structuredClone(assignment));
+    let assignment = this.given.get(request.key);
+    if (assignment === undefined) {
+      assignment = structuredClone(this.answers.get(request.key) ?? this.decide(request));
+      this.given.set(request.key, assignment);
+    }
     return structuredClone(assignment);
   }
 
@@ -584,39 +604,63 @@ export class FakeBrokerClient implements BrokerClient {
   }
 
   /**
-   * The default answer; a test may replace it. An anthropic model runs on claude with claude-work
-   * (claude-personal for a personal step), an openai model on codex with chatgpt, always with the batch
-   * driver; a pin keeps its harness and account. A model not in the catalog gets `none`.
+   * The default answer, from `catalogValue` like the broker's selection but without usage windows; a
+   * test may replace it. The harness is claude for an anthropic model and codex for an openai one (or
+   * the pinned one). It gives `none` when the harness does not run the model, does not accept the
+   * effort or lacks a need (codex has no interactive), or when no account fits: a personal step only
+   * runs on an account that serves personal, a pin included. A work step takes the first account that
+   * serves work, else the first that serves personal. The driver is interactive when the step needs it.
    */
   decide(request: RunnerRequest): Assignment {
+    const none = (reason: string): Assignment => ({ kind: 'none', reason });
     const model = this.catalogValue.models.find((m) => m.id === request.model);
-    if (model === undefined) return { kind: 'none', reason: `no harness runs model ${request.model}` };
-    const preferred: 'claude' | 'codex' = model.provider === 'anthropic' ? 'claude' : 'codex';
-    const harnessId = request.pin?.harness ?? preferred;
+    if (model === undefined) return none(`no harness runs model ${request.model}`);
+    const harnessId = request.pin?.harness ?? (model.provider === 'anthropic' ? 'claude' : 'codex');
     const harness = this.catalogValue.harnesses.find((h) => h.id === harnessId);
-    const kind = harness?.kind === 'codex' || harness?.kind === 'claude' ? harness.kind : preferred;
-    const account =
-      request.pin?.account ?? (kind === 'codex' ? 'chatgpt' : request.personal ? 'claude-personal' : 'claude-work');
-    const harnessModel =
-      harness && Object.hasOwn(harness.models, request.model) ? harness.models[request.model].id : request.model;
-    const effortArgs = request.effort === undefined
-      ? ''
-      : kind === 'claude'
-        ? ` --effort ${request.effort}`
-        : ` -c ${bashQuote(`model_reasoning_effort="${request.effort}"`)}`;
+    if (harness === undefined || !Object.hasOwn(harness.models, request.model)) {
+      return none(`${harnessId} does not run ${request.model}`);
+    }
+    const harnessModel = harness.models[request.model];
+    if (request.effort !== undefined && !harnessModel.efforts.includes(request.effort)) {
+      return none(`${harnessId} does not accept effort ${request.effort} for ${request.model}`);
+    }
+    const missing = (request.needs ?? []).filter((need) => !harness.capabilities.includes(need));
+    if (missing.length > 0) return none(`${harnessId} does not offer ${missing.join(', ')}`);
+    const driver: Driver = request.needs?.includes('interactive') ? 'interactive' : 'batch';
+    const templates = FAKE_TEMPLATES[harness.kind]?.[driver];
+    if (templates === undefined) return none(`${harnessId} has no ${driver} driver`);
+
+    const audience = request.personal ? 'personal' : 'work';
+    const usable = this.catalogValue.accounts.filter((a) => a.provider === model.provider && a.harnesses.includes(harnessId));
+    let account: string;
+    if (request.pin !== undefined) {
+      const pinned = usable.find((a) => a.id === request.pin?.account);
+      if (pinned === undefined) return none(`account ${request.pin.account} cannot run ${harnessId} for ${request.model}`);
+      if (request.personal && !pinned.serves.includes('personal')) {
+        return none(`account ${pinned.id} serves only work; a personal step cannot run on it`);
+      }
+      account = pinned.id;
+    } else {
+      const fit =
+        usable.find((a) => a.serves.includes(audience)) ??
+        (audience === 'work' ? usable.find((a) => a.serves.includes('personal')) : undefined);
+      if (fit === undefined) return none(`no ${audience} account runs ${harnessId} for ${request.model}`);
+      account = fit.id;
+    }
+
     const runner: Runner = {
       assignmentId: `asg-${++this.assignments}`,
       key: request.key,
       harness: harnessId,
-      kind,
+      kind: harness.kind,
       account,
       model: request.model,
-      harnessModel,
+      harnessModel: harnessModel.id,
       ...(request.effort !== undefined ? { effort: request.effort } : {}),
-      driver: 'batch',
+      driver,
       env: account === 'claude-personal' ? { CLAUDE_CONFIG_DIR: '/Users/test/.claude-personal' } : {},
-      command: { ...FAKE_BATCH[kind] },
-      modelArgs: `${kind === 'claude' ? '--model' : '-m'} ${bashQuote(harnessModel)}${effortArgs}`,
+      command: { ...templates },
+      modelArgs: fakeModelArgs(harness.kind, harnessModel.id, request.effort),
       reason: request.pin ? `pinned to ${harnessId} on ${account}` : `preferred: ${harnessId} on ${account}`,
       assignedAt: '2026-11-02T09:00:00.000Z',
     };

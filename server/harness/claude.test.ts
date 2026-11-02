@@ -140,12 +140,45 @@ describe('claude subshell', () => {
   it('starts claude outside any Claude Code session the server was launched from, keeping user settings', () => {
     const res = spawnSync('bash', ['-c', claude.command(inv, runner('env'))], {
       encoding: 'utf8',
-      env: { ...process.env, ...PARENT_SESSION, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' },
+      env: { ...process.env, ...PARENT_SESSION, ANTHROPIC_BASE_URL: 'https://kept.example' },
     });
     assert.equal(res.status, 0, res.stderr);
     for (const name of Object.keys(PARENT_SESSION)) assert.doesNotMatch(res.stdout, new RegExp(`^${name}=`, 'm'), name);
-    assert.match(res.stdout, /^CLAUDE_CONFIG_DIR=\/kept\/config$/m);
     assert.match(res.stdout, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
+  });
+
+  it("a work runner never inherits the personal login's config dir", () => {
+    const work = runner('env', { account: 'claude-work', env: {} });
+    const lines = claude.command(inv, work).split('\n');
+    const unset = lines.indexOf('unset CLAUDE_CONFIG_DIR');
+    assert.ok(unset > 0, 'the subshell clears the login it was started with');
+    assert.ok(unset < lines.indexOf("env"), 'before the command');
+    assert.equal(lines.filter((l) => l.startsWith('export ') && l.includes('CLAUDE_CONFIG_DIR')).length, 0, 'an empty env exports no login');
+
+    // rails started from a `claude-personal` session: the work step still runs on the default login.
+    const res = spawnSync('bash', ['-c', `${claude.command(inv, work)}\necho "after=[$CLAUDE_CONFIG_DIR]"`], {
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /^CLAUDE_CONFIG_DIR=/m);
+    assert.match(res.stdout, /^after=\[\/Users\/me\/\.claude-personal\]$/m, 'the rest of run.sh is not touched');
+  });
+
+  it('a personal runner sets its config dir after the unset', () => {
+    const personal = runner('env', { account: 'claude-personal', env: { CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal' } });
+    const lines = claude.command(inv, personal).split('\n');
+    const unset = lines.indexOf('unset CLAUDE_CONFIG_DIR');
+    const exported = lines.indexOf("export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal'");
+    assert.ok(unset > 0 && exported > unset, `unset at ${unset}, export at ${exported}`);
+    assert.ok(exported < lines.indexOf('env'), 'before the command');
+
+    const res = spawnSync('bash', ['-c', claude.command(inv, personal)], {
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_CONFIG_DIR: '/Users/me/.claude-work-elsewhere' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^CLAUDE_CONFIG_DIR=\/Users\/me\/\.claude-personal$/m);
   });
 });
 

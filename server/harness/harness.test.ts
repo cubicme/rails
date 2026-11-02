@@ -92,11 +92,40 @@ describe('renderCommand', () => {
   });
 
   it('inserts values verbatim, without $-pattern or recursive expansion', () => {
-    const odd: AgentInvocation = { promptFile: "/p/$&'s", logFile: '/l/{cwd}', lastMessageFile: '/m/$1$$', cwd: '/c' };
+    const odd: AgentInvocation = { promptFile: "/p/it's here", logFile: '/l/{cwd}', lastMessageFile: '/m/{session}', cwd: '/c' };
     assert.equal(
-      renderCommand('{prompt_file} {log_file} {last_message_file} {cwd} {model_args}', odd, '{session}', {}, 's'),
-      "/p/$&'s /l/{cwd} /m/$1$$ /c {session}",
+      renderCommand('{prompt_file} {log_file} {last_message_file} {cwd} {model_args}', odd, "'$&$1$$' {session}", {}, 's'),
+      "/p/it's here /l/{cwd} /m/{session} /c '$&$1$$' {session}",
     );
+  });
+
+  it("refuses a path that could end the template's double quotes or run a command, and keeps spaces", () => {
+    const template = 'run < "{prompt_file}" | tee "{log_file}" -o "{last_message_file}" --cd "{cwd}"';
+    const bad: [string, string][] = [
+      ['/repo/$(touch pwned)', 'contains $'],
+      ['/repo/$HOME', 'contains $'],
+      ['/repo/`id`', 'contains a backtick'],
+      ['/repo/a"b', 'contains a double quote'],
+      ['/repo/a\\b', 'contains a backslash'],
+      ['/repo/a\nb', 'contains a newline'],
+      ['/repo/a\rb', 'contains a newline'],
+    ];
+    for (const field of ['promptFile', 'logFile', 'lastMessageFile', 'cwd'] as const) {
+      const name = { promptFile: 'prompt_file', logFile: 'log_file', lastMessageFile: 'last_message_file', cwd: 'cwd' }[field];
+      for (const [value, reason] of bad) {
+        assert.throws(
+          () => renderCommand(template, { ...inv, [field]: value }, '', {}),
+          (err: Error) => err.message === `unsafe path for {${name}}: ${reason}`,
+          `${field} ${JSON.stringify(value)}`,
+        );
+      }
+    }
+    // The adapters refuse it too, before any command exists.
+    assert.throws(() => harnesses.get('claude').command({ ...inv, cwd: '/repo/$(id)' }, claudeRunner({ command: { run: 'cd "{cwd}" {model_args}' } })), /^Error: unsafe path for \{cwd\}: contains \$$/);
+    assert.throws(() => harnesses.get('codex').command({ ...inv, promptFile: '/p/`id`' }, codexRunner()), /^Error: unsafe path for \{prompt_file\}: contains a backtick$/);
+
+    const spaced: AgentInvocation = { promptFile: '/My Files/prompt.md', logFile: "/it's/log.txt", lastMessageFile: '/a b/last.md', cwd: '/c d' };
+    assert.equal(renderCommand(template, spaced, '', {}), `run < "/My Files/prompt.md" | tee "/it's/log.txt" -o "/a b/last.md" --cd "/c d"`);
   });
 
   it('leaves unknown braces alone', () => {

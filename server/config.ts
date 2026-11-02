@@ -280,48 +280,45 @@ function isLoopback(hostname: string): boolean {
 /**
  * `broker` is optional and defaults to the local broker. Its url must be http or https on this machine:
  * rails sends runner requests only to a broker on the same machine. No user or password (fetch refuses
- * them), and no query or fragment, since rails appends the route to the url.
+ * them), and no query or fragment, since rails appends the route to the url. A problem names only the
+ * rule, never the value: a url may hold a password.
  */
 function parseBroker(raw: unknown, problems: string[]): AppConfig['broker'] {
   const broker = { url: DEFAULT_BROKER_URL };
   if (raw === undefined) return broker;
   if (!isObject(raw)) {
-    problems.push(`broker must be an object with a url (got ${show(raw)})`);
+    problems.push('broker must be an object with a url');
     return broker;
   }
   for (const key of Object.keys(raw)) {
     if (key !== 'url') problems.push(`broker.${key} is not a known setting (expected: url)`);
   }
   const { url } = raw;
-  const expected = `an http or https URL on this machine, such as ${DEFAULT_BROKER_URL}`;
   if (url === undefined) {
-    problems.push(`broker.url is missing (expected ${expected})`);
+    problems.push(`broker.url is missing (expected an http or https URL on this machine, such as ${DEFAULT_BROKER_URL})`);
     return broker;
   }
   if (!isNonEmptyString(url)) {
-    problems.push(`broker.url must be ${expected} (got ${show(url)})`);
+    problems.push(`broker.url must be a non-empty string, such as ${DEFAULT_BROKER_URL}`);
     return broker;
   }
   let parsed: URL;
   try {
     parsed = new URL(url.trim());
   } catch {
-    problems.push(`broker.url must be ${expected} (got ${show(url)})`);
+    problems.push('broker.url is not a valid URL');
     return broker;
   }
-  // A problem never repeats a password from the url.
-  const hasLogin = parsed.username !== '' || parsed.password !== '';
-  const got = show(hasLogin ? `${parsed.protocol}//${parsed.host}${parsed.pathname}` : url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    problems.push(`broker.url must use http or https (got ${got})`);
+    problems.push('broker.url must use http or https');
   } else if (!isLoopback(parsed.hostname)) {
     problems.push(
-      `broker.url must point to this machine (localhost, 127.0.0.0/8 or [::1]); rails sends runner requests only to a local broker (got ${got})`,
+      'broker.url must point at this machine (localhost, 127.x.x.x or [::1]); rails sends runner requests only to a local broker',
     );
-  } else if (hasLogin) {
-    problems.push(`broker.url must not carry a user or password (got ${got})`);
+  } else if (parsed.username !== '' || parsed.password !== '') {
+    problems.push('broker.url must not carry a user or password');
   } else if (parsed.search !== '' || parsed.hash !== '') {
-    problems.push(`broker.url must not have a query or a fragment (got ${got})`);
+    problems.push('broker.url must not have a query or a fragment');
   } else {
     // As the parser writes it, so a bare `?` or `#` is gone before rails appends a route.
     broker.url = `${parsed.origin}${parsed.pathname}`;

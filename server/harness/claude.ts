@@ -19,8 +19,8 @@ const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
 /**
  * Session variables of a Claude Code session the server or the tmux server may have been
  * started from. They would make the step's claude start as that session's SDK child, which
- * has no interactive tool set (no Artifact). User settings (CLAUDE_CONFIG_DIR, ANTHROPIC_*) stay:
- * CLAUDE_CONFIG_DIR picks the account's login, so it must never be in this list.
+ * has no interactive tool set (no Artifact). User settings (ANTHROPIC_*) stay. CLAUDE_CONFIG_DIR
+ * is not in this list: it is the account selector, cleared on its own (see ACCOUNT_SELECTOR).
  */
 export const PARENT_SESSION_VARIABLES: readonly string[] = [
   'CLAUDECODE',
@@ -37,19 +37,28 @@ export const PARENT_SESSION_VARIABLES: readonly string[] = [
 ];
 
 /**
+ * The variable that picks claude's login. The broker picks the account, so the value the server
+ * was started with (a personal session's, say) never reaches a step: it is unset in the subshell,
+ * and only a runner whose env names it (a personal runner) sets it again.
+ */
+const ACCOUNT_SELECTOR = 'CLAUDE_CONFIG_DIR';
+
+/**
  * Runs a rendered claude command (either driver) in a subshell that has the repo's bin/
  * first on PATH (so a template can name `claude-step` without a path), CLAUDE_STEP_NODE
- * set to this server's node (the wrapper runs the Stop hook with it), and no variables of
- * a parent Claude Code session. The whole rendered command, the runner's env export line
- * included, is inside the subshell and after the `unset`, so the account's CLAUDE_CONFIG_DIR is
- * set, any bash command list works, every command in it sees the environment, the exit status
- * is the template's, and nothing leaks into the rest of run.sh. The command gets lines of its
- * own, so a trailing comment cannot swallow the closing parenthesis.
+ * set to this server's node (the wrapper runs the Stop hook with it), no variables of a
+ * parent Claude Code session and no inherited CLAUDE_CONFIG_DIR. The whole rendered command,
+ * the runner's env export line included, is inside the subshell and after both `unset` lines,
+ * so the step runs exactly the runner's login, any bash command list works, every command in
+ * it sees the environment, the exit status is the template's, and nothing leaks into the rest
+ * of run.sh. The command gets lines of its own, so a trailing comment cannot swallow the
+ * closing parenthesis.
  */
 export function withClaudeStepEnvironment(command: string): string {
   return [
     '(',
     `unset ${PARENT_SESSION_VARIABLES.join(' ')}`,
+    `unset ${ACCOUNT_SELECTOR}`,
     `export PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}`,
     command,
     ')',

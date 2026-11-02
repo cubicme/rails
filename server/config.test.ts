@@ -102,26 +102,32 @@ describe('loadConfig', () => {
       'http://[::ffff:7f00:1]:3002/broker',
       'http://foo.localhost:3002/broker',
     ]) {
-      assert.match(
-        problems({ ...valid(), broker: { url } }),
-        /broker\.url must point to this machine \(localhost, 127\.0\.0\.0\/8 or \[::1\]\)/,
-        url,
-      );
+      const message = problems({ ...valid(), broker: { url } });
+      assert.match(message, /broker\.url must point at this machine \(localhost, 127\.x\.x\.x or \[::1\]\)/, url);
+      assert.ok(!message.includes(url), url);
     }
     assert.match(problems({ ...valid(), broker: { url: 'ftp://127.0.0.1/broker' } }), /broker\.url must use http or https/);
     assert.match(problems({ ...valid(), broker: { url: 'file:///tmp/broker' } }), /broker\.url must use http or https/);
-    assert.match(problems({ ...valid(), broker: { url: 'not a url' } }), /broker\.url must be an http or https URL on this machine/);
-    assert.match(problems({ ...valid(), broker: { url: '' } }), /broker\.url must be an http or https URL/);
-    assert.match(problems({ ...valid(), broker: { url: 3002 } }), /broker\.url must be an http or https URL/);
+    assert.match(problems({ ...valid(), broker: { url: 'not a url' } }), /broker\.url is not a valid URL/);
+    assert.match(problems({ ...valid(), broker: { url: '' } }), /broker\.url must be a non-empty string/);
+    assert.match(problems({ ...valid(), broker: { url: 3002 } }), /broker\.url must be a non-empty string/);
   });
 
-  it('a broker url with a login, a query or a fragment is refused, and a password is never repeated', () => {
-    const message = problems({ ...valid(), broker: { url: 'http://rails:hunter2@127.0.0.1:3002/broker' } });
-    assert.match(message, /broker\.url must not carry a user or password \(got "http:\/\/127\.0\.0\.1:3002\/broker"\)/);
-    assert.ok(!message.includes('hunter2'));
-    assert.ok(!problems({ ...valid(), broker: { url: 'http://rails:hunter2@example.com/broker' } }).includes('hunter2'));
-    assert.match(problems({ ...valid(), broker: { url: 'http://127.0.0.1:3002/broker?x=1' } }), /broker\.url must not have a query or a fragment/);
-    assert.match(problems({ ...valid(), broker: { url: 'http://127.0.0.1:3002/broker#top' } }), /broker\.url must not have a query or a fragment/);
+  it('a broker url problem never repeats the url, so a password in it stays out of the error', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['http://rails:hunter2@127.0.0.1:3002/broker', /broker\.url must not carry a user or password/],
+      ['http://rails:hunter2@example.com/broker', /broker\.url must point at this machine/],
+      ['http://rails:hunter2@127.0.0.1:99999/broker', /broker\.url is not a valid URL/],
+      ['ftp://rails:hunter2@127.0.0.1/broker', /broker\.url must use http or https/],
+      ['http://127.0.0.1:3002/broker?token=hunter2', /broker\.url must not have a query or a fragment/],
+      ['http://127.0.0.1:3002/broker#hunter2', /broker\.url must not have a query or a fragment/],
+    ];
+    for (const [url, rule] of cases) {
+      const message = problems({ ...valid(), broker: { url } });
+      assert.match(message, rule, url);
+      assert.ok(!message.includes('hunter2'), url);
+    }
+    assert.ok(!problems({ ...valid(), broker: 'http://rails:hunter2@127.0.0.1:3002/broker' }).includes('hunter2'));
   });
 
   it('an unknown key under broker is a problem', () => {
