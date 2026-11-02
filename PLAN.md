@@ -860,3 +860,353 @@ export class MemorySettings implements SettingsStore { constructor(initial?: Set
 6. Old runs in `data/runs` show rule names after restart and their files gain `title`, `titleSetBy` and `jobs`.
 7. Remove twg from PATH, start a bare ticket run: named by the key within the lookup timeout; the job still runs.
 8. Set the name step's timeout to 1000 ms with a slow model: the job is killed and failed; the run is unaffected.
+
+## Round 7: the model broker
+
+**Goal (repeat it at every wave):** one separate service, the **broker**, owns every provider, model,
+harness and account. A step names a model, an effort and flags (personal, interactive). The broker
+picks the harness and the account, checks what is left on each account, and hands rails a runner.
+The broker shows the availability of every account (session, week, Fable week; whatever the provider
+reports). The old agent, model, effort and driver selector goes away. Nothing else in rails learns
+about accounts or usage.
+
+Decisions taken with the user on 2026-11-02:
+
+- The broker is a **separate process** in this repo (`broker/`, port 3002, `broker.json`, own tests).
+  Rails and the web are clients over HTTP. Rails keeps thin per-harness-kind adapters that render the
+  runner's command and read the logs.
+- Branch from main. The unmerged `feat/token-usage-tracking` branch is ignored, but the runner contract
+  must let an attempt **report its token usage** (`AttemptReport.tokens`, `HarnessAdapter.readTokenUsage`).
+- A step picks **model + effort + flags**. The harness is hidden. The `agent` variable type goes away.
+- Accounts: a **personal** step never runs on a work-only account. A **work** step prefers work accounts
+  and falls back to a personal account when they are exhausted; the reason is recorded.
+- Usage windows are **open-ended data**: the broker shows what each provider reports. Claude: the free
+  OAuth usage endpoint (`/api/oauth/usage`) lists session, week and a scoped Fable week. Codex: one weekly
+  window and per-model availability. No local dispatch counter and no local quota any more; the broker
+  keeps every assignment and its report as history.
+- All accounts that can run the model exhausted: the broker answers **none**; rails fails the step
+  (error edge when there is one, else the run fails). No fallback model.
+- Name: **broker**. "Ask the broker for a runner."
+
+### Gaps found in the code (not in the request)
+
+1. Today a fallback agent drops the step's model and keeps the effort only when listed. The broker replaces this
+   with one clear rule: no runner for the model means the step fails.
+2. Continuations and retries pin the agent so a session can be resumed. The runner must be pinnable:
+   `RunnerRequest.pin` fixes harness and account; the broker still checks availability.
+3. The usage probe in usage-dashboard sends a billed message and gets 429 when the account is out. The OAuth
+   usage endpoint is free and lists every limit, Fable included. The broker uses that. Codex usage also lists
+   `model_usage[model].available`, so a model can be unavailable while the account has room.
+4. Keychain reads (`security find-generic-password`) can block on an unlock prompt. Every usage read runs
+   under a timeout; a failed read makes the account "unknown", not "down".
+5. `AgentId` is a closed union (`'claude' | 'codex'`) baked into shared/types, config validation, the store and the
+   UI. Old runs (42 in data/runs) carry `agent` on every step record; they must stay readable.
+6. Round 6 (settings, system steps) is planned, not built. System steps will ask the broker like any step; nothing
+   in this round blocks that.
+7. The repo is on GitLab, not GitHub: "draft PR" means a draft merge request made with `glab`.
+8. `pi` is installed (1.2.0) with the openai-codex provider ready and the anthropic provider not logged in. Its
+   `--mode json` output is not yet known, so the pi harness gets a config shape now and an adapter in a later round.
+9. Security: usage responses carry the user's email and account id (codex); the broker never returns or logs a
+   credential, an email or an account id, binds to 127.0.0.1 only, and refuses a `CODEX_USAGE_URL`-style override
+   that points off the machine. Model ids keep the `MODEL_ID` character rule before they reach a command line.
+
+### Rails contracts: before and after
+
+| Area | Before | After |
+|---|---|---|
+| Vocabulary | `Effort`, `Driver` in shared/types | owned by `shared/broker.ts`; shared/types re-exports them |
+| Step | `agent: AgentId`, `model?`, `effort?`, `driver?` | `model: string` (required for agent steps), `effort?`, `personal?: boolean`, `needs?: Capability[]`; no `agent`, no `driver` |
+| Bindable fields | agent, model, effort, dispatch, script | model, effort, dispatch, script |
+| VariableType | string, agent, model, effort | string, model, effort |
+| StepRecord | `preferredAgent`, `agent`, `allocationReason`, `model`, `effort`, `driver` | `runner?: RunnerRecord` = Pick<Runner, assignmentId, harness, kind, account, model, harnessModel, effort, driver, reason>; absent for script steps |
+| Validation | `validateWorkflow(input, agents: Agent[], values?)` | `validateWorkflow(input, catalog: Catalog, values?)`: the model exists; the effort is one the model has; every need is offered by a harness that runs the model; a personal step has an account that serves personal for the model's provider |
+| Config | `agents`, `fallback`, `weeklyQuota` | `broker: { url: string }` (default `http://127.0.0.1:3002/broker`) |
+| Server ports | `AgentCatalog`, `AgentAllocator`, `AgentRegistry`, `AgentAdapter` | `BrokerClient`, `HarnessAdapters`, `HarnessAdapter` (keyed by `HarnessKind`) |
+| API | `GET /agents`, `GET /agents/usage` | removed; the web reads the broker through the Vite proxy `/broker` |
+| Engine dispatch | allocate, settingsFor, adapter by agent, recordUsage | `requestRunner({ key: runId/index, model, effort, personal, needs, pin? })`; `none` fails the step; after the step: `report(assignmentId, { status, exitCode, failure, tokens, finishedAt })`, best effort |
+| Continuation, retry | pin agent + settings from the record | `pin: { harness, account }` + model and effort from `record.runner`; a fresh runner is requested, so the templates are current |
+| Migration (read time) | — | step `agent` → `model` when the step had none: claude → `opus`, codex → `gpt-6-astra` (keeps old claude steps off the scoped Fable week); `driver: interactive` → `needs: ['interactive']`; an `agent` variable → a `model` variable with the mapped default, and its bindings follow; record `agent` → `runner` with account claude → `claude-work`, codex → `chatgpt`, reason = old `allocationReason` |
+| Web | `useAgents()`, `AgentUsageLine`, Agent and Driver selects | `BrokerPort` input port (`web/src/ports/broker.ts`), one HTTP adapter, `useCatalog()`, `useAvailability()`; Model select grouped by provider, Effort from the model, Personal and Interactive checkboxes; `AvailabilityPanel` with one bar per window per account; the run page shows harness, account and model per attempt |
+
+New server interfaces (server/interfaces.ts):
+
+```ts
+export interface BrokerClient {
+  /** Cached for 60 s; a failed read throws with the broker's error text. */
+  catalog(): Promise<Catalog>;
+  requestRunner(request: RunnerRequest): Promise<Assignment>;
+  /** Never throws: a failed report is logged. */
+  report(assignmentId: string, report: AttemptReport): Promise<void>;
+}
+export interface HarnessAdapter {
+  kind: HarnessKind;
+  /** Renders runner.command.run with the invocation, runner.modelArgs and runner.env; wraps it for the kind. */
+  command(inv: AgentInvocation, runner: Runner): string;
+  /** Undefined when the runner has no resume template or `session` is not /^[A-Za-z0-9_-]+$/. */
+  resumeCommand(inv: AgentInvocation, runner: Runner, session: string): string | undefined;
+  readSession(inv: AgentInvocation): Promise<string | undefined>;
+  readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
+  readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
+  /** The attempt's token counts from the log, when the log has them. The token branch fills this in. */
+  readTokenUsage?(inv: AgentInvocation): Promise<TokenUsage | undefined>;
+}
+export interface HarnessAdapters { get(kind: HarnessKind): HarnessAdapter }
+```
+
+### The broker
+
+Layout (`broker/`):
+
+```
+broker/README.md
+broker/index.ts                   composition root: broker.json -> modules -> HTTP on 127.0.0.1:3002
+broker/config.ts                  loads and validates broker.json; every problem reported at once
+broker/domain/catalog.ts          builds the Catalog from config; which harness runs which model with which needs
+broker/domain/availability.ts     windows -> is this account exhausted for this model?
+broker/domain/selection.ts        the policy: request + catalog + availability -> decision (pure)
+broker/domain/events.ts           RunnerDecided | NoRunnerAvailable (what selection returns)
+broker/application/ports.ts       BrokerService (input), UsageSource, AssignmentStore, Clock, Ids (output)
+broker/application/broker.ts      BrokerService: validate, serialize, decide, attach command + env, store
+broker/application/commands.ts    per HarnessKind: model and effort flags for {model_args} (pure)
+broker/infra/usage/claudeOauth.ts GET api.anthropic.com/api/oauth/usage with the keychain token -> windows
+broker/infra/usage/codex.ts       GET chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json -> windows
+broker/infra/usage/keychain.ts    `security find-generic-password -s <service> -w` under a timeout; service name
+                                  for a CLAUDE_CONFIG_DIR login = "Claude Code-credentials-" + sha256(dir)[0:8]
+broker/infra/usage/cache.ts       per-account TTL cache; one refresh in flight per account
+broker/infra/assignments.ts       sqlite (node:sqlite) at data/broker/broker.sqlite; one table of assignments
+broker/config.types.ts            the loaded shape of broker.json (coordinator)
+broker/infra/http.ts              express router for the contract in shared/broker.ts
+broker/testing/fakes.ts           FakeUsageReader, FakeUsageSource, MemoryAssignmentStore, FixedClock, SequenceIds
+broker.json                       the catalog and the accounts (no secrets)
+```
+
+`broker.json` shape:
+
+```json
+{
+  "port": 3002,
+  "usageTtlMs": 300000,
+  "usageTimeoutMs": 5000,
+  "models": [
+    { "id": "fable",  "provider": "anthropic", "label": "Fable" },
+    { "id": "opus",   "provider": "anthropic", "label": "Opus" },
+    { "id": "sonnet", "provider": "anthropic", "label": "Sonnet" },
+    { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra" },
+    { "id": "gpt-6-luna",  "provider": "openai", "label": "GPT-6 Luna" },
+    { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol" },
+    { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol" }
+  ],
+  "harnesses": {
+    "claude": {
+      "kind": "claude", "label": "Claude Code",
+      "drivers": { "batch": { "command": "...", "resume": "..." }, "interactive": { "command": "...", "resume": "..." } },
+      "defaultDriver": "batch",
+      "capabilities": ["interactive", "resume"],
+      "models": { "fable": { "id": "fable", "efforts": ["low", "medium", "high", "xhigh", "max"] }, "opus": { "..." : "..." } }
+    },
+    "codex": {
+      "kind": "codex", "label": "Codex",
+      "drivers": { "batch": { "command": "...", "resume": "..." } },
+      "defaultDriver": "batch",
+      "capabilities": ["resume"],
+      "models": { "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] } }
+    }
+  },
+  "accounts": [
+    { "id": "claude-work",     "label": "Claude (work)",     "provider": "anthropic", "serves": ["work"],
+      "harnesses": ["claude"], "env": {}, "usage": { "kind": "claude-oauth" } },
+    { "id": "claude-personal", "label": "Claude (personal)", "provider": "anthropic", "serves": ["personal"],
+      "harnesses": ["claude"], "env": { "CLAUDE_CONFIG_DIR": "~/.claude-personal" },
+      "usage": { "kind": "claude-oauth", "configDir": "~/.claude-personal" } },
+    { "id": "chatgpt", "label": "ChatGPT", "provider": "openai", "serves": ["work", "personal"],
+      "harnesses": ["codex"], "env": {}, "usage": { "kind": "codex" } }
+  ]
+}
+```
+
+The command templates are today's `config.json` templates, moved. `Model.efforts` is computed (the union over
+harnesses). `~` in `env` values and `configDir` is the home directory; the broker expands it before it hands
+out `env`, and the keychain service name is hashed on the expanded path, as Claude Code does.
+
+#### The rules (domain, pure, tested in business terms)
+
+Exhausted (`availability.ts`): an account is exhausted **for a model** when any window with `exhausted: true`
+applies to it: an unscoped window applies to every model; a scoped window applies when `scopeModel` equals the
+model's label (case-insensitive). A model listed in `unavailableModels` is exhausted on that account. An account
+with `error` (usage unknown) is not exhausted. Claude: a limit is exhausted when `is_active` is true or `percent >= 100`;
+`severity` maps as given. Codex: the weekly window is exhausted when `limit_reached` is true, `allowed` is false or
+`used_percent >= 100`; `model_usage[model].available === false` puts the model in `unavailableModels`.
+
+Selection (`selection.ts`), in order; the first runner wins; every skip has a reason that ends up in `reason`
+or in the `none` text:
+
+1. Harnesses that run the model, accept the effort for it (absent effort always fits) and have every need.
+   `pin` narrows to that harness. None → `none: no harness runs <model> with <needs/effort>`.
+2. Candidates are (harness, account) pairs: for each fitting harness in catalog order, the accounts of the model's
+   provider that list the harness, in catalog order. A personal request keeps only accounts serving `personal`.
+   A work request orders the pairs in two groups: first every pair whose account serves `work` (harness order
+   inside the group), then every pair whose account serves only `personal`. So a work account on a later harness
+   beats a personal account on an earlier one: the personal account is the last resort, as decided. A personal
+   pick carries the reason `work accounts exhausted; using personal account <id>` (or `no work account runs
+   <model>; ...`). `pin` narrows to that harness and account; a pin never lifts the personal rule.
+3. Skip accounts exhausted for the model. The first left is the runner: driver = `interactive` when needed, else
+   the harness default; `harnessModel` from the harness; `reason` says which rule picked it.
+4. Nothing left → `none`, listing each account and why. `retryAt` is the earliest time some account has room again:
+   an account blocked by several windows has room when the last of them resets; an account blocked by a window
+   without `resetsAt`, or by `unavailableModels`, gives no time.
+
+The application service (`broker.ts`) adds `env` (expanded), the driver's `command` templates, `modelArgs` from
+`commands.ts`, an id and a time; stores the record; returns it. Request handling is serialized in one queue so
+requests are decided one after the other and a key is never stored twice. The broker has no local quota, so the
+queue does not stop two steps from landing on the same account; the provider's usage decides. A known `key`
+returns the stored assignment before anything else, even validation: a replay after a config change must get
+the same answer. The `resume` capability means every driver of the harness has a resume template (the loader
+refuses otherwise), so a need is a truth about the harness, whatever driver is picked.
+
+Business tests (each one a named test):
+
+- a personal step never runs on the work account, even when the personal account is exhausted (then `none`)
+- a work step runs on the work account while it has room, and on the personal account when the work account is
+  exhausted, with the reason recorded
+- a fable step gets `none` when only the Fable week is exhausted, while an opus step on the same account runs
+- a step that needs the Artifact tool gets claude with the interactive driver; one that needs a skill no harness
+  has gets `none`
+- codex says gpt-6-astra is unavailable: an astra step gets `none`; a luna step runs
+- the same key asked twice returns the same runner, even after the account became exhausted in between
+- a pinned continuation keeps its harness and account, and gets `none` when that account is exhausted
+- usage that cannot be read counts as available, and the availability lists the error
+- two requests in flight for the last available account are decided one after the other
+- the catalog never contains command templates, env values, emails or tokens
+- a report with tokens is kept with its assignment and listed; a repeat replaces it
+
+### Phases and waves
+
+Every wave: one branch off the previous wave, one **draft merge request** on GitLab (`glab mr create --draft`)
+targeting the integration branch `feat/rearch`; commit at each step of the wave; push at the end; a codex review
+(`codex exec -m gpt-6-astra -c model_reasoning_effort=xhigh`) on the MR diff; blockers go back to the implementer;
+no blocker → mark ready. The goal above is repeated at the top of every wave brief. `npm run typecheck` and
+`npm test` are green at the end of every wave. The final MR is `feat/rearch` → `main`.
+
+Implementation by Opus subagents, one per module, disjoint files. The coordinator writes contracts, briefs,
+integrates and runs the end-to-end checks.
+
+**Phase 1: the broker service (no rails change)**
+
+Wave 1.1, contract and domain (~16 files):
+`shared/broker.ts` (coordinator), `broker/application/ports.ts` (coordinator), `broker/config.ts` + test,
+`broker.json`, `broker/domain/{catalog,availability,selection,events}.ts` + tests (agent A),
+`broker/application/{broker,commands}.ts` + tests, `broker/testing/fakes.ts` (agent B),
+`package.json` (`dev:broker`, test globs), `tsconfig.json` include, `broker/README.md` (coordinator).
+Done when: the business tests above pass against fakes; `node --import tsx broker/index.ts` is not needed yet.
+
+Wave 1.2, usage sources and HTTP (~16 files):
+`broker/infra/usage/{claudeOauth,codex,keychain,cache}.ts` + tests + `testdata/` fixtures (agent C),
+`broker/infra/{assignments,http}.ts` + tests, `broker/index.ts` (agent D),
+`web/vite.config.ts` proxy `/broker` → `BROKER_PORT ?? 3002`, `package.json` `dev` runs api, broker and web (coordinator).
+Done when: `npm run dev:broker` answers `/broker/availability` with the three accounts and real windows,
+`/broker/catalog`, and a `POST /broker/runners` for fable returns the personal account while the work account is
+at its 5h limit (as it is today), with the reason.
+
+**Phase 2: rails asks the broker**
+
+Wave 2.1, shared contracts and harness adapters (~16 files):
+`shared/types.ts` (Step, StepRecord, variables; `Agent`, `AgentId`, `AGENT_IDS` kept as deprecated shims until 3.2),
+`shared/validate.ts` + test, `shared/variables.ts` + test (agent E),
+`server/migrations.ts` + test, `server/store.ts` (agent F),
+`server/interfaces.ts` (coordinator), `server/harness/{index,claude,codex,shell}.ts` + tests (moved from
+`server/agents/`, keyed by kind, taking a `Runner`), `server/brokerClient.ts` + test (agent G).
+Done when: old workflows and runs in `data/` load with the new shapes; adapters render a runner's command.
+
+Wave 2.2, engine and API (~16 files):
+`server/engine.ts` + test, `server/continuation.ts` + test, `server/retries.ts` (agent H),
+`server/api.ts` + test, `server/index.ts`, `server/config.ts` + test, `config.json`, `server/testing/fakes.ts`
+(`FakeBrokerClient`), `server/journeys.test.ts`, `server/claude-step.journey.test.ts` (agent I),
+delete `server/allocator.ts`, `server/agents/catalog.ts`, `server/agents/index.ts` + their tests (coordinator).
+Done when: a real run with a fable step and a codex step goes through the broker; the records show
+harness, account, model and reason; the broker lists the reports; a step asking for an exhausted model takes its
+error edge.
+
+**Phase 3: the web**
+
+Wave 3.1, the step picker (~16 files):
+`web/src/ports/broker.ts`, `web/src/adapters/brokerHttp.ts`, `web/src/hooks/{useCatalog,useAvailability}.ts`,
+`web/src/BrokerContext.tsx` (agent J),
+`web/src/flow/{convert,bindings}.ts` + tests, `web/src/components/{StepPanel,VariableValueInput}.tsx` + tests,
+`web/src/components/StartRunForm.tsx`, `web/src/pages/WorkflowEditorPage.tsx`, `web/src/flow/StepNodeView.tsx` (agent K).
+Done when: the editor offers models grouped by provider, efforts of the model, Personal and Interactive; saving
+a step with an unknown model is refused with the catalog's message.
+
+Wave 3.2, availability and cleanup (~16 files):
+`web/src/components/AvailabilityPanel.tsx` + test (replaces `AgentUsageLine`), `web/src/components/HistoryItem.tsx`,
+`web/src/pages/{RunsPage,RunDetailPage}.tsx`, journey tests (agent L);
+remove the deprecated shims (`Agent`, `AgentId`, `AGENT_IDS`, `useAgents`, `/api/agents`), `README.md`, this plan's
+"Verified" notes (coordinator).
+Done when: the Runs page shows one bar per window per account with the reset time; the run page shows which
+account ran each attempt; nothing imports the old names.
+
+**Phase 4 (later, not in this round):** the pi harness (adapter for `pi -p --mode json`), the tmux status line
+reading `/broker/availability`, a cool-down for a model after a capacity failure report.
+
+### Factories (exact export names)
+
+```ts
+// broker/config.ts
+export function loadBrokerConfig(path: string): BrokerConfig
+// broker/domain/catalog.ts
+export function buildCatalog(config: BrokerConfig): Catalog
+export function harnessesFor(catalog: Catalog, request: Pick<RunnerRequest, 'model' | 'effort' | 'needs' | 'pin'>): { fit: Harness[]; skipped: string[] }
+// broker/domain/availability.ts
+export function exhaustedFor(availability: AccountAvailability, model: Model): string | undefined   // the reason, or undefined
+// broker/domain/selection.ts
+export function decideRunner(input: { request: RunnerRequest; catalog: Catalog; availability: AccountAvailability[] }): RunnerDecision
+// broker/domain/events.ts
+export type RunnerDecision =
+  | { kind: 'runner'; harness: Harness; account: Account; model: Model; driver: Driver; effort?: Effort; reason: string }
+  | { kind: 'none'; reason: string; retryAt?: string }
+// broker/application/commands.ts
+export function modelArgs(kind: HarnessKind, harnessModel: string, effort: Effort | undefined): string
+// broker/application/broker.ts
+export function createBroker(deps: {
+  config: BrokerConfig; usage: UsageReader; assignments: AssignmentStore; clock: Clock; ids: Ids;
+}): BrokerService
+// broker/infra/usage/claudeOauth.ts
+export function createClaudeOauthUsage(options: { configDir?: string; keychain: Keychain; fetch?: typeof fetch; now?: () => Date }): UsageSource
+// broker/infra/usage/codex.ts
+export function createCodexUsage(options: { authFile?: string; fetch?: typeof fetch; now?: () => Date }): UsageSource
+// broker/infra/usage/keychain.ts
+export interface Keychain { read(service: string, signal: AbortSignal): Promise<string> }
+export function createKeychain(): Keychain
+export function keychainServiceFor(configDir: string | undefined): string
+// broker/infra/usage/cache.ts
+export function createUsageReader(sources: Record<string, UsageSource>, options: { ttlMs: number; timeoutMs: number; clock: Clock }): UsageReader   // the cache
+// broker/infra/assignments.ts
+export function createAssignmentStore(file: string): AssignmentStore   // sqlite file; ':memory:' in tests
+// broker/infra/http.ts
+export function createBrokerRouter(service: BrokerService): Router
+// server/brokerClient.ts
+export function createBrokerClient(url: string, options?: { fetch?: typeof fetch; catalogTtlMs?: number }): BrokerClient
+// server/harness/index.ts
+export function createHarnessAdapters(): HarnessAdapters
+export function renderCommand(template: string, inv: AgentInvocation, modelArgs: string, env: Record<string, string>, session?: string): string
+// server/migrations.ts
+export const LEGACY_AGENT_MODEL: Record<'claude' | 'codex', string>   // { claude: 'opus', codex: 'gpt-6-astra' }
+export const LEGACY_AGENT_ACCOUNT: Record<'claude' | 'codex', string> // { claude: 'claude-work', codex: 'chatgpt' }
+// server/engine.ts
+export function createEngine(deps: { store: Store; broker: BrokerClient; harnesses: HarnessAdapters; scripts: ScriptRunner; executor: Executor; fsm: Fsm; config: AppConfig }): RunService
+// server/api.ts
+export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService }): Router
+// shared/validate.ts
+export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?: Vars): string[]
+export function validateStep(step: Step, catalog: Catalog): string[]
+// web/src/ports/broker.ts
+export interface BrokerPort { catalog(): Promise<Catalog>; availability(refresh?: boolean): Promise<AccountAvailability[]>; assignments(limit: number): Promise<AssignmentRecord[]> }
+// web/src/adapters/brokerHttp.ts
+export function createBrokerHttp(base?: string): BrokerPort   // default '/broker'
+```
+
+### Confirmed before wave 1.1 (2026-11-02)
+
+1. The ChatGPT login serves both work and personal steps (`serves: ["work", "personal"]`).
+2. Migration defaults for old steps without a model: claude → `opus`, codex → `gpt-6-astra`.
+3. The pi harness is not in `broker.json` in this round (its adapter comes in Phase 4).
+4. Broker port 3002; data in sqlite (`node:sqlite`, built into Node 22) at `data/broker/broker.sqlite`.

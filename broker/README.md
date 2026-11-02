@@ -1,0 +1,279 @@
+# The broker
+
+> **Status.** Wave 1.1 builds the config, the rules and the service, tested with fakes.
+> Wave 1.2 adds the usage sources (the code that asks Claude and ChatGPT how much is used),
+> the HTTP server and `broker/index.ts`. Until then, this page describes the target.
+
+## What the broker is
+
+The broker is a small service of its own. It runs next to rails, on port 3002.
+
+It owns every provider, model, harness and account. Nothing else needs to know about accounts or usage.
+
+A workflow step names only what it needs: a model, an effort and a few flags
+(is it a personal step? does it need the interactive driver?). Rails asks the broker:
+"give me a runner for this step". The broker picks the harness and the account, checks what is
+left on each account, and answers with a runner. Rails runs it. When the step ends, rails reports
+what happened.
+
+The broker also shows the availability of every account: how much of each limit is used, and when
+it resets.
+
+## Words
+
+- **Provider**: the company that makes a model. Today `anthropic` and `openai`.
+- **Model**: one model a step can name, such as `fable`, `opus` or `gpt-6-astra`. The id is the same everywhere.
+- **Harness**: the command line tool (CLI) that runs an agent, such as `claude` or `codex`. A harness runs some
+  models, maybe under its own names. It offers **drivers** (`batch` runs to the end on a prompt file;
+  `interactive` runs claude in the step's tmux pane, which the Artifact tool needs). It has **capabilities**
+  (`interactive`, `resume`, `skill:<name>`).
+- **Account**: one login. It belongs to one provider. Some harnesses can use it. It serves work steps,
+  personal steps, or both.
+- **Window**: one usage limit of an account, as the provider reports it: a session, a week, or a week for one
+  model only (the Fable week). The broker shows whatever windows the provider sends.
+- **Request**: what a step needs: a model, an effort (how hard the model thinks: `low` to `max`) and flags.
+- **Runner**: the broker's answer. It names the harness, the account, the model, the effort and the driver, and
+  carries the environment and the command templates that rails needs to run the step.
+- **Assignment**: a request that the broker answered and kept. The same request key always gets the same
+  assignment back. A report closes it with what happened (status, failure, tokens).
+
+## Run it
+
+```
+npm run dev:broker
+```
+
+The broker listens on port 3002 and binds to `127.0.0.1` only, so nothing outside this machine can reach it.
+It reads `broker.json` from the repo root and keeps its data in `data/broker/broker.sqlite`.
+
+## HTTP
+
+All routes live under the base path `/broker`. No response ever carries a credential.
+
+```
+GET  /catalog                           -> Catalog
+GET  /availability[?refresh=1]          -> AccountAvailability[]   (cached up to usageTtlMs)
+POST /runners          RunnerRequest    -> Assignment              (400 with problems when invalid;
+                                                                    the same key returns the same answer)
+GET  /runners/:assignmentId             -> Runner                  (404 unknown)
+POST /runners/:assignmentId/report  AttemptReport -> 204           (404 unknown; a repeat replaces)
+GET  /assignments?limit=<n>             -> AssignmentRecord[]      (newest first; default 50)
+GET  /health                            -> { ok: true }
+```
+
+Errors look like `{ error: string, problems?: string[] }`, with status 400 or 404.
+The types are in `shared/broker.ts`; that file is the contract.
+
+## broker.json
+
+`broker.json` sits at the repo root, next to `config.json`. It holds the catalog and the accounts.
+It holds no secrets: logins stay in the keychain and in each CLI's own files.
+
+This is the real file:
+
+```json
+{
+  "port": 3002,
+  "usageTtlMs": 300000,
+  "usageTimeoutMs": 5000,
+  "models": [
+    { "id": "fable", "provider": "anthropic", "label": "Fable" },
+    { "id": "opus", "provider": "anthropic", "label": "Opus" },
+    { "id": "sonnet", "provider": "anthropic", "label": "Sonnet" },
+    { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra" },
+    { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna" },
+    { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol" },
+    { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol" }
+  ],
+  "harnesses": {
+    "claude": {
+      "kind": "claude",
+      "label": "Claude Code",
+      "drivers": {
+        "batch": {
+          "command": "claude -p --output-format stream-json --verbose {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
+          "resume": "claude -p --output-format stream-json --verbose {model_args} --resume \"{session}\" < \"{prompt_file}\" | tee \"{log_file}\""
+        },
+        "interactive": {
+          "command": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args}",
+          "resume": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args} --resume \"{session}\""
+        }
+      },
+      "defaultDriver": "batch",
+      "capabilities": ["interactive", "resume"],
+      "models": {
+        "fable": { "id": "fable", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+        "opus": { "id": "opus", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+        "sonnet": { "id": "sonnet", "efforts": ["low", "medium", "high", "xhigh", "max"] }
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "label": "Codex",
+      "drivers": {
+        "batch": {
+          "command": "codex --no-daemon exec --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\"",
+          "resume": "codex --no-daemon exec resume --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" \"{session}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\""
+        }
+      },
+      "defaultDriver": "batch",
+      "capabilities": ["resume"],
+      "models": {
+        "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6-luna": { "id": "gpt-6-luna", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6.1-sol": { "id": "gpt-6.1-sol", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-5.6-sol": { "id": "gpt-5.6-sol", "efforts": ["low", "medium", "high", "xhigh"] }
+      }
+    }
+  },
+  "accounts": [
+    {
+      "id": "claude-work",
+      "label": "Claude (work)",
+      "provider": "anthropic",
+      "serves": ["work"],
+      "harnesses": ["claude"],
+      "env": {},
+      "usage": { "kind": "claude-oauth" }
+    },
+    {
+      "id": "claude-personal",
+      "label": "Claude (personal)",
+      "provider": "anthropic",
+      "serves": ["personal"],
+      "harnesses": ["claude"],
+      "env": { "CLAUDE_CONFIG_DIR": "~/.claude-personal" },
+      "usage": { "kind": "claude-oauth", "configDir": "~/.claude-personal" }
+    },
+    {
+      "id": "chatgpt",
+      "label": "ChatGPT",
+      "provider": "openai",
+      "serves": ["work", "personal"],
+      "harnesses": ["codex"],
+      "env": {},
+      "usage": { "kind": "codex" }
+    }
+  ]
+}
+```
+
+What each part means:
+
+- `port`: where the broker listens. Default 3002.
+- `usageTtlMs`: how long a usage read is reused before the broker asks the provider again. Default 300000 (5 minutes).
+- `usageTimeoutMs`: the longest one usage read may take, keychain included. Default 5000.
+- `dataDir`: where the database lives. Default `data/broker` next to `broker.json`. A relative path is taken from
+  the folder of `broker.json`.
+- `models`: every model a step can name, with its `provider` and its `label` (shown in the UI; a window for one
+  model names it by this label). The order is the order of preference.
+- `harnesses`: one entry per harness, keyed by its id. The order is the order of preference.
+  - `kind`: which family of code rails uses to run it and read its logs: `claude`, `codex` or `pi`.
+  - `drivers`: the command templates per driver. `command` starts a step. `resume` continues a session and must
+    contain `{session}`; `command` must not. Placeholders: `{prompt_file}`, `{log_file}`, `{last_message_file}`,
+    `{cwd}`, `{model_args}`, and `{session}` in `resume`. These are today's templates from `config.json`, moved.
+  - `defaultDriver`: the driver used when the step does not need `interactive`.
+  - `capabilities`: what the harness can do. `interactive` needs an interactive driver; `resume` needs a
+    `resume` template on every driver.
+  - `models`: the models this harness runs. `id` is the name its CLI wants (it may differ from the model id).
+    `efforts` are the efforts it accepts for that model, in any order; the broker sorts them from `low` to `max`.
+- `accounts`: the logins. The order is the order of preference.
+  - `serves`: `work`, `personal` or both.
+  - `harnesses`: the harnesses that can run with this login. Each one must run a model of the account's provider.
+  - `env`: environment variables a command needs to run as this login, such as `CLAUDE_CONFIG_DIR`. Optional.
+  - `usage`: where the broker reads what is used. `claude-oauth` asks Claude's usage endpoint with the keychain
+    token of the login in `configDir` (default `~/.claude`). `codex` asks ChatGPT's usage endpoint with the token
+    in `authFile` (default `~/.codex/auth.json`). A `claude-oauth` account must be `anthropic`; a `codex` account
+    must be `openai`.
+
+Good to know:
+
+- **Rails renders the templates.** The broker never runs a command. It hands out the templates of the chosen
+  driver, the `{model_args}` text (the model and effort flags, already quoted for bash) and the `env`.
+- **`~/` is expanded.** A leading `~/` (or a lone `~`) in `dataDir`, in `env` values, in `configDir` and in
+  `authFile` becomes your home directory when the file is loaded. So everything after the loader sees full paths.
+- **Every problem at once.** The loader (`broker/config.ts`) checks the whole file and lists every problem in
+  one error. A key it does not know is a problem too, because it is usually a typo.
+
+## The rules
+
+These rules are pure code in `broker/domain/`. Tests check them in business terms.
+
+### When an account is exhausted
+
+An account is **exhausted for a model** when it cannot run that model right now:
+
+- A window marked exhausted counts for every model, unless it is scoped to one model. A scoped window counts
+  only for the model whose label it names (case does not matter). So when only the Fable week is used up,
+  `fable` is exhausted and `opus` is not.
+- A model that the provider lists as unavailable on the account is exhausted there.
+- When the usage could not be read, the account is **not** exhausted. Its availability shows the error. If the
+  login is really out, the harness itself will refuse.
+
+What the providers say:
+
+- Claude: a limit is exhausted when it is active or at 100% or more.
+- Codex: the weekly window is exhausted when the limit is reached, when it is not allowed, or at 100% or more.
+  A model marked not available goes on the account's unavailable list.
+
+### How a runner is picked
+
+The broker goes through these steps in order. The first runner it finds wins. Every account it skips gets a
+reason, and that reason ends up in the runner's `reason` or in the "none" answer.
+
+1. **Harnesses.** Keep the harnesses that run the model, accept the effort for it (no effort always fits) and
+   have every capability the step needs. A pin keeps only the pinned harness. If none is left, the answer is
+   "none: no harness runs this model with these needs or this effort".
+2. **Accounts.** For each harness, in the order of `broker.json`, take the accounts of the model's provider that
+   list the harness, in the order of `broker.json`.
+   - A **personal** step keeps only accounts that serve `personal`. It never runs on a work-only account.
+   - A **work** step takes every (harness, account) pair whose account serves `work` first, harness by harness.
+     Pairs whose account serves only `personal` come after all of them, as the last resort. So a work account on a
+     later harness beats a personal account on an earlier one. The reason then says
+     `work accounts exhausted; using personal account <id>`.
+   - A pin keeps only the pinned account.
+3. **Pick.** Skip the accounts that are exhausted for the model. The first one left gives the runner. The driver
+   is `interactive` when the step needs it, otherwise the harness's default driver.
+4. **None.** If nothing is left, the answer is "none". It lists each account and why it was skipped. `retryAt` is the
+   earliest time some account has room again: an account blocked by several windows has room when the last of them
+   resets, and an account blocked by a window without a reset time, or by an unavailable model, gives no time.
+   Rails then fails the step. There is no fallback to another model.
+
+Also:
+
+- **Same key, same answer.** A request key the broker has seen before gets the stored assignment back, even if
+  the accounts changed in between.
+- **One at a time.** Requests are handled in one queue, so they are answered in order and a key is never stored
+  twice. The broker has no local quota: two steps may land on the same account, and the provider's usage decides.
+- **Pins.** A continuation or a retry pins the harness and the account of the earlier attempt, so the session
+  can be resumed. The broker still refuses when that account is exhausted.
+- **Resume.** `resume` means every driver of the harness can continue a session.
+
+## Where things live
+
+```
+broker/README.md
+broker/index.ts                   composition root: broker.json -> modules -> HTTP on 127.0.0.1:3002
+broker/config.ts                  loads and validates broker.json; every problem reported at once
+broker/domain/catalog.ts          builds the Catalog from config; which harness runs which model with which needs
+broker/domain/availability.ts     windows -> is this account exhausted for this model?
+broker/domain/selection.ts        the policy: request + catalog + availability -> decision (pure)
+broker/domain/events.ts           RunnerDecided | NoRunnerAvailable (what selection returns)
+broker/application/ports.ts       BrokerService (input), UsageSource, AssignmentStore, Clock, Ids (output)
+broker/application/broker.ts      BrokerService: validate, serialize, decide, attach command + env, store
+broker/application/commands.ts    per HarnessKind: model and effort flags for {model_args} (pure)
+broker/infra/usage/claudeOauth.ts GET api.anthropic.com/api/oauth/usage with the keychain token -> windows
+broker/infra/usage/codex.ts       GET chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json -> windows
+broker/infra/usage/keychain.ts    `security find-generic-password -s <service> -w` under a timeout; service name
+                                  for a CLAUDE_CONFIG_DIR login = "Claude Code-credentials-" + sha256(dir)[0:8]
+broker/infra/usage/cache.ts       per-account TTL cache; one refresh in flight per account
+broker/infra/assignments.ts       sqlite (node:sqlite) at data/broker/broker.sqlite; one table of assignments
+broker/config.types.ts            the loaded shape of broker.json
+broker/infra/http.ts              express router for the contract in shared/broker.ts
+broker/testing/fakes.ts           FakeUsageReader, FakeUsageSource, MemoryAssignmentStore, FixedClock, SequenceIds
+broker.json                       the catalog and the accounts (no secrets)
+shared/broker.ts                  the contract: types and words, shared with rails and the web
+```
+
+The domain is pure: no files, no network, no clock. The application service talks to the outside only through
+the ports in `broker/application/ports.ts`. The infra code implements those ports.
