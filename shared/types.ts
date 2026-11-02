@@ -1,54 +1,17 @@
 // Domain types shared by server and web. No logic here.
 //
-// Entities:   Agent, Model, Context, Workflow (Step, Edge, VariableDef), Run (RunContext, Artifact, StepRecord, Request)
+// Entities:   Context, Workflow (Step, Edge, VariableDef), Run (RunContext, Artifact, StepRecord, Request).
+//             Models, harnesses and accounts live in the broker (shared/broker.ts).
 // Values:     Prompt, Protocol, Report — what we tell a step, how it must answer, what it answered.
 //             Ask, Answer — what a step asked for at its boundary, and what came back.
 
 // ---------------------------------------------------------------------------
-// Agents and models
+// Vocabulary owned by the broker contract (shared/broker.ts)
 // ---------------------------------------------------------------------------
 
-export type AgentId = 'claude' | 'codex';
-export const AGENT_IDS: AgentId[] = ['claude', 'codex'];
-
-/** Every effort level the runner knows. Each agent lists the subset it accepts. */
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-
-/**
- * How an agent's CLI runs a step.
- *   batch        the CLI runs to completion on the prompt (`claude -p`, `codex exec`)
- *   interactive  the CLI runs in the step's tmux pane (claude only; for steps that need the Artifact tool)
- */
-export type Driver = 'batch' | 'interactive';
-export const DRIVERS: Driver[] = ['batch', 'interactive'];
-
-/** A model an agent provides. `id` is the exact string the agent's CLI accepts. */
-export interface Model {
-  id: string;
-  label?: string;
-}
-
-/** A harness that runs steps. Comes from config.json; the catalog serves it. */
-export interface Agent {
-  id: AgentId;
-  label: string;
-  /** Effort levels this agent accepts, in ascending order. */
-  efforts: Effort[];
-  /** Models this agent provides. A model belongs to exactly one agent. */
-  models: Model[];
-  /** Drivers this agent offers, in DRIVERS order. Never empty. */
-  drivers: Driver[];
-  /** The driver a step gets when it names none, or names one this agent does not offer. */
-  defaultDriver: Driver;
-}
-
-/** Resolved settings an adapter turns into CLI flags. Absent means the agent's default. */
-export interface ModelSettings {
-  model?: string;
-  effort?: Effort;
-  driver?: Driver;
-}
+export type { Capability, Driver, Effort, HarnessKind, TokenUsage } from './broker';
+export { DRIVERS, EFFORT_LEVELS } from './broker';
+import type { Capability, Driver, Effort, HarnessKind, Runner, TokenUsage } from './broker';
 
 // ---------------------------------------------------------------------------
 // Context: the stored seed of a run
@@ -79,17 +42,17 @@ export interface Step {
   id: string;
   name: string;
   kind: StepKind;
-  /** Preferred agent. The allocator may substitute a fallback. Ignored for script steps. */
-  agent: AgentId;
-  /** Must be one of the preferred agent's models. Absent means its default. Ignored for script steps. */
-  model?: string;
-  /** Must be one of the preferred agent's efforts. Absent means its default. Ignored for script steps. */
-  effort?: Effort;
   /**
-   * Must be one of the preferred agent's drivers. Absent means its default. A literal only (not bindable).
-   * Ignored for script steps.
+   * Canonical model id from the broker's catalog (fable, opus, gpt-6-astra). The broker picks the
+   * harness and the account. Required for agent steps; ignored for script steps.
    */
-  driver?: Driver;
+  model: string;
+  /** One of the model's efforts. Absent means the harness default. Ignored for script steps. */
+  effort?: Effort;
+  /** A personal step: only accounts that serve personal may run it. Absent means a work step. */
+  personal?: boolean;
+  /** What the step needs from its harness: 'interactive' for the Artifact tool, 'skill:<name>'. */
+  needs?: Capability[];
   /** Plain-text instructions for the agent. Not a template. Ignored for script steps. */
   dispatch: string;
   /** Bash source. Ignored for agent steps. See Protocol for the environment it gets. */
@@ -121,14 +84,15 @@ export interface Edge {
 }
 
 /** What a run variable holds. The start form picks a control from it; validation checks values against it. */
-export type VariableType = 'string' | 'agent' | 'model' | 'effort';
-export const VARIABLE_TYPES: VariableType[] = ['string', 'agent', 'model', 'effort'];
+export type VariableType = 'string' | 'model' | 'effort';
+export const VARIABLE_TYPES: VariableType[] = ['string', 'model', 'effort'];
 
 /**
  * A run input declared by the workflow. Its value seeds run.current.vars[name] at start, so every
  * step sees it (prompt, WF_VAR_<NAME>) and a step may bind a field to it (Step.bindings).
  *   name     /^[A-Za-z_][A-Za-z0-9_]*$/, unique ignoring case, never the reserved `cwd`
- *   default  used when the run does not give a value; for model and effort '' means the agent's default
+ *   default  used when the run does not give a value; for effort '' means the harness default,
+ *            for model '' means the step has no model (it then fails validation at dispatch)
  */
 export interface VariableDef {
   name: string;
@@ -138,8 +102,8 @@ export interface VariableDef {
 }
 
 /** Step fields that may take their value from a run variable at dispatch. */
-export type BindableStepField = 'agent' | 'model' | 'effort' | 'dispatch' | 'script';
-export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['agent', 'model', 'effort', 'dispatch', 'script'];
+export type BindableStepField = 'model' | 'effort' | 'dispatch' | 'script';
+export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['model', 'effort', 'dispatch', 'script'];
 
 /** Field -> variable name. A bound field's literal value is ignored; the variable's value at dispatch is used. */
 export type StepBindings = Partial<Record<BindableStepField, string>>;
@@ -278,6 +242,15 @@ export interface PendingRetry {
   notBefore: string;
 }
 
+/**
+ * What ran an agent step's attempt, as the broker assigned it. The identity only: the runner's env
+ * and command templates are never stored; a continuation or a retry asks the broker again with a pin.
+ */
+export type RunnerRecord = Pick<
+  Runner,
+  'assignmentId' | 'harness' | 'kind' | 'account' | 'model' | 'harnessModel' | 'effort' | 'driver' | 'reason'
+>;
+
 /** One executed (or executing) step of a run. */
 export interface StepRecord {
   /** 0-based position in run.history. Also the step dir name. */
@@ -285,15 +258,10 @@ export interface StepRecord {
   stepId: string;
   stepName: string;
   kind: StepKind;
-  preferredAgent: AgentId;
-  /** Agent actually used after allocation. For script steps equals preferredAgent. */
-  agent: AgentId;
-  allocationReason: string;
-  /** Settings the agent actually ran with. */
-  model?: string;
-  effort?: Effort;
-  /** Driver the agent ran with. Absent for script steps and for records written before drivers existed. */
-  driver?: Driver;
+  /** Agent steps only. Absent when the broker answered none (then `error` says why) and for script steps. */
+  runner?: RunnerRecord;
+  /** Token counts of this attempt, when the harness log gave them. */
+  tokens?: TokenUsage;
   /** Opaque resume token the adapter read after the step finished, when it found one. */
   session?: string;
   /** Id of the request this step raised. */
@@ -386,15 +354,4 @@ export interface Request {
   status: RequestStatus;
   createdAt: string;
   answer?: Answer;
-}
-
-// ---------------------------------------------------------------------------
-// Quota (unchanged; redesign pending)
-// ---------------------------------------------------------------------------
-
-export interface AgentUsage {
-  used: number;
-  quota: number;
-  /** ISO date (Monday) of the week being counted. */
-  weekStart: string;
 }
