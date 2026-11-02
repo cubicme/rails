@@ -14,12 +14,12 @@ const MODEL_ARGS = '{model_args}';
 /** A resume token goes into the command line inside double quotes, so only these characters are let through. */
 const SESSION_TOKEN = /^[A-Za-z0-9_-]+$/;
 
-/** Path placeholders. Templates put them inside double quotes, so a value must not be able to end the quotes or expand. */
+/** Path placeholders. Templates put them inside quotes, so a value must not be able to end the quotes or expand. */
 const PATH_PLACEHOLDERS = new Set(['prompt_file', 'log_file', 'last_message_file', 'cwd']);
 
-/** What makes a path unsafe inside double quotes, and why. Spaces and single quotes are fine. */
-const UNSAFE_IN_DOUBLE_QUOTES: [RegExp, string][] = [
-  [/"/, 'contains a double quote'],
+/** What makes a path unsafe inside double or single quotes, and why. Spaces are fine. */
+const UNSAFE_IN_QUOTES: [RegExp, string][] = [
+  [/["']/, 'contains a quote'],
   [/\$/, 'contains $'],
   [/`/, 'contains a backtick'],
   [/\\/, 'contains a backslash'],
@@ -28,7 +28,7 @@ const UNSAFE_IN_DOUBLE_QUOTES: [RegExp, string][] = [
 
 /** Throws `unsafe path for {<name>}: <reason>` for a path value that could run a command inside the template's quotes. */
 function checkPath(name: string, value: string): string {
-  for (const [pattern, reason] of UNSAFE_IN_DOUBLE_QUOTES) {
+  for (const [pattern, reason] of UNSAFE_IN_QUOTES) {
     if (pattern.test(value)) throw new Error(`unsafe path for {${name}}: ${reason}`);
   }
   return value;
@@ -42,8 +42,8 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
  * template, and {session} when a session is given (otherwise it is left as is). Values are
  * inserted verbatim (the template owns the quoting of paths; `modelArgs` is already quoted) in a
  * single pass, so placeholder-like text inside a value is never expanded again. A path the
- * template uses is refused, not escaped, when it holds `"`, `$`, a backtick, `\` or a newline:
- * inside the template's double quotes any of them could end the quotes or run a command.
+ * template uses is refused, not escaped, when it holds `"`, `'`, `$`, a backtick, `\` or a
+ * newline: inside the template's quotes, double or single, they could end the quotes or run a command.
  *
  * When `env` has keys, the command is preceded by one line `export K='v' K2='v2'`. Values are
  * single-quoted, so a value can never add a command; a key that is not a plain variable name throws.

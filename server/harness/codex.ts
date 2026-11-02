@@ -1,5 +1,5 @@
-// Codex CLI harness adapter, batch driver only. The runner's command runs
-// `codex exec --json ... -o {last_message_file}`, so the final message is read from that file
+// Codex CLI harness adapter, batch driver only. The runner's command runs in a subshell of its
+// own and runs `codex exec --json ... -o {last_message_file}`, so the final message is read from that file
 // rather than parsed from the log, the thread id (the resume token) from the `thread.started`
 // event of the JSONL log, and the token counts from its `turn.completed` event.
 
@@ -8,6 +8,23 @@ import type { TokenUsage } from '../../shared/broker';
 import type { AgentFailure } from '../../shared/types';
 import type { HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
+import { inStepSubshell } from './shell';
+
+/**
+ * The variable that picks codex's login (its home, with auth.json). The broker picks the account,
+ * so the value the server was started with never reaches a step: it is unset in the subshell, and
+ * only a runner whose env names it sets it again.
+ */
+const ACCOUNT_SELECTOR = 'CODEX_HOME';
+
+/**
+ * Runs a rendered codex command (run or resume) in the step subshell (see inStepSubshell) with no
+ * inherited CODEX_HOME. The runner's env export line comes after the `unset`, so the step runs
+ * exactly the runner's login.
+ */
+export function withCodexStepEnvironment(command: string): string {
+  return inStepSubshell(command, [[ACCOUNT_SELECTOR]]);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -89,12 +106,18 @@ export function extractCodexTokenUsage(log: string): TokenUsage | undefined {
   return cached === undefined ? { input, output } : { input, output, cached };
 }
 
-/** `templates` render the runner's templates (see createHarnessAdapters); codex needs no wrapper. */
+/**
+ * `templates` render the runner's templates (see createHarnessAdapters); the adapter wraps both
+ * in withCodexStepEnvironment.
+ */
 export function createCodexAdapter(templates: RunnerTemplates): HarnessAdapter {
   return {
     kind: 'codex',
-    command: templates.command,
-    resumeCommand: templates.resumeCommand,
+    command: (inv, runner) => withCodexStepEnvironment(templates.command(inv, runner)),
+    resumeCommand(inv, runner, session) {
+      const command = templates.resumeCommand(inv, runner, session);
+      return command === undefined ? undefined : withCodexStepEnvironment(command);
+    },
     async readFailure(inv) {
       try {
         return extractCodexFailure(await readFile(inv.logFile, 'utf8'));

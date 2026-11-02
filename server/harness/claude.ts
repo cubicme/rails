@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import type { TokenUsage } from '../../shared/broker';
 import type { AgentInvocation, HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
-import { singleQuote } from './shell';
+import { inStepSubshell, singleQuote } from './shell';
 
 /** The repo's bin/ directory, where claude-step and its Stop hook live. */
 const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
@@ -44,25 +44,18 @@ export const PARENT_SESSION_VARIABLES: readonly string[] = [
 const ACCOUNT_SELECTOR = 'CLAUDE_CONFIG_DIR';
 
 /**
- * Runs a rendered claude command (either driver) in a subshell that has the repo's bin/
- * first on PATH (so a template can name `claude-step` without a path), CLAUDE_STEP_NODE
- * set to this server's node (the wrapper runs the Stop hook with it), no variables of a
- * parent Claude Code session and no inherited CLAUDE_CONFIG_DIR. The whole rendered command,
- * the runner's env export line included, is inside the subshell and after both `unset` lines,
- * so the step runs exactly the runner's login, any bash command list works, every command in
- * it sees the environment, the exit status is the template's, and nothing leaks into the rest
- * of run.sh. The command gets lines of its own, so a trailing comment cannot swallow the
- * closing parenthesis.
+ * Runs a rendered claude command (either driver) in the step subshell (see inStepSubshell) with
+ * no variables of a parent Claude Code session, no inherited CLAUDE_CONFIG_DIR, the repo's bin/
+ * first on PATH (so a template can name `claude-step` without a path) and CLAUDE_STEP_NODE set to
+ * this server's node (the wrapper runs the Stop hook with it). The runner's env export line comes
+ * after both `unset` lines, so the step runs exactly the runner's login.
  */
 export function withClaudeStepEnvironment(command: string): string {
-  return [
-    '(',
-    `unset ${PARENT_SESSION_VARIABLES.join(' ')}`,
-    `unset ${ACCOUNT_SELECTOR}`,
-    `export PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}`,
+  return inStepSubshell(
     command,
-    ')',
-  ].join('\n');
+    [PARENT_SESSION_VARIABLES, [ACCOUNT_SELECTOR]],
+    [`export PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}`],
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

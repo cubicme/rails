@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
 import { extractCodexFailure, extractCodexTokenUsage } from './codex';
 import { createHarnessAdapters } from './index';
@@ -27,6 +29,72 @@ afterEach(async () => {
 });
 
 const codex = createHarnessAdapters().get('codex');
+
+/** A codex runner whose templates print the environment; the model args go into a trailing comment. */
+function runner(extra: Partial<Runner> = {}): Runner {
+  return {
+    assignmentId: 'asg-1',
+    key: 'run-1/0',
+    harness: 'codex',
+    kind: 'codex',
+    account: 'chatgpt',
+    model: 'gpt-6-astra',
+    harnessModel: 'gpt-6-astra',
+    effort: 'high',
+    driver: 'batch',
+    env: {},
+    command: { run: 'env # {model_args}', resume: 'echo "resume {session}"; env # {model_args}' },
+    modelArgs: "-m 'gpt-6-astra'",
+    reason: 'preferred',
+    assignedAt: '2026-11-02T10:00:00.000Z',
+    ...extra,
+  };
+}
+
+/** Runs a rendered command as run.sh does, under the login rails was started with, then shows what the rest of run.sh sees. */
+function runUnderInheritedLogin(command: string) {
+  return spawnSync('bash', ['-c', `${command}\necho "after=[$CODEX_HOME]"`], {
+    encoding: 'utf8',
+    env: { ...process.env, CODEX_HOME: '/Users/me/.codex-other' },
+  });
+}
+
+describe('codex subshell', () => {
+  it('a codex runner never inherits the login rails started with', () => {
+    const lines = codex.command(inv, runner()).split('\n');
+    assert.deepEqual(lines, ['(', 'unset CODEX_HOME', "env # -m 'gpt-6-astra'", ')'], 'an empty env exports nothing after the unset');
+    const res = runUnderInheritedLogin(codex.command(inv, runner()));
+    assert.equal(res.status, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /^CODEX_HOME=/m);
+    assert.match(res.stdout, /^after=\[\/Users\/me\/\.codex-other\]$/m, 'the rest of run.sh is not touched');
+
+    // A runner whose login has its own home sets it after the unset, and only inside the subshell.
+    const own = runner({ env: { CODEX_HOME: '/Users/me/.codex-personal' } });
+    const ownLines = codex.command(inv, own).split('\n');
+    assert.ok(ownLines.indexOf('unset CODEX_HOME') < ownLines.indexOf("export CODEX_HOME='/Users/me/.codex-personal'"));
+    const ownRes = runUnderInheritedLogin(codex.command(inv, own));
+    assert.match(ownRes.stdout, /^CODEX_HOME=\/Users\/me\/\.codex-personal$/m);
+    assert.match(ownRes.stdout, /^after=\[\/Users\/me\/\.codex-other\]$/m);
+  });
+
+  it('a codex resume never inherits the login rails started with', () => {
+    const lines = codex.resumeCommand(inv, runner(), 'thread-1')?.split('\n');
+    assert.deepEqual(lines, ['(', 'unset CODEX_HOME', `echo "resume thread-1"; env # -m 'gpt-6-astra'`, ')']);
+    const res = runUnderInheritedLogin(codex.resumeCommand(inv, runner(), 'thread-1')!);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^resume thread-1$/m);
+    assert.doesNotMatch(res.stdout, /^CODEX_HOME=/m);
+
+    const own = runner({ env: { CODEX_HOME: '/Users/me/.codex-personal' } });
+    const ownRes = runUnderInheritedLogin(codex.resumeCommand(inv, own, 'thread-1')!);
+    assert.match(ownRes.stdout, /^CODEX_HOME=\/Users\/me\/\.codex-personal$/m);
+  });
+
+  it('keeps the exit status of the command', () => {
+    const res = spawnSync('bash', ['-c', `${codex.command(inv, runner({ command: { run: 'exit 7 # {model_args}' } }))}\necho "exit=$?"`], { encoding: 'utf8' });
+    assert.equal(res.stdout, 'exit=7\n');
+  });
+});
 
 describe('codex readers', () => {
   it('reads the last message file written by `codex exec -o`', async () => {

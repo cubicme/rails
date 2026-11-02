@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { HarnessKind, Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
 import { withClaudeStepEnvironment } from './claude';
+import { withCodexStepEnvironment } from './codex';
 import { createHarnessAdapters, renderCommand } from './index';
 
 let tmp: string;
@@ -92,20 +93,21 @@ describe('renderCommand', () => {
   });
 
   it('inserts values verbatim, without $-pattern or recursive expansion', () => {
-    const odd: AgentInvocation = { promptFile: "/p/it's here", logFile: '/l/{cwd}', lastMessageFile: '/m/{session}', cwd: '/c' };
+    const odd: AgentInvocation = { promptFile: '/p/my prompt', logFile: '/l/{cwd}', lastMessageFile: '/m/{session}', cwd: '/c' };
     assert.equal(
       renderCommand('{prompt_file} {log_file} {last_message_file} {cwd} {model_args}', odd, "'$&$1$$' {session}", {}, 's'),
-      "/p/it's here /l/{cwd} /m/{session} /c '$&$1$$' {session}",
+      "/p/my prompt /l/{cwd} /m/{session} /c '$&$1$$' {session}",
     );
   });
 
-  it("refuses a path that could end the template's double quotes or run a command, and keeps spaces", () => {
+  it("refuses a path that could end the template's quotes or run a command, and keeps spaces", () => {
     const template = 'run < "{prompt_file}" | tee "{log_file}" -o "{last_message_file}" --cd "{cwd}"';
     const bad: [string, string][] = [
       ['/repo/$(touch pwned)', 'contains $'],
       ['/repo/$HOME', 'contains $'],
       ['/repo/`id`', 'contains a backtick'],
-      ['/repo/a"b', 'contains a double quote'],
+      ['/repo/a"b', 'contains a quote'],
+      ["/repo/it's", 'contains a quote'],
       ['/repo/a\\b', 'contains a backslash'],
       ['/repo/a\nb', 'contains a newline'],
       ['/repo/a\rb', 'contains a newline'],
@@ -124,8 +126,19 @@ describe('renderCommand', () => {
     assert.throws(() => harnesses.get('claude').command({ ...inv, cwd: '/repo/$(id)' }, claudeRunner({ command: { run: 'cd "{cwd}" {model_args}' } })), /^Error: unsafe path for \{cwd\}: contains \$$/);
     assert.throws(() => harnesses.get('codex').command({ ...inv, promptFile: '/p/`id`' }, codexRunner()), /^Error: unsafe path for \{prompt_file\}: contains a backtick$/);
 
-    const spaced: AgentInvocation = { promptFile: '/My Files/prompt.md', logFile: "/it's/log.txt", lastMessageFile: '/a b/last.md', cwd: '/c d' };
-    assert.equal(renderCommand(template, spaced, '', {}), `run < "/My Files/prompt.md" | tee "/it's/log.txt" -o "/a b/last.md" --cd "/c d"`);
+    // A single-quoted template: a quote in the path would end it, so it is refused there too.
+    assert.throws(
+      () => renderCommand(`cd '{cwd}' && run < '{prompt_file}'`, { ...inv, cwd: "/repo/x'; touch pwned; echo '" }, '', {}),
+      /^Error: unsafe path for \{cwd\}: contains a quote$/,
+    );
+    assert.throws(
+      () => harnesses.get('codex').command({ ...inv, logFile: "/l/it's.txt" }, codexRunner({ command: { run: `codex exec {model_args} | tee '{log_file}'` } })),
+      /^Error: unsafe path for \{log_file\}: contains a quote$/,
+    );
+
+    const spaced: AgentInvocation = { promptFile: '/My Files/prompt.md', logFile: '/its logs/log.txt', lastMessageFile: '/a b/last.md', cwd: '/c d' };
+    assert.equal(renderCommand(template, spaced, '', {}), `run < "/My Files/prompt.md" | tee "/its logs/log.txt" -o "/a b/last.md" --cd "/c d"`);
+    assert.equal(renderCommand(`cd '{cwd}'`, spaced, '', {}), `cd '/c d'`);
   });
 
   it('leaves unknown braces alone', () => {
@@ -170,7 +183,7 @@ describe('harness adapters', () => {
     const codex = harnesses.get('codex').command(inv, codexRunner({ env: { CODEX_HOME: '/Users/me/.codex-work', LANG: 'C' } }));
     assert.equal(
       codex,
-      `export CODEX_HOME='/Users/me/.codex-work' LANG='C'\ncodex exec -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`,
+      withCodexStepEnvironment(`export CODEX_HOME='/Users/me/.codex-work' LANG='C'\ncodex exec -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`),
     );
 
     // Run it: the template sees the flags and the account's login; the rest of run.sh does not.
@@ -183,10 +196,11 @@ describe('harness adapters', () => {
   it('a runner without env gets no export line', () => {
     assert.equal(harnesses.get('claude').command(inv, claudeRunner()), withClaudeStepEnvironment(`claude -p --model 'opus' --effort high < "${inv.promptFile}"`));
     const codex = harnesses.get('codex').command(inv, codexRunner());
-    assert.equal(codex, `codex exec -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`);
+    assert.equal(codex, withCodexStepEnvironment(`codex exec -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`));
+    assert.doesNotMatch(codex, /^export /m);
     assert.equal(
       harnesses.get('codex').resumeCommand(inv, codexRunner(), 'thread-1'),
-      `codex exec resume -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' "thread-1" - < "${inv.promptFile}"`,
+      withCodexStepEnvironment(`codex exec resume -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' "thread-1" - < "${inv.promptFile}"`),
     );
   });
 
@@ -202,7 +216,7 @@ describe('harness adapters', () => {
     );
     assert.equal(
       codex.resumeCommand(inv, codexRunner(), '0f1e2d3c-aaaa-bbbb'),
-      `codex exec resume -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' "0f1e2d3c-aaaa-bbbb" - < "${inv.promptFile}"`,
+      withCodexStepEnvironment(`codex exec resume -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' "0f1e2d3c-aaaa-bbbb" - < "${inv.promptFile}"`),
     );
 
     // No resume template: the harness cannot continue a session with this driver.
@@ -237,7 +251,7 @@ describe('harness adapters', () => {
       /^Error: codex batch command has no \{model_args\} placeholder/,
     );
     // Nothing to lose: a runner without model args renders a template without the placeholder.
-    assert.equal(codex.command(inv, codexRunner({ modelArgs: '', command: { run: 'codex exec' } })), 'codex exec');
+    assert.equal(codex.command(inv, codexRunner({ modelArgs: '', command: { run: 'codex exec' } })), withCodexStepEnvironment('codex exec'));
   });
 
   it('an env value with a quote cannot break out of the export', () => {
@@ -337,7 +351,7 @@ describe('the shipped broker.json templates', () => {
     assert.ok(codexRun.includes(`tee "${inv.logFile}"`));
     assert.match(
       codex.resumeCommand(inv, codexBatch, session) ?? '',
-      /^codex --no-daemon exec resume --skip-git-repo-check --json -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' -o "[^"]+" "0f1e2d3c-aaaa-bbbb" - < "[^"]+" 2>&1 \| tee "[^"]+"$/,
+      /^codex --no-daemon exec resume --skip-git-repo-check --json -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' -o "[^"]+" "0f1e2d3c-aaaa-bbbb" - < "[^"]+" 2>&1 \| tee "[^"]+"\n\)$/m,
     );
   });
 });
