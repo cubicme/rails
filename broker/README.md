@@ -227,20 +227,24 @@ reason, and that reason ends up in the runner's `reason` or in the "none" answer
 2. **Accounts.** For each harness, in the order of `broker.json`, take the accounts of the model's provider that
    list the harness, in the order of `broker.json`.
    - A **personal** step keeps only accounts that serve `personal`. It never runs on a work-only account.
-   - A **work** step takes the accounts that serve `work` first. Accounts that serve only `personal` come after
-     them, as a fallback. The reason then says `work accounts exhausted; using personal account <id>`.
+   - A **work** step takes every (harness, account) pair whose account serves `work` first, harness by harness.
+     Pairs whose account serves only `personal` come after all of them, as the last resort. So a work account on a
+     later harness beats a personal account on an earlier one. The reason then says
+     `work accounts exhausted; using personal account <id>`.
    - A pin keeps only the pinned account.
 3. **Pick.** Skip the accounts that are exhausted for the model. The first one left gives the runner. The driver
    is `interactive` when the step needs it, otherwise the harness's default driver.
-4. **None.** If nothing is left, the answer is "none". It lists each account and why it was skipped, and gives the
-   earliest reset time as `retryAt`. Rails then fails the step. There is no fallback to another model.
+4. **None.** If nothing is left, the answer is "none". It lists each account and why it was skipped. `retryAt` is the
+   earliest time some account has room again: an account blocked by several windows has room when the last of them
+   resets, and an account blocked by a window without a reset time, or by an unavailable model, gives no time.
+   Rails then fails the step. There is no fallback to another model.
 
 Also:
 
 - **Same key, same answer.** A request key the broker has seen before gets the stored assignment back, even if
   the accounts changed in between.
-- **One at a time.** Requests are handled in one queue, so two steps can never both take the last room on an
-  account.
+- **One at a time.** Requests are handled in one queue, so they are answered in order and a key is never stored
+  twice. The broker has no local quota: two steps may land on the same account, and the provider's usage decides.
 - **Pins.** A continuation or a retry pins the harness and the account of the earlier attempt, so the session
   can be resumed. The broker still refuses when that account is exhausted.
 - **Resume.** `resume` means every driver of the harness can continue a session.

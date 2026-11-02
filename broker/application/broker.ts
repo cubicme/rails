@@ -1,6 +1,7 @@
 // The broker service. It checks a request, decides it with the current usage, and keeps the answer.
-// Requests are decided one at a time, so two steps never both take the last room on an account and
-// never both write the store. The domain picks the harness and the account; this file adds what
+// Requests are decided one at a time, so they are answered in order and a key is never stored twice.
+// There is no local quota, so the provider's usage, not the queue, decides how much room is left.
+// The domain picks the harness and the account; this file adds what
 // rails needs to run them: the login's env, the driver's command templates and the model flags.
 
 import { EFFORT_LEVELS } from '../../shared/broker';

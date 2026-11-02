@@ -63,6 +63,32 @@ test('a work step gets none when the work and the personal accounts are both exh
   assert.match(reasonOf(decision), /claude-personal: Session is exhausted/);
 });
 
+test('a work account on a later harness beats a personal account on an earlier harness', () => {
+  const config = testConfig();
+  // pi comes after claude and also runs opus. The work login works only with pi; the personal one only with claude.
+  config.harnesses.pi = {
+    kind: 'pi',
+    label: 'Pi',
+    drivers: { batch: { command: 'pi -p {model_args} < "{prompt_file}" | tee "{log_file}"' } },
+    defaultDriver: 'batch',
+    capabilities: ['resume'],
+    models: { opus: { id: 'anthropic/claude-opus-5-5', efforts: ['low', 'medium', 'high'] } },
+  };
+  config.accounts[0].harnesses = ['pi'];
+  const twoHarnesses = buildCatalog(config);
+  const room = twoHarnesses.accounts.map((a) => availabilityOf(a.id));
+  const ask = (request: Omit<RunnerRequest, 'key'>) =>
+    decideRunner({ request: { key: 'run-1/0', ...request }, catalog: twoHarnesses, availability: room });
+
+  const work = ask({ model: 'opus' });
+  assert.equal(picked(work), 'pi on claude-work');
+  assert.equal(reasonOf(work), 'preferred: pi on work account claude-work, the first with room for opus');
+
+  const personal = ask({ model: 'opus', personal: true });
+  assert.equal(picked(personal), 'claude on claude-personal');
+  assert.match(reasonOf(personal), /^personal step: claude on claude-personal/);
+});
+
 test('an account that serves work and personal steps runs both, as the first choice', () => {
   const work = decide({ model: 'gpt-6-astra' });
   const personal = decide({ model: 'gpt-6-astra', personal: true });
