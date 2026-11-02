@@ -497,16 +497,53 @@ describe('round 7: models instead of agents', () => {
 
   it('an old agent variable becomes a model variable with the mapped default and its bindings follow', () => {
     const wf = migrateWorkflow(round6Workflow());
+    // reviewer is still bound (by review); planning_agent and odd are not (see the next test).
     assert.deepEqual(wf.variables, [
-      { name: 'planning_agent', type: 'model', default: 'opus', description: 'Who plans' },
       { name: 'planning_model', type: 'model', default: 'fable' },
       { name: 'reviewer', type: 'model', default: 'gpt-6-astra' },
-      { name: 'odd', type: 'model', default: '' },
       { name: 'planning_effort', type: 'effort', default: 'xhigh' },
     ]);
+    const bound = migrateWorkflow({
+      ...round6Workflow(),
+      steps: [
+        ...round6Workflow().steps,
+        { id: 'odd', name: 'Odd', kind: 'agent', agent: 'codex', dispatch: 'Go', script: '', bindings: { agent: 'odd' }, position: { x: 0, y: 0 } },
+      ],
+    });
+    // An unknown agent default maps to '', and then takes the model the bound step's literal agent runs.
+    assert.deepEqual(bound.variables.find((v) => v.name === 'odd'), { name: 'odd', type: 'model', default: 'gpt-6-astra' });
     // A step that binds its model already drops the agent binding; otherwise the model takes it.
     assert.deepEqual(stepOf(wf, 'plan').bindings, { effort: 'planning_effort', model: 'planning_model' });
     assert.deepEqual(stepOf(wf, 'review').bindings, { model: 'reviewer' });
+  });
+
+  it('an old agent variable that no step binds any more is dropped, in workflows and in run start values', async () => {
+    const raw = round6Workflow();
+    const wf = migrateWorkflow(raw);
+    // plan bound its model already, so its agent binding was dropped; nothing binds odd at all.
+    assert.deepEqual(wf.variables.map((v) => v.name), ['planning_model', 'reviewer', 'planning_effort']);
+    assert.ok(wf.steps.every((step) => !Object.values(step.bindings ?? {}).includes('planning_agent')));
+    assert.equal(raw.variables.length, 5, 'input not mutated');
+    const fresh = JSON.parse(JSON.stringify(wf)) as Workflow;
+    assert.equal(migrateWorkflow(fresh), fresh, 'migrated once');
+
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const recordVars = { ...migrated.history[0].context.vars, planning_agent: 'claude' };
+    const run = await migrateRun(
+      {
+        ...migrated,
+        workflow: raw,
+        variables: { planning_agent: 'claude', planning_model: 'fable', reviewer: 'codex', odd: 'gemini', planning_effort: 'xhigh' },
+        current: { ...migrated.current, vars: { ...migrated.current.vars, planning_agent: 'claude', odd: 'gemini' } },
+        history: [{ ...migrated.history[0], context: { ...migrated.history[0].context, vars: recordVars } }],
+      },
+      artifactsDir,
+    );
+    assert.deepEqual(run.workflow.variables.map((v) => v.name), ['planning_model', 'reviewer', 'planning_effort']);
+    assert.deepEqual(run.variables, { planning_model: 'fable', reviewer: 'gpt-6-astra', planning_effort: 'xhigh' });
+    assert.deepEqual(run.current.vars, migrated.current.vars);
+    // A record's context stays as history.
+    assert.deepEqual(run.history[0].context.vars, recordVars);
   });
 
   it('an old step with its own model keeps it when its agent binding is dropped', () => {
@@ -651,39 +688,58 @@ describe('round 7: models instead of agents', () => {
     assert.equal(chosen.variables.reviewer_model, 'gpt-6-luna');
   });
 
-  it('an old run started with the agent default for a model variable with its own default gets that default', async () => {
+  it("an old run that chose the agent default gets the bound step's legacy model, not the variable's default", async () => {
     const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
     const position = { x: 0, y: 0 };
     const snapshot = {
       ...round6Workflow(),
       variables: [
-        { name: 'reviewer_model', type: 'model', default: 'gpt-6-luna' },
+        { name: 'reviewer_model', type: 'model', default: 'fable' },
         { name: 'planning_agent', type: 'agent', default: 'claude' },
-        { name: 'spare_model', type: 'model', default: '' },
+        { name: 'planner_model', type: 'model', default: 'gpt-6-luna' },
+        { name: 'spare_model', type: 'model', default: 'gpt-6-luna' },
+        { name: 'blank_model', type: 'model', default: '' },
       ],
       steps: [
         { id: 'review', name: 'Review', kind: 'agent', agent: 'claude', dispatch: 'Review', script: '', bindings: { model: 'reviewer_model' }, position },
-        { id: 'plan', name: 'Plan', kind: 'agent', agent: 'claude', dispatch: 'Plan', script: '', bindings: { agent: 'planning_agent' }, position },
+        // The run picked codex for planning_agent: the planner ran codex's default.
+        { id: 'plan', name: 'Plan', kind: 'agent', agent: 'claude', model: 'fable', dispatch: 'Plan', script: '', bindings: { agent: 'planning_agent', model: 'planner_model' }, position },
+        { id: 'again', name: 'Again', kind: 'agent', agent: 'claude', dispatch: 'Again', script: '', bindings: { agent: 'planning_agent' }, position },
       ],
     };
     const raw = {
       ...migrated,
       workflow: snapshot,
-      // Started with "agent default" for the model, which the old engine let the agent fill in.
-      variables: { reviewer_model: '', planning_agent: 'codex', spare_model: '' },
-      current: { ...migrated.current, vars: { ...migrated.current.vars, reviewer_model: '', planning_agent: 'codex' } },
+      // Started with "agent default" for the models, which the old engine let each step's agent fill in.
+      variables: { reviewer_model: '', planning_agent: 'codex', planner_model: '', spare_model: '', blank_model: '' },
+      current: { ...migrated.current, vars: { ...migrated.current.vars, reviewer_model: '', planner_model: '', planning_agent: 'codex' } },
     };
     const before = structuredClone(raw);
     const run = await migrateRun(raw, artifactsDir);
 
-    // The declared default wins over the bound step's model; an unbound blank variable stays blank.
-    assert.deepEqual(run.variables, { reviewer_model: 'gpt-6-luna', planning_agent: 'gpt-6-astra', spare_model: '' });
-    assert.equal(run.current.vars.reviewer_model, 'gpt-6-luna');
-    assert.equal(run.current.vars.planning_agent, 'gpt-6-astra');
-    // Every agent step of the snapshot resolves to a model with the run's values.
+    // The bound step's agent default wins over the declared default; with no bound step the declared
+    // default fills in; blank with no bound step and no default stays blank.
+    assert.deepEqual(run.variables, {
+      reviewer_model: 'opus',
+      planning_agent: 'gpt-6-astra',
+      planner_model: 'gpt-6-astra',
+      spare_model: 'gpt-6-luna',
+      blank_model: '',
+    });
+    assert.equal(run.current.vars.reviewer_model, 'opus');
+    assert.equal(run.current.vars.planner_model, 'gpt-6-astra');
+    // The declared defaults of the snapshot stay as they were.
+    assert.deepEqual(run.workflow.variables.map((v) => [v.name, v.default]), [
+      ['reviewer_model', 'fable'],
+      ['planning_agent', 'opus'],
+      ['planner_model', 'gpt-6-luna'],
+      ['spare_model', 'gpt-6-luna'],
+      ['blank_model', ''],
+    ]);
+    // Every agent step of the snapshot resolves to the model it ran with the run's values.
     assert.deepEqual(
       run.workflow.steps.map((step) => resolveStep(step, run.current.vars).model),
-      ['gpt-6-luna', 'gpt-6-astra'],
+      ['opus', 'gpt-6-astra', 'gpt-6-astra'],
     );
     assert.deepEqual(raw, before, 'input not mutated');
 
@@ -691,6 +747,35 @@ describe('round 7: models instead of agents', () => {
     const fresh = JSON.parse(JSON.stringify(run)) as Run;
     fresh.variables = { ...fresh.variables, reviewer_model: '' };
     assert.equal(await migrateRun(fresh, artifactsDir), fresh);
+  });
+
+  it("an old step bound to an agent variable maps its model from that variable's default", () => {
+    const position = { x: 0, y: 0 };
+    const wf = migrateWorkflow({
+      ...round6Workflow(),
+      variables: [
+        { name: 'worker', type: 'agent', default: 'claude' },
+        { name: 'worker_model', type: 'model', default: '' },
+        { name: 'other_model', type: 'model', default: '' },
+      ],
+      steps: [
+        // Literal codex, but the agent binding says claude: it ran claude's default.
+        { id: 'a', name: 'A', kind: 'agent', agent: 'codex', dispatch: 'Go', script: '', bindings: { agent: 'worker', model: 'worker_model' }, position },
+        { id: 'b', name: 'B', kind: 'agent', agent: 'claude', dispatch: 'Go', script: '', bindings: { model: 'worker_model' }, position },
+        // The agent variable is missing: the literal agent counts.
+        { id: 'c', name: 'C', kind: 'agent', agent: 'codex', dispatch: 'Go', script: '', bindings: { agent: 'gone', model: 'other_model' }, position },
+        { id: 'd', name: 'D', kind: 'agent', agent: 'codex', dispatch: 'Go', script: '', bindings: { agent: 'worker' }, position },
+      ],
+    });
+    // a and b both ran opus, so they agree and keep the binding.
+    assert.deepEqual(wf.variables, [
+      { name: 'worker', type: 'model', default: 'opus' },
+      { name: 'worker_model', type: 'model', default: 'opus' },
+      { name: 'other_model', type: 'model', default: 'gpt-6-astra' },
+    ]);
+    assert.deepEqual(wf.steps.map((step) => step.bindings), [{ model: 'worker_model' }, { model: 'worker_model' }, { model: 'other_model' }, { model: 'worker' }]);
+    const vars = variableDefaults(wf.variables);
+    assert.deepEqual(wf.steps.map((step) => resolveStep(step, vars).model), ['opus', 'opus', 'gpt-6-astra', 'opus']);
   });
 
   it('an old step record shows the harness, the account and the reason it ran with', async () => {
@@ -774,8 +859,9 @@ describe('round 7: models instead of agents', () => {
       current: { ...migrated.current, vars: { ...migrated.current.vars, planning_agent: 'codex', reviewer: 'claude' } },
     };
     const run = await migrateRun(raw, artifactsDir);
-    assert.deepEqual(run.variables, { planning_agent: 'gpt-6-astra', planning_model: 'fable', reviewer: 'someone', planning_effort: 'high' });
-    assert.deepEqual(run.current.vars, { ...migrated.current.vars, planning_agent: 'gpt-6-astra', reviewer: 'opus' });
+    // planning_agent is no longer bound, so its values go (see the test above); reviewer maps.
+    assert.deepEqual(run.variables, { planning_model: 'fable', reviewer: 'someone', planning_effort: 'high' });
+    assert.deepEqual(run.current.vars, { ...migrated.current.vars, reviewer: 'opus' });
     assert.deepEqual(run.workflow, migrateWorkflow(round6Workflow()));
     assert.equal(run.history, raw.history, 'records in the new shape are not touched');
     assert.equal(raw.variables.planning_agent, 'codex', 'input not mutated');
