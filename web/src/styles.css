@@ -863,9 +863,15 @@ tr.row-link.row-active > th {
   color: var(--danger);
 }
 
-.usage-unknown {
+.usage-unknown,
+.usage-unavailable {
   color: var(--warn);
   font-size: 12px;
+}
+
+/* Under the account's bars, on a row of its own. */
+.usage-unavailable {
+  grid-column: 2;
 }
 
 /* Run detail ------------------------------------------------------------- */

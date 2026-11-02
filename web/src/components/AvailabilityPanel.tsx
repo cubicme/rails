@@ -49,6 +49,12 @@ export function AvailabilityPanel({ availability, catalog, error, onRefresh }: P
                   ))}
                 </ul>
               )}
+              {/* Low usage does not mean every model runs: the provider can refuse one on this login. */}
+              {account.unavailableModels.length > 0 && (
+                <span className="usage-unavailable">
+                  {`not available: ${account.unavailableModels.map((id) => modelLabel(id, catalog)).join(', ')}`}
+                </span>
+              )}
             </li>
           ))}
         </ul>
@@ -107,4 +113,8 @@ function inCatalogOrder(availability: AccountAvailability[], catalog: Catalog | 
 
 function accountLabel(id: string, catalog: Catalog | undefined): string {
   return catalog?.accounts.find((account) => account.id === id)?.label ?? id;
+}
+
+function modelLabel(id: string, catalog: Catalog | undefined): string {
+  return catalog?.models.find((model) => model.id === id)?.label ?? id;
 }

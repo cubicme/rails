@@ -133,6 +133,28 @@ test('a login whose usage could not be read says usage unknown with the reason',
   assert.equal(work.querySelector('.usage-unknown'), null);
 });
 
+test('a model the provider refuses on an account is listed under it', () => {
+  const availability = [
+    usage('chatgpt', [week(10, { kind: 'weekly' })], { unavailableModels: ['gpt-6-astra', 'gpt-6-luna'] }),
+    usage('claude-work', [session(10)], { unavailableModels: ['opus-next'] }),
+    usage('claude-personal', [session(10)]),
+  ];
+  const lines = (panel: HTMLElement) =>
+    Object.fromEntries(
+      [...panel.querySelectorAll('.usage-account')].map((a) => [
+        text(a, '.usage-account-name'),
+        text(a, '.usage-unavailable'),
+      ]),
+    );
+  // Low usage, yet the broker will not run these models there: the catalog's labels, else the ids.
+  assert.deepEqual(lines(show({ availability })), {
+    'Claude (work)': 'not available: opus-next',
+    'Claude (personal)': undefined,
+    ChatGPT: 'not available: GPT-6 Astra, GPT-6 Luna',
+  });
+  assert.deepEqual(lines(show({ availability, catalog: undefined })).chatgpt, 'not available: gpt-6-astra, gpt-6-luna');
+});
+
 test('the panel says it is reading until the first answer, and keeps the last bars when a read fails', () => {
   assert.equal(text(show({ availability: undefined }), 'p'), 'Reading usage...');
 
