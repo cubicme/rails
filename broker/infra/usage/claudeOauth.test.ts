@@ -219,15 +219,12 @@ test('a status outside 2xx is an error with the status', async () => {
 test('a failed request is an error that never contains the token', async () => {
   const keychain = fakeKeychain({ 'Claude Code-credentials': credential({ accessToken: WORK_TOKEN, expiresAt: LATER }) });
   const http = fakeFetch(() => {
-    throw new TypeError('fetch failed', { cause: new Error(`connect ECONNREFUSED with Bearer ${WORK_TOKEN}`) });
+    const cause = Object.assign(new Error(`connect ECONNREFUSED with Bearer ${WORK_TOKEN}`), { code: 'ECONNREFUSED' });
+    throw new TypeError(`fetch failed for Bearer ${WORK_TOKEN}`, { cause });
   });
   const source = createClaudeOauthUsage({ keychain, fetch: http.fn, now });
 
-  await assert.rejects(source.fetch(signal()), (err: Error) => {
-    assert.match(err.message, /^claude: request failed: fetch failed \(connect ECONNREFUSED/);
-    assert.ok(!err.message.includes(WORK_TOKEN));
-    return true;
-  });
+  await assert.rejects(source.fetch(signal()), { message: 'claude: the usage request failed (ECONNREFUSED)' });
 });
 
 test('a body without a limits list, or not JSON, is an error that does not quote it', async () => {
@@ -279,4 +276,23 @@ test('a redirect from the usage endpoint is refused, so the token is never forwa
     assert.equal(http.calls.length, 1, 'a second request was made');
     assert.equal(http.calls[0].init?.redirect, 'error');
   }
+});
+
+/** A 200 answer whose body fails mid-read with an error that quotes the bearer token. */
+function failingBody(token: string): Response {
+  const failure = new Error(`socket closed while sending Authorization: Bearer ${token}`);
+  const response = new Response(new ReadableStream({ start: (controller) => controller.error(failure) }), { status: 200 });
+  Object.defineProperty(response, 'text', { value: () => Promise.reject(failure) });
+  return response;
+}
+
+test('a body that fails to read is a fixed error that never contains the token', async () => {
+  const keychain = fakeKeychain({ 'Claude Code-credentials': credential({ accessToken: WORK_TOKEN, expiresAt: LATER }) });
+  const source = createClaudeOauthUsage({ keychain, fetch: fakeFetch(() => failingBody(WORK_TOKEN)).fn, now });
+
+  await assert.rejects(source.fetch(signal()), (err: Error) => {
+    assert.equal(err.message, 'claude: could not read the usage body');
+    assert.ok(!err.message.includes(WORK_TOKEN));
+    return true;
+  });
 });

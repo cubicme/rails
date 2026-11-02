@@ -32,7 +32,6 @@ export function createCodexUsage(
   return {
     async fetch(signal) {
       const { token, accountId } = await readCredential(authFile, signal);
-      const secrets = [token, accountId];
 
       let response: Response;
       try {
@@ -44,7 +43,8 @@ export function createCodexUsage(
         });
       } catch (err) {
         if (isRedirectRefusal(err)) throw new Error(REDIRECTED);
-        throw new Error(`codex: request failed: ${redact(reason(err), secrets)}`);
+        // Only the error code: a message could carry the request, and with it the token and account id.
+        throw new Error(`codex: the usage request failed${codeOf(err)}`);
       }
       if (isRedirect(response)) {
         await response.body?.cancel().catch(() => {});
@@ -127,8 +127,9 @@ async function readCapped(response: Response): Promise<string> {
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
-    const next = await reader.read().catch((err: unknown) => {
-      throw new Error(`codex: read the usage body: ${reason(err)}`);
+    const next = await reader.read().catch(() => {
+      // A body read error may quote the body (the email, the account id): a fixed sentence only.
+      throw new Error('codex: could not read the usage body');
     });
     if (next.done) break;
     size += next.value.byteLength;
@@ -232,14 +233,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function redact(text: string, secrets: string[]): string {
-  return secrets.reduce((out, secret) => out.replaceAll(secret, '<redacted>'), text);
-}
-
-/** One line from an error: its message, and the cause's when it has one (fetch hides the reason there). */
-function reason(err: unknown): string {
-  const { message, cause } = (err ?? {}) as { message?: unknown; cause?: { message?: unknown } };
-  const text = typeof message === 'string' && message !== '' ? message : String(err);
-  const why = typeof cause?.message === 'string' && cause.message !== '' ? ` (${cause.message})` : '';
-  return `${text}${why}`.split('\n')[0].trim();
+/** ` (ECONNREFUSED)`: the error code of a failed request, or of its cause; empty when there is none. */
+function codeOf(err: unknown): string {
+  for (const e of [(err as { cause?: unknown } | undefined)?.cause, err]) {
+    const code = (e as { code?: unknown } | undefined)?.code;
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)) return ` (${code})`;
+  }
+  return '';
 }

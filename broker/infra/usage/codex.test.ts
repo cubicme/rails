@@ -320,3 +320,31 @@ test('a full window without limit_window_seconds is one exhausted Limit window, 
   const availability = { accountId: 'chatgpt', fetchedAt: TEST_NOW, ...usage };
   assert.equal(exhaustedFor(availability, astra), 'Limit is exhausted until 2026-11-02T10:00:00.000Z');
 });
+
+/** A 200 answer whose body fails mid-read with an error that quotes the bearer token and the email. */
+function failingBody(): Response {
+  const failure = new Error(`socket closed while sending Authorization: Bearer ${TOKEN}; body so far: ${EMAIL}`);
+  const response = new Response(new ReadableStream({ start: (controller) => controller.error(failure) }), { status: 200 });
+  Object.defineProperty(response, 'text', { value: () => Promise.reject(failure) });
+  return response;
+}
+
+test('a body that fails to read is a fixed error that never contains the token or the email', async () => {
+  const s = createCodexUsage({ authFile: authFile(), fetch: fakeFetch(failingBody).fn, now, env: {} });
+
+  await assert.rejects(s.fetch(signal()), (err: Error) => {
+    assert.equal(err.message, 'codex: could not read the usage body');
+    assert.ok(!err.message.includes(TOKEN) && !err.message.includes(EMAIL));
+    return true;
+  });
+});
+
+test('a failed request gives only its error code, never the token or the account id', async () => {
+  const http = fakeFetch(() => {
+    const cause = Object.assign(new Error(`connect ECONNREFUSED, Bearer ${TOKEN}, account ${ACCOUNT_ID}`), { code: 'ECONNREFUSED' });
+    throw new TypeError(`fetch failed for ${ACCOUNT_ID}`, { cause });
+  });
+  const s = createCodexUsage({ authFile: authFile(), fetch: http.fn, now, env: {} });
+
+  await assert.rejects(s.fetch(signal()), { message: 'codex: the usage request failed (ECONNREFUSED)' });
+});

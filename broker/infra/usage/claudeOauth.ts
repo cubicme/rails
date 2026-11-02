@@ -32,7 +32,8 @@ export function createClaudeOauthUsage(options: {
       try {
         credential = await options.keychain.read(service, signal);
       } catch (err) {
-        throw new Error(`claude: ${reason(err)}`);
+        // The keychain's error is its own one line (stderr or exit code); the credential is never in it.
+        throw new Error(`claude: ${firstLine(err)}`);
       }
       const token = accessToken(credential, now());
 
@@ -46,7 +47,8 @@ export function createClaudeOauthUsage(options: {
         });
       } catch (err) {
         if (isRedirectRefusal(err)) throw new Error(REDIRECTED);
-        throw new Error(`claude: request failed: ${reason(err).replaceAll(token, '<token>')}`);
+        // Only the error code: a message could carry the request, and with it the token.
+        throw new Error(`claude: the usage request failed${codeOf(err)}`);
       }
       if (response.redirected || (response.status >= 300 && response.status < 400)) {
         await response.body?.cancel().catch(() => {});
@@ -59,8 +61,9 @@ export function createClaudeOauthUsage(options: {
       let text: string;
       try {
         text = await response.text();
-      } catch (err) {
-        throw new Error(`claude: read the usage body: ${reason(err)}`);
+      } catch {
+        // A body read error may quote the body or the request: a fixed sentence only.
+        throw new Error('claude: could not read the usage body');
       }
       let body: unknown;
       try {
@@ -153,10 +156,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** One line from an error: its message, and the cause's when it has one (fetch hides the reason there). */
-function reason(err: unknown): string {
-  const { message, cause } = (err ?? {}) as { message?: unknown; cause?: { message?: unknown } };
-  const text = typeof message === 'string' && message !== '' ? message : String(err);
-  const why = typeof cause?.message === 'string' && cause.message !== '' ? ` (${cause.message})` : '';
-  return `${text}${why}`.split('\n')[0].trim();
+/** The first line of an error's message. */
+function firstLine(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.split('\n')[0].trim();
+}
+
+/** ` (ECONNREFUSED)`: the error code of a failed request, or of its cause; empty when there is none. */
+function codeOf(err: unknown): string {
+  for (const e of [(err as { cause?: unknown } | undefined)?.cause, err]) {
+    const code = (e as { code?: unknown } | undefined)?.code;
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)) return ` (${code})`;
+  }
+  return '';
 }
