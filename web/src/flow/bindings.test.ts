@@ -1,12 +1,13 @@
 // Run with: node --import tsx --test web/src/flow/bindings.test.ts
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { Agent, VariableDef } from '../../../shared/types';
+import type { VariableDef } from '../../../shared/types';
 import { validateWorkflow } from '../../../shared/validate';
+import { CATALOG } from '../testing/fakeBroker';
 import {
   bindableVariables,
   chooseFieldValue,
-  effectiveAgent,
+  effectiveModel,
   extractVariable,
   extractedVariableName,
   fieldValue,
@@ -17,27 +18,22 @@ import {
 } from './bindings';
 import { nodeToStep, stepToNode, type StepNode, type StepNodeData } from './convert';
 
-const agents: Agent[] = [
-  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high'], models: [{ id: 'gpt-5.5' }], drivers: ['batch'], defaultDriver: 'batch' },
-];
-
 const variables: VariableDef[] = [
   { name: 'planning_effort', type: 'effort', default: 'medium' },
   { name: 'task', type: 'string', default: '' },
-  { name: 'worker', type: 'agent', default: 'claude' },
+  { name: 'worker', type: 'model', default: 'gpt-6-astra' },
 ];
 
 function data(over: Partial<StepNodeData> = {}): StepNodeData {
-  const node = stepToNode({ id: 'a', name: 'Plan', kind: 'agent', agent: 'claude', dispatch: 'do', script: '', position: { x: 0, y: 0 } });
-  return { ...node.data, model: 'opus', effort: 'max', ...over };
+  const node = stepToNode({ id: 'a', name: 'Plan', kind: 'agent', model: 'opus', dispatch: 'do', script: '', position: { x: 0, y: 0 } });
+  return { ...node.data, effort: 'max', ...over };
 }
 
 test('a field can bind only the variables of the type it takes', () => {
   assert.deepEqual(bindableVariables('effort', variables).map((v) => v.name), ['planning_effort']);
   assert.deepEqual(bindableVariables('dispatch', variables).map((v) => v.name), ['task']);
   assert.deepEqual(bindableVariables('script', variables).map((v) => v.name), ['task']);
-  assert.deepEqual(bindableVariables('model', variables), []);
+  assert.deepEqual(bindableVariables('model', variables).map((v) => v.name), ['worker']);
 });
 
 test('a select shows a bound field as its variable and a literal one as its value', () => {
@@ -49,24 +45,26 @@ test('a select shows a bound field as its variable and a literal one as its valu
 });
 
 test('choosing a variable binds the field and keeps the literal value', () => {
-  const patch = chooseFieldValue(data(), 'effort', 'var:planning_effort', agents);
+  const patch = chooseFieldValue(data(), 'effort', 'var:planning_effort', CATALOG);
   assert.deepEqual(patch, { bindings: { effort: 'planning_effort' } });
 });
 
 test('choosing a value unbinds the field and sets it', () => {
   const bound = data({ bindings: { effort: 'planning_effort', dispatch: 'task' } });
-  assert.deepEqual(chooseFieldValue(bound, 'effort', 'high', agents), { effort: 'high', bindings: { dispatch: 'task' } });
-  assert.deepEqual(chooseFieldValue(bound, 'dispatch', 'Do it.', agents), { dispatch: 'Do it.', bindings: { effort: 'planning_effort' } });
+  assert.deepEqual(chooseFieldValue(bound, 'effort', 'high', CATALOG), { effort: 'high', bindings: { dispatch: 'task' } });
+  assert.deepEqual(chooseFieldValue(bound, 'dispatch', 'Do it.', CATALOG), { dispatch: 'Do it.', bindings: { effort: 'planning_effort' } });
 });
 
-test('choosing an agent value goes through changeAgent', () => {
-  const patch = chooseFieldValue(data({ bindings: { agent: 'worker' } }), 'agent', 'codex', agents);
-  assert.deepEqual(patch, { agent: 'codex', model: '', effort: '', driver: '', bindings: {} });
+test('choosing a model value goes through changeModel', () => {
+  const patch = chooseFieldValue(data({ bindings: { model: 'worker' } }), 'model', 'gpt-6-luna', CATALOG);
+  assert.deepEqual(patch, { model: 'gpt-6-luna', effort: '', bindings: {} });
+  const kept = chooseFieldValue(data(), 'model', 'fable', CATALOG);
+  assert.deepEqual(kept, { model: 'fable', effort: 'max', bindings: {} });
 });
 
 test('renaming a variable renames every binding to it', () => {
   const nodes = [
-    { ...stepToNode({ id: 'a', name: 'A', kind: 'agent', agent: 'claude', dispatch: '', script: '', position: { x: 0, y: 0 } }) },
+    { ...stepToNode({ id: 'a', name: 'A', kind: 'agent', model: 'opus', dispatch: '', script: '', position: { x: 0, y: 0 } }) },
   ];
   nodes[0].data.bindings = { effort: 'planning_effort', dispatch: 'task' };
   const renamed = renameBindings(nodes, 'planning_effort', 'effort_level');
@@ -85,7 +83,7 @@ describe('extracting a variable from a step field', () => {
   test('is named <step>_<field>, from the step name lowered with other characters turned into _', () => {
     assert.equal(extractedVariableName('Planning', 'effort', []), 'planning_effort');
     assert.equal(extractedVariableName('Code review (final)', 'dispatch', []), 'code_review_final_dispatch');
-    assert.equal(extractedVariableName('Step 1', 'agent', []), 'step_1_agent');
+    assert.equal(extractedVariableName('Step 1', 'model', []), 'step_1_model');
   });
 
   test('a name that does not start with a letter gets a step_ prefix, an empty one is just step', () => {
@@ -110,13 +108,14 @@ describe('extracting a variable from a step field', () => {
   });
 
   test('every bindable field extracts to its own type', () => {
-    const nodes = [boundNode('a', { model: 'm' }, { name: 'A', agent: 'codex', model: '', dispatch: 'Do it.', script: 'echo' })];
-    const types = (['agent', 'dispatch', 'script'] as const).map((field) => {
+    const nodes = [boundNode('a', {}, { name: 'A', model: 'gpt-6-astra', effort: 'xhigh', dispatch: 'Do it.', script: 'echo' })];
+    const types = (['model', 'effort', 'dispatch', 'script'] as const).map((field) => {
       const { variables } = extractVariable({ variables: [], nodes }, 'a', field);
       return [variables[0].name, variables[0].type, variables[0].default];
     });
     assert.deepEqual(types, [
-      ['a_agent', 'agent', 'codex'],
+      ['a_model', 'model', 'gpt-6-astra'],
+      ['a_effort', 'effort', 'xhigh'],
       ['a_dispatch', 'string', 'Do it.'],
       ['a_script', 'string', 'echo'],
     ]);
@@ -131,7 +130,7 @@ describe('extracting a variable from a step field', () => {
 });
 
 function boundNode(id: string, bindings: StepNodeData['bindings'], over: Partial<StepNodeData> = {}): StepNode {
-  const node = stepToNode({ id, name: id, kind: 'agent', agent: 'claude', dispatch: 'do', script: '', position: { x: 0, y: 0 } });
+  const node = stepToNode({ id, name: id, kind: 'agent', model: 'opus', dispatch: 'do', script: '', position: { x: 0, y: 0 } });
   return { ...node, data: { ...node.data, ...over, bindings } };
 }
 
@@ -169,22 +168,18 @@ describe('renaming a variable', () => {
   });
 });
 
-describe('the effective agent of a step', () => {
-  const split: Agent[] = [
-    { id: 'claude', label: 'Claude Code', efforts: ['xhigh', 'max'], models: [{ id: 'opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
-    { id: 'codex', label: 'Codex', efforts: ['low', 'medium'], models: [{ id: 'gpt-5.5' }], drivers: ['batch'], defaultDriver: 'batch' },
-  ];
-  const worker: VariableDef[] = [{ name: 'worker', type: 'agent', default: 'codex' }];
+describe('the effective model of a step', () => {
+  const worker: VariableDef[] = [{ name: 'worker', type: 'model', default: 'gpt-6-luna' }];
 
-  test('is the default of the agent variable it binds, else its literal agent', () => {
-    assert.equal(effectiveAgent(data(), worker), 'claude');
-    assert.equal(effectiveAgent(data({ bindings: { agent: 'worker' } }), worker), 'codex');
-    assert.equal(effectiveAgent(data({ bindings: { agent: 'missing' } }), worker), 'claude');
+  test('is the default of the model variable it binds, else its literal model', () => {
+    assert.equal(effectiveModel(data(), worker), 'opus');
+    assert.equal(effectiveModel(data({ bindings: { model: 'worker' } }), worker), 'gpt-6-luna');
+    assert.equal(effectiveModel(data({ bindings: { model: 'missing' } }), worker), '', 'a missing variable gives no model, as at dispatch');
   });
 
-  test("a model and effort of the bound agent's default save cleanly", () => {
-    const node = boundNode('a', { agent: 'worker' }, { model: 'gpt-5.5', effort: 'medium' });
+  test("an effort of the bound model's default saves cleanly", () => {
+    const node = boundNode('a', { model: 'worker' }, { model: 'opus', effort: 'medium' });
     const workflow = { name: 'W', initialStepId: 'a', variables: worker, steps: [nodeToStep(node)], edges: [] };
-    assert.deepEqual(validateWorkflow(workflow, split), []);
+    assert.deepEqual(validateWorkflow(workflow, CATALOG), []);
   });
 });

@@ -1,26 +1,21 @@
-import {
-  AGENT_IDS,
-  type Agent,
-  type BindableStepField,
-  type Driver,
-  type StepKind,
-  type VariableDef,
-} from '../../../shared/types';
-import { BINDING_TYPES } from '../../../shared/variables';
+import type { Catalog } from '../../../shared/broker';
+import type { BindableStepField, StepKind, VariableDef } from '../../../shared/types';
+import { BINDING_TYPES, providerLabel } from '../../../shared/variables';
 import {
   bindableVariables,
   bindingValue,
   chooseFieldValue,
-  effectiveAgent,
+  effectiveModel,
   extractedVariableName,
   fieldValue,
 } from '../flow/bindings';
-import type { StepNode, StepNodeData } from '../flow/convert';
+import { withNeed, type StepNode, type StepNodeData } from '../flow/convert';
+import { EMPTY_CATALOG } from '../hooks/useCatalog';
 
 interface Props {
   node: StepNode;
-  /** The catalog from `GET /agents`; undefined while loading or when it failed. */
-  agents: Agent[] | undefined;
+  /** The broker's catalog; undefined while loading or when it failed. */
+  catalog: Catalog | undefined;
   /** The workflow's run variables; a field may bind one of the type it takes. */
   variables: VariableDef[];
   isInitial: boolean;
@@ -31,21 +26,24 @@ interface Props {
   onDelete: () => void;
 }
 
-export function StepPanel({ node, agents, variables, isInitial, onChange, onExtract, onSetInitial, onDelete }: Props) {
+export function StepPanel({ node, catalog, variables, isInitial, onChange, onExtract, onSetInitial, onDelete }: Props) {
   const { data } = node;
-  const choose = (field: BindableStepField, value: string) => onChange(chooseFieldValue(data, field, value, agents ?? []));
+  const choose = (field: BindableStepField, value: string) =>
+    onChange(chooseFieldValue(data, field, value, catalog ?? EMPTY_CATALOG));
   const bindingOptions = (field: BindableStepField) => <BindingOptions field={field} data={data} variables={variables} />;
   const head = (label: string, field: BindableStepField) => (
     <FieldHead label={label} field={field} data={data} variables={variables} onExtract={onExtract} />
   );
-  // Model, effort and driver choices follow the agent the step runs by default, which a bound agent takes from its variable.
-  const agentId = effectiveAgent(data, variables);
-  const agent = agents?.find((a) => a.id === agentId);
-  const agentIds = agents ? agents.map((a) => a.id) : AGENT_IDS;
-  const unknownModel = data.model !== '' && !agent?.models.some((m) => m.id === data.model);
-  const unknownEffort = data.effort !== '' && !agent?.efforts.includes(data.effort);
-  const unknownDriver = data.driver !== '' && !agent?.drivers.includes(data.driver);
-  const agentName = agent?.label ?? agentId;
+  const models = catalog?.models ?? [];
+  const providers = [...new Set(models.map((m) => m.provider))];
+  // Effort choices follow the model the step runs by default, which a bound model takes from its variable.
+  const modelId = effectiveModel(data, variables);
+  const model = models.find((m) => m.id === modelId);
+  // While the catalog loads, a value is shown as it is; once it has loaded, one it lacks is marked.
+  const notOffered = catalog ? ' (not offered)' : '';
+  const unknownModel = data.model !== '' && !models.some((m) => m.id === data.model);
+  const unknownEffort = data.effort !== '' && !model?.efforts.includes(data.effort);
+  const boundModel = data.bindings.model;
 
   return (
     <aside className="side-panel">
@@ -65,71 +63,75 @@ export function StepPanel({ node, agents, variables, isInitial, onChange, onExtr
       {data.kind === 'agent' ? (
         <>
           <label className="field">
-            {head('Agent', 'agent')}
-            <select value={fieldValue(data, 'agent')} onChange={(e) => choose('agent', e.target.value)}>
-              {agentIds.map((id) => (
-                <option key={id} value={id}>
-                  {agents?.find((a) => a.id === id)?.label ?? id}
-                </option>
-              ))}
-              {!agentIds.includes(data.agent) && (
-                <option value={data.agent}>{data.agent} (unknown)</option>
-              )}
-              {bindingOptions('agent')}
-            </select>
-            <small className="help">Preferred agent; the allocator may substitute a fallback.</small>
-          </label>
-          <label className="field">
             {head('Model', 'model')}
-            <select value={fieldValue(data, 'model')} disabled={!agents} onChange={(e) => choose('model', e.target.value)}>
-              <option value="">default</option>
-              {agent?.models.map((m) => (
-                <option key={m.id} value={m.id} title={m.id}>
-                  {m.label ?? m.id}
-                </option>
+            <select value={fieldValue(data, 'model')} disabled={!catalog} onChange={(e) => choose('model', e.target.value)}>
+              {data.model === '' && <option value="">(choose a model)</option>}
+              {providers.map((provider) => (
+                <optgroup key={provider} label={providerLabel(provider)}>
+                  {models
+                    .filter((m) => m.provider === provider)
+                    .map((m) => (
+                      <option key={m.id} value={m.id} title={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                </optgroup>
               ))}
-              {unknownModel && <option value={data.model}>{data.model} (not offered by {agentName})</option>}
+              {unknownModel && (
+                <option value={data.model}>
+                  {data.model}
+                  {notOffered}
+                </option>
+              )}
               {bindingOptions('model')}
             </select>
             <small className="help">
-              {agents
-                ? `Only for ${agentName}${data.bindings.agent ? `, the default of $${data.bindings.agent}` : ''}; a fallback agent runs its own default model.`
-                : 'Waiting for the agent list.'}
+              {catalog ? 'The broker picks the harness and the account that run it.' : 'Waiting for the models from the broker.'}
             </small>
           </label>
           <label className="field">
             {head('Effort', 'effort')}
-            <select value={fieldValue(data, 'effort')} disabled={!agents} onChange={(e) => choose('effort', e.target.value)}>
+            <select value={fieldValue(data, 'effort')} disabled={!catalog} onChange={(e) => choose('effort', e.target.value)}>
               <option value="">default</option>
-              {agent?.efforts.map((level) => (
+              {model?.efforts.map((level) => (
                 <option key={level} value={level}>
                   {level}
                 </option>
               ))}
-              {unknownEffort && <option value={data.effort}>{data.effort} (not offered by {agentName})</option>}
+              {unknownEffort && (
+                <option value={data.effort}>
+                  {data.effort}
+                  {notOffered}
+                </option>
+              )}
               {bindingOptions('effort')}
             </select>
-            <small className="help">A fallback agent keeps this effort only when it lists it.</small>
-          </label>
-          {/* Literal only: a driver is not bindable, so this field has no extract button. */}
-          <label className="field">
-            <span>Driver</span>
-            <select
-              value={data.driver}
-              disabled={!agents}
-              onChange={(e) => onChange({ driver: e.target.value as Driver | '' })}
-            >
-              <option value="">default{agent ? ` (${agent.defaultDriver})` : ''}</option>
-              {agent?.drivers.map((driver) => (
-                <option key={driver} value={driver}>
-                  {driver}
-                </option>
-              ))}
-              {unknownDriver && <option value={data.driver}>{data.driver} (not offered by {agentName})</option>}
-            </select>
             <small className="help">
-              interactive runs claude in the step's tmux pane (Artifact tool); batch runs it to completion.
+              {model
+                ? `The efforts of ${model.label}${boundModel ? `, the default of $${boundModel}` : ''}; default leaves it to the harness.`
+                : catalog
+                  ? 'Choose a model to see its efforts.'
+                  : 'Waiting for the models from the broker.'}
             </small>
+          </label>
+          {/* Literal only: the flags are not bindable, so they have no extract button. */}
+          <label className="field check">
+            <span>
+              <input type="checkbox" checked={data.personal} onChange={(e) => onChange({ personal: e.target.checked })} />
+              Personal
+            </span>
+            <small className="help">Runs only on a personal account.</small>
+          </label>
+          <label className="field check">
+            <span>
+              <input
+                type="checkbox"
+                checked={data.needs.includes('interactive')}
+                onChange={(e) => onChange({ needs: withNeed(data.needs, 'interactive', e.target.checked) })}
+              />
+              Needs the Artifact tool
+            </span>
+            <small className="help">Runs claude in the step's tmux pane.</small>
           </label>
           <label className="field">
             {head('Dispatch', 'dispatch')}

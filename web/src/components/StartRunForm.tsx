@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import type { Context, Run, Vars, Workflow } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { contextToStart } from '../dispatch';
-import { useAgents } from '../hooks/useAgents';
+import { useCatalog } from '../hooks/useCatalog';
 import { rerunPrefill, startValues, type RerunPrefill } from '../rerun';
 import { ErrorBanner } from './ErrorBanner';
 import { VariableValueInput } from './VariableValueInput';
@@ -68,7 +68,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
   const [fillWarnings, setFillWarnings] = useState<string[]>([]);
   /** Bumped by Try again to read once more. */
   const [fillAttempt, setFillAttempt] = useState(0);
-  const { agents } = useAgents();
+  const { catalog } = useCatalog();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -236,7 +236,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
           <VariableValueInput
             variable={variable}
             value={values[variable.name] ?? variable.default}
-            agents={agents}
+            catalog={catalog}
             steps={workflow.steps}
             onChange={(value) => setValues((cur) => ({ ...cur, [variable.name]: value }))}
           />

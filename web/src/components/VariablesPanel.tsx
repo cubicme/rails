@@ -1,12 +1,13 @@
 import { useState } from 'react';
-import { VARIABLE_TYPES, type Agent, type Step, type VariableDef, type VariableType } from '../../../shared/types';
+import type { Catalog } from '../../../shared/broker';
+import { VARIABLE_TYPES, type Step, type VariableDef, type VariableType } from '../../../shared/types';
 import { newVariable } from '../flow/bindings';
 import { VariableValueInput } from './VariableValueInput';
 
 interface Props {
   variables: VariableDef[];
-  /** The catalog from `GET /agents`; undefined while loading or when it failed. */
-  agents: Agent[] | undefined;
+  /** The broker's catalog; undefined while loading or when it failed. */
+  catalog: Catalog | undefined;
   /** The workflow's steps, so default choices fit the steps that bind each variable. */
   steps: Step[];
   onChange: (variables: VariableDef[]) => void;
@@ -15,7 +16,7 @@ interface Props {
 }
 
 /** Declares the workflow's run variables: what a run exposes and the defaults it starts with. */
-export function VariablesPanel({ variables, agents, steps, onChange, onRename }: Props) {
+export function VariablesPanel({ variables, catalog, steps, onChange, onRename }: Props) {
   const update = (index: number, patch: Partial<VariableDef>) =>
     onChange(variables.map((v, i) => (i === index ? { ...v, ...patch } : v)));
   const remove = (index: number) => onChange(variables.filter((_, i) => i !== index));
@@ -51,7 +52,7 @@ export function VariablesPanel({ variables, agents, steps, onChange, onRename }:
             <VariableValueInput
               variable={variable}
               value={variable.default}
-              agents={agents}
+              catalog={catalog}
               steps={steps}
               onChange={(value) => update(index, { default: value })}
             />

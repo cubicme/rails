@@ -1,6 +1,5 @@
 // Typed client for the HTTP contract in shared/api.ts. Base path: /api (proxied by Vite).
 import type {
-  AgentUsageResponse,
   AnswerInput,
   ContextInput,
   PromptText,
@@ -11,7 +10,7 @@ import type {
   StepLog,
   WorkflowInput,
 } from '../../shared/api';
-import type { Agent, Context, Run, Workflow } from '../../shared/types';
+import type { Context, Run, Workflow } from '../../shared/types';
 
 const BASE = '/api';
 
@@ -41,7 +40,7 @@ async function send(method: string, path: string, accept: string, body?: unknown
     init.body = JSON.stringify(body);
   }
   const res = await fetch(BASE + path, init);
-  if (!res.ok) throw failure(method, path, res, await res.text());
+  if (!res.ok) throw responseError(method, BASE + path, res, await res.text());
   return res;
 }
 
@@ -58,7 +57,11 @@ async function requestText(path: string): Promise<string> {
   return res.text();
 }
 
-function failure(method: string, path: string, res: Response, text: string): ApiError {
+/**
+ * The ApiError for a non-2xx response to `method url` with body `text`: the `{ error, problems }` the
+ * server sent, or a generic message. Also used for the broker, which answers errors the same way.
+ */
+export function responseError(method: string, url: string, res: Response, text: string): ApiError {
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && 'error' in parsed) {
@@ -76,7 +79,7 @@ function failure(method: string, path: string, res: Response, text: string): Api
   }
   const detail = text.trim().slice(0, 200);
   return new ApiError(
-    `${method} ${BASE}${path} failed: ${res.status} ${res.statusText}${detail ? ` (${detail})` : ''}`,
+    `${method} ${url} failed: ${res.status} ${res.statusText}${detail ? ` (${detail})` : ''}`,
     res.status,
   );
 }
@@ -85,10 +88,6 @@ const enc = encodeURIComponent;
 const tail = (bytes?: number) => (bytes !== undefined ? `?tail=${bytes}` : '');
 
 export const api = {
-  // Agents
-  listAgents: () => request<Agent[]>('GET', '/agents'),
-  agentUsage: () => request<AgentUsageResponse>('GET', '/agents/usage'),
-
   // Contexts
   listContexts: () => request<Context[]>('GET', '/contexts'),
   createContext: (input: ContextInput) => request<Context>('POST', '/contexts', input),

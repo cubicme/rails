@@ -1,9 +1,10 @@
 // Run with: node --import tsx --test web/src/flow/convert.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Agent, EdgeRule, Workflow } from '../../../shared/types';
+import type { EdgeRule, Workflow } from '../../../shared/types';
+import { CATALOG } from '../testing/fakeBroker';
 import {
-  changeAgent,
+  changeModel,
   connectionToEdge,
   edgeToFlow,
   flowEdgeToEdge,
@@ -19,6 +20,7 @@ import {
   runStepStates,
   setEdgeRule,
   updateNodeData,
+  withNeed,
   workflowToFlow,
 } from './convert';
 
@@ -29,9 +31,9 @@ const workflow: Workflow = {
   initialStepId: 'a',
   variables: [{ name: 'impl_effort', type: 'effort', default: 'high', description: 'How hard to think' }],
   steps: [
-    { id: 'a', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'do it', model: 'opus', effort: 'max', driver: 'interactive', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
-    { id: 'b', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
-    { id: 'c', name: 'Test', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
+    { id: 'a', name: 'Implement', kind: 'agent', model: 'opus', effort: 'max', personal: true, needs: ['interactive'], dispatch: 'do it', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
+    { id: 'b', name: 'Review', kind: 'agent', model: 'gpt-6-astra', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
+    { id: 'c', name: 'Test', kind: 'script', model: '', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
   edges: [
     { id: 'e1', from: 'a', to: 'b', rule: { kind: 'always' } },
@@ -43,11 +45,6 @@ const workflow: Workflow = {
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
-
-const agents: Agent[] = [
-  { id: 'claude', label: 'Claude Code', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }], drivers: ['batch', 'interactive'], defaultDriver: 'batch' },
-  { id: 'codex', label: 'Codex', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'gpt-6.1-sol' }], drivers: ['batch'], defaultDriver: 'batch' },
-];
 
 test('round-trips a workflow through React Flow', () => {
   const { nodes, edges } = workflowToFlow(workflow);
@@ -127,42 +124,53 @@ test('a new connection is always for the first edge of a step, then an outcome w
   assert.equal(connectionToEdge({ ...connect('a', 'b'), target: '' }, 'n4'), null);
 });
 
-test('model and effort are form values, and blank means the agent default', () => {
+test('a step names a model; a blank effort is the harness default and is not saved', () => {
   const { nodes, edges } = workflowToFlow(workflow);
-  assert.equal(nodes[0].data.model, 'opus');
-  assert.equal(nodes[0].data.effort, 'max');
-  assert.equal(nodes[1].data.model, '');
-  assert.equal(nodes[1].data.effort, '');
+  assert.deepEqual(nodes.map((n) => [n.data.model, n.data.effort]), [['opus', 'max'], ['gpt-6-astra', ''], ['', '']]);
 
-  const edited = updateNodeData(nodes, 'b', { model: 'gpt-6.1-sol', effort: 'high' });
-  const cleared = updateNodeData(edited, 'a', { model: '', effort: '' });
+  const edited = updateNodeData(nodes, 'b', { model: ' gpt-6-luna ', effort: 'low' });
+  const cleared = updateNodeData(edited, 'a', { effort: '' });
   const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: cleared, edges }).steps;
-  assert.ok(!('model' in a) && !('effort' in a));
-  assert.equal(b.model, 'gpt-6.1-sol');
-  assert.equal(b.effort, 'high');
+  assert.equal(a.model, 'opus');
+  assert.ok(!('effort' in a));
+  assert.equal(b.model, 'gpt-6-luna', 'the model id is trimmed');
+  assert.equal(b.effort, 'low');
 
   const fresh = newStepNode('n', { x: 0, y: 0 }, []);
-  assert.deepEqual([fresh.data.model, fresh.data.effort], ['', '']);
+  assert.deepEqual([fresh.data.model, fresh.data.effort], ['', ''], 'a new step waits for its model');
 });
 
-test('a driver is a form value too, and blank means the agent default', () => {
+test('changing the model keeps the effort only when the new model has it', () => {
+  const opus = workflowToFlow(workflow).nodes[0].data;
+  assert.deepEqual(changeModel({ ...opus, effort: 'max' }, 'gpt-6-astra', CATALOG), { model: 'gpt-6-astra', effort: '' });
+  assert.deepEqual(changeModel({ ...opus, effort: 'high' }, 'gpt-6-astra', CATALOG), { model: 'gpt-6-astra', effort: 'high' });
+  assert.deepEqual(changeModel({ ...opus, effort: 'high' }, 'gpt-6-luna', CATALOG), { model: 'gpt-6-luna', effort: '' });
+  assert.deepEqual(changeModel({ ...opus, effort: 'max' }, 'fable', CATALOG), { model: 'fable', effort: 'max' });
+  assert.deepEqual(changeModel({ ...opus, effort: '' }, 'gpt-6-luna', CATALOG), { model: 'gpt-6-luna', effort: '' });
+  assert.deepEqual(changeModel({ ...opus, effort: 'low' }, 'unknown', CATALOG), { model: 'unknown', effort: '' }, 'an unknown model has no efforts');
+});
+
+test('personal and needs are form values; a work step without needs saves neither', () => {
   const { nodes, edges } = workflowToFlow(workflow);
-  assert.deepEqual(nodes.map((n) => n.data.driver), ['interactive', '', '']);
-  const edited = updateNodeData(nodes, 'b', { driver: 'batch' });
-  const cleared = updateNodeData(edited, 'a', { driver: '' });
-  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: cleared, edges }).steps;
-  assert.ok(!('driver' in a));
-  assert.equal(b.driver, 'batch');
-  assert.equal(newStepNode('n', { x: 0, y: 0 }, []).data.driver, '');
+  assert.deepEqual(nodes.map((n) => [n.data.personal, n.data.needs]), [[true, ['interactive']], [false, []], [false, []]]);
+
+  const flipped = updateNodeData(updateNodeData(nodes, 'a', { personal: false, needs: [] }), 'b', { personal: true, needs: ['skill:review'] });
+  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: flipped, edges }).steps;
+  assert.ok(!('personal' in a) && !('needs' in a));
+  assert.equal(b.personal, true);
+  assert.deepEqual(b.needs, ['skill:review']);
+
+  const fresh = newStepNode('n', { x: 0, y: 0 }, []);
+  assert.deepEqual([fresh.data.personal, fresh.data.needs], [false, []]);
 });
 
-test('changing the agent keeps only the model, effort and driver the new agent lists', () => {
-  const { nodes } = workflowToFlow(workflow);
-  const opusMax = nodes[0].data;
-  assert.deepEqual(changeAgent(opusMax, 'codex', agents), { agent: 'codex', model: '', effort: '', driver: '' });
-  assert.deepEqual(changeAgent({ ...opusMax, effort: 'high', driver: 'batch' }, 'codex', agents), { agent: 'codex', model: '', effort: 'high', driver: 'batch' });
-  assert.deepEqual(changeAgent(opusMax, 'claude', agents), { agent: 'claude', model: 'opus', effort: 'max', driver: 'interactive' });
-  assert.deepEqual(changeAgent(opusMax, 'claude', []), { agent: 'claude', model: '', effort: '', driver: '' });
+test('a need is added once at the end and removed without touching the others', () => {
+  assert.deepEqual(withNeed([], 'interactive', true), ['interactive']);
+  assert.deepEqual(withNeed(['skill:review'], 'interactive', true), ['skill:review', 'interactive']);
+  const both = withNeed(['interactive', 'skill:review'], 'interactive', true);
+  assert.deepEqual(both, ['interactive', 'skill:review'], 'an existing need stays where it is');
+  assert.deepEqual(withNeed(both, 'interactive', false), ['skill:review']);
+  assert.deepEqual(withNeed(['skill:review'], 'interactive', false), ['skill:review']);
 });
 
 test('drops dangling edges and a missing initial step', () => {

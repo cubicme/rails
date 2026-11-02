@@ -1,0 +1,92 @@
+// Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/components/HistoryItem.test.tsx
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { StepRecord } from '../../../shared/types';
+import { HistoryItem } from './HistoryItem';
+
+const at = '2026-11-02T00:00:00.000Z';
+const attempt: StepRecord = {
+  index: 0,
+  stepId: 's1',
+  stepName: 'Implement',
+  kind: 'agent',
+  context: { vars: {}, artifacts: [] },
+  protocol: { outcomes: [], outcomeRequired: false, artifactsDir: '/a' },
+  startedAt: at,
+  finishedAt: at,
+  exitCode: 0,
+  status: 'succeeded',
+  artifactsOut: [],
+};
+
+function render(record: StepRecord): string {
+  return renderToStaticMarkup(<HistoryItem runId="r1" record={record} requests={[]} onViewArtifact={() => {}} />);
+}
+
+/** The facts of the attempt, as [term, text] pairs. */
+function facts(html: string): [string, string][] {
+  return [...html.matchAll(/<dt>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
+}
+
+test("the run page shows the harness, account and model each attempt ran with, and the broker's reason", () => {
+  const reason = 'work accounts exhausted; using personal account claude-personal';
+  const html = render({
+    ...attempt,
+    runner: {
+      assignmentId: 'as1',
+      harness: 'claude',
+      kind: 'claude',
+      account: 'claude-personal',
+      model: 'fable',
+      harnessModel: 'fable',
+      effort: 'max',
+      driver: 'interactive',
+      reason,
+    },
+  });
+  const shown = facts(html);
+  for (const fact of [
+    ['Harness', 'claude'],
+    ['Account', 'claude-personal'],
+    ['Model', 'fable'],
+    ['Effort', 'max'],
+    ['Driver', 'interactive'],
+    ['Why', reason],
+  ]) {
+    assert.ok(shown.some(([term, text]) => term === fact[0] && text === fact[1]), `${fact.join(': ')} in ${JSON.stringify(shown)}`);
+  }
+  assert.match(html, /<span class="badge harness" title="work accounts exhausted[^"]*">claude<\/span>/);
+});
+
+test('a model the harness names otherwise shows both names; no effort is the default', () => {
+  const html = render({
+    ...attempt,
+    runner: {
+      assignmentId: 'as2',
+      harness: 'pi',
+      kind: 'pi',
+      account: 'chatgpt',
+      model: 'gpt-6-astra',
+      harnessModel: 'openai/gpt-6-astra',
+      driver: 'batch',
+      reason: 'preferred harness',
+    },
+  });
+  const shown = new Map(facts(html));
+  assert.equal(shown.get('Model'), 'gpt-6-astra as openai/gpt-6-astra');
+  assert.equal(shown.get('Effort'), 'default');
+});
+
+test('an attempt the broker could not serve shows its error', () => {
+  const error = 'no account can run fable now: claude-work: Week (Fable) exhausted';
+  const html = render({ ...attempt, status: 'failed', exitCode: undefined, error });
+  assert.ok(html.includes(`<div class="error-banner">${error}</div>`), html);
+  assert.equal(new Map(facts(html)).get('Runner'), 'none');
+  assert.doesNotMatch(html, /badge harness|<dt>Harness<\/dt>/);
+});
+
+test('a script step names no runner', () => {
+  const html = render({ ...attempt, kind: 'script' });
+  assert.doesNotMatch(html, /<dt>(Runner|Harness)<\/dt>/);
+});

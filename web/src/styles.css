@@ -302,6 +302,18 @@ textarea:focus {
   font-size: 12px;
 }
 
+/* A checkbox field: the box and its title on one line. */
+.field.check > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field.check input {
+  width: auto;
+  margin: 0;
+}
+
 .warn-text {
   color: var(--warn);
 }
@@ -466,10 +478,16 @@ tr.row-link.row-active > th {
   color: #17766f;
 }
 
-.badge.agent {
+.badge.harness {
   background: #fff;
   border-color: var(--border);
   color: var(--text);
+}
+
+/* A step flag: personal, interactive. */
+.badge.flag {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .badge.model,
