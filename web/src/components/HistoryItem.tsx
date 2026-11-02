@@ -50,14 +50,17 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
             Message
           </button>
         )}
-        {isAgent && (
+        {/* An attempt the broker refused never got a prompt or a log. */}
+        {runner && (
           <button type="button" className={`small${open.prompt ? ' active' : ''}`} onClick={() => toggle('prompt')}>
             Prompt
           </button>
         )}
-        <button type="button" className={`small${open.log ? ' active' : ''}`} onClick={() => toggle('log')}>
-          {open.log ? 'Hide log' : 'Log'}
-        </button>
+        {(!isAgent || runner) && (
+          <button type="button" className={`small${open.log ? ' active' : ''}`} onClick={() => toggle('log')}>
+            {open.log ? 'Hide log' : 'Log'}
+          </button>
+        )}
       </div>
       <dl className="history-facts">
         {runner ? (
