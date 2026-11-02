@@ -24,6 +24,7 @@ function config(
   return {
     port: 3001,
     tickMs: 2000,
+    broker: { url: 'http://127.0.0.1:3002/broker' },
     maxStepsPerRun: 30,
     agents: {
       claude: { label: 'Claude', drivers: { batch: { command: 'claude' } }, defaultDriver: 'batch', efforts: ['low'], models: ['opus'], weeklyQuota: quotas.claude },
