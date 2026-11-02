@@ -1,0 +1,84 @@
+{
+  "port": 3002,
+  "usageTtlMs": 300000,
+  "usageTimeoutMs": 5000,
+  "models": [
+    { "id": "fable", "provider": "anthropic", "label": "Fable" },
+    { "id": "opus", "provider": "anthropic", "label": "Opus" },
+    { "id": "sonnet", "provider": "anthropic", "label": "Sonnet" },
+    { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra" },
+    { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna" },
+    { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol" },
+    { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol" }
+  ],
+  "harnesses": {
+    "claude": {
+      "kind": "claude",
+      "label": "Claude Code",
+      "drivers": {
+        "batch": {
+          "command": "claude -p --output-format stream-json --verbose {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
+          "resume": "claude -p --output-format stream-json --verbose {model_args} --resume \"{session}\" < \"{prompt_file}\" | tee \"{log_file}\""
+        },
+        "interactive": {
+          "command": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args}",
+          "resume": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args} --resume \"{session}\""
+        }
+      },
+      "defaultDriver": "batch",
+      "capabilities": ["interactive", "resume"],
+      "models": {
+        "fable": { "id": "fable", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+        "opus": { "id": "opus", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+        "sonnet": { "id": "sonnet", "efforts": ["low", "medium", "high", "xhigh", "max"] }
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "label": "Codex",
+      "drivers": {
+        "batch": {
+          "command": "codex --no-daemon exec --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\"",
+          "resume": "codex --no-daemon exec resume --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" \"{session}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\""
+        }
+      },
+      "defaultDriver": "batch",
+      "capabilities": ["resume"],
+      "models": {
+        "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6-luna": { "id": "gpt-6-luna", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6.1-sol": { "id": "gpt-6.1-sol", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-5.6-sol": { "id": "gpt-5.6-sol", "efforts": ["low", "medium", "high", "xhigh"] }
+      }
+    }
+  },
+  "accounts": [
+    {
+      "id": "claude-work",
+      "label": "Claude (work)",
+      "provider": "anthropic",
+      "serves": ["work"],
+      "harnesses": ["claude"],
+      "env": {},
+      "usage": { "kind": "claude-oauth" }
+    },
+    {
+      "id": "claude-personal",
+      "label": "Claude (personal)",
+      "provider": "anthropic",
+      "serves": ["personal"],
+      "harnesses": ["claude"],
+      "env": { "CLAUDE_CONFIG_DIR": "~/.claude-personal" },
+      "usage": { "kind": "claude-oauth", "configDir": "~/.claude-personal" }
+    },
+    {
+      "id": "chatgpt",
+      "label": "ChatGPT",
+      "provider": "openai",
+      "serves": ["work", "personal"],
+      "harnesses": ["codex"],
+      "env": {},
+      "usage": { "kind": "codex" }
+    }
+  ]
+}

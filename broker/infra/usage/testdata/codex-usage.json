@@ -1,0 +1,21 @@
+{
+  "user_id": "user-test-0000000000",
+  "account_id": "acct-test-1111-2222-3333",
+  "email": "codex.tester@example.com",
+  "plan_type": "pro",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {
+      "used_percent": 43,
+      "limit_window_seconds": 604800,
+      "reset_after_seconds": 173979,
+      "reset_at": 1793786028
+    },
+    "secondary_window": null
+  },
+  "credits": { "has_credits": false, "unlimited": false, "balance": "0" },
+  "model_usage": {
+    "gpt-6-astra": { "available": true, "available_at": null, "credits_would_enable": false }
+  }
+}

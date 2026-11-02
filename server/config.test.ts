@@ -73,6 +73,73 @@ describe('loadConfig', () => {
     assert.match(config.agents.claude.drivers.batch?.resume ?? '', /--resume "\{session\}"/);
     assert.deepEqual(Object.keys(config.agents.codex.drivers), ['batch']);
     assert.equal(config.onRequest, undefined);
+    assert.deepEqual(config.broker, { url: 'http://127.0.0.1:3002/broker' });
+  });
+
+  it('the default broker is the local broker', () => {
+    assert.deepEqual(loadConfig(write(valid())).broker, { url: 'http://127.0.0.1:3002/broker' });
+  });
+
+  it('a broker url on this machine is kept as the URL parser writes it', () => {
+    const urls: Array<[string, string]> = [
+      ['http://localhost:3002/broker', 'http://localhost:3002/broker'],
+      ['https://127.1.2.3:8443/broker/', 'https://127.1.2.3:8443/broker/'],
+      ['http://[::1]:3002/broker', 'http://[::1]:3002/broker'],
+      ['http://127.1:3002/broker', 'http://127.0.0.1:3002/broker'],
+      ['  http://LOCALHOST:3002/broker?  ', 'http://localhost:3002/broker'],
+    ];
+    for (const [url, kept] of urls) {
+      assert.deepEqual(loadConfig(write({ ...valid(), broker: { url } })).broker, { url: kept }, url);
+    }
+  });
+
+  it('a broker url off this machine is refused', () => {
+    for (const url of [
+      'http://10.0.0.5:3002/broker',
+      'http://broker.example.com/broker',
+      'http://127.0.0.1.example.com/broker',
+      'http://0.0.0.0:3002/broker',
+      'http://[::ffff:7f00:1]:3002/broker',
+      'http://foo.localhost:3002/broker',
+    ]) {
+      const message = problems({ ...valid(), broker: { url } });
+      assert.match(message, /broker\.url must point at this machine \(localhost, 127\.x\.x\.x or \[::1\]\)/, url);
+      assert.ok(!message.includes(url), url);
+    }
+    assert.match(problems({ ...valid(), broker: { url: 'ftp://127.0.0.1/broker' } }), /broker\.url must use http or https/);
+    assert.match(problems({ ...valid(), broker: { url: 'file:///tmp/broker' } }), /broker\.url must use http or https/);
+    assert.match(problems({ ...valid(), broker: { url: 'not a url' } }), /broker\.url is not a valid URL/);
+    assert.match(problems({ ...valid(), broker: { url: '' } }), /broker\.url must be a non-empty string/);
+    assert.match(problems({ ...valid(), broker: { url: 3002 } }), /broker\.url must be a non-empty string/);
+  });
+
+  it('a broker url problem never repeats the url, so a password in it stays out of the error', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['http://rails:hunter2@127.0.0.1:3002/broker', /broker\.url must not carry a user or password/],
+      ['http://rails:hunter2@example.com/broker', /broker\.url must point at this machine/],
+      ['http://rails:hunter2@127.0.0.1:99999/broker', /broker\.url is not a valid URL/],
+      ['ftp://rails:hunter2@127.0.0.1/broker', /broker\.url must use http or https/],
+      ['http://127.0.0.1:3002/broker?token=hunter2', /broker\.url must not have a query or a fragment/],
+      ['http://127.0.0.1:3002/broker#hunter2', /broker\.url must not have a query or a fragment/],
+    ];
+    for (const [url, rule] of cases) {
+      const message = problems({ ...valid(), broker: { url } });
+      assert.match(message, rule, url);
+      assert.ok(!message.includes('hunter2'), url);
+    }
+    assert.ok(!problems({ ...valid(), broker: 'http://rails:hunter2@127.0.0.1:3002/broker' }).includes('hunter2'));
+  });
+
+  it('an unknown key under broker is a problem', () => {
+    const message = problems({ ...valid(), broker: { url: 'http://127.0.0.1:3002/broker', token: 'x', timeoutMs: 5 } });
+    assert.match(message, /broker\.token is not a known setting \(expected: url\)/);
+    assert.match(message, /broker\.timeoutMs is not a known setting \(expected: url\)/);
+  });
+
+  it('a broker that is not an object, or has no url, is a problem', () => {
+    assert.match(problems({ ...valid(), broker: 'http://127.0.0.1:3002/broker' }), /broker must be an object with a url/);
+    assert.match(problems({ ...valid(), broker: [] }), /broker must be an object with a url/);
+    assert.match(problems({ ...valid(), broker: {} }), /broker\.url is missing \(expected an http or https URL on this machine/);
   });
 
   it('keeps drivers, their resume templates and the default driver', () => {

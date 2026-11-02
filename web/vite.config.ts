@@ -6,9 +6,11 @@ import { defineConfig } from 'vite';
 const webDir = fileURLToPath(new URL('.', import.meta.url));
 const repoDir = fileURLToPath(new URL('..', import.meta.url));
 
-// WEB_PORT and API_PORT let a second checkout run beside the main one.
+// WEB_PORT, API_PORT and BROKER_PORT let a second checkout run beside the main one.
 const webPort = Number(process.env.WEB_PORT) || 5173;
 const apiPort = Number(process.env.API_PORT) || 3001;
+// The broker (broker/index.ts) binds 127.0.0.1 only; the web reads it through this proxy.
+const brokerPort = Number(process.env.BROKER_PORT) || 3002;
 
 export default defineConfig({
   root: webDir,
@@ -17,6 +19,7 @@ export default defineConfig({
     port: webPort,
     proxy: {
       '/api': `http://localhost:${apiPort}`,
+      '/broker': `http://localhost:${brokerPort}`,
     },
     // The web app imports ../shared, which lives outside the Vite root.
     fs: { allow: [repoDir] },
