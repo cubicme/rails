@@ -16,7 +16,7 @@
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
 import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
-import type { Catalog, Model } from './broker';
+import type { Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
@@ -229,21 +229,24 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
   const needs: unknown = step.needs;
   if (needs !== undefined && !Array.isArray(needs)) {
     problems.push({ text: `${label} has needs that are not a list.` });
-  } else if (Array.isArray(needs) && needs.length > 0) {
-    const wanted = [...new Set<unknown>(needs)];
+  }
+  const wanted = Array.isArray(needs) ? [...new Set<unknown>(needs)] : [];
+  // The effort narrows the harnesses only when it is one the model has (else the effort problem above says so).
+  const checkEffort = typeof effort === 'string' && model.efforts.some((e) => e === effort);
+  const withNeeds = harnesses.filter((h) => wanted.every((need) => h.capabilities.some((c) => c === need)));
+  /** Harnesses that can run the step as it is: the model, the effort and every need. */
+  const fitting = withNeeds.filter((h) => !checkEffort || h.models[model.id].efforts.some((e) => e === effort));
+  if (wanted.length > 0) {
     const missing = wanted.filter((need) => !harnesses.some((h) => h.capabilities.some((c) => c === need)));
     for (const need of missing) {
       problems.push({ text: `${label} needs "${String(need)}", which no harness running ${model.id} offers.` });
     }
-    // Every need is offered somewhere: one harness must have them all, and accept the effort when it is
-    // one the model has (else the effort problem above already says so).
+    // Every need is offered somewhere: one harness must have them all, and accept the effort.
     if (missing.length === 0) {
       const list = joinAnd(wanted.map((need) => `"${String(need)}"`));
-      const fit = harnesses.filter((h) => wanted.every((need) => h.capabilities.some((c) => c === need)));
-      const checkEffort = typeof effort === 'string' && model.efforts.some((e) => e === effort);
-      if (fit.length === 0) {
+      if (withNeeds.length === 0) {
         problems.push({ text: `${label} needs ${list}, which no single harness running ${model.id} offers.` });
-      } else if (checkEffort && !fit.some((h) => h.models[model.id].efforts.some((e) => e === effort))) {
+      } else if (fitting.length === 0) {
         problems.push({
           field: 'effort',
           text: `${label} needs ${list}, which no single harness running ${model.id} offers with effort ${effort}.`,
@@ -255,19 +258,22 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
   const personal: unknown = step.personal;
   if (personal !== undefined && typeof personal !== 'boolean') {
     problems.push({ text: `${label} has a personal flag that is not true or false.` });
-  } else if (personal === true && !personalAccountRuns(catalog, model, harnesses.map((h) => h.id))) {
+  } else if (personal === true && !personalAccountRuns(catalog, model, harnesses)) {
     problems.push({ text: `${label} is personal, but no personal account can run ${model.id}.` });
+  } else if (personal === true && fitting.length > 0 && !personalAccountRuns(catalog, model, fitting)) {
+    // When no harness fits at all, the needs or effort problem above already says so.
+    problems.push({ text: `${label} is personal, but no personal account can run ${model.id} with what the step needs.` });
   }
   return problems;
 }
 
-/** True when an account of the model's provider serves personal and lists one of `harnessIds`. */
-function personalAccountRuns(catalog: Catalog, model: Model, harnessIds: string[]): boolean {
+/** True when an account of the model's provider serves personal and lists one of `harnesses`. */
+function personalAccountRuns(catalog: Catalog, model: Model, harnesses: Harness[]): boolean {
   return catalog.accounts.some(
     (a) =>
       a.provider === model.provider &&
       a.serves.includes('personal') &&
-      a.harnesses.some((id) => harnessIds.includes(id)),
+      a.harnesses.some((id) => harnesses.some((h) => h.id === id)),
   );
 }
 

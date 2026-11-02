@@ -93,6 +93,42 @@ describe('pinStep', () => {
   });
 });
 
+describe('pinned needs follow the driver that ran', () => {
+  const claudeInteractive = () => {
+    const assignment = new FakeBrokerClient().decide({ key: 'run1/2', model: 'opus', needs: ['interactive'] });
+    assert.equal(assignment.kind, 'runner');
+    return runnerRecordOf(assignment.runner);
+  };
+
+  test('a continuation of an attempt that ran in batch on a fallback harness does not demand the interactive driver', () => {
+    // A migrated step: driver interactive became needs interactive, while its old record ran on codex in batch.
+    const rec = asking();
+    assert.deepEqual([rec.runner?.harness, rec.runner?.kind, rec.runner?.driver], ['codex', 'codex', 'batch']);
+    const interactive: Step = { ...step, model: 'opus', personal: undefined, needs: ['interactive'] };
+    const pinned = pinStep(interactive, rec);
+    assert.ok(!('needs' in pinned), 'no need is left');
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec), {
+      key: 'run1/3',
+      model: 'gpt-6-astra',
+      effort: 'high',
+      pin: { harness: 'codex', account: 'chatgpt' },
+    });
+    // Other needs stay.
+    assert.deepEqual(pinStep({ ...interactive, needs: ['interactive', 'resume'] }, rec).needs, ['resume']);
+  });
+
+  test('a continuation of an attempt that ran on the interactive driver keeps demanding it', () => {
+    const rec = asking({ runner: claudeInteractive() });
+    assert.deepEqual(pinStep({ ...step, needs: ['interactive'] }, rec).needs, ['interactive']);
+    assert.deepEqual(pinStep({ ...step, needs: ['resume'] }, rec).needs, ['resume', 'interactive']);
+    const { needs: _needs, ...withoutNeeds } = step;
+    const pinned = pinStep(withoutNeeds, rec);
+    assert.deepEqual(pinned.needs, ['interactive']);
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec).needs, ['interactive']);
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec).pin, { harness: 'claude', account: 'claude-work' });
+  });
+});
+
 describe('runnerRequest', () => {
   test("a fresh dispatch asks with the step's model, effort, personal flag and needs, without a pin", () => {
     assert.deepEqual(runnerRequest('run1/0', step), {

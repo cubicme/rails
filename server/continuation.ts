@@ -7,7 +7,7 @@
 // has a resume template, runs on the same harness and account, and the cwd did not move; otherwise it
 // starts fresh and the prompt carries the answer next to the asking step's message. Both paths must work.
 
-import type { Runner, RunnerRequest } from '../shared/broker';
+import type { Capability, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
 import type { Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
@@ -25,15 +25,34 @@ export function pinOf(record: StepRecord): RunnerRequest['pin'] {
 }
 
 /**
+ * The step's needs as the earlier runner ran: 'interactive' is in them when it ran on the interactive
+ * driver and not when it ran in batch (a migrated step may say interactive while its old record ran
+ * on a batch fallback harness). Every other need stays. Undefined when none are left.
+ */
+function needsAsRan(needs: Capability[] | undefined, driver: Driver): Capability[] | undefined {
+  const others = (needs ?? []).filter((need) => need !== 'interactive');
+  const pinned: Capability[] = driver === 'interactive' ? (needs?.includes('interactive') ? [...needs] : [...others, 'interactive']) : others;
+  return pinned.length > 0 ? pinned : undefined;
+}
+
+/**
  * The resolved step with the earlier attempt's model and effort in place of whatever the current
- * variables bind them to, so validating the step checks what will run. personal, needs and every
- * other field keep their current value. A script record, or one without a runner, leaves the step as it is.
+ * variables bind them to, and its needs following the driver that ran (see needsAsRan), so
+ * validating the step and asking the broker check what will run on the pinned harness. personal and
+ * every other field keep their current value. A script record, or one without a runner, leaves the
+ * step as it is. Continuations and retries both pin through here.
  */
 export function pinStep(step: Step, pinned: StepRecord): Step {
   const runner = runnerOf(pinned);
   if (runner === undefined || step.kind !== 'agent') return step;
-  const { effort: _effort, ...rest } = step;
-  return { ...rest, model: runner.model, ...(runner.effort !== undefined ? { effort: runner.effort } : {}) };
+  const { effort: _effort, needs, ...rest } = step;
+  const pinnedNeeds = needsAsRan(needs, runner.driver);
+  return {
+    ...rest,
+    model: runner.model,
+    ...(runner.effort !== undefined ? { effort: runner.effort } : {}),
+    ...(pinnedNeeds !== undefined ? { needs: pinnedNeeds } : {}),
+  };
 }
 
 /**

@@ -275,6 +275,45 @@ describe('validateWorkflow', () => {
     assert.deepEqual(validateWorkflow(odd, catalog), ['"Plan" has a personal flag that is not true or false.']);
   });
 
+  it("a personal interactive step is refused when the personal account's harness cannot run interactive", () => {
+    // The personal login works only with a batch-only harness that runs opus up to medium effort.
+    const batchOnly: Catalog = {
+      ...catalog,
+      harnesses: [
+        ...catalog.harnesses,
+        {
+          id: 'claude-batch',
+          kind: 'claude',
+          label: 'Claude Code (batch)',
+          drivers: ['batch'],
+          defaultDriver: 'batch',
+          capabilities: ['resume'],
+          models: { fable: { id: 'fable', efforts: ALL_EFFORTS }, opus: { id: 'opus', efforts: ['low', 'medium'] } },
+        },
+      ],
+      accounts: catalog.accounts.map((a) => (a.id === 'claude-personal' ? { ...a, harnesses: ['claude-batch'] } : a)),
+    };
+    const refused = workflow([
+      agentStep('a', 'Design', { model: 'fable', personal: true, needs: ['interactive'] }),
+      agentStep('b', 'Plan', { model: 'opus', personal: true, effort: 'max' }),
+    ]);
+    assert.deepEqual(validateWorkflow(refused, batchOnly), [
+      '"Design" is personal, but no personal account can run fable with what the step needs.',
+      '"Plan" is personal, but no personal account can run opus with what the step needs.',
+    ]);
+    const accepted = workflow([
+      agentStep('a', 'Draft', { model: 'fable', personal: true, needs: ['resume'] }),
+      agentStep('b', 'Plan', { model: 'opus', personal: true, effort: 'medium' }),
+      agentStep('c', 'Design', { model: 'fable', personal: false, needs: ['interactive'] }),
+    ]);
+    assert.deepEqual(validateWorkflow(accepted, batchOnly), []);
+    // No harness fits at all: only the needs problem, not a personal one on top.
+    const split = workflow([agentStep('a', 'Team', { model: 'opus', personal: true, needs: ['interactive', 'skill:advanced-team-skills'] })]);
+    assert.deepEqual(validateWorkflow(split, batchOnly), [
+      '"Team" needs "interactive" and "skill:advanced-team-skills", which no single harness running opus offers.',
+    ]);
+  });
+
   it("a script step's model, effort and flags are not checked", () => {
     const input = workflow([
       scriptStep('a', 'Build', { model: 'gpt-9', effort: loose<Step['effort']>('ultra'), needs: ['skill:none'], personal: true }),

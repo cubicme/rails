@@ -1920,6 +1920,48 @@ describe('engine requests: a step that asks', () => {
     }
   });
 
+  test('a migrated interactive step whose old attempt ran in batch on codex continues and retries on codex', async () => {
+    for (const path_ of ['continuation', 'retry'] as const) {
+      let time = Date.now();
+      const h = await harness({ now: () => time });
+      h.codex.session = 'codex-thread';
+      const wf = await h.addWorkflow([agentStep('a', { needs: ['interactive'] }), agentStep('b')], [edge('a', 'b')]);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      // As server/migrations.ts leaves an attempt that ran on the codex fallback in batch.
+      const stored = await h.getRun(run.id);
+      stored.history[0].runner = {
+        assignmentId: 'legacy',
+        harness: 'codex',
+        kind: 'codex',
+        account: 'chatgpt',
+        model: 'gpt-6-astra',
+        harnessModel: 'gpt-6-astra',
+        driver: 'batch',
+        reason: 'claude quota exceeded, using codex',
+      };
+      await h.store.runs.put(stored);
+      if (path_ === 'continuation') {
+        await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+        await h.engine.tick();
+        await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+      } else {
+        h.codex.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+        await h.finishCurrent(run.id, 1);
+        await h.engine.tick();
+        h.codex.failure = undefined;
+        time += 30_000;
+      }
+      await h.engine.tick();
+
+      const r = await h.getRun(run.id);
+      assert.equal(r.status, 'running', `${path_}: ${r.error ?? ''}`);
+      assert.deepEqual(h.broker.requests[1], { key: `${run.id}/1`, model: 'gpt-6-astra', pin: { harness: 'codex', account: 'chatgpt' } }, path_);
+      assert.deepEqual([r.history[1].runner?.kind, r.history[1].runner?.driver], ['codex', 'batch'], path_);
+      assert.equal(h.codex.resumes.at(-1)?.session, 'codex-thread', path_);
+    }
+  });
+
   test('a continuation of a legacy record without a runner is dispatched fresh, without a pin', async () => {
     const h = await harness();
     h.claude.session = 'sess-1';
