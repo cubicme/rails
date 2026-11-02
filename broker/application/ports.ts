@@ -60,6 +60,25 @@ export interface UsageSource {
   fetch(signal: AbortSignal): Promise<Omit<AccountAvailability, 'accountId' | 'fetchedAt' | 'error'>>;
 }
 
+/**
+ * The availability of every configured account, read through the usage cache (infra/usage/cache.ts):
+ * served from the cache while young enough, read again on `refresh`, each account under its own
+ * timeout. An account whose read failed has `error` and empty windows. Never throws.
+ */
+export interface UsageReader {
+  read(options?: { refresh?: boolean }): Promise<AccountAvailability[]>;
+}
+
+/** Thrown by `requestRunner` for a request the broker cannot act on. The HTTP layer answers 400 with the problems. */
+export class InvalidRequest extends Error {
+  readonly problems: string[];
+  constructor(problems: string[]) {
+    super(`Invalid runner request: ${problems.join('; ')}`);
+    this.name = 'InvalidRequest';
+    this.problems = problems;
+  }
+}
+
 /** Kept assignments. Append-only; a report updates one record. */
 export interface AssignmentStore {
   byKey(key: string): Promise<AssignmentRecord | undefined>;

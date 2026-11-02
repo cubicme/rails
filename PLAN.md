@@ -976,7 +976,7 @@ broker/infra/usage/cache.ts       per-account TTL cache; one refresh in flight p
 broker/infra/assignments.ts       sqlite (node:sqlite) at data/broker/broker.sqlite; one table of assignments
 broker/config.types.ts            the loaded shape of broker.json (coordinator)
 broker/infra/http.ts              express router for the contract in shared/broker.ts
-broker/testing/fakes.ts           FakeUsageSource, MemoryAssignmentStore, FixedClock, SequenceIds
+broker/testing/fakes.ts           FakeUsageReader, FakeUsageSource, MemoryAssignmentStore, FixedClock, SequenceIds
 broker.json                       the catalog and the accounts (no secrets)
 ```
 
@@ -1158,7 +1158,7 @@ export type RunnerDecision =
 export function modelArgs(kind: HarnessKind, harnessModel: string, effort: Effort | undefined): string
 // broker/application/broker.ts
 export function createBroker(deps: {
-  config: BrokerConfig; usage: Record<string, UsageSource>; assignments: AssignmentStore; clock: Clock; ids: Ids;
+  config: BrokerConfig; usage: UsageReader; assignments: AssignmentStore; clock: Clock; ids: Ids;
 }): BrokerService
 // broker/infra/usage/claudeOauth.ts
 export function createClaudeOauthUsage(options: { configDir?: string; keychain: Keychain; fetch?: typeof fetch; now?: () => Date }): UsageSource
@@ -1169,7 +1169,7 @@ export interface Keychain { read(service: string, signal: AbortSignal): Promise<
 export function createKeychain(): Keychain
 export function keychainServiceFor(configDir: string | undefined): string
 // broker/infra/usage/cache.ts
-export function withUsageCache(sources: Record<string, UsageSource>, options: { ttlMs: number; timeoutMs: number; clock: Clock }): UsageReader
+export function createUsageReader(sources: Record<string, UsageSource>, options: { ttlMs: number; timeoutMs: number; clock: Clock }): UsageReader   // the cache
 // broker/infra/assignments.ts
 export function createAssignmentStore(file: string): AssignmentStore   // sqlite file; ':memory:' in tests
 // broker/infra/http.ts
