@@ -5,9 +5,9 @@
 //   BrokerService impl (application/broker.ts) ──> domain (pure) + output ports
 //   infra/usage/*, infra/assignments.ts ──> implement UsageSource, AssignmentStore
 //
-// Idempotency: `requestRunner` with a key seen before returns the stored assignment. Serialization:
-// the service runs request+store as one step in a queue, so two requests in flight never both get
-// the last slot of an account and never both write the store.
+// Idempotency: `requestRunner` with a key seen before returns the stored assignment, before any
+// validation. Serialization: the service runs decide+store as one step in a queue, so requests are
+// decided one after the other and a key is never stored twice.
 
 import type {
   AccountAvailability,

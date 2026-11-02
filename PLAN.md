@@ -1042,17 +1042,26 @@ or in the `none` text:
 
 1. Harnesses that run the model, accept the effort for it (absent effort always fits) and have every need.
    `pin` narrows to that harness. None → `none: no harness runs <model> with <needs/effort>`.
-2. For each harness in catalog order, the accounts of the model's provider that list the harness, in catalog order.
-   A personal request keeps only accounts serving `personal`. A work request first takes accounts serving `work`;
-   accounts serving only `personal` come after them, with reason `work accounts exhausted; using personal account <id>`.
-   `pin` narrows to that account.
+2. Candidates are (harness, account) pairs: for each fitting harness in catalog order, the accounts of the model's
+   provider that list the harness, in catalog order. A personal request keeps only accounts serving `personal`.
+   A work request orders the pairs in two groups: first every pair whose account serves `work` (harness order
+   inside the group), then every pair whose account serves only `personal`. So a work account on a later harness
+   beats a personal account on an earlier one: the personal account is the last resort, as decided. A personal
+   pick carries the reason `work accounts exhausted; using personal account <id>` (or `no work account runs
+   <model>; ...`). `pin` narrows to that harness and account; a pin never lifts the personal rule.
 3. Skip accounts exhausted for the model. The first left is the runner: driver = `interactive` when needed, else
    the harness default; `harnessModel` from the harness; `reason` says which rule picked it.
-4. Nothing left → `none`, listing each account and why, with the earliest `resetsAt` as `retryAt`.
+4. Nothing left → `none`, listing each account and why. `retryAt` is the earliest time some account has room again:
+   an account blocked by several windows has room when the last of them resets; an account blocked by a window
+   without `resetsAt`, or by `unavailableModels`, gives no time.
 
 The application service (`broker.ts`) adds `env` (expanded), the driver's `command` templates, `modelArgs` from
 `commands.ts`, an id and a time; stores the record; returns it. Request handling is serialized in one queue so
-two steps cannot both take a slot or both write the store. A known `key` returns the stored assignment first.
+requests are decided one after the other and a key is never stored twice. The broker has no local quota, so the
+queue does not stop two steps from landing on the same account; the provider's usage decides. A known `key`
+returns the stored assignment before anything else, even validation: a replay after a config change must get
+the same answer. The `resume` capability means every driver of the harness has a resume template (the loader
+refuses otherwise), so a need is a truth about the harness, whatever driver is picked.
 
 Business tests (each one a named test):
 
