@@ -19,7 +19,9 @@ const build: Workflow = {
     { name: 'ticket', type: 'string', default: '' },
     { name: 'fresh', type: 'string', default: 'new' },
   ],
-  steps: [],
+  steps: [
+    { id: 's1', name: 'Implement', kind: 'agent', model: 'opus', effort: 'high', needs: ['interactive'], dispatch: 'Fix it.', script: '', position: { x: 0, y: 0 } },
+  ],
   edges: [],
   createdAt: at,
   updatedAt: at,

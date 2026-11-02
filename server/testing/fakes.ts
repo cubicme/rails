@@ -24,31 +24,20 @@ import { EFFORT_LEVELS } from '../../shared/broker';
 import { RESERVED_VARS } from '../../shared/types';
 import { BrokerRequestError } from '../brokerClient';
 import type {
-  Agent,
   AgentFailure,
-  AgentId,
-  AgentUsage,
   Ask,
   Context,
-  ModelSettings,
   Prompt,
   PromptSection,
   Protocol,
   Report,
   Run,
   RunContext,
-  Step,
   Vars,
   Workflow,
 } from '../../shared/types';
 import type {
-  AgentAdapter,
-  AgentAllocator,
-  AgentCatalog,
   AgentInvocation,
-  AgentRegistry,
-  Allocation,
-  AllocationRequest,
   BrokerClient,
   Collection,
   Executor,
@@ -128,137 +117,8 @@ export class MemoryStore implements Store {
 }
 
 // ---------------------------------------------------------------------------
-// Agents: catalog, allocator, adapters, script runner
+// Script runner
 // ---------------------------------------------------------------------------
-
-export const FAKE_AGENTS: Agent[] = [
-  {
-    id: 'claude',
-    label: 'Claude Code',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
-    drivers: ['batch', 'interactive'],
-    defaultDriver: 'batch',
-  },
-  {
-    id: 'codex',
-    label: 'Codex',
-    efforts: ['low', 'medium', 'high', 'xhigh'],
-    models: [{ id: 'gpt-5' }, { id: 'gpt-5-mini' }],
-    drivers: ['batch'],
-    defaultDriver: 'batch',
-  },
-];
-
-export class FakeCatalog implements AgentCatalog {
-  readonly agents: Agent[];
-  constructor(agents: Agent[] = FAKE_AGENTS) {
-    this.agents = structuredClone(agents);
-  }
-  all(): Agent[] {
-    return structuredClone(this.agents);
-  }
-  get(id: AgentId): Agent | undefined {
-    const agent = this.agents.find((a) => a.id === id);
-    return agent && structuredClone(agent);
-  }
-  /**
-   * The model only for the preferred agent; the effort only when `agent` lists it. Agent steps always get a
-   * driver: the step's when `agent` lists it, else `agent`'s default. Script steps get {}.
-   */
-  settingsFor(step: Step, agent: AgentId): ModelSettings {
-    if (step.kind === 'script') return {};
-    const served = this.get(agent);
-    const settings: ModelSettings = {};
-    if (step.model && agent === step.agent) settings.model = step.model;
-    if (step.effort && served?.efforts.includes(step.effort)) settings.effort = step.effort;
-    const driver = step.driver && served?.drivers.includes(step.driver) ? step.driver : served?.defaultDriver;
-    if (driver) settings.driver = driver;
-    return settings;
-  }
-}
-
-export class FakeAllocator implements AgentAllocator {
-  readonly requests: AllocationRequest[] = [];
-  readonly recorded: { agent: AgentId; runId: string }[] = [];
-  /** Agents whose quota is "exhausted"; they are swapped for the other one. */
-  readonly exhausted = new Set<AgentId>();
-
-  async allocate(req: AllocationRequest): Promise<Allocation> {
-    this.requests.push(req);
-    if (this.exhausted.has(req.preferred)) {
-      const agent: AgentId = req.preferred === 'claude' ? 'codex' : 'claude';
-      return { agent, preferred: req.preferred, isFallback: true, reason: `${req.preferred} quota exceeded, using ${agent}` };
-    }
-    return { agent: req.preferred, preferred: req.preferred, isFallback: false, reason: 'preferred' };
-  }
-  async recordUsage(agent: AgentId, runId: string): Promise<void> {
-    this.recorded.push({ agent, runId });
-  }
-  async usage(): Promise<Record<AgentId, AgentUsage>> {
-    const weekStart = '2026-10-12';
-    const count = (a: AgentId) => this.recorded.filter((r) => r.agent === a).length;
-    return {
-      claude: { used: count('claude'), quota: 100, weekStart },
-      codex: { used: count('codex'), quota: 100, weekStart },
-    };
-  }
-}
-
-/**
- * Adapter whose "agent" leaves its final message in lastMessageFile (written by the test).
- * `readSession` returns `session` (the token every finished step "ran"); `resumeCommand` renders
- * only when `resumeTemplate` is on, like a driver with a `resume` template.
- */
-export class FakeAdapter implements AgentAdapter {
-  readFailure?: AgentAdapter['readFailure'];
-  readonly commands: AgentInvocation[] = [];
-  readonly settings: ModelSettings[] = [];
-  readonly resumes: { inv: AgentInvocation; settings: ModelSettings; session: string }[] = [];
-  /** When set, `command` and `resumeCommand` throw this message for a model or an effort. */
-  rejectSettings?: string;
-  /** The resume token `readSession` reports. */
-  session?: string;
-  /** When set, `readSession` rejects with this message. */
-  sessionError?: string;
-  /** Whether the driver has a resume template. */
-  resumeTemplate = false;
-  constructor(readonly id: AgentId) {}
-  private checkSettings(settings: ModelSettings): void {
-    if (this.rejectSettings && (settings.model !== undefined || settings.effort !== undefined)) throw new Error(this.rejectSettings);
-  }
-  command(inv: AgentInvocation, settings: ModelSettings): string {
-    this.checkSettings(settings);
-    this.commands.push(inv);
-    this.settings.push(settings);
-    return `fake-${this.id} < "${inv.promptFile}" | tee "${inv.logFile}"`;
-  }
-  resumeCommand(inv: AgentInvocation, settings: ModelSettings, session: string): string | undefined {
-    if (!this.resumeTemplate) return undefined;
-    this.checkSettings(settings);
-    this.resumes.push({ inv, settings, session });
-    return `fake-${this.id} --resume ${session} < "${inv.promptFile}" | tee "${inv.logFile}"`;
-  }
-  async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
-    return readIfExists(inv.lastMessageFile);
-  }
-  async readSession(_inv: AgentInvocation): Promise<string | undefined> {
-    if (this.sessionError) throw new Error(this.sessionError);
-    return this.session;
-  }
-}
-
-export class FakeAgentRegistry implements AgentRegistry {
-  readonly adapters: Record<AgentId, FakeAdapter> = { claude: new FakeAdapter('claude'), codex: new FakeAdapter('codex') };
-  get(id: AgentId): FakeAdapter {
-    const a = this.adapters[id];
-    if (!a) throw new Error(`unknown agent ${id}`);
-    return a;
-  }
-  ids(): AgentId[] {
-    return ['claude', 'codex'];
-  }
-}
 
 /** Script runner whose "script" output is whatever the test writes to logFile. */
 export class FakeScriptRunner implements ScriptRunner {
@@ -486,7 +346,7 @@ export class FakeFsm implements Fsm {
 }
 
 // ---------------------------------------------------------------------------
-// Broker: client and harness adapters (round 7). The engine moves to these in wave 2.2.
+// Broker: client and harness adapters (round 7).
 // ---------------------------------------------------------------------------
 
 const CLAUDE_EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -576,6 +436,8 @@ export class FakeBrokerClient implements BrokerClient {
   readonly reports: Array<{ assignmentId: string; report: AttemptReport }> = [];
   /** When set, the next `catalog()` or `requestRunner()` throws it, then it is cleared. `report()` never throws, as the port says. */
   failNext?: Error;
+  /** While set, every `catalog()` and `requestRunner()` throws it, like a broker that is down. */
+  down?: Error;
   /** The first answer given for each key. */
   private readonly given = new Map<string, Assignment>();
   private assignments = 0;
@@ -585,6 +447,7 @@ export class FakeBrokerClient implements BrokerClient {
   }
 
   private throwIfFailing(): void {
+    if (this.down !== undefined) throw this.down;
     const err = this.failNext;
     if (err === undefined) return;
     this.failNext = undefined;
@@ -710,29 +573,47 @@ export class FakeBrokerClient implements BrokerClient {
 const SESSION_TOKEN = /^[A-Za-z0-9_-]+$/;
 
 /**
- * A harness adapter whose commands are markers naming the runner's harness, account and model args.
- * Its readers return what the test set; `readLastMessage` reads the invocation's lastMessageFile
- * when `lastMessage` is not set, like FakeAdapter.
+ * A harness adapter whose commands are markers naming the runner's harness, account, env and model
+ * args. Its readers return what the test set; `readLastMessage` reads the invocation's
+ * lastMessageFile when `lastMessage` is not set. `readFailure` may be replaced by a test (a real
+ * log reader, say).
  */
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly commands: { inv: AgentInvocation; runner: Runner }[] = [];
   readonly resumes: { inv: AgentInvocation; runner: Runner; session: string }[] = [];
   lastMessage?: string;
+  /** The resume token every finished step "ran". */
   session?: string;
+  /** When set, `readSession` rejects with this message. */
+  sessionError?: string;
   failure?: AgentFailure;
   tokens?: TokenUsage;
+  /** When set, `readTokenUsage` rejects with this message. */
+  tokensError?: string;
+  /** When set, `command` and `resumeCommand` throw this message, as an adapter that cannot render the runner. */
+  commandError?: string;
   constructor(readonly kind: HarnessKind) {}
 
+  private marker(inv: AgentInvocation, runner: Runner, session?: string): string {
+    if (this.commandError) throw new Error(this.commandError);
+    const env = Object.entries(runner.env).map(([k, v]) => `${k}=${v}`).join(' ');
+    const resume = session === undefined ? '' : ` --resume ${session}`;
+    return `fake-${runner.harness} account=${runner.account} env=[${env}] args=[${runner.modelArgs}]${resume} < "${inv.promptFile}" | tee "${inv.logFile}"`;
+  }
+
   command(inv: AgentInvocation, runner: Runner): string {
+    const command = this.marker(inv, runner);
     this.commands.push({ inv: structuredClone(inv), runner: structuredClone(runner) });
-    return `fake-${runner.harness} account=${runner.account} args=[${runner.modelArgs}] < "${inv.promptFile}" | tee "${inv.logFile}"`;
+    return command;
   }
   resumeCommand(inv: AgentInvocation, runner: Runner, session: string): string | undefined {
     if (runner.command.resume === undefined || !SESSION_TOKEN.test(session)) return undefined;
+    const command = this.marker(inv, runner, session);
     this.resumes.push({ inv: structuredClone(inv), runner: structuredClone(runner), session });
-    return `fake-${runner.harness} account=${runner.account} args=[${runner.modelArgs}] --resume ${session} < "${inv.promptFile}" | tee "${inv.logFile}"`;
+    return command;
   }
   async readSession(_inv: AgentInvocation): Promise<string | undefined> {
+    if (this.sessionError) throw new Error(this.sessionError);
     return this.session;
   }
   async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
@@ -742,6 +623,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     return this.failure;
   }
   async readTokenUsage(_inv: AgentInvocation): Promise<TokenUsage | undefined> {
+    if (this.tokensError) throw new Error(this.tokensError);
     return this.tokens;
   }
 }

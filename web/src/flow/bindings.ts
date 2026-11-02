@@ -2,9 +2,10 @@
 //
 // A select for a bindable field offers both literal values and the variables it may bind.
 // A variable's option value is `var:<name>`, so one select value says which one was chosen.
-import { RESERVED_VARS, type Agent, type AgentId, type BindableStepField, type Effort, type VariableDef } from '../../../shared/types';
+import type { Catalog } from '../../../shared/broker';
+import { RESERVED_VARS, type BindableStepField, type Effort, type VariableDef } from '../../../shared/types';
 import { BINDING_TYPES, VARIABLE_NAME } from '../../../shared/variables';
-import { changeAgent, type StepNode, type StepNodeData } from './convert';
+import { changeModel, type StepNode, type StepNodeData } from './convert';
 
 const BINDING_PREFIX = 'var:';
 
@@ -36,24 +37,27 @@ export function chooseFieldValue(
   data: StepNodeData,
   field: BindableStepField,
   value: string,
-  agents: Agent[],
+  catalog: Pick<Catalog, 'models'>,
 ): Partial<StepNodeData> {
   if (isBinding(value)) return { bindings: { ...data.bindings, [field]: value.slice(BINDING_PREFIX.length) } };
   const { [field]: _unbound, ...bindings } = data.bindings;
   const literal: Partial<StepNodeData> =
-    field === 'agent'
-      ? changeAgent(data, value as AgentId, agents)
+    field === 'model'
+      ? changeModel(data, value, catalog)
       : field === 'effort'
         ? { effort: value as Effort | '' }
         : { [field]: value };
   return { ...literal, bindings };
 }
 
-/** The agent a step runs when the run keeps its defaults: the default of the agent variable it binds, else its literal agent. */
-export function effectiveAgent(data: StepNodeData, variables: VariableDef[]): AgentId {
-  const name = data.bindings.agent;
-  const bound = name ? variables.find((v) => v.name === name && v.type === 'agent')?.default : undefined;
-  return (bound as AgentId | undefined) || data.agent;
+/**
+ * The model a step runs when the run keeps its defaults: the default of the model variable it binds,
+ * else its literal model. Its efforts are the ones the step may pick.
+ */
+export function effectiveModel(data: StepNodeData, variables: VariableDef[]): string {
+  const name = data.bindings.model;
+  if (!name) return data.model;
+  return variables.find((v) => v.name === name && v.type === 'model')?.default ?? '';
 }
 
 /** The variables and the step nodes bound to them, which a rename changes together. */

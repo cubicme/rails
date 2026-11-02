@@ -2,41 +2,5 @@
   "port": 3001,
   "tickMs": 2000,
   "maxStepsPerRun": 30,
-  "broker": { "url": "http://127.0.0.1:3002/broker" },
-  "agents": {
-    "claude": {
-      "label": "Claude Code",
-      "drivers": {
-        "batch": {
-          "command": "claude -p --output-format stream-json --verbose {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
-          "resume": "claude -p --output-format stream-json --verbose {model_args} --resume \"{session}\" < \"{prompt_file}\" | tee \"{log_file}\""
-        },
-        "interactive": {
-          "command": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args}",
-          "resume": "claude-step \"{prompt_file}\" \"{last_message_file}\" \"{log_file}\" {model_args} --resume \"{session}\""
-        }
-      },
-      "defaultDriver": "batch",
-      "efforts": ["low", "medium", "high", "xhigh", "max"],
-      "models": ["sonnet", "opus", "fable"],
-      "weeklyQuota": 1000
-    },
-    "codex": {
-      "label": "Codex",
-      "drivers": {
-        "batch": {
-          "command": "codex --no-daemon exec --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\"",
-          "resume": "codex --no-daemon exec resume --skip-git-repo-check --json {model_args} -o \"{last_message_file}\" \"{session}\" - < \"{prompt_file}\" 2>&1 | tee \"{log_file}\""
-        }
-      },
-      "defaultDriver": "batch",
-      "efforts": ["low", "medium", "high", "xhigh"],
-      "models": ["gpt-6.1-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6-luna"],
-      "weeklyQuota": 1000
-    }
-  },
-  "fallback": {
-    "claude": "codex",
-    "codex": "claude"
-  }
+  "broker": { "url": "http://127.0.0.1:3002/broker" }
 }

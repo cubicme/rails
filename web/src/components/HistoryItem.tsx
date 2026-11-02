@@ -22,7 +22,8 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
-  const substituted = record.agent !== record.preferredAgent;
+  // What the broker assigned this attempt. Absent when it could not serve the step: `error` says why.
+  const runner = isAgent ? record.runner : undefined;
   const report = record.report;
   const message = record.messageArtifact;
   const varsOut = report?.vars ?? {};
@@ -38,35 +39,59 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
         <strong>{record.stepName}</strong>
         <span className={`badge kind-${record.kind}`}>{record.kind}</span>
         <StatusBadge status={record.status} />
-        {isAgent && <span className="badge agent">{record.agent}</span>}
-        {isAgent && substituted && <span className="muted">preferred {record.preferredAgent}</span>}
+        {runner && (
+          <span className="badge harness" title={runner.reason}>
+            {runner.harness}
+          </span>
+        )}
         <span className="spacer" />
         {message && (
           <button type="button" className="small" title={`Show ${message}`} onClick={() => onViewArtifact(message)}>
             Message
           </button>
         )}
-        {isAgent && (
+        {/* An attempt the broker refused never got a prompt or a log. */}
+        {runner && (
           <button type="button" className={`small${open.prompt ? ' active' : ''}`} onClick={() => toggle('prompt')}>
             Prompt
           </button>
         )}
-        <button type="button" className={`small${open.log ? ' active' : ''}`} onClick={() => toggle('log')}>
-          {open.log ? 'Hide log' : 'Log'}
-        </button>
+        {(!isAgent || runner) && (
+          <button type="button" className={`small${open.log ? ' active' : ''}`} onClick={() => toggle('log')}>
+            {open.log ? 'Hide log' : 'Log'}
+          </button>
+        )}
       </div>
       <dl className="history-facts">
-        {isAgent && (
+        {runner ? (
           <>
-            <dt>Allocation</dt>
-            <dd>{record.allocationReason || '-'}</dd>
+            <dt>Harness</dt>
+            <dd>
+              <code>{runner.harness}</code>
+            </dd>
+            <dt>Account</dt>
+            <dd>
+              <code>{runner.account}</code>
+            </dd>
             <dt>Model</dt>
-            <dd>{record.model ? <code>{record.model}</code> : <span className="muted">default</span>}</dd>
+            <dd>
+              <code>{runner.model}</code>
+              {runner.harnessModel !== runner.model && <span className="muted"> as {runner.harnessModel}</span>}
+            </dd>
             <dt>Effort</dt>
-            <dd>{record.effort ?? <span className="muted">default</span>}</dd>
+            <dd>{runner.effort ?? <span className="muted">default</span>}</dd>
             <dt>Driver</dt>
-            <dd>{record.driver ?? <span className="muted">default</span>}</dd>
+            <dd>{runner.driver}</dd>
+            <dt>Why</dt>
+            <dd className="help">{runner.reason || '-'}</dd>
           </>
+        ) : (
+          isAgent && (
+            <>
+              <dt>Runner</dt>
+              <dd className="muted">{record.error ? 'none' : '-'}</dd>
+            </>
+          )
         )}
         {record.continues && (
           <>

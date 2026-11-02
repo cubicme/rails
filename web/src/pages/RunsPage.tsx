@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
-import { AgentUsageLine } from '../components/AgentUsageLine';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { RunsTable } from '../components/RunsTable';
 import { StartRunForm } from '../components/StartRunForm';
@@ -45,7 +44,6 @@ export default function RunsPage() {
             rerunOf={rerun}
             rerunKey={rerun ? location.key : undefined}
           />
-          <AgentUsageLine />
         </aside>
       </div>
     </div>

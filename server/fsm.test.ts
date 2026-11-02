@@ -11,7 +11,7 @@ const now = '2026-10-14T00:00:00.000Z';
 const DIR = '/data/runs/r1/artifacts';
 
 function step(id: string, extra: Partial<Step> = {}): Step {
-  return { id, name: `Step ${id}`, kind: 'agent', agent: 'claude', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra };
+  return { id, name: `Step ${id}`, kind: 'agent', model: 'opus', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra };
 }
 
 const always: EdgeRule = { kind: 'always' };

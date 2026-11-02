@@ -1,11 +1,13 @@
-import type { Agent, Step, VariableDef } from '../../../shared/types';
+import type { Catalog } from '../../../shared/broker';
+import type { Step, VariableDef } from '../../../shared/types';
 import { variableOptions } from '../../../shared/variables';
+import { EMPTY_CATALOG } from '../hooks/useCatalog';
 
 interface Props {
   variable: VariableDef;
   value: string;
-  /** The catalog from `GET /agents`; undefined while loading or when it failed. */
-  agents: Agent[] | undefined;
+  /** The broker's catalog; undefined while loading or when it failed. */
+  catalog: Catalog | undefined;
   /** The workflow's steps; choices are narrowed to what the steps binding the variable accept. */
   steps: Step[];
   onChange: (value: string) => void;
@@ -13,7 +15,7 @@ interface Props {
 }
 
 /** A textarea for string variables (they may hold a script or a dispatch), a select of valid values for the others. */
-export function VariableValueInput({ variable, value, agents, steps, onChange, id }: Props) {
+export function VariableValueInput({ variable, value, catalog, steps, onChange, id }: Props) {
   if (variable.type === 'string') {
     const script = steps.some((s) => s.kind === 'script' && s.bindings?.script === variable.name);
     return (
@@ -27,11 +29,11 @@ export function VariableValueInput({ variable, value, agents, steps, onChange, i
       />
     );
   }
-  const options = variableOptions(variable, { steps }, agents ?? []);
+  const options = variableOptions(variable, { steps }, catalog ?? EMPTY_CATALOG);
   const groups = [...new Set(options.map((o) => o.group))];
   const known = options.some((o) => o.value === value);
   return (
-    <select id={id} value={value} disabled={!agents} onChange={(e) => onChange(e.target.value)}>
+    <select id={id} value={value} disabled={!catalog} onChange={(e) => onChange(e.target.value)}>
       {!known && <option value={value}>{value || '(none)'} (not available)</option>}
       {groups.map((group) =>
         group === undefined ? (

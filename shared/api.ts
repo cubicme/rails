@@ -1,9 +1,7 @@
 // HTTP contract between web and server. All bodies are JSON unless noted.
 // Base path: /api
 //
-// Agents
-//   GET    /agents                        -> Agent[]            (the catalog)
-//   GET    /agents/usage                  -> Record<AgentId, AgentUsage>
+// Models, harnesses, accounts and availability: the broker's own HTTP contract (shared/broker.ts), proxied at /broker.
 //
 // Contexts
 //   GET    /contexts                      -> Context[]
@@ -41,7 +39,7 @@
 //
 // Errors: { error: string, problems?: string[] } with 400 (validation), 404 (missing), 409 (invalid state).
 
-import type { Agent, AgentId, AgentUsage, Context, Request, Run, RunStatus, Workflow } from './types';
+import type { Context, Request, Run, RunStatus, Workflow } from './types';
 
 export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
 
@@ -104,6 +102,4 @@ export interface PromptText {
   text: string;
 }
 
-export type AgentUsageResponse = Record<AgentId, AgentUsage>;
-
-export type { Agent, AgentId, AgentUsage, Context, Request, Run, Workflow };
+export type { Context, Request, Run, Workflow };

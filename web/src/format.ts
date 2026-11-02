@@ -1,4 +1,4 @@
-import { RESERVED_VARS, type ModelSettings, type Vars } from '../../shared/types';
+import { RESERVED_VARS, type Effort, type Vars } from '../../shared/types';
 
 export function formatDateTime(iso: string | undefined): string {
   if (!iso) return '';
@@ -25,7 +25,7 @@ export function elapsed(startIso: string, endIso?: string): string {
 }
 
 /** e.g. "opus · max effort"; undefined when the agent runs its defaults. */
-export function modelSettingsLabel({ model, effort }: ModelSettings): string | undefined {
+export function modelSettingsLabel({ model, effort }: { model?: string; effort?: Effort }): string | undefined {
   const parts = [model, effort && `${effort} effort`].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }

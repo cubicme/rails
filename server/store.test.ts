@@ -30,8 +30,8 @@ function workflow(id: string): Workflow {
     initialStepId: 's1',
     variables: [],
     steps: [
-      { id: 's1', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
-      { id: 's2', name: 'Check', kind: 'script', agent: 'codex', dispatch: '', script: 'npm test', position: { x: 200, y: 0 } },
+      { id: 's1', name: 'Implement', kind: 'agent', model: 'opus', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
+      { id: 's2', name: 'Check', kind: 'script', model: '', dispatch: '', script: 'npm test', position: { x: 200, y: 0 } },
     ],
     edges: [{ id: 'e1', from: 's1', to: 's2', rule: { kind: 'always' } }],
     createdAt: now,
@@ -353,6 +353,11 @@ describe('store migration of v1 items', () => {
     assert.equal(r.history[0].protocol.artifactsDir, artifacts);
     assert.deepEqual(r.history[1].protocol.outcomes, ['needs_work']);
     assert.equal(r.history[1].messageArtifact, undefined);
+    assert.deepEqual(
+      r.history.map((rec) => [rec.runner?.harness, rec.runner?.account, rec.runner?.model]),
+      [['claude', 'claude-work', 'opus'], ['codex', 'chatgpt', 'gpt-6-astra']],
+    );
+    assert.deepEqual(r.workflow.steps.map((s) => s.model), ['opus', 'gpt-6-astra']);
     assert.deepEqual(JSON.parse(await readFile(runFile('r1'), 'utf8')), r);
 
     const ino = statSync(runFile('r1')).ino;

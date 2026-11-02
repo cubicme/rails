@@ -329,11 +329,12 @@ describe('claude-step wrapper', () => {
       CLAUDE_EFFORT: 'medium',
       AI_AGENT: 'claude-code_agent',
     };
-    const res = runWrapper({ ...parentSession, CLAUDE_CONFIG_DIR: '/kept/config', ANTHROPIC_BASE_URL: 'https://kept.example' }, undefined, true);
+    const res = runWrapper({ ...parentSession, CLAUDE_CONFIG_DIR: '/parent/config', ANTHROPIC_BASE_URL: 'https://kept.example' }, undefined, true);
     assert.equal(res.status, 0, res.stderr);
     const seen = await readFile(path.join(tmp, 'claude-args.env'), 'utf8');
     for (const name of Object.keys(parentSession)) assert.doesNotMatch(seen, new RegExp(`^${name}=`, 'm'), name);
-    assert.match(seen, /^CLAUDE_CONFIG_DIR=\/kept\/config$/m);
+    // The login is the runner's to set (in its export line), never the parent's.
+    assert.doesNotMatch(seen, /^CLAUDE_CONFIG_DIR=/m);
     assert.match(seen, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
   });
 

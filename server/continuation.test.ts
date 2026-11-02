@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import type { Runner } from '../shared/broker';
 import type { Request, Step, StepRecord } from '../shared/types';
-import { continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
+import { commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { runnerRecordOf } from './engine';
 import type { AgentInvocation } from './interfaces';
 import type { Continuation } from './requests';
-import { FakeAdapter } from './testing/fakes';
+import { FakeBrokerClient, FakeHarnessAdapter } from './testing/fakes';
 
 const AT = '2026-10-21T10:00:00.000Z';
+
+/** A runner as the fake broker hands it out: codex on chatgpt for gpt-6-astra at high effort. */
+function codexRunner(extra: Partial<Runner> = {}): Runner {
+  const assignment = new FakeBrokerClient().decide({ key: 'run1/2', model: 'gpt-6-astra', effort: 'high' });
+  assert.equal(assignment.kind, 'runner');
+  return { ...assignment.runner, ...extra };
+}
 
 function asking(extra: Partial<StepRecord> = {}): StepRecord {
   return {
@@ -14,11 +23,7 @@ function asking(extra: Partial<StepRecord> = {}): StepRecord {
     stepId: 'impl',
     stepName: 'Implement',
     kind: 'agent',
-    preferredAgent: 'claude',
-    agent: 'codex',
-    allocationReason: 'claude quota exceeded, using codex',
-    effort: 'high',
-    driver: 'batch',
+    runner: runnerRecordOf(codexRunner()),
     session: 'thread-1',
     context: { vars: { cwd: '/work/app' }, artifacts: [] },
     protocol: { outcomes: [], outcomeRequired: false, artifactsDir: '/a' },
@@ -48,61 +53,141 @@ function continuation(rec = asking()): Continuation {
 
 const inv: AgentInvocation = { promptFile: '/s/prompt.md', logFile: '/s/log.txt', lastMessageFile: '/s/last.md', cwd: '/work/app' };
 
-describe('pinnedSettings', () => {
-  test('the asking record’s model, effort and driver, only those it has', () => {
-    assert.deepEqual(pinnedSettings(asking()), { effort: 'high', driver: 'batch' });
-    assert.deepEqual(pinnedSettings(asking({ model: 'opus', effort: undefined, driver: 'interactive' })), { model: 'opus', driver: 'interactive' });
+const step: Step = {
+  id: 'impl',
+  name: 'Implement',
+  kind: 'agent',
+  model: 'fable',
+  effort: 'max',
+  personal: true,
+  needs: ['resume'],
+  dispatch: 'Build it.',
+  script: '',
+  bindings: { model: 'which' },
+  position: { x: 0, y: 0 },
+};
+
+describe('pinOf', () => {
+  test('the harness and account of the earlier runner; nothing for a script or a legacy record without a runner', () => {
+    assert.deepEqual(pinOf(asking()), { harness: 'codex', account: 'chatgpt' });
+    assert.equal(pinOf(asking({ runner: undefined })), undefined);
+    assert.equal(pinOf(asking({ kind: 'script', runner: undefined })), undefined);
   });
 });
 
 describe('pinStep', () => {
-  const step: Step = {
-    id: 'impl',
-    name: 'Implement',
-    kind: 'agent',
-    agent: 'claude',
-    model: 'opus',
-    effort: 'max',
-    driver: 'interactive',
-    dispatch: 'Build it.',
-    script: '',
-    bindings: { model: 'which' },
-    position: { x: 0, y: 0 },
-  };
-
-  test('the serving agent and the asking settings replace the resolved ones; the rest stays', () => {
-    const { model: _model, ...onDefaultModel } = step;
-    const pinned = pinStep(step, asking());
-    assert.deepEqual(pinned, { ...onDefaultModel, agent: 'codex', effort: 'high', driver: 'batch' });
-    assert.ok(!('model' in pinned), 'an asking record on the default model leaves the step on it');
+  test("the earlier runner's model and effort replace the resolved ones; personal, needs and the rest stay", () => {
+    assert.deepEqual(pinStep(step, asking()), { ...step, model: 'gpt-6-astra', effort: 'high' });
   });
 
-  test('a script continuation keeps its step', () => {
-    assert.equal(pinStep(step, asking({ kind: 'script' })), step);
+  test('a runner on the harness default effort leaves the step without one', () => {
+    const { effort: _effort, ...onDefault } = runnerRecordOf(codexRunner());
+    const pinned = pinStep(step, asking({ runner: onDefault }));
+    assert.equal(pinned.model, 'gpt-6-astra');
+    assert.ok(!('effort' in pinned), 'no effort means the harness default');
+  });
+
+  test('a script continuation, or a record without a runner, keeps its step', () => {
+    assert.equal(pinStep(step, asking({ kind: 'script', runner: undefined })), step);
+    assert.equal(pinStep(step, asking({ runner: undefined })), step);
+  });
+});
+
+describe('pinned needs follow the driver that ran', () => {
+  const claudeInteractive = () => {
+    const assignment = new FakeBrokerClient().decide({ key: 'run1/2', model: 'opus', needs: ['interactive'] });
+    assert.equal(assignment.kind, 'runner');
+    return runnerRecordOf(assignment.runner);
+  };
+
+  test('a continuation of an attempt that ran in batch on a fallback harness does not demand the interactive driver', () => {
+    // A migrated step: driver interactive became needs interactive, while its old record ran on codex in batch.
+    const rec = asking();
+    assert.deepEqual([rec.runner?.harness, rec.runner?.kind, rec.runner?.driver], ['codex', 'codex', 'batch']);
+    const interactive: Step = { ...step, model: 'opus', personal: undefined, needs: ['interactive'] };
+    const pinned = pinStep(interactive, rec);
+    assert.ok(!('needs' in pinned), 'no need is left');
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec), {
+      key: 'run1/3',
+      model: 'gpt-6-astra',
+      effort: 'high',
+      pin: { harness: 'codex', account: 'chatgpt' },
+    });
+    // Other needs stay.
+    assert.deepEqual(pinStep({ ...interactive, needs: ['interactive', 'resume'] }, rec).needs, ['resume']);
+  });
+
+  test('a continuation of an attempt that ran on the interactive driver keeps demanding it', () => {
+    const rec = asking({ runner: claudeInteractive() });
+    assert.deepEqual(pinStep({ ...step, needs: ['interactive'] }, rec).needs, ['interactive']);
+    assert.deepEqual(pinStep({ ...step, needs: ['resume'] }, rec).needs, ['resume', 'interactive']);
+    const { needs: _needs, ...withoutNeeds } = step;
+    const pinned = pinStep(withoutNeeds, rec);
+    assert.deepEqual(pinned.needs, ['interactive']);
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec).needs, ['interactive']);
+    assert.deepEqual(runnerRequest('run1/3', pinned, rec).pin, { harness: 'claude', account: 'claude-work' });
+  });
+});
+
+describe('runnerRequest', () => {
+  test("a fresh dispatch asks with the step's model, effort, personal flag and needs, without a pin", () => {
+    assert.deepEqual(runnerRequest('run1/0', step), {
+      key: 'run1/0',
+      model: 'fable',
+      effort: 'max',
+      personal: true,
+      needs: ['resume'],
+    });
+    const plain: Step = { ...step, effort: undefined, personal: undefined, needs: undefined };
+    assert.deepEqual(runnerRequest('run1/0', plain), { key: 'run1/0', model: 'fable' }, 'absent fields stay absent');
+  });
+
+  test("a pinned dispatch asks for the earlier runner's harness and account", () => {
+    const rec = asking();
+    assert.deepEqual(runnerRequest('run1/3', pinStep(step, rec), rec), {
+      key: 'run1/3',
+      model: 'gpt-6-astra',
+      effort: 'high',
+      personal: true,
+      needs: ['resume'],
+      pin: { harness: 'codex', account: 'chatgpt' },
+    });
+    assert.ok(!('pin' in runnerRequest('run1/3', step, asking({ runner: undefined }))), 'a legacy record is dispatched fresh');
   });
 });
 
 describe('continuationCommand', () => {
-  test('resumes the asking session when the adapter can and the cwd did not move', () => {
-    const adapter = new FakeAdapter('codex');
-    adapter.resumeTemplate = true;
-    const c = continuation();
-    const out = continuationCommand(adapter, inv, { effort: 'high' }, c);
-    assert.deepEqual(out, { command: `fake-codex --resume thread-1 < "/s/prompt.md" | tee "/s/log.txt"`, resumed: true });
-    assert.deepEqual(adapter.resumes, [{ inv, settings: { effort: 'high' }, session: 'thread-1' }]);
+  test('resumes the asking session on the same harness and account when the cwd did not move', () => {
+    const adapter = new FakeHarnessAdapter('codex');
+    const runner = codexRunner();
+    const out = continuationCommand(adapter, inv, runner, continuation());
+    assert.deepEqual(out, { command: adapter.resumeCommand(inv, runner, 'thread-1'), resumed: true });
     assert.equal(adapter.commands.length, 0);
   });
 
-  test('starts fresh without a session, without a resume template, or when the cwd moved', () => {
-    const fresh = `fake-codex < "/s/prompt.md" | tee "/s/log.txt"`;
-    const noTemplate = new FakeAdapter('codex');
-    assert.deepEqual(continuationCommand(noTemplate, inv, {}, continuation()), { command: fresh, resumed: false });
+  test('starts fresh without a session, without a resume template, when the cwd moved, or on another login', () => {
+    const fresh = (runner: Runner, c: Continuation, at = inv) => {
+      const adapter = new FakeHarnessAdapter('codex');
+      const out = continuationCommand(adapter, at, runner, c);
+      assert.equal(adapter.resumes.length, 0, 'resume is not even tried when the session cannot carry over');
+      return out;
+    };
+    const runner = codexRunner();
+    const expected = { command: new FakeHarnessAdapter('codex').command(inv, runner), resumed: false };
+    assert.deepEqual(fresh(runner, continuation(asking({ session: undefined }))), expected);
+    assert.deepEqual(fresh({ ...runner, command: { run: runner.command.run } }, continuation()), expected);
+    assert.equal(fresh(runner, continuation(), { ...inv, cwd: '/work/app-wt' }).resumed, false);
+    assert.deepEqual(fresh({ ...runner, account: 'chatgpt-2' }, continuation()).resumed, false);
+    assert.deepEqual(fresh(runner, continuation(asking({ runner: undefined }))).resumed, false);
+  });
+});
 
-    const adapter = new FakeAdapter('codex');
-    adapter.resumeTemplate = true;
-    assert.deepEqual(continuationCommand(adapter, inv, {}, continuation(asking({ session: undefined }))), { command: fresh, resumed: false });
-    assert.deepEqual(continuationCommand(adapter, { ...inv, cwd: '/work/app-wt' }, {}, continuation()), { command: fresh, resumed: false });
-    assert.equal(adapter.resumes.length, 0, 'resume is not even tried when the session cannot carry over');
+describe('commandForSession', () => {
+  test('resumes a failed attempt the same way', () => {
+    const adapter = new FakeHarnessAdapter('codex');
+    const runner = codexRunner();
+    assert.equal(commandForSession(adapter, inv, runner, asking({ status: 'failed' })).resumed, true);
+    assert.deepEqual(adapter.resumes.map((r) => r.session), ['thread-1']);
   });
 });
 

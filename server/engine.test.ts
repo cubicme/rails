@@ -4,38 +4,19 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import type { Assignment, RunnerRequest } from '../shared/broker';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
-import { createEngine, EngineError } from './engine';
-import { createCodexAdapter } from './agents/codex';
+import { BrokerRequestError } from './brokerClient';
+import { createEngine, EngineError, runnerRecordOf } from './engine';
+import { createHarnessAdapters } from './harness/index';
 import { messageArtifactName, slug, stepLabel } from './names';
-import type { AgentConfig, AppConfig } from './interfaces';
-import {
-  FAKE_AGENTS,
-  FakeAgentRegistry,
-  FakeAllocator,
-  FakeCatalog,
-  FakeExecutor,
-  FakeFsm,
-  FakeScriptRunner,
-  MemoryStore,
-} from './testing/fakes';
+import type { AppConfig } from './interfaces';
+import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 const roots: string[] = [];
 after(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })));
 });
-
-function agentConfig(id: 'claude' | 'codex'): AgentConfig {
-  const agent = FAKE_AGENTS.find((a) => a.id === id)!;
-  return {
-    label: agent.label,
-    drivers: Object.fromEntries(agent.drivers.map((d) => [d, { command: '' }])),
-    defaultDriver: agent.defaultDriver,
-    efforts: [...agent.efforts],
-    models: agent.models.map((m) => m.id),
-    weeklyQuota: 10,
-  };
-}
 
 async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?: () => number } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
@@ -43,9 +24,8 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
   const projectDir = path.join(root, 'project');
   await mkdir(projectDir);
   const store = new MemoryStore(path.join(root, 'data'));
-  const allocator = new FakeAllocator();
-  const catalog = new FakeCatalog();
-  const agents = new FakeAgentRegistry();
+  const broker = new FakeBrokerClient();
+  const harnesses = new FakeHarnessAdapters();
   const scripts = new FakeScriptRunner();
   const executor = new FakeExecutor();
   const fsm = new FakeFsm();
@@ -54,8 +34,6 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
     tickMs: 1000,
     broker: { url: 'http://127.0.0.1:3002/broker' },
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
-    agents: { claude: agentConfig('claude'), codex: agentConfig('codex') },
-    fallback: { claude: 'codex', codex: 'claude' },
     ...(opts.onRequest !== undefined ? { onRequest: opts.onRequest } : {}),
   };
   /** onRequest calls, with the run as stored at the moment of the call. */
@@ -68,7 +46,7 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
   const failNotify = (message: string) => {
     notifyError = message;
   };
-  const deps = { store, allocator, catalog, agents, scripts, executor, fsm, config, notify, now: opts.now };
+  const deps = { store, broker, harnesses, scripts, executor, fsm, config, notify, now: opts.now };
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
@@ -111,13 +89,23 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
     return readFile(path.join(store.stepDir(runId, index), 'prompt.md'), 'utf8');
   }
 
+  /** The broker's answer for a key, decided now by the fake broker and kept for that key. */
+  function answer(key: string, request: Omit<RunnerRequest, 'key'>, patch: (a: Assignment & { kind: 'runner' }) => void = () => {}) {
+    const assignment = broker.decide({ key, ...request });
+    assert.equal(assignment.kind, 'runner');
+    patch(assignment);
+    broker.answers.set(key, assignment);
+    return assignment.runner;
+  }
+
   return {
     root,
     projectDir,
     store,
-    allocator,
-    catalog,
-    agents,
+    broker,
+    harnesses,
+    claude: harnesses.get('claude'),
+    codex: harnesses.get('codex'),
     scripts,
     executor,
     fsm,
@@ -132,15 +120,29 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
     getRun,
     finishCurrent,
     promptOf,
+    answer,
   };
 }
 
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** An agent step on opus (claude) unless `extra` says otherwise. */
 function agentStep(id: string, extra: Partial<Step> = {}): Step {
-  return { id, name: id.toUpperCase(), kind: 'agent', agent: 'claude', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 }, ...extra };
+  return { id, name: id.toUpperCase(), kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 }, ...extra };
+}
+
+/** An agent step on gpt-6-astra (codex). */
+function codexStep(id: string, extra: Partial<Step> = {}): Step {
+  return agentStep(id, { model: 'gpt-6-astra', ...extra });
 }
 
 function scriptStep(id: string, script: string, extra: Partial<Step> = {}): Step {
-  return { id, name: id.toUpperCase(), kind: 'script', agent: 'codex', dispatch: '', script, position: { x: 0, y: 0 }, ...extra };
+  return { id, name: id.toUpperCase(), kind: 'script', model: '', dispatch: '', script, position: { x: 0, y: 0 }, ...extra };
+}
+
+/** The marker command FakeHarnessAdapter renders for a fresh claude-work opus runner. */
+function claudeCommand(stepDir: string, args = "--model 'claude-opus-5-5'"): string {
+  return `fake-claude account=claude-work env=[] args=[${args}] < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`;
 }
 
 function edge(from: string, to: string, rule: EdgeRule = { kind: 'always' }): Edge {
@@ -162,7 +164,7 @@ async function rejectsWithStatus(p: Promise<unknown>, status: number) {
 describe('engine start', () => {
   test('start seeds current from the context and the request and does not dispatch; tick dispatches the initial step', async () => {
     const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a'), agentStep('b', { agent: 'codex' })], [edge('a', 'b')]);
+    const wf = await h.addWorkflow([agentStep('a'), codexStep('b')], [edge('a', 'b')]);
     const run = await h.start(wf, 'Fix bug #12');
 
     assert.equal(run.status, 'running');
@@ -177,6 +179,7 @@ describe('engine start', () => {
     assert.equal(run.pendingAnswer, null);
     assert.deepEqual(await h.getRun(run.id), run);
     assert.equal(h.executor.steps.length, 0);
+    assert.equal(h.broker.requests.length, 0, 'start asks for no runner');
 
     // The snapshot does not follow later edits of the workflow.
     await h.store.workflows.put({ ...wf, steps: [] });
@@ -193,9 +196,16 @@ describe('engine start', () => {
     assert.equal(rec.stepName, 'A');
     assert.equal(rec.kind, 'agent');
     assert.equal(rec.status, 'running');
-    assert.equal(rec.agent, 'claude');
-    assert.equal(rec.preferredAgent, 'claude');
-    assert.equal(rec.allocationReason, 'preferred');
+    assert.deepEqual(rec.runner, {
+      assignmentId: 'asg-1',
+      harness: 'claude',
+      kind: 'claude',
+      account: 'claude-work',
+      model: 'opus',
+      harnessModel: 'claude-opus-5-5',
+      driver: 'batch',
+      reason: 'preferred: claude on claude-work',
+    });
     assert.deepEqual(rec.context, run.current);
     assert.deepEqual(rec.protocol, { outcomes: [], outcomeRequired: false, artifactsDir });
     assert.deepEqual(rec.artifactsOut, []);
@@ -203,6 +213,7 @@ describe('engine start', () => {
     assert.equal(rec.report, undefined);
     assert.equal(rec.messageArtifact, undefined);
 
+    assert.deepEqual(h.broker.requests, [{ key: `${run.id}/0`, model: 'opus' }]);
     assert.deepEqual(h.executor.ensured, [{ runId: run.id, cwd: h.projectDir }]);
     assert.equal(h.executor.steps.length, 1);
     assert.deepEqual(h.executor.steps[0], {
@@ -210,7 +221,7 @@ describe('engine start', () => {
       stepIndex: 0,
       stepName: 'A',
       cwd: h.projectDir,
-      command: `fake-claude < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`,
+      command: claudeCommand(stepDir),
       env: {
         WF_RUN_ID: run.id,
         WF_STEP_INDEX: '0',
@@ -225,7 +236,7 @@ describe('engine start', () => {
       stepDir,
     });
 
-    assert.deepEqual(h.agents.adapters.claude.commands[0], {
+    assert.deepEqual(h.claude.commands[0].inv, {
       promptFile: path.join(stepDir, 'prompt.md'),
       logFile: path.join(stepDir, 'log.txt'),
       lastMessageFile: path.join(stepDir, 'last.md'),
@@ -244,12 +255,10 @@ describe('engine start', () => {
     assert.deepEqual(h.fsm.composed[0].context, run.current);
     assert.deepEqual(h.fsm.composed[0].protocol, rec.protocol);
 
-    assert.deepEqual(h.allocator.requests, [{ preferred: 'claude', runId: run.id, stepId: 'a' }]);
-    assert.deepEqual(h.allocator.recorded, [{ agent: 'claude', runId: run.id }]);
-
     // Ticking again while the step runs changes nothing.
     await h.engine.tick();
     assert.equal(h.executor.steps.length, 1);
+    assert.equal(h.broker.requests.length, 1);
     assert.deepEqual(await h.getRun(run.id), r);
   });
 
@@ -261,7 +270,7 @@ describe('engine start', () => {
     assert.equal((await h.store.runs.list()).length, 0);
   });
 
-  test('start rejects an invalid workflow with 409 and its problems, and one without an initial step', async () => {
+  test("start rejects a workflow invalid for the broker's catalog with 409 and its problems, and one without an initial step", async () => {
     const h = await harness();
     const badModel = await h.addWorkflow([agentStep('a', { model: 'gpt-5' })], []);
     await assert.rejects(h.start(badModel), (err: unknown) => {
@@ -269,6 +278,7 @@ describe('engine start', () => {
       assert.equal(err.status, 409);
       assert.ok(err.problems && err.problems.length > 0, 'problems are attached');
       assert.ok(err.message.includes(err.problems[0]), 'the message carries the problems');
+      assert.ok(err.problems.some((p) => p.includes('gpt-5')), String(err.problems));
       return true;
     });
 
@@ -281,88 +291,311 @@ describe('engine start', () => {
     assert.equal((await h.store.runs.list()).length, 0);
   });
 
-  test('allocator fallback is recorded on the step and used for the command', async () => {
+  test('a script-only workflow saves and starts while the broker is down', async () => {
     const h = await harness();
-    h.allocator.exhausted.add('claude');
-    const wf = await h.addWorkflow([agentStep('a')], []);
-    const run = await h.start(wf);
+    const wf = await h.addWorkflow([scriptStep('check', 'npm test')], [], 'check', [{ name: 'ticket', type: 'string', default: 'T-1' }]);
+    h.broker.down = new Error('broker: catalog read failed: fetch failed (ECONNREFUSED)');
+    const run = await h.start(wf, '', { ticket: 'T-7' });
+    assert.deepEqual(run.variables, { ticket: 'T-7' });
     await h.engine.tick();
-    const rec = (await h.getRun(run.id)).history[0];
-    assert.equal(rec.preferredAgent, 'claude');
-    assert.equal(rec.agent, 'codex');
-    assert.match(rec.allocationReason, /quota exceeded/);
-    assert.equal(h.agents.adapters.codex.commands.length, 1);
-    assert.equal(h.agents.adapters.claude.commands.length, 0);
-    assert.deepEqual(h.allocator.recorded, [{ agent: 'codex', runId: run.id }]);
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'running', r.error);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['check', 'running']]);
+    assert.equal(h.broker.requests.length, 0);
+    assert.equal(h.executor.launched(run.id, 0)?.env?.WF_VAR_TICKET, 'T-7');
+  });
+
+  test('start answers 503 when the broker cannot be read', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    h.broker.down = new Error('broker: catalog read failed: fetch failed (ECONNREFUSED)');
+    await assert.rejects(h.start(wf), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 503);
+      assert.equal(err.message, 'broker unavailable: broker: catalog read failed: fetch failed (ECONNREFUSED)');
+      return true;
+    });
+    assert.deepEqual(await h.store.runs.list(), []);
   });
 });
 
-describe('engine model settings', () => {
-  test('dispatches an agent step with its model and effort and records them', async () => {
+describe('engine and the broker', () => {
+  test("an agent step asks the broker with its model, effort, personal flag and needs, and runs the runner's command under the runner's env", async () => {
     const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a', { model: 'opus', effort: 'high' })], []);
+    const wf = await h.addWorkflow([agentStep('a', { effort: 'high', personal: true, needs: ['interactive'] })], []);
     const run = await h.start(wf);
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.claude.settings, [{ model: 'opus', effort: 'high', driver: 'batch' }]);
-    const rec = (await h.getRun(run.id)).history[0];
-    assert.equal(rec.model, 'opus');
-    assert.equal(rec.effort, 'high');
-    assert.equal(rec.driver, 'batch');
-  });
-
-  test('a step driver reaches the adapter and the record; a fallback agent that lacks it gets its default', async () => {
-    const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a', { driver: 'interactive' }), agentStep('b', { driver: 'interactive' })], [edge('a', 'b')]);
-    const run = await h.start(wf);
-    await h.engine.tick();
-    h.allocator.exhausted.add('claude');
-    await h.finishCurrent(run.id, 0, 'ok');
-    await h.engine.tick();
-
-    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'interactive' }]);
-    assert.deepEqual(h.agents.adapters.codex.settings, [{ driver: 'batch' }]);
-    const [a, b] = (await h.getRun(run.id)).history;
-    assert.equal(a.driver, 'interactive');
-    assert.equal(b.agent, 'codex');
-    assert.equal(b.driver, 'batch');
-  });
-
-  test('a fallback agent drops the model and keeps only an effort it lists', async () => {
-    const h = await harness();
-    h.allocator.exhausted.add('claude');
-    const wf = await h.addWorkflow(
-      [agentStep('a', { model: 'opus', effort: 'max' }), agentStep('b', { model: 'opus', effort: 'high' })],
-      [edge('a', 'b')],
+    assert.deepEqual(h.broker.requests, [{ key: `${run.id}/0`, model: 'opus', effort: 'high', personal: true, needs: ['interactive'] }]);
+    const [{ runner }] = h.claude.commands;
+    assert.deepEqual([runner.harness, runner.account, runner.driver], ['claude', 'claude-personal', 'interactive']);
+    assert.deepEqual(runner.env, { CLAUDE_CONFIG_DIR: '/Users/test/.claude-personal' });
+    const stepDir = h.store.stepDir(run.id, 0);
+    const launched = h.executor.launched(run.id, 0);
+    assert.equal(
+      launched?.command,
+      `fake-claude account=claude-personal env=[CLAUDE_CONFIG_DIR=/Users/test/.claude-personal] args=[--model 'claude-opus-5-5' --effort high] < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`,
     );
-    const run = await h.start(wf);
-    await h.engine.tick();
-    await h.finishCurrent(run.id, 0, 'ok');
-    await h.engine.tick();
-
-    assert.deepEqual(h.agents.adapters.codex.settings, [{ driver: 'batch' }, { effort: 'high', driver: 'batch' }]);
-    const [a, b] = (await h.getRun(run.id)).history;
-    assert.equal(a.agent, 'codex');
-    assert.ok(!('model' in a) && !('effort' in a));
-    assert.equal(b.model, undefined);
-    assert.equal(b.effort, 'high');
+    // The account's env is the adapter's to render inside the command: the step environment never carries it.
+    assert.ok(!('CLAUDE_CONFIG_DIR' in (launched?.env ?? {})));
+    const rec = (await h.getRun(run.id)).history[0];
+    assert.deepEqual(
+      [rec.runner?.account, rec.runner?.model, rec.runner?.effort, rec.runner?.driver],
+      ['claude-personal', 'opus', 'high', 'interactive'],
+    );
   });
 
-  test('a step without settings leaves the agent on its defaults', async () => {
+  test('an agent step on another model runs on the harness the broker picks', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('plan'), codexStep('review')], [edge('plan', 'review')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'planned');
+    await h.engine.tick();
+
+    assert.deepEqual(h.broker.requests.map((r) => [r.key, r.model]), [[`${run.id}/0`, 'opus'], [`${run.id}/1`, 'gpt-6-astra']]);
+    assert.equal(h.claude.commands.length, 1);
+    assert.equal(h.codex.commands.length, 1);
+    const [plan, review] = (await h.getRun(run.id)).history;
+    assert.deepEqual([plan.runner?.kind, plan.runner?.account], ['claude', 'claude-work']);
+    assert.deepEqual([review.runner?.kind, review.runner?.account, review.runner?.harnessModel], ['codex', 'chatgpt', 'gpt-6-astra']);
+    assert.match(h.executor.launched(run.id, 1)?.command ?? '', /^fake-codex account=chatgpt env=\[\] args=\[-m 'gpt-6-astra'\] < /);
+  });
+
+  test('a step without an effort asks for none and runs on the harness default', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
     const run = await h.start(wf);
     await h.engine.tick();
-
-    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'batch' }]);
-    const rec = (await h.getRun(run.id)).history[0];
-    assert.ok(!('model' in rec) && !('effort' in rec));
-    assert.equal(rec.driver, 'batch');
+    assert.ok(!('effort' in h.broker.requests[0]));
+    assert.ok(!('personal' in h.broker.requests[0]) && !('needs' in h.broker.requests[0]));
+    assert.ok(!('effort' in ((await h.getRun(run.id)).history[0].runner ?? {})));
   });
 
-  test('fails the run with the adapter error when settings cannot be applied', async () => {
+  test("a step record stores the runner's identity but never its env or command templates", async () => {
     const h = await harness();
-    h.agents.adapters.claude.rejectSettings = 'agents.claude.command has no {model_args} placeholder';
+    const wf = await h.addWorkflow([agentStep('a', { effort: 'max', personal: true })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+
+    const given = h.claude.commands[0].runner;
+    assert.deepEqual(given.env, { CLAUDE_CONFIG_DIR: '/Users/test/.claude-personal' }, 'sanity: the runner has env');
+    const stored = await h.getRun(run.id);
+    assert.deepEqual(stored.history[0].runner, {
+      assignmentId: given.assignmentId,
+      harness: 'claude',
+      kind: 'claude',
+      account: 'claude-personal',
+      model: 'opus',
+      harnessModel: 'claude-opus-5-5',
+      effort: 'max',
+      driver: 'batch',
+      reason: given.reason,
+    });
+    assert.deepEqual(runnerRecordOf(given), stored.history[0].runner);
+    const json = JSON.stringify(stored);
+    for (const secretish of ['CLAUDE_CONFIG_DIR', '.claude-personal', 'fake-batch', '{prompt_file}', 'modelArgs', 'assignedAt', '"env"', '"command"']) {
+      assert.ok(!json.includes(secretish), `the stored run has no ${secretish}`);
+    }
+  });
+
+  test("a step the broker cannot serve fails with the broker's reason and takes the error edge when there is one", async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a', { model: 'fable' }), agentStep('b'), agentStep('recover')], [edge('a', 'b'), edge('a', 'recover', onError)]);
+    const run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'claude-work: Week (Fable) exhausted; claude-personal: Week (Fable) exhausted' });
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    assert.equal(h.executor.steps.length, 0, 'no process is started');
+    assert.equal(h.claude.commands.length, 0);
+    assert.equal(r.status, 'running');
+    assert.equal(r.pendingStepId, 'recover');
+    assert.equal(r.pendingRetry, undefined, 'a step without a runner is not a capacity failure');
+    const rec = r.history[0];
+    assert.deepEqual(rec, {
+      index: 0,
+      stepId: 'a',
+      stepName: 'A',
+      kind: 'agent',
+      context: { vars: { cwd: h.projectDir }, artifacts: [] },
+      protocol: { outcomes: [], outcomeRequired: false, artifactsDir: h.store.artifactsDir(run.id) },
+      startedAt: rec.startedAt,
+      finishedAt: rec.startedAt,
+      exitCode: 1,
+      status: 'failed',
+      artifactsOut: [],
+      error: 'no runner: claude-work: Week (Fable) exhausted; claude-personal: Week (Fable) exhausted',
+    });
+    assert.equal(h.broker.reports.length, 0, 'there is no assignment to report');
+
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['a', 'failed'], ['recover', 'running']]);
+    assert.equal(h.executor.launched(run.id, 1)?.stepName, 'RECOVER');
+
+    // Without an error edge the run fails with the broker's reason.
+    const h2 = await harness();
+    const wf2 = await h2.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run2 = await h2.start(wf2);
+    h2.broker.answers.set(`${run2.id}/0`, { kind: 'none', reason: 'claude-work: Session exhausted' });
+    await h2.engine.tick();
+    const failed = await h2.getRun(run2.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, 'no runner: claude-work: Session exhausted');
+    assert.equal(failed.pendingStepId, null);
+    assert.equal(h2.executor.steps.length, 0);
+  });
+
+  test('a step without a runner counts toward maxStepsPerRun', async () => {
+    const h = await harness({ maxStepsPerRun: 1 });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('recover')], [edge('a', 'recover', onError)]);
+    const run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'no account has room' });
+    await h.engine.tick();
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'step limit reached');
+    assert.equal(r.history.length, 1);
+  });
+
+  test("a step the broker refuses fails the run with the broker's message", async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    h.broker.requestRunner = async () => {
+      throw new BrokerRequestError('Invalid runner request: unknown need "skill:gone"', ['unknown need "skill:gone"']);
+    };
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'broker refused step "A": Invalid runner request: unknown need "skill:gone"');
+    assert.deepEqual(r.history, []);
+    assert.equal(h.executor.steps.length, 0);
+  });
+
+  test('a broker that is down fails the run but not the tick', async () => {
+    const h = await harness();
+    const agentWf = await h.addWorkflow([agentStep('a')], []);
+    const scriptWf = await h.addWorkflow([scriptStep('s', 'npm test'), agentStep('after')], [edge('s', 'after')]);
+    const agentRun = await h.start(agentWf);
+    const scriptRun = await h.start(scriptWf);
+    const down = 'broker: catalog read failed: fetch failed (ECONNREFUSED)';
+    h.broker.down = new Error(down);
+
+    await assert.doesNotReject(h.engine.tick());
+    const failed = await h.getRun(agentRun.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, down);
+    assert.deepEqual(failed.history, []);
+    // A script step never asks the broker, so it runs whatever the broker's state.
+    const scripted = await h.getRun(scriptRun.id);
+    assert.equal(scripted.status, 'running');
+    assert.deepEqual(scripted.history.map((x) => [x.stepId, x.status, x.runner]), [['s', 'running', undefined]]);
+
+    // The catalog can be read but a runner request gets no answer: the run fails with the client's error.
+    h.broker.down = undefined;
+    const unreachable = `broker: request for runner ${scriptRun.id}/1 failed: no answer within 10000 ms`;
+    h.broker.requestRunner = async () => {
+      throw new Error(unreachable);
+    };
+    await h.finishCurrent(scriptRun.id, 0, 'green');
+    await assert.doesNotReject(h.engine.tick());
+    const after = await h.getRun(scriptRun.id);
+    assert.equal(after.status, 'failed');
+    assert.equal(after.error, unreachable);
+    assert.deepEqual(after.history.map((x) => x.stepId), ['s']);
+  });
+
+  test('a finished attempt is reported to the broker with its exit, failure and token counts; a cancelled run reports cancelled', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), codexStep('b'), agentStep('c')], [edge('a', 'b'), edge('b', 'c', onError)]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.tokens = { input: 1200, output: 300, cached: 1000 };
+    await h.finishCurrent(run.id, 0, 'done');
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    const a = r.history[0];
+    assert.deepEqual(a.tokens, { input: 1200, output: 300, cached: 1000 });
+    assert.deepEqual(h.broker.reports, [
+      { assignmentId: a.runner?.assignmentId, report: { status: 'succeeded', exitCode: 0, tokens: { input: 1200, output: 300, cached: 1000 }, finishedAt: a.finishedAt } },
+    ]);
+
+    // A provider failure is reported with its kind and message; a log without counts gives no tokens.
+    h.codex.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+    await h.finishCurrent(run.id, 1);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.ok(r.pendingRetry, 'sanity: the capacity failure is retried');
+    const b = r.history[1];
+    assert.equal(b.tokens, undefined);
+    assert.deepEqual(h.broker.reports[1], {
+      assignmentId: b.runner?.assignmentId,
+      report: { status: 'failed', exitCode: 1, failure: { kind: 'capacity', message: 'Selected model is at capacity.' }, finishedAt: b.finishedAt },
+    });
+    assert.notEqual(b.runner?.assignmentId, a.runner?.assignmentId);
+
+    // Cancelling reports the running attempt as cancelled, with what its log counted so far.
+    const h2 = await harness();
+    const wf2 = await h2.addWorkflow([agentStep('a')], []);
+    const run2 = await h2.start(wf2);
+    await h2.engine.tick();
+    h2.claude.tokens = { input: 50, output: 5 };
+    const cancelled = await h2.engine.cancel(run2.id);
+    const rec = cancelled.history[0];
+    assert.deepEqual(rec.tokens, { input: 50, output: 5 });
+    assert.deepEqual(h2.broker.reports, [
+      { assignmentId: rec.runner?.assignmentId, report: { status: 'cancelled', tokens: { input: 50, output: 5 }, finishedAt: rec.finishedAt } },
+    ]);
+  });
+
+  test('a migrated attempt is never reported to the broker', async () => {
+    for (const assignmentId of ['legacy', '']) {
+      for (const end of ['finish', 'cancel'] as const) {
+        const h = await harness();
+        const wf = await h.addWorkflow([agentStep('a')], []);
+        const run = await h.start(wf);
+        await h.engine.tick();
+        // As server/migrations.ts leaves a record that ran before the broker.
+        const stored = await h.getRun(run.id);
+        stored.history[0].runner = { ...stored.history[0].runner!, assignmentId, reason: 'preferred agent claude has quota' };
+        await h.store.runs.put(stored);
+        h.claude.tokens = { input: 10, output: 2 };
+        if (end === 'finish') {
+          await h.finishCurrent(run.id, 0, 'done');
+          await h.engine.tick();
+        } else {
+          await h.engine.cancel(run.id);
+        }
+        const r = await h.getRun(run.id);
+        assert.equal(r.status, end === 'finish' ? 'done' : 'cancelled', `${assignmentId} ${end}`);
+        assert.deepEqual(r.history[0].tokens, { input: 10, output: 2 }, `${assignmentId} ${end}: tokens are still kept`);
+        assert.deepEqual(h.broker.reports, [], `${assignmentId} ${end}`);
+      }
+    }
+  });
+
+  test('a token log that cannot be read is no error: the attempt is still reported', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.tokensError = 'log vanished';
+    await h.finishCurrent(run.id, 0, 'done');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.equal(r.history[0].tokens, undefined);
+    assert.equal(r.history[0].error, undefined);
+    assert.deepEqual(h.broker.reports.map((x) => x.report.status), ['succeeded']);
+  });
+
+  test("fails the run with the adapter's error when the runner's command cannot be rendered, and closes the assignment", async () => {
+    const h = await harness();
+    h.claude.commandError = 'claude batch command has no {model_args} placeholder';
     const wf = await h.addWorkflow([agentStep('a', { effort: 'low' })], []);
     const run = await h.start(wf);
     await h.engine.tick();
@@ -371,13 +604,14 @@ describe('engine model settings', () => {
     assert.equal(r.status, 'failed');
     assert.match(r.error ?? '', /\{model_args\} placeholder/);
     assert.equal(h.executor.steps.length, 0);
+    assert.deepEqual(h.broker.reports.map((x) => [x.assignmentId, x.report.status]), [['asg-1', 'failed']]);
   });
 });
 
 describe('engine run variables', () => {
   const effortVar: VariableDef = { name: 'planning_effort', type: 'effort', default: 'medium' };
 
-  async function boundWorkflow(h: Awaited<ReturnType<typeof harness>>, steps: Step[], edges: Edge[] = [], variables = [effortVar]) {
+  async function boundWorkflow(h: Harness, steps: Step[], edges: Edge[] = [], variables = [effortVar]) {
     return h.addWorkflow(steps, edges, steps[0]?.id ?? null, variables);
   }
 
@@ -407,7 +641,8 @@ describe('engine run variables', () => {
 
   test('start answers 400 when a value makes a bound step invalid', async () => {
     const h = await harness();
-    const wf = await boundWorkflow(h, [agentStep('a', { agent: 'codex', bindings: { effort: 'planning_effort' } })]);
+    // gpt-6-astra has no max effort.
+    const wf = await boundWorkflow(h, [codexStep('a', { bindings: { effort: 'planning_effort' } })]);
     await assert.rejects(h.start(wf, '', { planning_effort: 'max' }), (err: unknown) => {
       assert.ok(err instanceof EngineError);
       assert.equal(err.status, 400);
@@ -416,33 +651,32 @@ describe('engine run variables', () => {
     });
   });
 
-  test('a bound effort, model and agent reach the allocator, the adapter and the record', async () => {
+  test('a bound model and effort reach the broker, the adapter and the record', async () => {
     const h = await harness();
     const wf = await boundWorkflow(
       h,
-      [agentStep('a', { model: 'opus', bindings: { agent: 'who', model: 'which', effort: 'planning_effort' } })],
+      [agentStep('a', { bindings: { model: 'which', effort: 'planning_effort' } })],
       [],
-      [effortVar, { name: 'who', type: 'agent', default: 'claude' }, { name: 'which', type: 'model', default: '' }],
+      [effortVar, { name: 'which', type: 'model', default: 'opus' }],
     );
-    const run = await h.start(wf, '', { who: 'codex', which: 'gpt-5', planning_effort: 'xhigh' });
+    const run = await h.start(wf, '', { which: 'gpt-6-astra', planning_effort: 'xhigh' });
     await h.engine.tick();
 
-    assert.deepEqual(h.allocator.requests, [{ preferred: 'codex', runId: run.id, stepId: 'a' }]);
-    assert.deepEqual(h.agents.adapters.codex.settings, [{ model: 'gpt-5', effort: 'xhigh', driver: 'batch' }]);
+    assert.deepEqual(h.broker.requests, [{ key: `${run.id}/0`, model: 'gpt-6-astra', effort: 'xhigh' }]);
+    assert.equal(h.codex.commands.length, 1);
+    assert.match(h.codex.commands[0].runner.modelArgs, /-m 'gpt-6-astra' -c 'model_reasoning_effort="xhigh"'/);
     const rec = (await h.getRun(run.id)).history[0];
-    assert.equal(rec.preferredAgent, 'codex');
-    assert.equal(rec.model, 'gpt-5');
-    assert.equal(rec.effort, 'xhigh');
+    assert.deepEqual([rec.runner?.kind, rec.runner?.model, rec.runner?.effort], ['codex', 'gpt-6-astra', 'xhigh']);
     assert.ok(!('bindings' in h.fsm.composed[0].step), 'the prompt gets the resolved step');
   });
 
-  test('an empty model or effort value leaves the agent on its default', async () => {
+  test('an empty effort value asks for the harness default', async () => {
     const h = await harness();
     const wf = await boundWorkflow(h, [agentStep('a', { effort: 'max', bindings: { effort: 'planning_effort' } })]);
     const run = await h.start(wf, '', { planning_effort: '' });
     await h.engine.tick();
-    assert.deepEqual(h.agents.adapters.claude.settings, [{ driver: 'batch' }]);
-    assert.ok(!('effort' in (await h.getRun(run.id)).history[0]));
+    assert.deepEqual(h.broker.requests, [{ key: `${run.id}/0`, model: 'opus' }]);
+    assert.ok(!('effort' in ((await h.getRun(run.id)).history[0].runner ?? {})));
   });
 
   test('a bound dispatch reaches the prompt and a bound script the script runner', async () => {
@@ -473,7 +707,7 @@ describe('engine run variables', () => {
     await h.finishCurrent(run.id, 0, 'OUTCOME: again\nVARS: {"planning_effort": "max"}');
     await h.engine.tick();
 
-    assert.deepEqual(h.agents.adapters.claude.settings.map((s) => s.effort), ['medium', 'max']);
+    assert.deepEqual(h.broker.requests.map((r) => r.effort), ['medium', 'max']);
     const r = await h.getRun(run.id);
     assert.deepEqual(r.variables, { planning_effort: 'medium' }, 'the start values stay as they were');
   });
@@ -498,7 +732,7 @@ describe('engine run context', () => {
   test('the request reaches every step: later prompts and script environments', async () => {
     const h = await harness();
     const wf = await h.addWorkflow(
-      [agentStep('plan'), scriptStep('check', 'npm test'), agentStep('review', { agent: 'codex' })],
+      [agentStep('plan'), scriptStep('check', 'npm test'), codexStep('review')],
       [edge('plan', 'check'), edge('check', 'review')],
     );
     const run = await h.start(wf, 'Add a login page');
@@ -628,7 +862,7 @@ describe('engine run context', () => {
     const worktree = path.join(h.root, 'worktree');
     await mkdir(path.join(worktree, 'sub'), { recursive: true });
     const wf = await h.addWorkflow(
-      [agentStep('setup'), agentStep('work', { agent: 'codex' }), scriptStep('more', 'ls')],
+      [agentStep('setup'), codexStep('work'), scriptStep('more', 'ls')],
       [edge('setup', 'work'), edge('work', 'more')],
     );
     const run = await h.start(wf);
@@ -648,7 +882,7 @@ describe('engine run context', () => {
     assert.equal(call.env?.WF_CWD, worktree);
     assert.equal(call.env?.WF_VAR_CWD, worktree);
     assert.deepEqual(h.fsm.composed[1].project, { text: 'A TypeScript project.', cwd: worktree });
-    assert.equal(h.agents.adapters.codex.commands[0].cwd, worktree);
+    assert.equal(h.codex.commands[0].inv.cwd, worktree);
     assert.ok((await h.promptOf(run.id, 1)).includes(worktree));
 
     await h.finishCurrent(run.id, 0, 'VARS: {"cwd": "sub"}');
@@ -794,9 +1028,8 @@ describe('engine capacity retries', () => {
   async function capacityHarness(opts: { maxStepsPerRun?: number } = {}) {
     let time = Date.now();
     const h = await harness({ ...opts, now: () => time });
-    h.agents.adapters.codex.readFailure = createCodexAdapter({
-      command: () => '', resumeCommand: () => undefined,
-    }).readFailure;
+    // The real codex log reader classifies the failure, so an ordinary failure is not a capacity one.
+    h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
     return { ...h, advance: (ms: number) => { time += ms; }, now: () => time };
   }
 
@@ -806,18 +1039,73 @@ describe('engine capacity retries', () => {
     await h.engine.tick();
   }
 
-  test('waits for the deadline, preserves artifacts and inputs, pins settings and resumes the failed session', async () => {
+  test("a capacity retry pins the failed attempt's harness and account", async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('review', { effort: 'high', needs: ['resume'] })], []);
+    const run = await h.start(wf);
+    // The work login was out, so the first attempt ran on the personal one; a fresh request would get the work login.
+    h.answer(`${run.id}/0`, { model: 'opus', effort: 'high', personal: true }, (a) => {
+      a.runner.reason = 'work accounts exhausted; using personal account claude-personal';
+    });
+    await h.engine.tick();
+    h.claude.session = 'failed-session';
+    h.claude.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+    await h.finishCurrent(run.id, 1);
+    await h.engine.tick();
+    h.claude.failure = undefined;
+    h.advance(30_000);
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests[1], {
+      key: `${run.id}/1`,
+      model: 'opus',
+      effort: 'high',
+      needs: ['resume'],
+      pin: { harness: 'claude', account: 'claude-personal' },
+    });
+    const [failed, retry] = r.history;
+    assert.deepEqual([failed.runner?.harness, failed.runner?.account], ['claude', 'claude-personal']);
+    assert.deepEqual([retry.runner?.harness, retry.runner?.account, retry.runner?.model, retry.runner?.effort], ['claude', 'claude-personal', 'opus', 'high']);
+    assert.match(retry.runner?.reason ?? '', /^pinned: /);
+    assert.notEqual(retry.runner?.assignmentId, failed.runner?.assignmentId, 'a fresh runner, with current templates');
+    assert.deepEqual(retry.retry, { of: 0, attempt: 1, resumed: true });
+    assert.deepEqual(h.claude.resumes.map((x) => [x.session, x.runner.account]), [['failed-session', 'claude-personal']]);
+  });
+
+  test('a capacity retry whose pinned account has no room takes the error edge and is not retried again', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([codexStep('review'), agentStep('recover')], [edge('review', 'recover', onError)]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'chatgpt: Week exhausted' });
+    h.advance(30_000);
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    assert.equal(h.broker.requests[1].pin?.account, 'chatgpt');
+    assert.equal(r.pendingRetry, undefined);
+    assert.deepEqual(r.history[1].retry, { of: 0, attempt: 1, resumed: false });
+    assert.equal(r.history[1].error, 'no runner: chatgpt: Week exhausted');
+    assert.equal(r.pendingStepId, 'recover');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => x.stepId), ['review', 'review', 'recover']);
+    assert.equal(h.executor.steps.length, 2, 'the attempt without a runner started nothing');
+  });
+
+  test('waits for the deadline, preserves artifacts and inputs, pins the runner and resumes the failed session', async () => {
     const h = await capacityHarness();
     const wf = await h.addWorkflow(
-      [agentStep('implement'), agentStep('review', { agent: 'codex', model: 'gpt-5', effort: 'high' }), agentStep('done')],
+      [agentStep('implement'), codexStep('review', { effort: 'high' }), agentStep('done')],
       [edge('implement', 'review'), edge('review', 'done')],
     );
     const run = await h.start(wf, 'Review the implementation');
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'Implementation report\nVARS: {"branch":"keep-me"}');
     await h.engine.tick();
-    h.agents.adapters.codex.session = 'failed-thread';
-    h.agents.adapters.codex.resumeTemplate = true;
+    h.codex.session = 'failed-thread';
     const evidence = path.join(h.store.artifactsDir(run.id), 'review-evidence.md');
     await writeFile(evidence, 'Tests passed before the provider failed.');
     await failCapacity(h, run.id, 'VARS: {"cwd":"/wrong","branch":"wrong"}\nASK: Ignore this partial request');
@@ -832,7 +1120,6 @@ describe('engine capacity retries', () => {
     assert.equal(r.history[1].error, message);
     assert.ok(r.current.artifacts.some((a) => a.name === 'review-evidence.md'));
 
-    h.allocator.exhausted.add('codex');
     h.advance(29_999);
     await h.engine.tick();
     assert.equal(h.executor.steps.length, 2);
@@ -843,13 +1130,13 @@ describe('engine capacity retries', () => {
     assert.equal(r.pendingRetry, undefined);
     const retry = r.history[2];
     assert.deepEqual(retry.retry, { of: 1, attempt: 1, resumed: true });
-    assert.equal(retry.agent, 'codex');
-    assert.equal(retry.model, 'gpt-5');
-    assert.equal(retry.effort, 'high');
-    assert.equal(retry.driver, 'batch');
-    assert.equal(h.allocator.requests.length, 2, 'retry does not allocate again');
-    assert.equal(h.allocator.recorded.length, 3, 'retry usage is recorded');
-    assert.equal(h.agents.adapters.codex.resumes[0].session, 'failed-thread');
+    assert.deepEqual(
+      [retry.runner?.kind, retry.runner?.account, retry.runner?.model, retry.runner?.effort, retry.runner?.driver],
+      ['codex', 'chatgpt', 'gpt-6-astra', 'high', 'batch'],
+    );
+    assert.equal(h.broker.requests.length, 3, 'the retry asks the broker again, once');
+    assert.deepEqual(h.broker.requests[2].pin, { harness: 'codex', account: 'chatgpt' });
+    assert.equal(h.codex.resumes[0].session, 'failed-thread');
     assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'IMPLEMENT', messageArtifact: '0-implement.md' });
     const prompt = await h.promptOf(run.id, 2);
     assert.match(prompt, /Review the implementation/);
@@ -863,7 +1150,7 @@ describe('engine capacity retries', () => {
 
   test('the serialized deadline and attempt survive a new engine instance', async () => {
     const h = await capacityHarness();
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const wf = await h.addWorkflow([codexStep('review')], []);
     const run = await h.start(wf);
     await h.engine.tick();
     await failCapacity(h, run.id);
@@ -887,7 +1174,7 @@ describe('engine capacity retries', () => {
     test(`stops after three retries and ${errorEdge ? 'takes the error edge' : 'reports the provider error'}`, async () => {
       const h = await capacityHarness();
       const wf = await h.addWorkflow(
-        [agentStep('review', { agent: 'codex' }), agentStep('recover')],
+        [codexStep('review'), agentStep('recover')],
         errorEdge ? [edge('review', 'recover', onError)] : [],
       );
       const run = await h.start(wf);
@@ -922,7 +1209,7 @@ describe('engine capacity retries', () => {
 
   test('pause keeps the deadline and resume cannot dispatch before it', async () => {
     const h = await capacityHarness();
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const wf = await h.addWorkflow([codexStep('review')], []);
     const run = await h.start(wf);
     await h.engine.tick();
     await h.engine.pause(run.id);
@@ -943,7 +1230,7 @@ describe('engine capacity retries', () => {
 
   test('cancel clears a pending retry permanently', async () => {
     const h = await capacityHarness();
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const wf = await h.addWorkflow([codexStep('review')], []);
     const run = await h.start(wf);
     await h.engine.tick();
     await failCapacity(h, run.id);
@@ -958,7 +1245,7 @@ describe('engine capacity retries', () => {
 
   test('retries count toward the run step limit', async () => {
     const h = await capacityHarness({ maxStepsPerRun: 2 });
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const wf = await h.addWorkflow([codexStep('review')], []);
     const run = await h.start(wf);
     await h.engine.tick();
     await failCapacity(h, run.id);
@@ -974,7 +1261,7 @@ describe('engine capacity retries', () => {
 
   test('a successful visit resets the retry budget for a later workflow loop', async () => {
     const h = await capacityHarness();
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], [edge('review', 'review')]);
+    const wf = await h.addWorkflow([codexStep('review')], [edge('review', 'review')]);
     const run = await h.start(wf);
     await h.engine.tick();
     await failCapacity(h, run.id);
@@ -989,10 +1276,9 @@ describe('engine capacity retries', () => {
 
   test('an answered continuation keeps its answer and resumes the failed attempt', async () => {
     const h = await capacityHarness();
-    const adapter = h.agents.adapters.codex;
+    const adapter = h.codex;
     adapter.session = 'asking-thread';
-    adapter.resumeTemplate = true;
-    const wf = await h.addWorkflow([agentStep('review', { agent: 'codex' })], []);
+    const wf = await h.addWorkflow([codexStep('review')], []);
     const run = await h.start(wf, 'Original request');
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'ASK: Which environment?');
@@ -1019,7 +1305,7 @@ describe('engine capacity retries', () => {
   test('successes, ordinary failures, scripts and lost sessions do not trigger capacity retries', async () => {
     for (const scenario of ['success', 'ordinary', 'script', 'lost'] as const) {
       const h = await capacityHarness();
-      const step = scenario === 'script' ? scriptStep('a', 'exit 1') : agentStep('a', { agent: 'codex' });
+      const step = scenario === 'script' ? scriptStep('a', 'exit 1') : codexStep('a');
       const wf = await h.addWorkflow([step], []);
       const run = await h.start(wf);
       await h.engine.tick();
@@ -1146,7 +1432,7 @@ describe('engine pause, resume, cancel', () => {
 });
 
 describe('engine script steps and limits', () => {
-  test('script steps skip the allocator, get no prompt, and report through their log', async () => {
+  test('script steps never ask the broker, get no prompt, and report through their log', async () => {
     const h = await harness();
     const wf = await h.addWorkflow(
       [scriptStep('check', 'npm test\necho "OUTCOME: green"'), agentStep('ship'), agentStep('fix')],
@@ -1158,14 +1444,11 @@ describe('engine script steps and limits', () => {
     let r = await h.getRun(run.id);
     const rec = r.history[0];
     assert.equal(rec.kind, 'script');
-    assert.equal(rec.agent, 'codex');
-    assert.equal(rec.preferredAgent, 'codex');
-    assert.equal(rec.allocationReason, 'script');
+    assert.equal(rec.runner, undefined);
     assert.equal(rec.prompt, undefined);
     assert.deepEqual(rec.protocol, { outcomes: ['green', 'red'], outcomeRequired: true, artifactsDir: h.store.artifactsDir(run.id) });
-    assert.equal(h.allocator.requests.length, 0);
-    assert.equal(h.allocator.recorded.length, 0);
-    assert.equal(h.agents.adapters.codex.commands.length, 0);
+    assert.equal(h.broker.requests.length, 0);
+    assert.equal(h.claude.commands.length + h.codex.commands.length, 0);
     assert.equal(h.fsm.composed.length, 0);
     assert.equal(h.scripts.calls.length, 1);
     assert.equal(h.scripts.calls[0].source, 'npm test\necho "OUTCOME: green"');
@@ -1183,7 +1466,8 @@ describe('engine script steps and limits', () => {
     assert.equal(await h.engine.artifact(run.id, '0-check.md'), '12 passing\nOUTCOME: green\nVARS: {"tests": 12}');
     assert.deepEqual(r.current.vars, { cwd: h.projectDir, tests: '12' });
     assert.equal(r.history[1].stepId, 'ship');
-    assert.equal(h.allocator.requests.length, 1);
+    assert.equal(h.broker.requests.length, 1);
+    assert.deepEqual(h.broker.reports, [], 'a script step is never reported');
   });
 
   test('a run that would exceed maxStepsPerRun fails with "step limit reached"', async () => {
@@ -1354,11 +1638,11 @@ describe('engine recovery and robustness', () => {
     const gate = new Promise<void>((resolve) => (release = resolve));
     let entered!: () => void;
     const inside = new Promise<void>((resolve) => (entered = resolve));
-    const allocate = h.allocator.allocate.bind(h.allocator);
-    h.allocator.allocate = async (req) => {
+    const requestRunner = h.broker.requestRunner.bind(h.broker);
+    h.broker.requestRunner = async (req) => {
       entered();
       await gate;
-      return allocate(req);
+      return requestRunner(req);
     };
 
     const ticking = h.engine.tick();
@@ -1439,7 +1723,7 @@ describe('engine requests: a step that asks', () => {
   const ASK_WORKS = 'Rotate the device and check the layout.\nASK: {"title": "Does it work?", "options": ["works", "broken"]}';
 
   /** Starts a two-step run (a -> b) whose first step asks with `message`; returns it waiting. */
-  async function asked(h: Awaited<ReturnType<typeof harness>>, message = ASK_WORKS, steps = [agentStep('a'), agentStep('b')]) {
+  async function asked(h: Harness, message = ASK_WORKS, steps = [agentStep('a'), agentStep('b')]) {
     const wf = await h.addWorkflow(steps, [edge(steps[0].id, steps[1].id)]);
     const run = await h.start(wf, 'ship the screen');
     await h.engine.tick();
@@ -1501,13 +1785,13 @@ describe('engine requests: a step that asks', () => {
 
   test('the adapter session is recorded for every finished agent step; a failing read is not an error', async () => {
     const h = await harness();
-    h.agents.adapters.claude.session = 'sess-1';
+    h.claude.session = 'sess-1';
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), scriptStep('c', 'true')], [edge('a', 'b'), edge('b', 'c')]);
     const run = await h.start(wf);
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'ok');
     await h.engine.tick();
-    h.agents.adapters.claude.sessionError = 'log is gone';
+    h.claude.sessionError = 'log is gone';
     await h.finishCurrent(run.id, 0, 'ok');
     await h.engine.tick();
     await h.finishCurrent(run.id, 0, 'ok');
@@ -1545,16 +1829,12 @@ describe('engine requests: a step that asks', () => {
     assert.deepEqual(ok.requests[0].answer?.text, 'Save');
   });
 
-  test('the answer resumes the asking session: pinned agent and settings, answer + protocol prompt, answer env', async () => {
+  test('the answer resumes the asking session: pinned runner, answer + protocol prompt, answer env', async () => {
     const h = await harness();
-    h.allocator.exhausted.add('claude');
-    h.agents.adapters.codex.session = 'thread-9';
-    h.agents.adapters.codex.resumeTemplate = true;
-    const r = await asked(h, ASK_WORKS, [agentStep('a', { model: 'opus', effort: 'high' }), agentStep('b')]);
+    h.claude.session = 'thread-9';
+    const r = await asked(h, ASK_WORKS, [agentStep('a', { effort: 'high' }), agentStep('b')]);
     const asking = r.history[0];
-    assert.equal(asking.agent, 'codex');
     assert.equal(asking.session, 'thread-9');
-    h.allocator.exhausted.delete('claude'); // the continuation must not move back to claude
     const requestId = r.requests[0].id;
     await h.engine.answer(requestId, { option: 'broken', text: 'Overlaps on rotate.' });
     await h.engine.tick();
@@ -1565,20 +1845,21 @@ describe('engine requests: a step that asks', () => {
     assert.equal(after.history.length, 2);
     const rec = after.history[1];
     assert.equal(rec.stepId, 'a');
-    assert.equal(rec.preferredAgent, 'claude');
-    assert.equal(rec.agent, 'codex');
-    assert.equal(rec.allocationReason, 'continues step 0');
-    assert.equal(rec.effort, 'high');
-    assert.equal(rec.driver, 'batch');
-    assert.ok(!('model' in rec));
+    assert.deepEqual(
+      [rec.runner?.harness, rec.runner?.account, rec.runner?.model, rec.runner?.effort, rec.runner?.driver],
+      ['claude', 'claude-work', 'opus', 'high', 'batch'],
+    );
+    assert.equal(rec.runner?.reason, 'pinned: claude on claude-work, as the earlier attempt');
     assert.deepEqual(rec.continues, { request: requestId, resumed: true });
-    assert.equal(h.allocator.requests.length, 1, 'no allocation for the continuation');
-    assert.deepEqual(h.allocator.recorded.map((x) => x.agent), ['codex', 'codex'], 'usage is still recorded');
+    assert.deepEqual(h.broker.requests[1], { key: `${r.id}/1`, model: 'opus', effort: 'high', pin: { harness: 'claude', account: 'claude-work' } });
 
     const stepDir = h.store.stepDir(r.id, 1);
-    assert.deepEqual(h.agents.adapters.codex.resumes.map((x) => [x.session, x.settings]), [['thread-9', { effort: 'high', driver: 'batch' }]]);
+    assert.deepEqual(h.claude.resumes.map((x) => [x.session, x.runner.assignmentId]), [['thread-9', rec.runner?.assignmentId]]);
     const launched = h.executor.launched(r.id, 1);
-    assert.equal(launched?.command, `fake-codex --resume thread-9 < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`);
+    assert.equal(
+      launched?.command,
+      `fake-claude account=claude-work env=[] args=[--model 'claude-opus-5-5' --effort high] --resume thread-9 < "${path.join(stepDir, 'prompt.md')}" | tee "${path.join(stepDir, 'log.txt')}"`,
+    );
     const request = after.requests[0];
     assert.equal(request.status, 'answered');
     assert.equal(launched?.env?.WF_ANSWER, 'Overlaps on rotate.');
@@ -1595,36 +1876,34 @@ describe('engine requests: a step that asks', () => {
     assert.match(prompt, /Chosen option: broken/);
     assert.match(prompt, /Answer: Overlaps on rotate\./);
 
-    // The continuation reports as usual and the run moves on.
+    // The continuation reports as usual and the run moves on, with a runner of its own choosing.
     await h.finishCurrent(r.id, 0, 'Fixed the overlap.\nOUTCOME: done');
     await h.engine.tick();
     const moved = await h.getRun(r.id);
     assert.equal(moved.history[2].stepId, 'b');
     assert.equal(moved.history[2].continues, undefined);
-    assert.equal(moved.history[2].allocationReason, 'preferred');
+    assert.equal(moved.history[2].runner?.reason, 'preferred: claude on claude-work');
+    assert.ok(!('pin' in h.broker.requests[2]));
   });
 
-  test('a continuation keeps the asking settings when the asking report rebinds agent, model and effort', async () => {
+  test("a continuation pins the asking attempt's harness and account and keeps its model and effort", async () => {
     for (const path_ of ['resumed', 'fresh'] as const) {
       const h = await harness();
-      if (path_ === 'resumed') {
-        h.agents.adapters.claude.session = 'sess-1';
-        h.agents.adapters.claude.resumeTemplate = true;
-      }
-      const steps = [
-        agentStep('a', { driver: 'interactive', bindings: { agent: 'who', model: 'which', effort: 'how' } }),
-        agentStep('b'),
-      ];
+      if (path_ === 'resumed') h.claude.session = 'sess-1';
+      const steps = [agentStep('a', { needs: ['resume'], bindings: { model: 'which', effort: 'how' } }), agentStep('b')];
       const variables: VariableDef[] = [
-        { name: 'who', type: 'agent', default: 'claude' },
         { name: 'which', type: 'model', default: 'opus' },
         { name: 'how', type: 'effort', default: 'max' },
       ];
       const wf = await h.addWorkflow(steps, [edge('a', 'b')], 'a', variables);
       const run = await h.start(wf);
+      // The work login was out, so the asking attempt ran on the personal one; a fresh request would get the work login.
+      h.answer(`${run.id}/0`, { model: 'opus', effort: 'max', personal: true, needs: ['resume'] }, (a) => {
+        a.runner.reason = 'work accounts exhausted; using personal account claude-personal';
+      });
       await h.engine.tick();
-      // Codex has neither interactive, opus nor max: validating the rebound step would fail the run.
-      await h.finishCurrent(run.id, 0, 'VARS: {"who": "codex", "which": "gpt-5", "how": "low"}\nASK: Ready?');
+      // The asking report rebinds the model and effort; the continuation still runs what asked.
+      await h.finishCurrent(run.id, 0, 'VARS: {"which": "gpt-6-luna", "how": "low"}\nASK: Ready?');
       await h.engine.tick();
       const waiting = await h.getRun(run.id);
       assert.equal(waiting.status, 'waiting', path_);
@@ -1633,34 +1912,106 @@ describe('engine requests: a step that asks', () => {
       await h.engine.tick();
       const after = await h.getRun(run.id);
       assert.equal(after.status, 'running', `${path_}: ${after.error ?? ''}`);
+      assert.deepEqual(
+        h.broker.requests[1],
+        { key: `${run.id}/1`, model: 'opus', effort: 'max', needs: ['resume'], pin: { harness: 'claude', account: 'claude-personal' } },
+        path_,
+      );
       const rec = after.history[1];
       assert.deepEqual(
-        [rec.preferredAgent, rec.agent, rec.model, rec.effort, rec.driver],
-        ['claude', 'claude', 'opus', 'max', 'interactive'],
+        [rec.runner?.harness, rec.runner?.account, rec.runner?.model, rec.runner?.effort],
+        ['claude', 'claude-personal', 'opus', 'max'],
         path_,
       );
       assert.deepEqual(rec.continues, { request: waiting.requests[0].id, resumed: path_ === 'resumed' }, path_);
-      assert.equal(h.allocator.requests.length, 1, `${path_}: no allocation for the continuation`);
+      assert.equal(h.claude.resumes.length, path_ === 'resumed' ? 1 : 0, path_);
 
-      // The next dispatch of a step reads the rebound variables as usual.
+      // The next dispatch of a step reads the rebound variables as usual, and is not pinned.
       await h.finishCurrent(run.id, 0, 'OUTCOME: done');
       await h.engine.tick();
       assert.equal((await h.getRun(run.id)).history[2].stepId, 'b', path_);
+      assert.ok(!('pin' in h.broker.requests[2]), path_);
     }
+  });
+
+  test('a migrated interactive step whose old attempt ran in batch on codex continues and retries on codex', async () => {
+    for (const path_ of ['continuation', 'retry'] as const) {
+      let time = Date.now();
+      const h = await harness({ now: () => time });
+      h.codex.session = 'codex-thread';
+      const wf = await h.addWorkflow([agentStep('a', { needs: ['interactive'] }), agentStep('b')], [edge('a', 'b')]);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      // As server/migrations.ts leaves an attempt that ran on the codex fallback in batch.
+      const stored = await h.getRun(run.id);
+      stored.history[0].runner = {
+        assignmentId: 'legacy',
+        harness: 'codex',
+        kind: 'codex',
+        account: 'chatgpt',
+        model: 'gpt-6-astra',
+        harnessModel: 'gpt-6-astra',
+        driver: 'batch',
+        reason: 'claude quota exceeded, using codex',
+      };
+      await h.store.runs.put(stored);
+      if (path_ === 'continuation') {
+        await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+        await h.engine.tick();
+        await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+      } else {
+        h.codex.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+        await h.finishCurrent(run.id, 1);
+        await h.engine.tick();
+        h.codex.failure = undefined;
+        time += 30_000;
+      }
+      await h.engine.tick();
+
+      const r = await h.getRun(run.id);
+      assert.equal(r.status, 'running', `${path_}: ${r.error ?? ''}`);
+      assert.deepEqual(h.broker.requests[1], { key: `${run.id}/1`, model: 'gpt-6-astra', pin: { harness: 'codex', account: 'chatgpt' } }, path_);
+      assert.deepEqual([r.history[1].runner?.kind, r.history[1].runner?.driver], ['codex', 'batch'], path_);
+      assert.equal(h.codex.resumes.at(-1)?.session, 'codex-thread', path_);
+    }
+  });
+
+  test('a continuation of a legacy record without a runner is dispatched fresh, without a pin', async () => {
+    const h = await harness();
+    h.claude.session = 'sess-1';
+    const r = await asked(h);
+    const stored = await h.getRun(r.id);
+    delete stored.history[0].runner;
+    await h.store.runs.put(stored);
+    await h.engine.answer(r.requests[0].id, { option: 'works', text: '' });
+    await h.engine.tick();
+    const after = await h.getRun(r.id);
+    assert.equal(after.status, 'running', after.error);
+    assert.deepEqual(h.broker.requests[1], { key: `${r.id}/1`, model: 'opus' });
+    assert.deepEqual(after.history[1].continues, { request: r.requests[0].id, resumed: false });
+    assert.equal(h.claude.resumes.length, 0, 'a session is never resumed without knowing its login');
   });
 
   test('without a session or a resume template the continuation starts fresh with every section and the answer after previous', async () => {
     for (const setup of ['no session', 'no template'] as const) {
       const h = await harness();
-      if (setup === 'no template') h.agents.adapters.claude.session = 'sess-1';
-      else h.agents.adapters.claude.resumeTemplate = true;
+      if (setup === 'no template') {
+        h.claude.session = 'sess-1';
+        // A runner whose driver cannot continue a session.
+        const decide = h.broker.decide.bind(h.broker);
+        h.broker.decide = (request) => {
+          const assignment = decide(request);
+          if (assignment.kind === 'runner') delete assignment.runner.command.resume;
+          return assignment;
+        };
+      }
       const r = await asked(h);
       await h.engine.answer(r.requests[0].id, { option: 'works', text: '' });
       await h.engine.tick();
       const rec = (await h.getRun(r.id)).history[1];
       assert.deepEqual(rec.continues, { request: r.requests[0].id, resumed: false }, setup);
-      assert.equal(h.agents.adapters.claude.resumes.length, 0, setup);
-      assert.match(h.executor.launched(r.id, 1)?.command ?? '', /^fake-claude < /, setup);
+      assert.equal(h.claude.resumes.length, 0, setup);
+      assert.equal(h.executor.launched(r.id, 1)?.command, claudeCommand(h.store.stepDir(r.id, 1)), setup);
       assert.deepEqual(rec.prompt?.sections.map((s) => s.kind), ['project', 'request', 'task', 'previous', 'answer', 'variables', 'artifacts', 'protocol'], setup);
       const composed = h.fsm.composed.at(-1);
       assert.equal(composed?.resumed, false);
@@ -1671,15 +2022,14 @@ describe('engine requests: a step that asks', () => {
   test('a step that asks and moves cwd gets a fresh continuation in the new directory', async () => {
     const h = await harness();
     await mkdir(path.join(h.projectDir, 'wt'));
-    h.agents.adapters.claude.session = 'sess-1';
-    h.agents.adapters.claude.resumeTemplate = true;
+    h.claude.session = 'sess-1';
     const r = await asked(h, 'VARS: {"cwd": "wt"}\nASK: Which branch?');
     await h.engine.answer(r.requests[0].id, { text: 'main' });
     await h.engine.tick();
     const rec = (await h.getRun(r.id)).history[1];
     assert.equal(rec.continues?.resumed, false);
     assert.equal(rec.context.vars.cwd, path.join(h.projectDir, 'wt'));
-    assert.equal(h.agents.adapters.claude.resumes.length, 0);
+    assert.equal(h.claude.resumes.length, 0);
   });
 
   test('a script continuation re-runs the script with the answer environment', async () => {
@@ -1690,7 +2040,7 @@ describe('engine requests: a step that asks', () => {
     await h.engine.tick();
     const rec = (await h.getRun(r.id)).history[1];
     assert.equal(rec.kind, 'script');
-    assert.equal(rec.allocationReason, 'continues step 0');
+    assert.equal(rec.runner, undefined);
     assert.deepEqual(rec.continues, { request: r.requests[0].id, resumed: false });
     assert.equal(rec.prompt, undefined);
     assert.deepEqual(h.scripts.calls.map((c) => c.source), ['deploy.sh', 'deploy.sh']);
@@ -1698,7 +2048,7 @@ describe('engine requests: a step that asks', () => {
     assert.equal(env?.WF_ANSWER, 'go');
     assert.equal(env?.WF_ANSWER_OPTION, 'prod');
     assert.equal(env?.WF_REQUEST_TITLE, 'Deploy to which env?');
-    assert.equal(h.allocator.recorded.length, 0);
+    assert.equal(h.broker.requests.length, 0);
   });
 
   test('a continuation that asks again raises a second request; the first stays answered', async () => {
@@ -1718,7 +2068,7 @@ describe('engine requests: a step that asks', () => {
     await h.engine.answer(again.requests[1].id, { option: 'works', text: '' });
     await h.engine.tick();
     const third = (await h.getRun(r.id)).history[2];
-    assert.equal(third.allocationReason, 'continues step 1');
+    assert.match(third.runner?.reason ?? '', /^pinned: claude on claude-work/);
     assert.equal(third.continues?.request, again.requests[1].id);
   });
 

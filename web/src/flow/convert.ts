@@ -2,10 +2,9 @@
 // No React or runtime @xyflow imports here, so the module is unit-testable under plain Node.
 import type { Connection, Edge as FlowEdge, Node as FlowNode, XYPosition } from '@xyflow/react';
 import type { WorkflowInput } from '../../../shared/api';
+import type { Catalog } from '../../../shared/broker';
 import type {
-  Agent,
-  AgentId,
-  Driver,
+  Capability,
   Edge,
   EdgeRule,
   Effort,
@@ -22,17 +21,18 @@ export const STEP_NODE_TYPE = 'step';
 
 /**
  * Everything of a Step except id and position, which live on the React Flow node.
- * Model, effort and driver are form values: '' means the agent's default. Bindings are always
- * present ({} when every field is literal); a blank variable name means unbound.
+ * Model and effort are form values: '' means no model chosen yet, and the harness default effort.
+ * Personal and needs are always present (false and [] when not set). Bindings are always present
+ * ({} when every field is literal); a blank variable name means unbound.
  */
 export type StepNodeData = {
   name: string;
   kind: StepKind;
-  agent: AgentId;
-  dispatch: string;
   model: string;
   effort: Effort | '';
-  driver: Driver | '';
+  personal: boolean;
+  needs: Capability[];
+  dispatch: string;
   script: string;
   bindings: StepBindings;
 };
@@ -89,11 +89,11 @@ export function stepToNode(step: Step): StepNode {
     data: {
       name: step.name,
       kind: step.kind,
-      agent: step.agent,
-      dispatch: step.dispatch,
       model: step.model ?? '',
       effort: step.effort ?? '',
-      driver: step.driver ?? '',
+      personal: step.personal ?? false,
+      needs: [...(step.needs ?? [])],
+      dispatch: step.dispatch,
       script: step.script,
       bindings: { ...step.bindings },
     },
@@ -122,19 +122,19 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // React Flow -> Workflow
 // ---------------------------------------------------------------------------
 
+/** The saved step: a blank effort, a work step and no needs are left out. */
 export function nodeToStep(node: StepNode): Step {
-  const model = node.data.model.trim();
-  const { effort, driver } = node.data;
+  const { effort, personal, needs } = node.data;
   const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
     name: node.data.name,
     kind: node.data.kind,
-    agent: node.data.agent,
-    dispatch: node.data.dispatch,
-    ...(model && { model }),
+    model: node.data.model.trim(),
     ...(effort && { effort }),
-    ...(driver && { driver }),
+    ...(personal && { personal: true }),
+    ...(needs.length > 0 && { needs: [...needs] }),
+    dispatch: node.data.dispatch,
     script: node.data.script,
     ...(Object.keys(bindings).length > 0 && { bindings }),
     position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
@@ -202,7 +202,7 @@ export function newStepNode(id: string, position: XYPosition, existingNames: str
     id,
     name: nextStepName(existingNames),
     kind: 'agent',
-    agent: 'claude',
+    model: '',
     dispatch: '',
     script: '',
     position,
@@ -218,20 +218,19 @@ export function updateNodeData(
 }
 
 /**
- * Patch for choosing another preferred agent. The model, effort and driver are kept only when the new
- * agent lists them (a model belongs to one agent); otherwise they go back to the agent's default.
+ * Patch for choosing another model. The effort is kept only when the new model has it; otherwise it
+ * goes back to the harness default. A model the catalog does not list has no efforts.
  */
-export function changeAgent(data: StepNodeData, agentId: AgentId, agents: Agent[]): Partial<StepNodeData> {
-  const agent = agents.find((a) => a.id === agentId);
-  const keepModel = !!agent && agent.models.some((m) => m.id === data.model);
-  const keepEffort = !!agent && data.effort !== '' && agent.efforts.includes(data.effort);
-  const keepDriver = !!agent && data.driver !== '' && agent.drivers.includes(data.driver);
-  return {
-    agent: agentId,
-    model: keepModel ? data.model : '',
-    effort: keepEffort ? data.effort : '',
-    driver: keepDriver ? data.driver : '',
-  };
+export function changeModel(data: StepNodeData, modelId: string, catalog: Pick<Catalog, 'models'>): Partial<StepNodeData> {
+  const model = catalog.models.find((m) => m.id === modelId);
+  const keepEffort = !!model && data.effort !== '' && model.efforts.includes(data.effort);
+  return { model: modelId, effort: keepEffort ? data.effort : '' };
+}
+
+/** `needs` with `need` added at the end (on) or removed (off); the other needs stay as they are. */
+export function withNeed(needs: Capability[], need: Capability, on: boolean): Capability[] {
+  if (!on) return needs.filter((n) => n !== need);
+  return needs.includes(need) ? needs : [...needs, need];
 }
 
 /**

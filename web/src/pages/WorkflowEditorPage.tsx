@@ -36,7 +36,7 @@ import {
 } from '../flow/convert';
 import { defaultEdgeOptions, edgeTypes, fitViewOptions, nodeTypes, viewportGestures } from '../flow/flowConfig';
 import { FlowDisplayContext, type FlowDisplay } from '../flow/FlowDisplayContext';
-import { useAgents } from '../hooks/useAgents';
+import { useCatalog } from '../hooks/useCatalog';
 import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
 import { newId } from '../ids';
 
@@ -76,7 +76,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
-  const { agents, error: agentsError } = useAgents();
+  const { catalog, error: catalogError } = useCatalog();
 
   // Edit revisions: the editor is dirty while it holds edits the last successful save did not include.
   const revRef = useRef(0);
@@ -282,12 +282,12 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   // --- Derived view state --------------------------------------------------
 
   const display = useMemo<FlowDisplay>(() => ({ initialStepId }), [initialStepId]);
-  // The same rules the server applies on save. Without the catalog every agent would look unknown,
+  // The same rules the server applies on save. Without the catalog every model would look unknown,
   // so there are no warnings until it has loaded.
   const warnings = useMemo(
     () =>
-      agents ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), agents) : [],
-    [agents, name, initialStepId, variables, nodes, edges],
+      catalog ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), catalog) : [],
+    [catalog, name, initialStepId, variables, nodes, edges],
   );
   const steps = useMemo(() => nodes.map(nodeToStep), [nodes]);
   const selectedNode = nodes.find((n) => n.selected);
@@ -334,7 +334,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       </div>
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
       <ErrorBanner
-        error={agentsError && `Could not load the agents, so steps cannot be checked: ${agentsError}`}
+        error={catalogError && `Could not read the models from the broker, so steps cannot be checked: ${catalogError}`}
       />
       {!loading && warnings.length > 0 && (
         <details className="warnings">
@@ -379,7 +379,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
           <StepPanel
             key={selectedNode.id}
             node={selectedNode}
-            agents={agents}
+            catalog={catalog}
             variables={variables}
             isInitial={selectedNode.id === initialStepId}
             onChange={(patch) => updateStep(selectedNode.id, patch)}
@@ -399,7 +399,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
         ) : (
           <VariablesPanel
             variables={variables}
-            agents={agents}
+            catalog={catalog}
             steps={steps}
             onChange={changeVariables}
             onRename={commitVariableName}

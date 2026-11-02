@@ -8,11 +8,12 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
   const initial = id === initialStepId;
   const isAgent = data.kind === 'agent';
   // A bound field shows its variable: the value is only known once a run dispatches the step.
-  const shown = (field: 'agent' | 'model' | 'effort') => {
+  const shown = (field: 'model' | 'effort') => {
     const name = data.bindings?.[field];
     return name ? `$${name}` : data[field];
   };
-  const bound = (field: 'agent' | 'model' | 'effort') => (data.bindings?.[field] ? ' bound' : '');
+  const bound = (field: 'model' | 'effort') => (data.bindings?.[field] ? ' bound' : '');
+  const interactive = data.needs?.includes('interactive');
   const classes = [
     'step-node',
     selected && 'selected',
@@ -38,7 +39,6 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
       </div>
       <div className="step-node-meta">
         <span className={`badge kind-${data.kind}`}>{data.kind}</span>
-        {isAgent && <span className={`badge agent${bound('agent')}`}>{shown('agent')}</span>}
         {isAgent && shown('model') && (
           <span className={`badge model${bound('model')}`} title={`Model: ${shown('model')}`}>
             {shown('model')}
@@ -47,6 +47,16 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
         {isAgent && shown('effort') && (
           <span className={`badge effort${bound('effort')}`} title={`Effort: ${shown('effort')}`}>
             {shown('effort')}
+          </span>
+        )}
+        {isAgent && data.personal && (
+          <span className="badge flag" title="Runs only on a personal account">
+            personal
+          </span>
+        )}
+        {isAgent && interactive && (
+          <span className="badge flag" title="Needs the Artifact tool: runs claude in the step's tmux pane">
+            interactive
           </span>
         )}
         {run?.running && <span className="badge status-running">running</span>}

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Run, RunStatus, Workflow } from '../../shared/types';
 import { runVariables } from '../../shared/variables';
+import { CATALOG } from './testing/fakeBroker';
 import { canRerun, rerunOf, rerunPath, rerunPrefill, startValues } from './rerun';
 
 const at = '2026-10-22T00:00:00.000Z';
@@ -75,13 +76,13 @@ test('a start variable that is not text is dropped, the others are kept', () => 
 
 test('a start variable named __proto__ keeps its value through the form and the start request', () => {
   const definitions = [{ name: '__proto__', type: 'string' as const, default: 'default' }];
-  const started = runVariables(definitions, JSON.parse('{"__proto__":"original"}'), []);
+  const started = runVariables(definitions, JSON.parse('{"__proto__":"original"}'), CATALOG);
   assert.deepEqual(started.problems, []);
   const workflow = { ...stored, variables: definitions };
   const prefill = rerunPrefill({ ...failed, variables: started.vars }, [workflow]);
   const sent = JSON.parse(JSON.stringify(startValues(workflow, prefill)));
   assert.equal(Object.hasOwn(sent, '__proto__'), true, 'the name is sent');
-  assert.equal(runVariables(definitions, sent, []).vars.__proto__, 'original', 'the server keeps the value');
+  assert.equal(runVariables(definitions, sent, CATALOG).vars.__proto__, 'original', 'the server keeps the value');
 });
 
 test('the prefilled workflow takes the run values over its defaults; a new variable takes its default', () => {

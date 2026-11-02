@@ -4,6 +4,9 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { routerFuture, routes } from '../App';
+import { BrokerProvider } from '../BrokerContext';
+import type { BrokerPort } from '../ports/broker';
+import { fakeBroker } from './fakeBroker';
 
 export interface MountedApp {
   /** The current path and query, like `/runs?context=c1`. */
@@ -11,12 +14,19 @@ export interface MountedApp {
   unmount(): void;
 }
 
-export async function mountApp(path: string): Promise<MountedApp> {
+/** The app at `path`, reading the broker through `broker` (the fake broker's catalog by default). */
+export async function mountApp(path: string, { broker = fakeBroker() }: { broker?: BrokerPort } = {}): Promise<MountedApp> {
   const router = createMemoryRouter(routes, { initialEntries: [path], future: routerFuture });
   const container = document.createElement('div');
   document.body.replaceChildren(container);
   const root = createRoot(container);
-  await act(async () => root.render(<RouterProvider router={router} future={{ v7_startTransition: true }} />));
+  await act(async () =>
+    root.render(
+      <BrokerProvider port={broker}>
+        <RouterProvider router={router} future={{ v7_startTransition: true }} />
+      </BrokerProvider>,
+    ),
+  );
   return {
     location: () => router.state.location.pathname + router.state.location.search,
     unmount: () => act(() => root.unmount()),
