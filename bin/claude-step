@@ -12,7 +12,7 @@
 # no final message was written (interrupted, crashed, or never got past a dialog).
 #
 # The server runs this inside a subshell that unsets the variables of any Claude Code
-# session it was started from (see withClaudeStepEnvironment in server/agents/claude.ts).
+# session it was started from (see withClaudeStepEnvironment in server/harness/claude.ts).
 #
 # Environment: TMUX_PANE (set by tmux, required), CLAUDE_STEP_NODE (node binary for the
 # hook, default `node` on PATH), CLAUDE_STEP_EXIT_DELAY_MS (wait before /exit, default 1000).

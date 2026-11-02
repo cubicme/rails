@@ -112,7 +112,7 @@ interface VariableKind {
   options(binding: Model[], catalog: Catalog): VariableOption[];
 }
 
-const AGENT_DEFAULT: VariableOption = { value: '', label: 'agent default' };
+const HARNESS_DEFAULT: VariableOption = { value: '', label: 'harness default' };
 
 const VARIABLE_KINDS: Record<VariableType, VariableKind> = {
   string: {
@@ -137,7 +137,7 @@ const VARIABLE_KINDS: Record<VariableType, VariableKind> = {
         binding.length > 0
           ? binding.every((m) => m.efforts.includes(e))
           : catalog.models.some((m) => m.efforts.includes(e));
-      return [AGENT_DEFAULT, ...EFFORT_LEVELS.filter(accepted).map((e) => ({ value: e, label: e }))];
+      return [HARNESS_DEFAULT, ...EFFORT_LEVELS.filter(accepted).map((e) => ({ value: e, label: e }))];
     },
   },
 };

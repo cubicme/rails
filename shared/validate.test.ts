@@ -477,7 +477,7 @@ describe('validateWorkflow with run variables', () => {
     assert.deepEqual(validateWorkflow(input, catalog), []);
   });
 
-  it('a model variable may default to any catalog model or to the agent default (\'\')', () => {
+  it('a model variable may default to any catalog model or stay blank (\'\', no model yet)', () => {
     const defaults = ['', ...catalog.models.map((m) => m.id)];
     const input = withVars(
       defaults.map((value, i) => ({ name: `model_${i}`, type: 'model', default: value })),

@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
-import { elapsed, formatDateTime } from '../format';
+import { RESERVED_VARS, type Request, type StepRecord, type TokenUsage } from '../../../shared/types';
+import { compactCount, elapsed, formatDateTime } from '../format';
 import { PromptView } from './PromptView';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
@@ -18,6 +18,13 @@ interface Props {
 
 type Panel = 'prompt' | 'log';
 
+/** The exact counts, for the hover text of the short ones. */
+function tokensTitle({ input, output, cached }: TokenUsage): string {
+  const exact = (n: number) => n.toLocaleString('en-US');
+  const counts = `${exact(input)} in / ${exact(output)} out`;
+  return cached === undefined ? counts : `${counts}; ${exact(cached)} of the input read from cache`;
+}
+
 export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachCommand }: Props) {
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
@@ -25,6 +32,7 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
   // What the broker assigned this attempt. Absent when it could not serve the step: `error` says why.
   const runner = isAgent ? record.runner : undefined;
   const report = record.report;
+  const tokens = record.tokens;
   const message = record.messageArtifact;
   const varsOut = report?.vars ?? {};
   const varsOutCount = Object.keys(varsOut).length;
@@ -92,6 +100,14 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
               <dd className="muted">{record.error ? 'none' : '-'}</dd>
             </>
           )
+        )}
+        {tokens && (
+          <>
+            <dt>Tokens</dt>
+            <dd title={tokensTitle(tokens)}>
+              {`${compactCount(tokens.input)} in / ${compactCount(tokens.output)} out`}
+            </dd>
+          </>
         )}
         {record.continues && (
           <>

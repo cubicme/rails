@@ -1,19 +1,34 @@
 # rails workflows
 
 Local runner for agent workflows. A workflow is a finite state machine drawn in a
-React Flow editor. Each step is either an agent step (a plain-text dispatch given to an
-agent such as Claude Code or Codex) or a script step (bash). A run walks the machine inside
-its own tmux session, one window per step, so you can attach and watch.
+React Flow editor. Each step is either an agent step (a plain-text dispatch run by a model such as
+Opus or GPT-6 Astra, through a CLI such as Claude Code or Codex) or a script step (bash). A run walks
+the machine inside its own tmux session, one window per step, so you can attach and watch.
+
+A separate service, the [broker](broker/README.md), owns every model, CLI and login. For each agent
+step it picks the CLI and the login, and rails runs what it hands back.
 
 ## Run
 
 ```
 npm install
-npm run dev        # API on :3001, UI on :5173
+npm run dev        # API on :3001, broker on :3002, UI on :5173
 ```
 
-Open http://localhost:5173. To run a second checkout beside the first one:
-`PORT=3191 npm run dev:api` and `API_PORT=3191 WEB_PORT=5191 npm run dev:web`.
+Open http://localhost:5173. `npm run dev` starts three processes: the API (`dev:api`), the broker
+(`dev:broker`) and the UI (`dev:web`). The UI reaches the API through `/api` and the broker through `/broker`.
+
+To run a second checkout beside the first one:
+
+```
+PORT=3191 npm run dev:api
+BROKER_PORT=3192 npm run dev:broker
+API_PORT=3191 BROKER_PORT=3192 WEB_PORT=5191 npm run dev:web
+```
+
+The API finds the broker through `broker.url` in that checkout's config.json, not through `BROKER_PORT`,
+so point it at `http://127.0.0.1:3192/broker`. To share the first checkout's broker instead, skip
+`dev:broker` and leave out `BROKER_PORT`.
 
 1. **Contexts**: name, working directory, and free text about the project.
 2. **Workflows**: draw steps and edges, pick the initial step, save.
@@ -28,20 +43,34 @@ tmux attach -t wf-<run id>
 
 ## Domain
 
-- **Agent**: a harness that runs steps (claude, codex). Each agent lists the drivers, the efforts
-  and the models it provides in `config.json`. A model belongs to exactly one agent.
-- **Driver**: how an agent's CLI runs a step. `batch` runs it to completion (`claude -p`,
-  `codex exec`); `interactive` runs it in the step's tmux pane (claude only).
+- **Model**: what an agent step names, such as `fable`, `opus`, `sonnet` or `gpt-6-astra`. The id is the
+  same everywhere. Each model has a provider (`anthropic`, `openai`) and the efforts it accepts.
+- **Harness**: the CLI that runs an agent step (`claude`, `codex`). It runs some models, offers drivers
+  (`batch` runs to the end; `interactive` runs claude in the step's tmux pane) and has capabilities
+  (`interactive`, `resume`).
+- **Account**: one login of a provider (`claude-work`, `claude-personal`, `chatgpt`). Some harnesses can
+  use it. It serves work steps, personal steps, or both.
+- **Window**: one usage limit of an account, as the provider reports it: a session, a week, or a week
+  for one model only (the Fable week).
+- **Runner**: the broker's answer for one attempt of a step: harness, account, model, effort and driver,
+  with the account's environment and the command templates. Rails renders it and runs it.
+
+A step names a **model**, an **effort** (how hard the model thinks, `low` to `max`; none means the
+harness default) and two flags: **personal** and **needs the Artifact tool**. The broker picks the
+harness and the account. See [Models, harnesses and accounts](#models-harnesses-and-accounts).
+
 - **Context**: the stored seed of a run: a working directory and project text.
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
-  non-zero. Saving validates the workflow against the agent catalog, so a step cannot name a
-  model or effort its agent does not provide.
+  non-zero. Saving validates the workflow against the broker's catalog: the model exists, the effort
+  is one the model accepts, one harness that runs the model has every need, and a personal step has
+  an account that serves personal steps for the model's provider.
 - **Run variable**: an input a workflow declares (name, type, default). A step field can be
   bound to one. See [Run variables](#run-variables).
 - **Run**: snapshots of the workflow and context, the request, the variable values it started
-  with, and the live run context: variables and artifacts. Each step record keeps the context it was dispatched with, the
-  protocol it was given, the prompt (agent steps) and the report it answered with.
+  with, and the live run context: variables and artifacts. Each step record keeps the context it was
+  dispatched with, the protocol it was given, the prompt and the runner (agent steps), and the report
+  it answered with.
 - **Request**: what a step asked for when it ended with an `ASK:` line. It lives on its run. While it
   is open the run is `waiting`. The answer goes back to the step that asked.
 
@@ -69,7 +98,7 @@ ASK: <question>           # instead of OUTCOME: wait for an answer, then continu
 
 - The reserved variable `cwd` moves all later steps into that directory, for example a worktree.
 - Run variables are in the same list, so a step can change one with `VARS:` and a later step
-  bound to it uses the new value.
+  bound to it uses the new value. A model variable takes a model id, an effort variable an effort.
 - **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
@@ -85,14 +114,16 @@ ASK: <question>           # instead of OUTCOME: wait for an answer, then continu
 ### Model capacity retries
 
 When Codex exits with a terminal model-capacity error, the engine retries the step up to three times.
-The delays are 30, 60 and 120 seconds. Each retry keeps the same agent, model, effort and driver.
+The delays are 30, 60 and 120 seconds. Each retry asks the broker again, pinned to the failed attempt's
+harness and account, with the same model and effort. The broker still answers none when that account is
+exhausted; then the step fails as in [When the broker has no runner](#when-the-broker-has-no-runner).
 If the failed session can resume, the retry continues that session. Otherwise, it starts a new session with the task context.
 The prompt tells the agent to inspect existing work and avoid repeated external actions. Retries cannot guarantee exactly-once external actions.
 
 The run stores the retry count and deadline, so a server restart keeps the schedule.
 Pause and Cancel work during the delay. Resume keeps the original deadline.
-Each attempt has separate logs and a history record. The run page shows the pending retry and its earliest start time.
-Retries count toward usage and `maxStepsPerRun`.
+Each attempt has separate logs and a history record, and is reported to the broker on its own.
+The run page shows the pending retry and its earliest start time. Retries count toward `maxStepsPerRun`.
 
 The Codex adapter detects the terminal `turn.failed` event in the step log.
 It accepts the exact capacity message, or `server_overloaded` when the event includes that code.
@@ -107,13 +138,17 @@ Existing failed runs stay failed; this policy applies when a running step finish
 
 A workflow declares the variables a run exposes. Each one has a name, a type and a default:
 
-| Type     | Values                                   | Binds          |
-|----------|------------------------------------------|----------------|
-| `string` | any text                                 | dispatch, script |
-| `agent`  | a configured agent id                    | agent          |
-| `model`  | a model of some agent, or empty (default) | model          |
-| `effort` | an effort level, or empty (default)      | effort         |
+| Type     | Values                                          | Binds            |
+|----------|-------------------------------------------------|------------------|
+| `string` | any text                                        | dispatch, script |
+| `model`  | a model the broker offers, or empty (no model yet) | model         |
+| `effort` | an effort level, or empty (the harness default) | effort           |
 
+- There is no `agent` type any more: the broker picks the harness. Old `agent` variables are migrated
+  (see [Workflows and runs from before round 7](#workflows-and-runs-from-before-round-7)).
+- Empty (`''`) means different things per type. For an effort it means the harness default. For a model
+  it means no model yet. An agent step needs a model, so saving refuses a step bound to a model variable
+  whose default is empty, and starting a run refuses an empty value for it.
 - The start form asks for each variable, prefilled with its default. The run records the values
   as `run.variables` and adds them to its variables next to `cwd`.
 - A step field bound to a variable ignores its own value. At dispatch it takes the variable's
@@ -125,8 +160,10 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
 - Names use letters, digits and `_`, are unique ignoring case, and `cwd` is reserved. The editor
   renames a variable when you press Enter or leave its name field, and moves the steps bound to it
   along. It refuses a name that breaks these rules and keeps the old one.
-- When a step's agent is bound, its model and effort menus offer what the variable's default agent
-  offers. Text variables are edited in a multi-line field, so a bound script keeps its lines.
+- A model menu lists every model the broker offers, grouped by provider. When a step's model is bound,
+  its effort menu offers the efforts of the variable's default model. An effort variable offers only the
+  efforts that every step bound to it can use. Text variables are edited in a multi-line field, so a
+  bound script keeps its lines.
 - **Extract to variable**, next to each literal field in the step panel, declares a variable from that
   field in one click: the field's type, its current value as the default, and the name
   `<step>_<field>` (the step name lowered, other characters turned into `_`, a counter when taken:
@@ -135,7 +172,8 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
 Example: "easy task - orbit" and "Simple task - orbit" differ only in Planning's effort. As one
 workflow, press "Extract to variable" next to Planning's effort: that declares `planning_effort`
 (type `effort`, default `medium`) and binds Planning's effort to it. A hard task picks `xhigh` in the start form. A reviewer can also report
-`VARS: {"planning_effort": "max"}` before it sends the run back to Planning.
+`VARS: {"planning_effort": "max"}` before it sends the run back to Planning. A model works the same way:
+`planning_model` (type `model`, default `fable`) lets a run plan with `opus` instead.
 
 ## Inbox and requests
 
@@ -150,12 +188,15 @@ instead of `OUTCOME:`. Then:
    free text. The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
 4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels the request.
 
-A continuation keeps the asking step's agent, driver, model and effort. It does not go through the
-allocator, but usage is still counted. It **resumes** the agent's session when the adapter captured a
-session id, the driver has a `resume` template, and the run's `cwd` did not change. Then its prompt has
-only the answer and the reporting rules. Otherwise it starts **fresh** with the full prompt, the previous
-step's message and the answer. A script step runs its script again with `WF_ANSWER`, `WF_ANSWER_OPTION`,
-`WF_REQUEST_TITLE` and `WF_REQUEST_JSON`.
+A continuation runs on the asking attempt's runner. Rails asks the broker again with a **pin**: the
+earlier runner's harness and account, with its model and effort. So the session can resume on the same
+login, and the command templates are the current ones. The broker still refuses when that account is
+exhausted; then the step fails as in [When the broker has no runner](#when-the-broker-has-no-runner).
+The continuation **resumes** the session when the adapter captured a session id, the new runner has a
+`resume` template, it runs on the same harness and account, and the run's `cwd` did not change. Then its
+prompt has only the answer and the reporting rules. Otherwise it starts **fresh** with the full prompt,
+the previous step's message and the answer. A script step runs its script again with `WF_ANSWER`,
+`WF_ANSWER_OPTION`, `WF_REQUEST_TITLE` and `WF_REQUEST_JSON`.
 
 A run has at most one open request. Pause and resume answer 409 while a run waits; answer the request.
 There are no timeouts.
@@ -176,49 +217,106 @@ saved, so it can read the request through the API. A failing hook is logged and 
 "onRequest": "terminal-notifier -title \"$WF_WORKFLOW_NAME\" -message \"$WF_REQUEST_TITLE\" -open http://localhost:5173/inbox"
 ```
 
-## Agents and models
+## Models, harnesses and accounts
 
-`config.json` holds, per agent, the label, the drivers with their command templates, the default
-driver, the efforts it accepts and the models it provides. No permission flags are passed, so each
-CLI runs with your own defaults (`~/.claude/settings.json`, `~/.codex/config.toml`).
+Rails knows nothing about accounts or usage. The **broker**, a service of its own on port 3002, owns
+every model, harness and account. It checks what is left on each account and hands rails a runner.
+Its own page, [broker/README.md](broker/README.md), explains its words, `broker.json`, the rules that
+pick a runner, and its HTTP routes.
 
-```json
-"claude": {
-  "drivers": {
-    "batch":       { "command": "claude -p ... {model_args} < \"{prompt_file}\" | tee \"{log_file}\"",
-                     "resume":  "claude -p ... {model_args} --resume \"{session}\" < \"{prompt_file}\" | tee \"{log_file}\"" },
-    "interactive": { "command": "claude-step ...", "resume": "claude-step ... --resume \"{session}\"" }
-  },
-  "defaultDriver": "batch",
-  ...
-}
-```
+- `broker.json`, at the repo root, holds the models, the harnesses (with their drivers and command
+  templates) and the accounts. It holds no secrets: logins stay in the keychain and in each CLI's own files.
+- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `onRequest` and
+  `broker.url` (default `http://127.0.0.1:3002/broker`). The url must point at this machine (`localhost`,
+  `127.x.x.x` or `[::1]`): rails sends runner requests only to a local broker. A config.json that still has
+  `agents` or `fallback` is refused, with a message that points at broker.json.
+- No permission flags are passed, so each CLI runs with the settings of the login it runs as
+  (`~/.claude/settings.json`, `~/.codex/config.toml`).
 
-- `drivers` is keyed by `batch` and `interactive`. `command` runs a step; the optional `resume`
-  continues a session and must contain `{session}`. `defaultDriver` names one of the drivers. The
-  round-4 `command` key is refused with a message that points at `drivers`.
+### How an agent step runs
+
+1. Rails resolves the step's variables and checks the step against the broker's catalog (read at most
+   once a minute).
+2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `personal`
+   and `needs`. A continuation or a retry adds a pin (see [Inbox and requests](#inbox-and-requests)).
+   The same key always gets the same answer.
+3. The broker answers with a **runner**, or with **none**.
+4. Rails renders the runner's command and runs it in the step's tmux window.
+5. When the step ends, rails reads the token counts from the log and reports the attempt to the broker.
+
+The runner carries the harness, the account, the model (and the name the harness CLI wants for it), the
+effort, the driver, the account's environment (such as `CLAUDE_CONFIG_DIR` for the personal Claude login),
+the driver's command templates (`run`, and `resume` when the harness can continue a session), the model
+and effort flags (`modelArgs`, already quoted for bash) and a reason (why this harness and account). The
+step record keeps only who ran it: assignment id, harness, account, model, effort, driver and reason. It
+never keeps the environment or the templates.
+
+Rendering the command:
+
 - Placeholders: `{prompt_file}`, `{log_file}`, `{last_message_file}`, `{cwd}`, `{model_args}`, and
-  `{session}` in resume templates. A session id that is not `[A-Za-z0-9_-]+` is never put in a command.
-- A step picks a driver from its agent's drivers, or leaves it on the agent's default. When a
-  fallback agent serves the step and does not offer that driver, it uses its own default.
+  `{session}` in `resume`. A template without `{model_args}` is refused, so a step never runs on the
+  CLI's default model.
+- A path placeholder must be quoted in the template (`"{x}"` or `'{x}'`). A path with a quote, `$`, a
+  backtick, `\`, a newline or a shell character (`; & | < > ( ) { } * ? [ ] ~ ! #`) is refused, so a step's
+  `cwd` must not contain one. Spaces are fine.
+- A session id that is not `[A-Za-z0-9_-]+` is never put in a command.
+- The account's environment goes into one `export` line, with single-quoted values.
 - The claude batch driver reads its session id from the stream-json log; codex runs with `--json` and
   reads `thread_id` from `thread.started`. `codex exec resume <id> -` continues a codex thread.
-- A step picks a model and an effort from its agent's lists, or leaves them on the agent's default.
-- The adapter renders them into the `{model_args}` placeholder: claude gets `--model` and
-  `--effort`; codex gets `-m` and `-c model_reasoning_effort=...`.
-- When the allocator substitutes a fallback agent, the model is dropped (it belongs to the other
-  agent) and the effort is kept only if the fallback lists it.
-- Weekly quota and fallback live in the same file; usage is counted per dispatch in `data/usage.json`.
+
+### What rails clears before a step
+
+Every agent step runs in a subshell of its own. The subshell first unsets the login and credential
+variables the server may have inherited, then exports the runner's environment. So the step runs exactly
+the runner's login, never the one rails was started with:
+
+- claude: `CLAUDE_CONFIG_DIR`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and the
+  variables of a Claude Code session the server was started from (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
+  ...). Without that, claude starts as that session's SDK child, without `Artifact`.
+- codex: `CODEX_HOME`, `OPENAI_API_KEY`, `CODEX_API_KEY`.
+
+A personal Claude runner sets `CLAUDE_CONFIG_DIR` again; the work runner has none, so claude uses `~/.claude`.
+
+### When the broker has no runner
+
+The broker answers **none** when no account that can run the model has room, or when no harness runs the
+model with these needs and this effort. Rails then records the attempt as failed without starting a
+process, with the error `no runner: <reason>`. The run moves on as after any failed step: it takes the
+step's error edge when there is one, else the run fails. It is never retried as a capacity failure, and
+there is no fallback to another model.
+
+### When the broker is down
+
+Saving a workflow and starting a run answer 503 `broker unavailable: ...` when the workflow has an agent
+step or a model or effort variable. A workflow of script steps with string variables never asks the
+broker, so it saves, starts and runs. In a running run, an agent step that is due fails the run when the
+broker cannot be reached; script steps keep running.
+
+### Token usage and the run page
+
+The harness adapter reads the attempt's token counts from its log: claude from the last `result` event of
+`claude -p`, codex from the last `turn.completed` event. The counts (input, output, cached) go on the step
+record as `tokens` and into the report to the broker. Interactive claude steps have no counts yet: their
+transcript has no `result` event. Reports are best effort: a failed report is logged and never fails the run.
+
+The run page shows, for each agent attempt, the harness, the account, the model, the effort, the driver,
+the reason and the tokens. An attempt the broker refused shows its runner as none. The Runs page shows
+what is left on every account: one bar per usage window (session, week, the Fable week), the percent used,
+when it resets, and "exhausted" when the provider refuses it; a login whose usage could not be read says
+"usage unknown" with the reason. Refresh reads the providers again. The broker also lists this at
+`GET /broker/availability`, and every assignment with its report at `GET /broker/assignments`.
 
 ### The interactive claude driver
 
-A claude step with `driver: interactive` runs the interactive `claude` CLI in the step's tmux window,
-not `claude -p`, so the agent gets the interactive tool set (the `Artifact` tool above all, which
-`claude -p` never has). It is opt-in per step; the default is `batch`.
+A step asks for it with the **Needs the Artifact tool** box in the step panel (`needs: ['interactive']`).
+The broker then picks a harness with the `interactive` capability, today only claude, with its
+`interactive` driver. The step runs the interactive `claude` CLI in the step's tmux window, not
+`claude -p`, so the agent gets the interactive tool set (the `Artifact` tool above all, which `claude -p`
+never has). It is opt-in per step; other steps run on the harness's default driver, `batch`. A step that
+needs it and names a codex model cannot be saved: no harness that runs the model offers `interactive`.
 
-- The command template in config.json names `claude-step`, the wrapper in `bin/`, with no path.
+- The command template in broker.json names `claude-step`, the wrapper in `bin/`, with no path.
   The adapter puts the repo's `bin/` first on `PATH` and gives the wrapper the server's node binary.
-  So the template must start with a simple command, not with `(`, `{` or `if`.
 - The wrapper installs two hooks (`bin/claude-stop-hook.mjs`) through `--settings`. When claude
   finishes its turn, the Stop hook writes the final message to the step's `last.md`, the session id
   to the step's `session` file, and types `/exit` into the pane. The step log is the session
@@ -226,9 +324,6 @@ not `claude -p`, so the agent gets the interactive tool set (the `Artifact` tool
 - A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
   its turn with an `ASK:` line instead.
 - If claude exits without a final message (a crash, an interrupt), the step fails.
-- The wrapper removes the variables of a Claude Code session it was started from
-  (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, ...). Otherwise claude starts as that session's SDK
-  child, without `Artifact`.
 
 Requirements and limits:
 
@@ -238,26 +333,45 @@ Requirements and limits:
   (`tmux attach -t wf-<run id>`, or the attach command in the UI) and answers.
 - Cancel kills the tmux session, so the hook does not run and no message is written.
 
+### Workflows and runs from before round 7
+
+Older workflows and runs are migrated when they are read (`server/migrations.ts`). The store writes a
+changed item back once; the workflow version is not bumped.
+
+- A claude step without a model becomes `opus`, a codex step `gpt-6-astra`. This keeps old claude steps
+  off the Fable week. A step that named a model keeps it.
+- `driver: interactive` becomes the interactive need (`needs: ['interactive']`). Steps lose their `agent`
+  and `driver` fields.
+- An old `agent` variable becomes a `model` variable (claude → `opus`, codex → `gpt-6-astra`) when a step
+  still binds it. Otherwise it is dropped, with its values in a run.
+- Old attempts show the account the old agent ran with: claude → `claude-work`, codex → `chatgpt`. Their
+  assignment id is `legacy`, so they are never reported to the broker.
+
 ## Layout
 
 ```
 shared/types.ts        domain model
+shared/broker.ts       the broker contract: models, harnesses, accounts, windows, runners, reports
 shared/api.ts          HTTP contract
-shared/validate.ts     workflow and context validation, used by API, engine and UI
+shared/validate.ts     workflow and context validation against the broker's catalog, used by API, engine and UI
 shared/variables.ts    run variables: start values, step bindings, value checks and choices
+broker/                the broker service (see broker/README.md)
+broker.json            the broker's models, harnesses and accounts (no secrets)
 server/interfaces.ts   module contracts
 server/store.ts        JSON files under data/, with read-time migration of old shapes
-server/allocator.ts    agent quota + fallback
-server/agents/         catalog, claude, codex, script adapters
+server/migrations.ts   what workflows and runs from older versions become when read
+server/brokerClient.ts the broker over HTTP: catalog (cached 60 s), runner requests, reports
+server/harness/        claude, codex and script adapters: render a runner's command, read logs
 bin/                   claude-step wrapper and its hooks (interactive claude steps)
 server/executor.ts     tmux
 server/fsm.ts          prompt, protocol, report parsing, transitions
-server/engine.ts       run lifecycle, artifacts, tick
+server/engine.ts       run lifecycle, artifacts, tick; asks the broker for every agent step
 server/requests.ts     the request rules of a run that asks (raise, answer, decline, cancel)
-server/continuation.ts how an answered step runs again: pinned settings, resumed or fresh
+server/continuation.ts how an answered step runs again: pinned runner, resumed or fresh
+server/retries.ts      the capacity retry policy
 server/hooks.ts        onRequest, run detached
 server/api.ts          Express routes
-web/                   React + React Flow UI
+web/                   React + React Flow UI; reads the broker through the Vite proxy /broker
 ```
 
 Tests: `npm test` (component tests, `*.test.tsx`, compile with `tsconfig.test.json`). Typecheck: `npm run typecheck`. Module plan and ownership: `PLAN.md`.

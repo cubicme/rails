@@ -29,10 +29,11 @@ function facts(html: string): [string, string][] {
   return [...html.matchAll(/<dt>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
 }
 
-test("the run page shows the harness, account and model each attempt ran with, and the broker's reason", () => {
+test('an attempt shows which harness, account and model ran it, the reason, and its token counts when present', () => {
   const reason = 'work accounts exhausted; using personal account claude-personal';
   const html = render({
     ...attempt,
+    tokens: { input: 12_345, output: 1_234, cached: 9_000 },
     runner: {
       assignmentId: 'as1',
       harness: 'claude',
@@ -53,10 +54,17 @@ test("the run page shows the harness, account and model each attempt ran with, a
     ['Effort', 'max'],
     ['Driver', 'interactive'],
     ['Why', reason],
+    ['Tokens', '12.3k in / 1.2k out'],
   ]) {
     assert.ok(shown.some(([term, text]) => term === fact[0] && text === fact[1]), `${fact.join(': ')} in ${JSON.stringify(shown)}`);
   }
   assert.match(html, /<span class="badge harness" title="work accounts exhausted[^"]*">claude<\/span>/);
+  assert.match(html, /<dd title="12,345 in \/ 1,234 out; 9,000 of the input read from cache">/, 'the exact counts on hover');
+
+  // An attempt whose log gave no counts names none.
+  const untold = render({ ...attempt, runner: { assignmentId: 'as1', harness: 'claude', kind: 'claude', account: 'claude-work', model: 'opus', harnessModel: 'opus', driver: 'batch', reason } });
+  assert.equal(new Map(facts(untold)).get('Harness'), 'claude');
+  assert.equal(new Map(facts(untold)).has('Tokens'), false);
 });
 
 test('a model the harness names otherwise shows both names; no effort is the default', () => {

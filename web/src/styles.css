@@ -773,6 +773,107 @@ tr.row-link.row-active > th {
   fill: var(--danger);
 }
 
+/* Account usage (Runs page) ---------------------------------------------- */
+
+.usage-panel {
+  margin-bottom: 12px;
+}
+
+.usage-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.usage-head h2 {
+  margin: 0;
+}
+
+/* One grid for every account, so the bars start in one column. */
+.usage-accounts {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 16px;
+  align-items: baseline;
+}
+
+.usage-account {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+}
+
+.usage-account-name {
+  font-weight: 600;
+}
+
+.usage-windows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+
+.usage-window {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.usage-label,
+.usage-reset {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.usage-bar {
+  font-family: var(--mono);
+  color: var(--ok);
+}
+
+.usage-window.severity-warning .usage-bar {
+  color: var(--warn);
+}
+
+.usage-window.severity-critical .usage-bar,
+.usage-window.exhausted .usage-bar {
+  color: var(--danger);
+}
+
+.usage-percent {
+  font-family: var(--mono);
+  font-size: 12px;
+  min-width: 4ch;
+  text-align: right;
+}
+
+.usage-exhausted {
+  padding: 0 6px;
+  border-radius: 10px;
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.usage-unknown,
+.usage-unavailable {
+  color: var(--warn);
+  font-size: 12px;
+}
+
+/* Under the account's bars, on a row of its own. */
+.usage-unavailable {
+  grid-column: 2;
+}
+
 /* Run detail ------------------------------------------------------------- */
 
 .run-page {

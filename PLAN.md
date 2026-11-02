@@ -1140,6 +1140,27 @@ Done when: the Runs page shows the three logins' windows; the run page shows whi
 **Phase 4 (later, not in this round):** the pi harness (adapter for `pi -p --mode json`), the tmux status line
 reading `/broker/availability`, a cool-down for a model after a capacity failure report.
 
+### Verified (2026-11-02)
+
+- **A real run through the broker.** Run `69407d97` ("broker smoke") ran one sonnet step (effort low) on harness
+  `claude`, account `claude-work`, batch driver, reason "preferred: claude on work account claude-work, the first
+  with room for sonnet". It succeeded. Its tokens (30793 in, 11 out, 12077 cached) are on the step record and in the
+  broker's report for that assignment.
+- **Live availability of the three logins.** `GET /broker/availability` answers with real windows: `claude-work` and
+  `claude-personal` with Session, Week and Week (Fable); `chatgpt` with Week. No read error.
+- **Migrated stored workflows.** The three stored workflows read as model steps (opus, sonnet, fable, gpt-6-astra)
+  with `model` and `effort` variables and no `agent` or `driver`. The 42 older runs load; 40 carry `legacy`
+  runners, the other two never ran an agent step.
+- **Codex review rounds per wave:** 1.1: 2, 1.2: 4, 2.1: 5, 2.2: 7. What they caught:
+  - 1.1: a replayed key must get its stored answer before validation; `resume` must hold for every driver; the
+    candidate order (a work account on a later harness beats a personal one) and `retryAt` were settled.
+  - 1.2: a refused Codex limit could be lost before it reached the availability (lost Codex exhaustion); usage
+    reads followed redirects.
+  - 2.1: steps inherited the server's login and credential variables; path placeholders were not quoted and a
+    path with a quote or shell character could reach the command.
+  - 2.2: migration edge cases: unbound agent variables, a blank model variable shared across old agents, a
+    run's live values against its start values, a pinned continuation that ran on another driver.
+
 ### Factories (exact export names)
 
 ```ts
