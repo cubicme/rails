@@ -1109,40 +1109,33 @@ at its 5h limit (as it is today), with the reason.
 
 **Phase 2: rails asks the broker**
 
-Wave 2.1, shared contracts and harness adapters (~16 files):
-`shared/types.ts` (Step, StepRecord, variables; `Agent`, `AgentId`, `AGENT_IDS` kept as deprecated shims until 3.2),
-`shared/validate.ts` + test, `shared/variables.ts` + test (agent E),
-`server/migrations.ts` + test, `server/store.ts` (agent F),
-`server/interfaces.ts` (coordinator), `server/harness/{index,claude,codex,shell}.ts` + tests (moved from
-`server/agents/`, keyed by kind, taking a `Runner`), `server/brokerClient.ts` + test (agent G).
-Done when: old workflows and runs in `data/` load with the new shapes; adapters render a runner's command.
+Wave 2.1, harness adapters and the broker client (server additions, nothing switched; MR !5):
+`server/interfaces.ts` (+ BrokerClient, HarnessAdapter(s), AppConfig.broker), `server/harness/{index,shell,claude,codex}.ts` + tests
+(agent G1), `server/brokerClient.ts` + test, `server/config.ts` + test, `config.json`, `server/testing/fakes.ts`
+(FakeBrokerClient, FakeHarnessAdapters) (agent G2). Review found and fixed: inherited login and credential variables
+(CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN; CODEX_HOME, OPENAI_API_KEY,
+CODEX_API_KEY) are cleared before a runner's env; path values with a quote or a shell character are refused and
+templates must quote their path placeholders; config errors never echo the url.
 
-Wave 2.2, engine and API (~16 files):
-`server/engine.ts` + test, `server/continuation.ts` + test, `server/retries.ts` (agent H),
-`server/api.ts` + test, `server/index.ts`, `server/config.ts` + test, `config.json`, `server/testing/fakes.ts`
-(`FakeBrokerClient`), `server/journeys.test.ts`, `server/claude-step.journey.test.ts` (agent I),
-delete `server/allocator.ts`, `server/agents/catalog.ts`, `server/agents/index.ts` + their tests (coordinator).
-Done when: a real run with a fable step and a codex step goes through the broker; the records show
-harness, account, model and reason; the broker lists the reports; a step asking for an exhausted model takes its
-error edge.
+Wave 2.2, the step-shape switch (one larger MR, ~40 files, so that every wave compiles): removing `agent` and `driver`
+from Step ripples into the server and the web at once, and a green build was preferred over two ~20-file MRs with a
+red web build between them. Coordinator: `shared/types.ts`, `shared/api.ts`. Agent "shared": `shared/validate.ts`,
+`shared/variables.ts`, `server/migrations.ts`, `server/store.ts` + tests. Agent "server": `server/engine.ts`,
+`server/continuation.ts`, `server/retries.ts`, `server/api.ts`, `server/index.ts`, `server/config.ts`, fakes, journeys;
+deletes `server/allocator.ts` and `server/agents/*` (script runner moves to `server/harness/`). Agent "web":
+`web/src/ports/broker.ts`, `web/src/adapters/brokerHttp.ts`, `web/src/BrokerContext.tsx`, `useCatalog`, `useAvailability`,
+the step picker (`StepPanel`, `convert`, `bindings`, `VariableValueInput`, `StartRunForm`, `WorkflowEditorPage`,
+`StepNodeView`), `HistoryItem` showing the runner, removal of `useAgents` and `AgentUsageLine`, journeys.
+Done when: a real run with a fable step and a codex step goes through the broker; records show harness, account, model
+and reason; the broker lists the reports; a step asking for an exhausted model takes its error edge; old workflows
+and runs load.
 
-**Phase 3: the web**
+**Phase 3: availability and cleanup**
 
-Wave 3.1, the step picker (~16 files):
-`web/src/ports/broker.ts`, `web/src/adapters/brokerHttp.ts`, `web/src/hooks/{useCatalog,useAvailability}.ts`,
-`web/src/BrokerContext.tsx` (agent J),
-`web/src/flow/{convert,bindings}.ts` + tests, `web/src/components/{StepPanel,VariableValueInput}.tsx` + tests,
-`web/src/components/StartRunForm.tsx`, `web/src/pages/WorkflowEditorPage.tsx`, `web/src/flow/StepNodeView.tsx` (agent K).
-Done when: the editor offers models grouped by provider, efforts of the model, Personal and Interactive; saving
-a step with an unknown model is refused with the catalog's message.
-
-Wave 3.2, availability and cleanup (~16 files):
-`web/src/components/AvailabilityPanel.tsx` + test (replaces `AgentUsageLine`), `web/src/components/HistoryItem.tsx`,
-`web/src/pages/{RunsPage,RunDetailPage}.tsx`, journey tests (agent L);
-remove the deprecated shims (`Agent`, `AgentId`, `AGENT_IDS`, `useAgents`, `/api/agents`), `README.md`, this plan's
-"Verified" notes (coordinator).
-Done when: the Runs page shows one bar per window per account with the reset time; the run page shows which
-account ran each attempt; nothing imports the old names.
+Wave 3.1 (~14 files): `web/src/components/AvailabilityPanel.tsx` + test on the Runs page (one bar per window per
+account, reset time, unknown when the read failed, Refresh), `RunDetailPage` attempt details, `README.md` (Agents and
+models section rewritten around the broker), `PLAN.md` verified notes, `project.org` untouched.
+Done when: the Runs page shows the three logins' windows; the run page shows which account ran each attempt.
 
 **Phase 4 (later, not in this round):** the pi harness (adapter for `pi -p --mode json`), the tmux status line
 reading `/broker/availability`, a cool-down for a model after a capacity failure report.
