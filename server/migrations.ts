@@ -19,10 +19,13 @@
 // v2 shapes before round 7 (the broker picks harness and account):
 //   Step        { agent, model?, driver? }: the model becomes required (an agent without one names
 //               LEGACY_AGENT_MODEL[agent]); driver 'interactive' becomes needs ['interactive'];
-//               bindings.agent becomes bindings.model unless the step binds model already
+//               bindings.agent becomes bindings.model only when the step had no model of its own and
+//               no model binding, else it is dropped (the step's own model stays)
 //   VariableDef type 'agent' becomes 'model' with the mapped default ('' for an unknown agent); a run's
 //               values of such a variable (run.variables, current.vars) map the same way when they name
-//               a known agent
+//               a known agent. A model variable whose default is '' (the old "agent default") takes the
+//               model of the first agent step that binds it, so its steps still resolve to a model; a
+//               run's '' values of it are filled the same way. No binding step: the default stays ''
 //   StepRecord  { preferredAgent, agent, allocationReason, model?, effort?, driver? } becomes
 //               `runner` (agent records only) with the account the agent ran with (LEGACY_AGENT_ACCOUNT)
 // The workflow version is not bumped: a migration is not a save.
@@ -180,22 +183,23 @@ function isLegacyStep(step: unknown): step is Obj {
   return isObject(step) && ('agent' in step || 'driver' in step);
 }
 
-/** Step `agent`/`driver` -> `model`/`needs`; bindings.agent -> bindings.model. Key order is kept. */
+/**
+ * Step `agent`/`driver` -> `model`/`needs`. bindings.agent -> bindings.model only when the step had no
+ * model of its own and no model binding; otherwise the agent binding is dropped. Key order is kept.
+ */
 function migrateStep(step: unknown): unknown {
   if (!isLegacyStep(step)) return step;
   const { agent, driver, ...rest } = step;
+  const ownModel = typeof rest.model === 'string' && rest.model.trim() !== '';
   // An unknown agent leaves the model blank; validation reports it. A new model goes where the agent was.
-  const out: Obj =
-    typeof rest.model === 'string' && rest.model.trim() !== ''
-      ? { ...rest }
-      : withKeyAfter(rest, 'kind', 'model', legacyModel(agent) ?? '');
+  const out: Obj = ownModel ? { ...rest } : withKeyAfter(rest, 'kind', 'model', legacyModel(agent) ?? '');
   if (driver === 'interactive') {
     const needs = Array.isArray(out.needs) ? (out.needs as Capability[]) : [];
     out.needs = needs.includes('interactive') ? needs : [...needs, 'interactive'];
   }
   if (isObject(out.bindings) && 'agent' in out.bindings) {
     const { agent: bound, ...bindings } = out.bindings;
-    out.bindings = 'model' in bindings ? bindings : { ...bindings, model: bound };
+    out.bindings = ownModel || 'model' in bindings ? bindings : { ...bindings, model: bound };
   }
   return out;
 }
@@ -217,18 +221,55 @@ function mapSame(items: unknown[], fn: (item: unknown) => unknown): unknown[] {
 }
 
 /**
+ * Model variables with a '' default -> the model of the first agent step (already migrated) whose
+ * model binding names them and whose model is not blank. Variables no such step binds are left out.
+ */
+function blankModelDefaults(steps: unknown[], variables: unknown[]): Map<string, string> {
+  const fills = new Map<string, string>();
+  for (const def of variables) {
+    if (!isObject(def) || def.type !== 'model' || def.default !== '' || typeof def.name !== 'string') continue;
+    const step = steps.find(
+      (s): s is Obj =>
+        isObject(s) &&
+        s.kind === 'agent' &&
+        isObject(s.bindings) &&
+        s.bindings.model === def.name &&
+        typeof s.model === 'string' &&
+        s.model.trim() !== '',
+    );
+    if (step) fills.set(def.name, step.model as string);
+  }
+  return fills;
+}
+
+/** The migrated workflow, and the defaults given to its blank model variables (see the header). */
+function migrateWorkflowParts(raw: unknown): { workflow: Workflow; fills: Map<string, string> } {
+  let wf = migrateEdges(expectObject(raw, 'workflow'));
+  let fills = new Map<string, string>();
+  const steps = Array.isArray(wf.steps) ? mapSame(wf.steps, migrateStep) : [];
+  const stepsChanged = Array.isArray(wf.steps) && steps !== wf.steps;
+  if (stepsChanged) wf = { ...wf, steps };
+  if (!Array.isArray(wf.variables)) {
+    return { workflow: withKeyAfter(wf, 'initialStepId', 'variables', []) as unknown as Workflow, fills };
+  }
+  let variables = mapSame(wf.variables, migrateVariable);
+  // Only a workflow written before round 7: a new one keeps a blank default for the editor to ask about.
+  if (stepsChanged || variables !== wf.variables) {
+    fills = blankModelDefaults(steps, variables);
+    variables = mapSame(variables, (def) =>
+      isObject(def) && typeof def.name === 'string' && fills.has(def.name) ? { ...def, default: fills.get(def.name) } : def,
+    );
+  }
+  if (variables !== wf.variables) wf = { ...wf, variables };
+  return { workflow: wf as unknown as Workflow, fills };
+}
+
+/**
  * v1 edges `outcome` -> `rule`; missing `variables` -> []; agent steps and variables -> models
  * (see the header). Throws when `raw` is not a JSON object.
  */
 export function migrateWorkflow(raw: unknown): Workflow {
-  let wf = migrateEdges(expectObject(raw, 'workflow'));
-  if (Array.isArray(wf.steps)) {
-    const steps = mapSame(wf.steps, migrateStep);
-    if (steps !== wf.steps) wf = { ...wf, steps };
-  }
-  if (!Array.isArray(wf.variables)) return withKeyAfter(wf, 'initialStepId', 'variables', []) as unknown as Workflow;
-  const variables = mapSame(wf.variables, migrateVariable);
-  return (variables === wf.variables ? wf : { ...wf, variables }) as unknown as Workflow;
+  return migrateWorkflowParts(raw).workflow;
 }
 
 // ---------------------------------------------------------------------------
@@ -387,15 +428,23 @@ function agentVariableNames(workflow: unknown): Set<string> {
   return new Set(defs.filter(isLegacyVariable).map((def) => str(def.name)));
 }
 
-/** Copy of `vars` with each value of an old agent variable that names a known agent mapped to its model. */
-function mapAgentValues(vars: unknown, names: Set<string>): unknown {
-  if (!isObject(vars) || names.size === 0) return vars;
+/**
+ * Copy of `vars` with each value of an old agent variable that names a known agent mapped to its model,
+ * and each '' value of a filled model variable set to its new default.
+ */
+function migrateValues(vars: unknown, agentNames: Set<string>, fills: Map<string, string>): unknown {
+  if (!isObject(vars)) return vars;
   let out: Obj | undefined;
-  for (const name of names) {
-    const model = Object.hasOwn(vars, name) ? legacyModel(vars[name]) : undefined;
-    if (model === undefined) continue;
+  const set = (name: string, value: string) => {
     out ??= { ...vars };
-    out[name] = model;
+    out[name] = value;
+  };
+  for (const name of agentNames) {
+    const model = Object.hasOwn(vars, name) ? legacyModel(vars[name]) : undefined;
+    if (model !== undefined) set(name, model);
+  }
+  for (const [name, model] of fills) {
+    if (Object.hasOwn(vars, name) && vars[name] === '') set(name, model);
   }
   return out ?? vars;
 }
@@ -407,12 +456,15 @@ function mapAgentValues(vars: unknown, names: Set<string>): unknown {
  * context, protocol, artifactsOut and a report, and its lastMessage is written to
  * `<artifactsDir>/<index>-<slug>.md` and registered as the record's messageArtifact.
  * Round 7: the snapshot's steps and variables name models; agent records get a `runner`; the values
- * of old agent variables in `variables` and `current.vars` name the agent's model.
+ * of old agent variables in `variables` and `current.vars` name the agent's model, and '' values of a
+ * blank model variable take its new default.
  * `artifactsDir` is created only when a message is written. Throws when `raw` is not a JSON object.
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {
   const run = expectObject(raw, 'run');
-  const workflow = isObject(run.workflow) ? migrateWorkflow(run.workflow) : run.workflow;
+  const { workflow, fills } = isObject(run.workflow)
+    ? migrateWorkflowParts(run.workflow)
+    : { workflow: run.workflow, fills: new Map<string, string>() };
   const history = Array.isArray(run.history) ? run.history : [];
   if (
     workflow === run.workflow &&
@@ -427,7 +479,7 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
     ? (structuredClone(run.current) as unknown as RunContext)
     : seedCurrent(run);
   if (!Array.isArray(current.artifacts)) current.artifacts = [];
-  current.vars = mapAgentValues(current.vars, agentVariables) as Vars;
+  current.vars = migrateValues(current.vars, agentVariables, fills) as Vars;
 
   const m: RecordMigration = {
     workflow,
@@ -451,7 +503,7 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
   const withAnswer = withKeyAfter(withRequests, 'requests', 'pendingAnswer', 'pendingAnswer' in run ? run.pendingAnswer : null);
   const request = typeof run.request === 'string' ? run.request : str(run.initialDispatch);
   const withRequest = withKeyAfter(withAnswer, 'context', 'request', request);
-  const variables = isObject(run.variables) ? mapAgentValues(run.variables, agentVariables) : {};
+  const variables = isObject(run.variables) ? migrateValues(run.variables, agentVariables, fills) : {};
   const withVariables = withKeyAfter(withRequest, 'request', 'variables', variables);
   return withKeyAfter(withVariables, 'variables', 'current', current) as unknown as Run;
 }

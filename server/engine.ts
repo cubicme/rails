@@ -93,6 +93,15 @@ export function runnerRecordOf(runner: Runner): RunnerRecord {
   return record;
 }
 
+/**
+ * Whether the broker knows the runner's assignment. A record migrated from before the broker
+ * (server/migrations.ts, legacyRunner) carries assignmentId 'legacy'; '' is treated the same.
+ * Reporting either would only get a 404.
+ */
+function isReportable(runner: RunnerRecord): boolean {
+  return runner.assignmentId !== '' && runner.assignmentId !== 'legacy';
+}
+
 function lastRunning(run: Run): StepRecord | undefined {
   for (let i = run.history.length - 1; i >= 0; i--) {
     if (run.history[i].status === 'running') return run.history[i];
@@ -272,8 +281,7 @@ export function createEngine(deps: EngineDeps): RunService {
 
   /** Sends one report without waiting for it. The client never throws; a rejection is logged all the same. */
   function sendReport(runId: string, index: number, runner: RunnerRecord, report: AttemptReport): void {
-    // A record migrated from before the broker has no assignment the broker knows.
-    if (runner.assignmentId === '') return;
+    if (!isReportable(runner)) return;
     broker.report(runner.assignmentId, report).catch((err: unknown) => {
       console.error(`[engine] run ${runId}: report for step ${index} failed:`, err);
     });

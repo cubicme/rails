@@ -538,6 +538,32 @@ describe('engine and the broker', () => {
     ]);
   });
 
+  test('a migrated attempt is never reported to the broker', async () => {
+    for (const assignmentId of ['legacy', '']) {
+      for (const end of ['finish', 'cancel'] as const) {
+        const h = await harness();
+        const wf = await h.addWorkflow([agentStep('a')], []);
+        const run = await h.start(wf);
+        await h.engine.tick();
+        // As server/migrations.ts leaves a record that ran before the broker.
+        const stored = await h.getRun(run.id);
+        stored.history[0].runner = { ...stored.history[0].runner!, assignmentId, reason: 'preferred agent claude has quota' };
+        await h.store.runs.put(stored);
+        h.claude.tokens = { input: 10, output: 2 };
+        if (end === 'finish') {
+          await h.finishCurrent(run.id, 0, 'done');
+          await h.engine.tick();
+        } else {
+          await h.engine.cancel(run.id);
+        }
+        const r = await h.getRun(run.id);
+        assert.equal(r.status, end === 'finish' ? 'done' : 'cancelled', `${assignmentId} ${end}`);
+        assert.deepEqual(r.history[0].tokens, { input: 10, output: 2 }, `${assignmentId} ${end}: tokens are still kept`);
+        assert.deepEqual(h.broker.reports, [], `${assignmentId} ${end}`);
+      }
+    }
+  });
+
   test('a token log that cannot be read is no error: the attempt is still reported', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
