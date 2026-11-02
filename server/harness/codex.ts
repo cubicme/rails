@@ -10,20 +10,16 @@ import type { HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
 import { inStepSubshell } from './shell';
 
-/**
- * The variable that picks codex's login (its home, with auth.json). The broker picks the account,
- * so the value the server was started with never reaches a step: it is unset in the subshell, and
- * only a runner whose env names it sets it again.
- */
-const ACCOUNT_SELECTOR = 'CODEX_HOME';
+/** What picks or overrides codex's login (its home with auth.json, then API keys that win over it); unset so only the runner's env picks the account. */
+export const CODEX_ACCOUNT_VARIABLES: readonly string[] = ['CODEX_HOME', 'OPENAI_API_KEY', 'CODEX_API_KEY'];
 
 /**
  * Runs a rendered codex command (run or resume) in the step subshell (see inStepSubshell) with no
- * inherited CODEX_HOME. The runner's env export line comes after the `unset`, so the step runs
- * exactly the runner's login.
+ * inherited login or credential override (CODEX_ACCOUNT_VARIABLES). The runner's env export line
+ * comes after the `unset`, so the step runs exactly the runner's login.
  */
 export function withCodexStepEnvironment(command: string): string {
-  return inStepSubshell(command, [[ACCOUNT_SELECTOR]]);
+  return inStepSubshell(command, [CODEX_ACCOUNT_VARIABLES]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

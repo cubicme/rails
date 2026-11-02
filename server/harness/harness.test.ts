@@ -81,22 +81,22 @@ function runBash(command: string, after = '', env: NodeJS.ProcessEnv = process.e
 describe('renderCommand', () => {
   it('replaces every occurrence of every placeholder', () => {
     const out = renderCommand(
-      'run < "{prompt_file}" | tee "{log_file}" -o "{last_message_file}" --cd "{cwd}" {model_args} && cat "{log_file}" {cwd}',
+      `run < "{prompt_file}" | tee "{log_file}" -o "{last_message_file}" --cd "{cwd}" {model_args} && cat '{log_file}' '{cwd}'`,
       inv,
       "--model 'opus'",
       {},
     );
     assert.equal(
       out,
-      `run < "${inv.promptFile}" | tee "${inv.logFile}" -o "${inv.lastMessageFile}" --cd "${inv.cwd}" --model 'opus' && cat "${inv.logFile}" ${inv.cwd}`,
+      `run < "${inv.promptFile}" | tee "${inv.logFile}" -o "${inv.lastMessageFile}" --cd "${inv.cwd}" --model 'opus' && cat '${inv.logFile}' '${inv.cwd}'`,
     );
   });
 
   it('inserts values verbatim, without $-pattern or recursive expansion', () => {
     const odd: AgentInvocation = { promptFile: '/p/my prompt', logFile: '/l/{cwd}', lastMessageFile: '/m/{session}', cwd: '/c' };
     assert.equal(
-      renderCommand('{prompt_file} {log_file} {last_message_file} {cwd} {model_args}', odd, "'$&$1$$' {session}", {}, 's'),
-      "/p/my prompt /l/{cwd} /m/{session} /c '$&$1$$' {session}",
+      renderCommand('"{prompt_file}" "{log_file}" "{last_message_file}" "{cwd}" {model_args}', odd, "'$&$1$$' {session}", {}, 's'),
+      `"/p/my prompt" "/l/{cwd}" "/m/{session}" "/c" '$&$1$$' {session}`,
     );
   });
 
@@ -141,19 +141,65 @@ describe('renderCommand', () => {
     assert.equal(renderCommand(`cd '{cwd}'`, spaced, '', {}), `cd '/c d'`);
   });
 
+  it('refuses an unquoted path placeholder before any rendering', () => {
+    for (const [template, name] of [
+      ['cd {cwd}', '{cwd}'],
+      ['run < {prompt_file}', '{prompt_file}'],
+      ['run | tee "{log_file} x"', '{log_file}'],
+      ['run -o "x{last_message_file}"', '{last_message_file}'],
+      [`run "{prompt_file}' | tee '{log_file}"`, '{prompt_file}'],
+      ['cd ""{cwd}""', '{cwd}'],
+      [`cd ''{cwd}''`, '{cwd}'],
+      ['cd \\"{cwd}\\"', '{cwd}'],
+      ['cat "$(cat {cwd})"', '{cwd}'],
+      ['cd "{cwd}" && ls {cwd}', '{cwd}'],
+    ]) {
+      // Every value is unsafe too: the template is refused first, before any value is looked at.
+      const unsafe: AgentInvocation = { promptFile: '/p/$(id)', logFile: '/l/$(id)', lastMessageFile: '/m/$(id)', cwd: '/c/$(id)' };
+      assert.throws(
+        () => renderCommand(template, unsafe, '', { 'not a name': 'x' }),
+        (err: Error) => err.message === `template must quote ${name} ("${name}" or '${name}')`,
+        template,
+      );
+    }
+    assert.throws(
+      () => harnesses.get('codex').command(inv, codexRunner({ command: { run: 'codex exec {model_args} --cd {cwd}' } })),
+      /^Error: template must quote \{cwd\} \("\{cwd\}" or '\{cwd\}'\)$/,
+    );
+    assert.throws(
+      () => harnesses.get('claude').resumeCommand(inv, claudeRunner({ command: { run: '', resume: 'claude {model_args} --resume "{session}" < {prompt_file}' } }), 'sess-1'),
+      /^Error: template must quote \{prompt_file\}/,
+    );
+  });
+
+  it('renders a path with a ; or spaces safely inside the quotes', async () => {
+    const odd = path.join(tmp, 'a b; touch pwned; c');
+    await mkdir(odd, { recursive: true });
+    const marker = path.join(tmp, 'pwned');
+    for (const run of [`cd "{cwd}" && pwd # {model_args}`, `cd '{cwd}' && pwd # {model_args}`]) {
+      for (const kind of ['claude', 'codex'] as const) {
+        const runner = (kind === 'claude' ? claudeRunner : codexRunner)({ command: { run } });
+        const res = spawnSync('bash', ['-c', harnesses.get(kind).command({ ...inv, cwd: odd }, runner)], { encoding: 'utf8', cwd: tmp });
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout, `${odd}\n`, `${kind}: ${run}`);
+        assert.equal(existsSync(marker), false, `${kind}: ${run} ran no command`);
+      }
+    }
+  });
+
   it('leaves unknown braces alone', () => {
-    assert.equal(renderCommand('echo {other} ${HOME} {cwd}', inv, '', {}), `echo {other} \${HOME} ${inv.cwd}`);
+    assert.equal(renderCommand('echo {other} ${HOME} "{cwd}"', inv, '', {}), `echo {other} \${HOME} "${inv.cwd}"`);
   });
 
   it('fills {session} only when a session is given', () => {
-    assert.equal(renderCommand('x --resume "{session}" {cwd}', inv, '', {}), `x --resume "{session}" ${inv.cwd}`);
-    assert.equal(renderCommand('x --resume "{session}" {cwd}', inv, '', {}, 'sess-1'), `x --resume "sess-1" ${inv.cwd}`);
+    assert.equal(renderCommand('x --resume "{session}" "{cwd}"', inv, '', {}), `x --resume "{session}" "${inv.cwd}"`);
+    assert.equal(renderCommand('x --resume "{session}" "{cwd}"', inv, '', {}, 'sess-1'), `x --resume "sess-1" "${inv.cwd}"`);
   });
 
   it('exports the env on a line of its own before the command, every value single-quoted', () => {
     assert.equal(
-      renderCommand('x {cwd}', inv, '', { CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal', CODEX_HOME: "/it's here" }),
-      `export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal' CODEX_HOME='/it'\\''s here'\nx ${inv.cwd}`,
+      renderCommand('x "{cwd}"', inv, '', { CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal', CODEX_HOME: "/it's here" }),
+      `export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal' CODEX_HOME='/it'\\''s here'\nx "${inv.cwd}"`,
     );
   });
 });
@@ -300,6 +346,12 @@ describe('the shipped broker.json templates', () => {
     }
     return runners;
   }
+
+  it('all quote their path placeholders', () => {
+    const templates = Object.values(shipped).flatMap((h) => Object.values(h.drivers).flatMap((d) => [d.command, d.resume ?? '']));
+    assert.ok(templates.length >= 6);
+    for (const template of templates) assert.doesNotThrow(() => renderCommand(template, inv, '', {}, 'sess-1'), template);
+  });
 
   it('render with the runner model, the session and no placeholders left over', () => {
     const runners = shippedRunners();

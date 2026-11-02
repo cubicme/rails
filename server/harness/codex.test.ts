@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
-import { extractCodexFailure, extractCodexTokenUsage } from './codex';
+import { CODEX_ACCOUNT_VARIABLES, extractCodexFailure, extractCodexTokenUsage } from './codex';
 import { createHarnessAdapters } from './index';
 
 let tmp: string;
@@ -51,6 +51,9 @@ function runner(extra: Partial<Runner> = {}): Runner {
   };
 }
 
+/** The line that clears every inherited login and credential override. */
+const UNSET_LOGIN = `unset ${CODEX_ACCOUNT_VARIABLES.join(' ')}`;
+
 /** Runs a rendered command as run.sh does, under the login rails was started with, then shows what the rest of run.sh sees. */
 function runUnderInheritedLogin(command: string) {
   return spawnSync('bash', ['-c', `${command}\necho "after=[$CODEX_HOME]"`], {
@@ -62,7 +65,7 @@ function runUnderInheritedLogin(command: string) {
 describe('codex subshell', () => {
   it('a codex runner never inherits the login rails started with', () => {
     const lines = codex.command(inv, runner()).split('\n');
-    assert.deepEqual(lines, ['(', 'unset CODEX_HOME', "env # -m 'gpt-6-astra'", ')'], 'an empty env exports nothing after the unset');
+    assert.deepEqual(lines, ['(', UNSET_LOGIN, "env # -m 'gpt-6-astra'", ')'], 'an empty env exports nothing after the unset');
     const res = runUnderInheritedLogin(codex.command(inv, runner()));
     assert.equal(res.status, 0, res.stderr);
     assert.doesNotMatch(res.stdout, /^CODEX_HOME=/m);
@@ -71,7 +74,7 @@ describe('codex subshell', () => {
     // A runner whose login has its own home sets it after the unset, and only inside the subshell.
     const own = runner({ env: { CODEX_HOME: '/Users/me/.codex-personal' } });
     const ownLines = codex.command(inv, own).split('\n');
-    assert.ok(ownLines.indexOf('unset CODEX_HOME') < ownLines.indexOf("export CODEX_HOME='/Users/me/.codex-personal'"));
+    assert.ok(ownLines.indexOf(UNSET_LOGIN) < ownLines.indexOf("export CODEX_HOME='/Users/me/.codex-personal'"));
     const ownRes = runUnderInheritedLogin(codex.command(inv, own));
     assert.match(ownRes.stdout, /^CODEX_HOME=\/Users\/me\/\.codex-personal$/m);
     assert.match(ownRes.stdout, /^after=\[\/Users\/me\/\.codex-other\]$/m);
@@ -79,7 +82,7 @@ describe('codex subshell', () => {
 
   it('a codex resume never inherits the login rails started with', () => {
     const lines = codex.resumeCommand(inv, runner(), 'thread-1')?.split('\n');
-    assert.deepEqual(lines, ['(', 'unset CODEX_HOME', `echo "resume thread-1"; env # -m 'gpt-6-astra'`, ')']);
+    assert.deepEqual(lines, ['(', UNSET_LOGIN, `echo "resume thread-1"; env # -m 'gpt-6-astra'`, ')']);
     const res = runUnderInheritedLogin(codex.resumeCommand(inv, runner(), 'thread-1')!);
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /^resume thread-1$/m);
@@ -88,6 +91,21 @@ describe('codex subshell', () => {
     const own = runner({ env: { CODEX_HOME: '/Users/me/.codex-personal' } });
     const ownRes = runUnderInheritedLogin(codex.resumeCommand(inv, own, 'thread-1')!);
     assert.match(ownRes.stdout, /^CODEX_HOME=\/Users\/me\/\.codex-personal$/m);
+  });
+
+  it('a runner never inherits credential overrides from the shell that started rails', () => {
+    const credentials = { OPENAI_API_KEY: 'sk-work', CODEX_API_KEY: 'work-key' };
+    for (const name of Object.keys(credentials)) assert.ok(CODEX_ACCOUNT_VARIABLES.includes(name), name);
+    for (const command of [codex.command(inv, runner()), codex.resumeCommand(inv, runner(), 'thread-1')!]) {
+      const res = spawnSync('bash', ['-c', `${command}\necho "after=[$OPENAI_API_KEY]"`], {
+        encoding: 'utf8',
+        env: { ...process.env, ...credentials, CODEX_HOME: '/Users/me/.codex-other', OPENAI_BASE_URL: 'https://kept.example' },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      for (const name of [...Object.keys(credentials), 'CODEX_HOME']) assert.doesNotMatch(res.stdout, new RegExp(`^${name}=`, 'm'), name);
+      assert.match(res.stdout, /^OPENAI_BASE_URL=https:\/\/kept\.example$/m, 'other settings stay');
+      assert.match(res.stdout, /^after=\[sk-work\]$/m, 'the rest of run.sh is not touched');
+    }
   });
 
   it('keeps the exit status of the command', () => {

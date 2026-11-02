@@ -16,6 +16,45 @@ const SESSION_TOKEN = /^[A-Za-z0-9_-]+$/;
 
 /** Path placeholders. Templates put them inside quotes, so a value must not be able to end the quotes or expand. */
 const PATH_PLACEHOLDERS = new Set(['prompt_file', 'log_file', 'last_message_file', 'cwd']);
+const PATH_PLACEHOLDER = /\{(prompt_file|log_file|last_message_file|cwd)\}/g;
+
+/**
+ * The quote a template is inside before each of its characters: `'`, `"` or undefined (unquoted).
+ * A backslash outside single quotes escapes the next character. Enough to tell whether a
+ * placeholder's own quotes really open a quoted word (`""{cwd}""` does not).
+ */
+function quoteStates(template: string): (string | undefined)[] {
+  const states: (string | undefined)[] = [];
+  let quote: string | undefined;
+  for (let i = 0; i < template.length; i++) {
+    states[i] = quote;
+    const c = template[i];
+    if (c === '\\' && quote !== "'") {
+      states[i + 1] = quote;
+      i++;
+    } else if (quote === undefined && (c === '"' || c === "'")) {
+      quote = c;
+    } else if (c === quote) {
+      quote = undefined;
+    }
+  }
+  return states;
+}
+
+/**
+ * Throws `template must quote {x} ("{x}" or '{x}')` unless every path placeholder in the template
+ * is a quoted word of its own: a quote, the placeholder, the same quote, with that quote opening a
+ * quoted word. An unquoted path with a `;` or a space would otherwise change the command.
+ */
+function checkTemplateQuotesPaths(template: string): void {
+  const states = quoteStates(template);
+  for (const match of template.matchAll(PATH_PLACEHOLDER)) {
+    const start = match.index;
+    const quote = template[start - 1];
+    const quoted = (quote === '"' || quote === "'") && states[start] === quote && template[start + match[0].length] === quote;
+    if (!quoted) throw new Error(`template must quote ${match[0]} ("${match[0]}" or '${match[0]}')`);
+  }
+}
 
 /** What makes a path unsafe inside double or single quotes, and why. Spaces are fine. */
 const UNSAFE_IN_QUOTES: [RegExp, string][] = [
@@ -41,9 +80,12 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
  * Replaces every {prompt_file} {log_file} {last_message_file} {cwd} {model_args} in a command
  * template, and {session} when a session is given (otherwise it is left as is). Values are
  * inserted verbatim (the template owns the quoting of paths; `modelArgs` is already quoted) in a
- * single pass, so placeholder-like text inside a value is never expanded again. A path the
- * template uses is refused, not escaped, when it holds `"`, `'`, `$`, a backtick, `\` or a
- * newline: inside the template's quotes, double or single, they could end the quotes or run a command.
+ * single pass, so placeholder-like text inside a value is never expanded again.
+ *
+ * Paths are refused, never escaped. Before anything is rendered, every path placeholder the
+ * template uses must be quoted on its own, "{x}" or '{x}'. A path value is refused when it holds
+ * `"`, `'`, `$`, a backtick, `\` or a newline: inside those quotes they could end the quotes or run
+ * a command. Anything else, a space or a `;`, stays inside the quotes.
  *
  * When `env` has keys, the command is preceded by one line `export K='v' K2='v2'`. Values are
  * single-quoted, so a value can never add a command; a key that is not a plain variable name throws.
@@ -55,6 +97,7 @@ export function renderCommand(
   env: Record<string, string>,
   session?: string,
 ): string {
+  checkTemplateQuotesPaths(template);
   const values: Record<string, string | undefined> = {
     prompt_file: inv.promptFile,
     log_file: inv.logFile,

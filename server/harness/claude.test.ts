@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
-import { extractClaudeResult, extractClaudeSession, extractClaudeTokenUsage, PARENT_SESSION_VARIABLES } from './claude';
+import { CLAUDE_ACCOUNT_VARIABLES, extractClaudeResult, extractClaudeSession, extractClaudeTokenUsage, PARENT_SESSION_VARIABLES } from './claude';
 import { createHarnessAdapters } from './index';
 
 let tmp: string;
@@ -56,6 +56,9 @@ function runner(run: string, extra: Partial<Runner> = {}): Runner {
 function runClaudeTemplate(template: string, env: NodeJS.ProcessEnv = process.env): { status: number | null; stdout: string; stderr: string } {
   return spawnSync('bash', ['-c', `${claude.command(inv, runner(template))}\necho "exit=$?"`], { encoding: 'utf8', env });
 }
+
+/** The line that clears every inherited login and credential override. */
+const UNSET_LOGIN = `unset ${CLAUDE_ACCOUNT_VARIABLES.join(' ')}`;
 
 /** Variables of a Claude Code session the server could have been started from. */
 const PARENT_SESSION = {
@@ -147,10 +150,26 @@ describe('claude subshell', () => {
     assert.match(res.stdout, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m);
   });
 
+  it('a runner never inherits credential overrides from the shell that started rails', () => {
+    const credentials = { ANTHROPIC_API_KEY: 'sk-work', ANTHROPIC_AUTH_TOKEN: 'work-token', CLAUDE_CODE_OAUTH_TOKEN: 'work-oauth' };
+    for (const name of Object.keys(credentials)) assert.ok(CLAUDE_ACCOUNT_VARIABLES.includes(name), name);
+    const personal = runner('env', { account: 'claude-personal', env: { CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal' } });
+    for (const command of [claude.command(inv, personal), claude.resumeCommand(inv, { ...personal, command: { run: 'env', resume: 'env # {session}' } }, 'sess-1')!]) {
+      const res = spawnSync('bash', ['-c', command], {
+        encoding: 'utf8',
+        env: { ...process.env, ...credentials, CLAUDE_CONFIG_DIR: '/Users/me/.claude-work', ANTHROPIC_BASE_URL: 'https://kept.example' },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      for (const name of Object.keys(credentials)) assert.doesNotMatch(res.stdout, new RegExp(`^${name}=`, 'm'), name);
+      assert.match(res.stdout, /^CLAUDE_CONFIG_DIR=\/Users\/me\/\.claude-personal$/m, 'the login is the runner\'s');
+      assert.match(res.stdout, /^ANTHROPIC_BASE_URL=https:\/\/kept\.example$/m, 'other settings stay');
+    }
+  });
+
   it("a work runner never inherits the personal login's config dir", () => {
     const work = runner('env', { account: 'claude-work', env: {} });
     const lines = claude.command(inv, work).split('\n');
-    const unset = lines.indexOf('unset CLAUDE_CONFIG_DIR');
+    const unset = lines.indexOf(UNSET_LOGIN);
     assert.ok(unset > 0, 'the subshell clears the login it was started with');
     assert.ok(unset < lines.indexOf("env"), 'before the command');
     assert.equal(lines.filter((l) => l.startsWith('export ') && l.includes('CLAUDE_CONFIG_DIR')).length, 0, 'an empty env exports no login');
@@ -168,7 +187,7 @@ describe('claude subshell', () => {
   it('a personal runner sets its config dir after the unset', () => {
     const personal = runner('env', { account: 'claude-personal', env: { CLAUDE_CONFIG_DIR: '/Users/me/.claude-personal' } });
     const lines = claude.command(inv, personal).split('\n');
-    const unset = lines.indexOf('unset CLAUDE_CONFIG_DIR');
+    const unset = lines.indexOf(UNSET_LOGIN);
     const exported = lines.indexOf("export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal'");
     assert.ok(unset > 0 && exported > unset, `unset at ${unset}, export at ${exported}`);
     assert.ok(exported < lines.indexOf('env'), 'before the command');

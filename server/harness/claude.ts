@@ -19,8 +19,8 @@ const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
 /**
  * Session variables of a Claude Code session the server or the tmux server may have been
  * started from. They would make the step's claude start as that session's SDK child, which
- * has no interactive tool set (no Artifact). User settings (ANTHROPIC_*) stay. CLAUDE_CONFIG_DIR
- * is not in this list: it is the account selector, cleared on its own (see ACCOUNT_SELECTOR).
+ * has no interactive tool set (no Artifact). User settings (ANTHROPIC_BASE_URL and the like) stay.
+ * The login variables are not in this list: they are cleared on their own (CLAUDE_ACCOUNT_VARIABLES).
  */
 export const PARENT_SESSION_VARIABLES: readonly string[] = [
   'CLAUDECODE',
@@ -36,24 +36,21 @@ export const PARENT_SESSION_VARIABLES: readonly string[] = [
   'AI_AGENT',
 ];
 
-/**
- * The variable that picks claude's login. The broker picks the account, so the value the server
- * was started with (a personal session's, say) never reaches a step: it is unset in the subshell,
- * and only a runner whose env names it (a personal runner) sets it again.
- */
-const ACCOUNT_SELECTOR = 'CLAUDE_CONFIG_DIR';
+/** What picks or overrides claude's login (the config dir, then credentials that win over it); unset so only the runner's env picks the account. */
+export const CLAUDE_ACCOUNT_VARIABLES: readonly string[] = ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];
 
 /**
  * Runs a rendered claude command (either driver) in the step subshell (see inStepSubshell) with
- * no variables of a parent Claude Code session, no inherited CLAUDE_CONFIG_DIR, the repo's bin/
- * first on PATH (so a template can name `claude-step` without a path) and CLAUDE_STEP_NODE set to
- * this server's node (the wrapper runs the Stop hook with it). The runner's env export line comes
- * after both `unset` lines, so the step runs exactly the runner's login.
+ * no variables of a parent Claude Code session, no inherited login or credential override
+ * (CLAUDE_ACCOUNT_VARIABLES), the repo's bin/ first on PATH (so a template can name `claude-step`
+ * without a path) and CLAUDE_STEP_NODE set to this server's node (the wrapper runs the Stop hook
+ * with it). The runner's env export line comes after both `unset` lines, so the step runs exactly
+ * the runner's login: a personal runner sets CLAUDE_CONFIG_DIR again, a work runner has none.
  */
 export function withClaudeStepEnvironment(command: string): string {
   return inStepSubshell(
     command,
-    [PARENT_SESSION_VARIABLES, [ACCOUNT_SELECTOR]],
+    [PARENT_SESSION_VARIABLES, CLAUDE_ACCOUNT_VARIABLES],
     [`export PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}`],
   );
 }

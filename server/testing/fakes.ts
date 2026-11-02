@@ -7,7 +7,19 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { Assignment, AttemptReport, Catalog, Driver, Effort, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
+import type {
+  Account,
+  Assignment,
+  AttemptReport,
+  Catalog,
+  Driver,
+  Effort,
+  Harness,
+  HarnessKind,
+  Runner,
+  RunnerRequest,
+  TokenUsage,
+} from '../../shared/broker';
 import { RESERVED_VARS } from '../../shared/types';
 import type {
   Agent,
@@ -521,23 +533,15 @@ export const FAKE_CATALOG: Catalog = {
   ],
 };
 
-/** The command templates of testConfig(), by harness kind and driver. */
-const FAKE_TEMPLATES: Partial<Record<HarnessKind, Partial<Record<Driver, { run: string; resume: string }>>>> = {
-  claude: {
-    batch: {
-      run: 'claude -p --output-format stream-json --verbose {model_args} < "{prompt_file}" | tee "{log_file}"',
-      resume: 'claude -p --output-format stream-json --verbose {model_args} --resume "{session}" < "{prompt_file}" | tee "{log_file}"',
-    },
-    interactive: {
-      run: 'claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args}',
-      resume: 'claude-step "{prompt_file}" "{last_message_file}" "{log_file}" {model_args} --resume "{session}"',
-    },
+/** One fixed pair of command templates per driver, whatever the harness. */
+const FAKE_COMMANDS: Record<Driver, { run: string; resume: string }> = {
+  batch: {
+    run: 'fake-batch {model_args} < "{prompt_file}" | tee "{log_file}"',
+    resume: 'fake-batch {model_args} --resume "{session}" < "{prompt_file}" | tee "{log_file}"',
   },
-  codex: {
-    batch: {
-      run: 'codex exec --json {model_args} -o "{last_message_file}" - < "{prompt_file}" | tee "{log_file}"',
-      resume: 'codex exec resume --json {model_args} -o "{last_message_file}" "{session}" - < "{prompt_file}" | tee "{log_file}"',
-    },
+  interactive: {
+    run: 'fake-interactive "{prompt_file}" "{last_message_file}" "{log_file}" {model_args}',
+    resume: 'fake-interactive "{prompt_file}" "{last_message_file}" "{log_file}" {model_args} --resume "{session}"',
   },
 };
 
@@ -604,64 +608,76 @@ export class FakeBrokerClient implements BrokerClient {
   }
 
   /**
-   * The default answer, from `catalogValue` like the broker's selection but without usage windows; a
-   * test may replace it. The harness is claude for an anthropic model and codex for an openai one (or
-   * the pinned one). It gives `none` when the harness does not run the model, does not accept the
-   * effort or lacks a need (codex has no interactive), or when no account fits: a personal step only
-   * runs on an account that serves personal, a pin included. A work step takes the first account that
-   * serves work, else the first that serves personal. The driver is interactive when the step needs it.
+   * The default answer: the broker's selection over `catalogValue`, without usage windows (every account
+   * has room). A test may replace it.
+   *   harness  the harnesses in catalog order that run the model, accept the effort and have every need;
+   *            only the pinned one when pinned. None fits: `none`.
+   *   account  over those harnesses in order, the first account of the model's provider that lists the
+   *            harness: a personal step takes one that serves personal (a pin too: a pinned work-only
+   *            account gives `none`); a work step takes one that serves work, else a personal-only one.
+   *   driver   interactive when the step needs it, else the harness's defaultDriver.
    */
   decide(request: RunnerRequest): Assignment {
     const none = (reason: string): Assignment => ({ kind: 'none', reason });
     const model = this.catalogValue.models.find((m) => m.id === request.model);
-    if (model === undefined) return none(`no harness runs model ${request.model}`);
-    const harnessId = request.pin?.harness ?? (model.provider === 'anthropic' ? 'claude' : 'codex');
-    const harness = this.catalogValue.harnesses.find((h) => h.id === harnessId);
-    if (harness === undefined || !Object.hasOwn(harness.models, request.model)) {
-      return none(`${harnessId} does not run ${request.model}`);
+    if (model === undefined) return none(`unknown model ${request.model}`);
+    const fit = this.catalogValue.harnesses.filter(
+      (h) =>
+        (request.pin === undefined || h.id === request.pin.harness) &&
+        Object.hasOwn(h.models, request.model) &&
+        (request.effort === undefined || h.models[request.model].efforts.includes(request.effort)) &&
+        (request.needs ?? []).every((need) => h.capabilities.includes(need)),
+    );
+    if (fit.length === 0) {
+      const asked: string[] = [];
+      if (request.effort !== undefined) asked.push(`effort ${request.effort}`);
+      if (request.needs?.length) asked.push(`needs ${request.needs.join(', ')}`);
+      if (request.pin !== undefined) asked.push(`pinned harness ${request.pin.harness}`);
+      return none(`no harness runs ${request.model}${asked.length > 0 ? ` with ${asked.join(' and ')}` : ''}`);
     }
-    const harnessModel = harness.models[request.model];
-    if (request.effort !== undefined && !harnessModel.efforts.includes(request.effort)) {
-      return none(`${harnessId} does not accept effort ${request.effort} for ${request.model}`);
-    }
-    const missing = (request.needs ?? []).filter((need) => !harness.capabilities.includes(need));
-    if (missing.length > 0) return none(`${harnessId} does not offer ${missing.join(', ')}`);
-    const driver: Driver = request.needs?.includes('interactive') ? 'interactive' : 'batch';
-    const templates = FAKE_TEMPLATES[harness.kind]?.[driver];
-    if (templates === undefined) return none(`${harnessId} has no ${driver} driver`);
 
-    const audience = request.personal ? 'personal' : 'work';
-    const usable = this.catalogValue.accounts.filter((a) => a.provider === model.provider && a.harnesses.includes(harnessId));
-    let account: string;
-    if (request.pin !== undefined) {
-      const pinned = usable.find((a) => a.id === request.pin?.account);
-      if (pinned === undefined) return none(`account ${request.pin.account} cannot run ${harnessId} for ${request.model}`);
-      if (request.personal && !pinned.serves.includes('personal')) {
-        return none(`account ${pinned.id} serves only work; a personal step cannot run on it`);
+    const personal = request.personal === true;
+    const first: Array<{ harness: Harness; account: Account }> = [];
+    const fallback: Array<{ harness: Harness; account: Account }> = [];
+    let refused: string | undefined;
+    for (const harness of fit) {
+      for (const account of this.catalogValue.accounts) {
+        if (account.provider !== model.provider || !account.harnesses.includes(harness.id)) continue;
+        if (request.pin !== undefined && account.id !== request.pin.account) continue;
+        if (personal && !account.serves.includes('personal')) {
+          refused ??= `account ${account.id} serves only work steps; a personal step cannot run on it`;
+        } else if (personal || account.serves.includes('work')) first.push({ harness, account });
+        else fallback.push({ harness, account });
       }
-      account = pinned.id;
-    } else {
-      const fit =
-        usable.find((a) => a.serves.includes(audience)) ??
-        (audience === 'work' ? usable.find((a) => a.serves.includes('personal')) : undefined);
-      if (fit === undefined) return none(`no ${audience} account runs ${harnessId} for ${request.model}`);
-      account = fit.id;
+    }
+    const pick = first[0] ?? fallback[0];
+    if (pick === undefined) {
+      const scope = request.pin ? ` on pinned account ${request.pin.account}` : personal ? ' for a personal step' : '';
+      return none(refused ?? `no account runs ${request.model}${scope}`);
     }
 
+    const { harness, account } = pick;
+    const reason = request.pin
+      ? `pinned: ${harness.id} on ${account.id}, as the earlier attempt`
+      : first.length > 0
+        ? `preferred: ${harness.id} on ${account.id}`
+        : `work accounts exhausted; using personal account ${account.id}`;
+    const driver: Driver = request.needs?.includes('interactive') ? 'interactive' : harness.defaultDriver;
+    const harnessModel = harness.models[request.model].id;
     const runner: Runner = {
       assignmentId: `asg-${++this.assignments}`,
       key: request.key,
-      harness: harnessId,
+      harness: harness.id,
       kind: harness.kind,
-      account,
+      account: account.id,
       model: request.model,
-      harnessModel: harnessModel.id,
+      harnessModel,
       ...(request.effort !== undefined ? { effort: request.effort } : {}),
       driver,
-      env: account === 'claude-personal' ? { CLAUDE_CONFIG_DIR: '/Users/test/.claude-personal' } : {},
-      command: { ...templates },
-      modelArgs: fakeModelArgs(harness.kind, harnessModel.id, request.effort),
-      reason: request.pin ? `pinned to ${harnessId} on ${account}` : `preferred: ${harnessId} on ${account}`,
+      env: account.id === 'claude-personal' ? { CLAUDE_CONFIG_DIR: '/Users/test/.claude-personal' } : {},
+      command: { ...FAKE_COMMANDS[driver] },
+      modelArgs: fakeModelArgs(harness.kind, harnessModel, request.effort),
+      reason,
       assignedAt: '2026-11-02T09:00:00.000Z',
     };
     return { kind: 'runner', runner };
