@@ -51,8 +51,13 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
   // step's model and effort, its other needs, and the `interactive` capability. A ticked box stays
   // enabled when no harness fits, so the need can be cleared.
   const effort = effectiveEffort(data, variables);
+  // Strict about the effort: one the model does not offer at all fits no harness here (the validator
+  // reports it on its own and ignores it for the needs).
+  const effortOffered = effort === '' || model?.efforts.some((e) => e === effort) === true;
   const interactiveHarnesses =
-    catalog && model ? fittingHarnesses(catalog, model.id, effort || undefined, withNeed(data.needs, 'interactive', true)) : [];
+    catalog && model && effortOffered
+      ? fittingHarnesses(catalog, model.id, effort || undefined, withNeed(data.needs, 'interactive', true))
+      : [];
   const interactiveHelp = !catalog
     ? 'Waiting for the harnesses from the broker.'
     : !model

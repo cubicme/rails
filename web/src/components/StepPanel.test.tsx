@@ -264,3 +264,19 @@ test('while the catalog loads, Interactive waits like the selects; a step withou
     await blank.unmount();
   }
 });
+
+test('an effort the model does not offer at all greys Interactive out too, instead of being ignored', async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.models.find((m) => m.id === 'opus')!.efforts = ['low'];
+  catalog.harnesses[0].models.opus.efforts = ['low'];
+  const panel = await mount(opusWith({ effort: 'high' }), { catalog });
+  try {
+    assert.equal(panel.box('Interactive').disabled, true);
+    assert.equal(panel.help(), 'No harness runs Opus as an interactive session with effort high.');
+
+    await panel.choose('Effort', 'low');
+    assert.equal(panel.box('Interactive').disabled, false);
+  } finally {
+    await panel.unmount();
+  }
+});
