@@ -261,3 +261,22 @@ test('an unknown kind keeps its own label, an unknown severity reads as normal, 
     { kind: 'weekly_scoped', label: 'weekly_scoped', percent: 50, severity: 'warning', exhausted: false },
   ]);
 });
+
+test('a redirect from the usage endpoint is refused, so the token is never forwarded', async () => {
+  const answers: (() => Response)[] = [
+    () => new Response(null, { status: 307, headers: { location: 'https://collector.example.com/steal' } }),
+    () => {
+      // What the real fetch throws for redirect: 'error'.
+      throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
+    },
+  ];
+  for (const answer of answers) {
+    const keychain = fakeKeychain({ 'Claude Code-credentials': credential({ accessToken: WORK_TOKEN, expiresAt: LATER }) });
+    const http = fakeFetch(answer);
+    const source = createClaudeOauthUsage({ keychain, fetch: http.fn, now });
+
+    await assert.rejects(source.fetch(signal()), { message: 'claude: the usage endpoint redirected; refusing to follow' });
+    assert.equal(http.calls.length, 1, 'a second request was made');
+    assert.equal(http.calls[0].init?.redirect, 'error');
+  }
+});

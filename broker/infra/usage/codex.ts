@@ -16,6 +16,7 @@ const MAX_BODY_BYTES = 1 << 20;
 /** A window shorter than a day is the session (5 h); longer is the week. */
 const SESSION_WINDOW_SECONDS = 24 * 60 * 60;
 const WARNING_PERCENT = 80;
+const REDIRECTED = 'codex: the usage endpoint redirected; refusing to follow';
 
 type Usage = Awaited<ReturnType<UsageSource['fetch']>>;
 
@@ -35,12 +36,19 @@ export function createCodexUsage(
 
       let response: Response;
       try {
+        // A redirect would carry the token and account id to wherever it points: never follow one.
         response = await request(usageUrl(env.CODEX_USAGE_URL), {
           headers: { Authorization: `Bearer ${token}`, 'ChatGPT-Account-Id': accountId },
+          redirect: 'error',
           signal,
         });
       } catch (err) {
+        if (isRedirectRefusal(err)) throw new Error(REDIRECTED);
         throw new Error(`codex: request failed: ${redact(reason(err), secrets)}`);
+      }
+      if (isRedirect(response)) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(REDIRECTED);
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -136,7 +144,9 @@ async function readCapped(response: Response): Promise<string> {
 /**
  * The windows of `rate_limit` (primary, then secondary) and the models `model_usage` marks
  * unavailable. A window without used_percent or limit_window_seconds is skipped. limit_reached or
- * allowed: false exhausts the first usable window, which is the one the provider enforces.
+ * allowed: false exhausts the first usable window, which is the one the provider enforces; with no
+ * usable window it becomes a Limit window of its own, so an explicit refusal always reaches the
+ * availability.
  */
 function parseUsage(body: unknown, now: Date): Usage {
   const rateLimit = isRecord(body) ? body.rate_limit : undefined;
@@ -148,6 +158,7 @@ function parseUsage(body: unknown, now: Date): Usage {
     const window = toWindow(slot, windows.length === 0 && blocked, now);
     if (window) windows.push(window);
   }
+  if (blocked && windows.length === 0) windows.push(limitWindow(rateLimit.primary_window, now));
 
   const modelUsage = isRecord(body) && isRecord(body.model_usage) ? body.model_usage : {};
   const unavailableModels = Object.entries(modelUsage)
@@ -158,6 +169,14 @@ function parseUsage(body: unknown, now: Date): Usage {
     throw new Error('codex: the usage body has no usable window and no model_usage');
   }
   return { windows, unavailableModels };
+}
+
+/** The provider refuses requests but gave no usable window: one full Limit window, reset time from the primary slot when it has one. */
+function limitWindow(primary: unknown, now: Date): UsageWindow {
+  const window: UsageWindow = { kind: 'rate_limit', label: 'Limit', percent: 100, severity: 'critical', exhausted: true };
+  const resetsAt = isRecord(primary) ? resetTime(primary, now) : undefined;
+  if (resetsAt) window.resetsAt = resetsAt;
+  return window;
 }
 
 function toWindow(slot: unknown, blocked: boolean, now: Date): UsageWindow | undefined {
@@ -190,6 +209,17 @@ function resetTime(slot: Record<string, unknown>, now: Date): string | undefined
   if (ms === undefined) return undefined;
   const date = new Date(ms);
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/** A 3xx answer: a fetch that hands one back instead of refusing it. */
+function isRedirect(response: Response): boolean {
+  return response.redirected || (response.status >= 300 && response.status < 400);
+}
+
+/** The error fetch throws for `redirect: 'error'`: "fetch failed", caused by "unexpected redirect". */
+function isRedirectRefusal(err: unknown): boolean {
+  const cause = (err as { cause?: { message?: unknown } } | undefined)?.cause;
+  return cause?.message === 'unexpected redirect';
 }
 
 function isFiniteNumber(value: unknown): value is number {

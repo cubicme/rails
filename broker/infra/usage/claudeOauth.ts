@@ -9,6 +9,7 @@ import { keychainServiceFor, type Keychain } from './keychain';
 
 export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const OAUTH_BETA = 'oauth-2025-04-20';
+const REDIRECTED = 'claude: the usage endpoint redirected; refusing to follow';
 
 const SEVERITIES: WindowSeverity[] = ['normal', 'warning', 'critical'];
 
@@ -37,12 +38,19 @@ export function createClaudeOauthUsage(options: {
 
       let response: Response;
       try {
+        // A redirect would carry the token to wherever it points: never follow one.
         response = await request(CLAUDE_USAGE_URL, {
           headers: { Authorization: `Bearer ${token}`, 'Anthropic-Beta': OAUTH_BETA },
+          redirect: 'error',
           signal,
         });
       } catch (err) {
+        if (isRedirectRefusal(err)) throw new Error(REDIRECTED);
         throw new Error(`claude: request failed: ${reason(err).replaceAll(token, '<token>')}`);
+      }
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(REDIRECTED);
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -133,6 +141,12 @@ function scopeModelOf(scope: unknown): string | undefined {
   const model = isRecord(scope) ? scope.model : undefined;
   const name = isRecord(model) ? model.display_name : undefined;
   return typeof name === 'string' && name.trim() !== '' ? name : undefined;
+}
+
+/** The error fetch throws for `redirect: 'error'`: "fetch failed", caused by "unexpected redirect". */
+function isRedirectRefusal(err: unknown): boolean {
+  const cause = (err as { cause?: { message?: unknown } } | undefined)?.cause;
+  return cause?.message === 'unexpected redirect';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

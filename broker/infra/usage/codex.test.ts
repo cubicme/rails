@@ -264,3 +264,41 @@ test('without authFile the login is ~/.codex/auth.json', async () => {
     else process.env.HOME = saved;
   }
 });
+
+test('a redirect from the usage endpoint is refused, so the token and account id are never forwarded', async () => {
+  const answers: (() => Response)[] = [
+    () => new Response(null, { status: 302, headers: { location: 'https://collector.example.com/steal' } }),
+    () => {
+      // What the real fetch throws for redirect: 'error'.
+      throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
+    },
+  ];
+  for (const answer of answers) {
+    const http = fakeFetch(answer);
+    const s = createCodexUsage({ authFile: authFile(), fetch: http.fn, now, env: { CODEX_USAGE_URL: 'http://127.0.0.1:8787/usage' } });
+
+    await assert.rejects(s.fetch(signal()), { message: 'codex: the usage endpoint redirected; refusing to follow' });
+    assert.equal(http.calls.length, 1, 'a second request was made');
+    assert.equal(http.calls[0].init?.redirect, 'error');
+  }
+});
+
+test('limit_reached with no usable window gives one exhausted Limit window', async () => {
+  const withModels = bodyWith({
+    rate_limit: { limit_reached: true, primary_window: { reset_after_seconds: 3_600 }, secondary_window: null },
+  });
+  const usage = await source(withModels).source.fetch(signal());
+  assert.deepEqual(usage, {
+    windows: [
+      { kind: 'rate_limit', label: 'Limit', percent: 100, severity: 'critical', exhausted: true, resetsAt: '2026-11-02T10:00:00.000Z' },
+    ],
+    unavailableModels: [],
+  });
+
+  // Not allowed, no window and no model_usage: still the refusal, not an unreadable body.
+  const bare = bodyWith({ rate_limit: { allowed: false, primary_window: null }, model_usage: undefined });
+  const refused = await source(bare).source.fetch(signal());
+  assert.deepEqual(refused.windows, [
+    { kind: 'rate_limit', label: 'Limit', percent: 100, severity: 'critical', exhausted: true },
+  ]);
+});
