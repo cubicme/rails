@@ -1,6 +1,9 @@
-import type { Agent, Step, VariableDef } from './types';
+import type { Step, VariableDef } from './types';
+import type { Catalog } from './broker';
 import {
+  BINDING_TYPES,
   bindableFields,
+  providerLabel,
   resolveStep,
   runVariables,
   variableDefaults,
@@ -14,38 +17,30 @@ const load = (specifier: string): Promise<unknown> => import(specifier);
 const { describe, it } = (await load('node:test')) as { describe: TestFn; it: TestFn };
 const { default: assert } = (await load('node:assert/strict')) as {
   default: {
-    deepEqual(actual: unknown, expected: unknown): void;
+    deepEqual(actual: unknown, expected: unknown, message?: string): void;
     equal(actual: unknown, expected: unknown): void;
     match(actual: string, expected: RegExp): void;
     ok(value: unknown): void;
   };
 };
 
-const agents: Agent[] = [
-  {
-    id: 'claude',
-    label: 'Claude',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    models: [{ id: 'opus', label: 'Opus' }, { id: 'fable' }],
-    drivers: ['batch', 'interactive'],
-    defaultDriver: 'batch',
-  },
-  {
-    id: 'codex',
-    label: 'Codex',
-    efforts: ['low', 'medium', 'high'],
-    models: [{ id: 'gpt-5.5' }],
-    drivers: ['batch'],
-    defaultDriver: 'batch',
-  },
-];
+/** Fable and opus with every effort, gpt-6-astra up to xhigh, gpt-6-luna up to high. */
+const catalog: Catalog = {
+  models: [
+    { id: 'fable', provider: 'anthropic', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'opus', provider: 'anthropic', label: 'Opus', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'gpt-6-astra', provider: 'openai', label: 'GPT-6 Astra', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gpt-6-luna', provider: 'openai', label: 'GPT-6 Luna', efforts: ['low', 'medium', 'high'] },
+  ],
+  harnesses: [],
+  accounts: [],
+};
 
 function agentStep(over: Partial<Step> = {}): Step {
   return {
     id: 'plan',
     name: 'Planning',
     kind: 'agent',
-    agent: 'claude',
     model: 'fable',
     effort: 'medium',
     dispatch: 'Plan it.',
@@ -57,13 +52,16 @@ function agentStep(over: Partial<Step> = {}): Step {
 
 const effortVar: VariableDef = { name: 'planning_effort', type: 'effort', default: 'medium' };
 const modelVar: VariableDef = { name: 'reviewer_model', type: 'model', default: '' };
-const agentVar: VariableDef = { name: 'worker', type: 'agent', default: 'claude' };
 const textVar: VariableDef = { name: 'ticket', type: 'string', default: '' };
 
 describe('bindableFields', () => {
-  it('lets agent steps bind everything but script, and script steps only script', () => {
-    assert.deepEqual(bindableFields('agent'), ['agent', 'model', 'effort', 'dispatch']);
+  it('lets agent steps bind model, effort and dispatch, and script steps only script', () => {
+    assert.deepEqual(bindableFields('agent'), ['model', 'effort', 'dispatch']);
     assert.deepEqual(bindableFields('script'), ['script']);
+  });
+
+  it('binds model and effort to their own variable types, and no field to an agent', () => {
+    assert.deepEqual(BINDING_TYPES, { model: 'model', effort: 'effort', dispatch: 'string', script: 'string' });
   });
 });
 
@@ -75,12 +73,9 @@ describe('variableDefaults', () => {
 
 describe('resolveStep', () => {
   it('replaces each bound field with the variable value and drops the bindings', () => {
-    const step = agentStep({
-      bindings: { agent: 'worker', model: 'm', effort: 'planning_effort', dispatch: 'task' },
-    });
-    const resolved = resolveStep(step, { worker: 'codex', m: 'gpt-5.5', planning_effort: 'high', task: 'Go.' });
-    assert.equal(resolved.agent, 'codex');
-    assert.equal(resolved.model, 'gpt-5.5');
+    const step = agentStep({ bindings: { model: 'm', effort: 'planning_effort', dispatch: 'task' } });
+    const resolved = resolveStep(step, { m: 'gpt-6-astra', planning_effort: 'high', task: 'Go.' });
+    assert.equal(resolved.model, 'gpt-6-astra');
     assert.equal(resolved.effort, 'high');
     assert.equal(resolved.dispatch, 'Go.');
     assert.ok(!('bindings' in resolved));
@@ -92,22 +87,30 @@ describe('resolveStep', () => {
     assert.ok(!('effort' in resolved));
   });
 
+  it('keeps personal and needs literal', () => {
+    const step = agentStep({ personal: true, needs: ['interactive'], bindings: { model: 'm' } });
+    const resolved = resolveStep(step, { m: 'opus' });
+    assert.equal(resolved.personal, true);
+    assert.deepEqual(resolved.needs, ['interactive']);
+  });
+
   it('resolves a missing variable to an empty value', () => {
     const resolved = resolveStep(agentStep({ bindings: { dispatch: 'gone' } }), {});
     assert.equal(resolved.dispatch, '');
   });
 
   it('leaves fields the step kind ignores alone', () => {
-    const step = agentStep({ kind: 'script', script: 'echo hi', bindings: { effort: 'e', script: 's' } });
-    const resolved = resolveStep(step, { e: 'max', s: 'echo bound' });
+    const step = agentStep({ kind: 'script', script: 'echo hi', bindings: { effort: 'e', model: 'm', script: 's' } });
+    const resolved = resolveStep(step, { e: 'max', m: 'opus', s: 'echo bound' });
     assert.equal(resolved.effort, 'medium');
+    assert.equal(resolved.model, 'fable');
     assert.equal(resolved.script, 'echo bound');
   });
 
   it('does not change its input', () => {
-    const step = agentStep({ bindings: { effort: 'planning_effort' } });
+    const step = agentStep({ bindings: { effort: 'planning_effort', model: 'm' } });
     const copy = structuredClone(step);
-    resolveStep(step, { planning_effort: 'max' });
+    resolveStep(step, { planning_effort: 'max', m: '' });
     assert.deepEqual(step, copy);
   });
 });
@@ -117,80 +120,110 @@ describe('variableValueProblem', () => {
     for (const [def, value] of [
       [effortVar, ''],
       [effortVar, 'max'],
-      [modelVar, ''],
-      [modelVar, 'gpt-5.5'],
-      [agentVar, 'codex'],
+      [modelVar, 'gpt-6-luna'],
       [textVar, 'anything'],
     ] as const) {
-      assert.equal(variableValueProblem(def, value, agents), undefined);
+      assert.equal(variableValueProblem(def, value, catalog), undefined);
     }
   });
 
+  it("a model variable may default to any catalog model or to the agent default ('')", () => {
+    for (const value of ['', ...catalog.models.map((m) => m.id)]) {
+      assert.equal(variableValueProblem({ ...modelVar, default: value }, value, catalog), undefined);
+    }
+    assert.equal(
+      variableValueProblem(modelVar, 'claude', catalog),
+      'Variable "reviewer_model" must name a model the broker offers, not "claude" (available: fable, opus, gpt-6-astra, gpt-6-luna).',
+    );
+  });
+
   it('names the variable when the value is invalid for its type', () => {
-    assert.match(variableValueProblem(effortVar, 'turbo', agents)!, /"planning_effort".*"turbo"/);
-    assert.match(variableValueProblem(modelVar, 'gpt-9', agents)!, /"reviewer_model".*"gpt-9"/);
-    assert.match(variableValueProblem(agentVar, '', agents)!, /"worker"/);
-    assert.match(variableValueProblem(agentVar, 'gemini', agents)!, /"worker".*"gemini"/);
+    assert.match(variableValueProblem(effortVar, 'turbo', catalog)!, /"planning_effort".*"turbo"/);
+    assert.match(variableValueProblem(modelVar, 'gpt-9', catalog)!, /"reviewer_model".*"gpt-9"/);
+  });
+
+  it('leaves a type it does not know, such as the old agent type, to the type check', () => {
+    const agentVar = { name: 'worker', type: 'agent', default: 'claude' } as unknown as VariableDef;
+    assert.equal(variableValueProblem(agentVar, 'claude', catalog), undefined);
   });
 });
 
 describe('runVariables', () => {
   it('starts from the defaults and applies given values', () => {
-    const { vars, problems } = runVariables([effortVar, textVar], { planning_effort: 'xhigh' }, agents);
-    assert.deepEqual(vars, { planning_effort: 'xhigh', ticket: '' });
+    const { vars, problems } = runVariables([effortVar, modelVar, textVar], { planning_effort: 'xhigh', reviewer_model: 'opus' }, catalog);
+    assert.deepEqual(vars, { planning_effort: 'xhigh', reviewer_model: 'opus', ticket: '' });
     assert.deepEqual(problems, []);
   });
 
   it('reports undeclared names, the reserved cwd included', () => {
-    const { problems } = runVariables([effortVar], { nope: 'x', cwd: '/tmp' }, agents);
+    const { problems } = runVariables([effortVar], { nope: 'x', cwd: '/tmp' }, catalog);
     assert.equal(problems.length, 2);
     assert.match(problems[0], /"nope"/);
     assert.match(problems[1], /"cwd"/);
   });
 
   it('reports values that are not strings or invalid for their type', () => {
-    const { problems } = runVariables([effortVar, textVar], { planning_effort: 'turbo', ticket: 7 }, agents);
-    assert.equal(problems.length, 2);
+    const { vars, problems } = runVariables(
+      [effortVar, modelVar, textVar],
+      { planning_effort: 'turbo', reviewer_model: 'codex', ticket: 7 },
+      catalog,
+    );
+    assert.equal(problems.length, 3);
     assert.match(problems[0], /planning_effort/);
-    assert.match(problems[1], /ticket/);
+    assert.match(problems[1], /reviewer_model.*"codex"/);
+    assert.match(problems[2], /ticket/);
+    assert.deepEqual(vars, { planning_effort: 'medium', reviewer_model: '', ticket: '' }, 'invalid values keep the default');
   });
 });
 
 describe('variableOptions', () => {
   const workflow = {
     steps: [
-      agentStep({ id: 'a', bindings: { effort: 'planning_effort' } }),
-      agentStep({ id: 'b', agent: 'codex', model: undefined, bindings: { effort: 'planning_effort' } }),
-      agentStep({ id: 'c', agent: 'codex', model: undefined, bindings: { model: 'reviewer_model' } }),
+      agentStep({ id: 'a', model: 'opus', bindings: { effort: 'planning_effort' } }),
+      agentStep({ id: 'b', model: 'gpt-6-luna', bindings: { effort: 'planning_effort' } }),
+      agentStep({ id: 'c', model: 'gpt-6-luna', bindings: { model: 'reviewer_model', effort: 'review_effort' } }),
     ],
   };
 
-  it('offers the effort levels every binding agent accepts, default first', () => {
+  it('offers the effort levels every binding model has, default first', () => {
     assert.deepEqual(
-      variableOptions(effortVar, workflow, agents).map((o) => o.value),
+      variableOptions(effortVar, workflow, catalog).map((o) => o.value),
       ['', 'low', 'medium', 'high'],
     );
+    assert.deepEqual(variableOptions(effortVar, workflow, catalog)[0], { value: '', label: 'agent default' });
   });
 
-  it('offers every listed effort when no step binds the variable', () => {
+  it('offers every effort of the catalog when no step binds the variable with a literal model', () => {
+    const reviewEffort: VariableDef = { name: 'review_effort', type: 'effort', default: '' };
+    const all = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+    assert.deepEqual(variableOptions(reviewEffort, workflow, catalog).map((o) => o.value), all);
+    assert.deepEqual(variableOptions(effortVar, { steps: [] }, catalog).map((o) => o.value), all);
+    const gptOnly: Catalog = { ...catalog, models: catalog.models.slice(2) };
     assert.deepEqual(
-      variableOptions(effortVar, { steps: [] }, agents).map((o) => o.value),
-      ['', 'low', 'medium', 'high', 'xhigh', 'max'],
+      variableOptions(effortVar, { steps: [] }, gptOnly).map((o) => o.value),
+      ['', 'low', 'medium', 'high', 'xhigh'],
     );
   });
 
-  it('offers the models of the binding agents, grouped by agent', () => {
-    assert.deepEqual(variableOptions(modelVar, workflow, agents), [
-      { value: '', label: 'agent default' },
-      { value: 'gpt-5.5', label: 'gpt-5.5', group: 'Codex' },
+  it('offers every catalog model for a model variable, grouped by provider', () => {
+    assert.deepEqual(variableOptions(modelVar, workflow, catalog), [
+      { value: 'fable', label: 'Fable', group: 'Anthropic' },
+      { value: 'opus', label: 'Opus', group: 'Anthropic' },
+      { value: 'gpt-6-astra', label: 'GPT-6 Astra', group: 'OpenAI' },
+      { value: 'gpt-6-luna', label: 'GPT-6 Luna', group: 'OpenAI' },
     ]);
   });
 
-  it('offers every agent for an agent variable and nothing for a string', () => {
-    assert.deepEqual(
-      variableOptions(agentVar, workflow, agents).map((o) => o.value),
-      ['claude', 'codex'],
-    );
-    assert.deepEqual(variableOptions(textVar, workflow, agents), []);
+  it('offers nothing for a string variable', () => {
+    assert.deepEqual(variableOptions(textVar, workflow, catalog), []);
+  });
+});
+
+describe('providerLabel', () => {
+  it('names the known providers and shows an unknown one as given', () => {
+    assert.equal(providerLabel('anthropic'), 'Anthropic');
+    assert.equal(providerLabel('openai'), 'OpenAI');
+    assert.equal(providerLabel('mistral'), 'mistral');
+    assert.equal(providerLabel('toString'), 'toString');
   });
 });

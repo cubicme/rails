@@ -1,4 +1,5 @@
-import type { Agent, Edge, EdgeRule, Step, VariableDef } from './types';
+import type { Edge, EdgeRule, Step, VariableDef } from './types';
+import type { Catalog } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { validateContextInput, validateStep, validateWorkflow } from './validate';
 
@@ -12,31 +13,67 @@ const { default: assert } = (await load('node:assert/strict')) as {
   default: { deepEqual(actual: unknown, expected: unknown): void };
 };
 
-const agents: Agent[] = [
-  {
-    id: 'claude',
-    label: 'Claude',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    models: [{ id: 'opus', label: 'Opus' }, { id: 'sonnet' }],
-    drivers: ['batch', 'interactive'],
-    defaultDriver: 'batch',
-  },
-  {
-    id: 'codex',
-    label: 'Codex',
-    efforts: ['low', 'medium', 'high'],
-    models: [{ id: 'gpt-5.5' }],
-    drivers: ['batch'],
-    defaultDriver: 'batch',
-  },
-];
+const ALL_EFFORTS: Catalog['models'][number]['efforts'] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * A small broker catalog: claude runs fable and opus and offers the Artifact tool; codex runs the GPT
+ * models; pi runs gpt-6-luna with a skill. claude-work serves work only, claude-personal personal only,
+ * chatgpt both (codex and pi).
+ */
+const catalog: Catalog = {
+  models: [
+    { id: 'fable', provider: 'anthropic', label: 'Fable', efforts: ALL_EFFORTS },
+    { id: 'opus', provider: 'anthropic', label: 'Opus', efforts: ALL_EFFORTS },
+    { id: 'gpt-6-astra', provider: 'openai', label: 'GPT-6 Astra', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gpt-6-luna', provider: 'openai', label: 'GPT-6 Luna', efforts: ['low', 'medium', 'high'] },
+  ],
+  harnesses: [
+    {
+      id: 'claude',
+      kind: 'claude',
+      label: 'Claude Code',
+      drivers: ['batch', 'interactive'],
+      defaultDriver: 'batch',
+      capabilities: ['interactive', 'resume'],
+      models: { fable: { id: 'fable', efforts: ALL_EFFORTS }, opus: { id: 'claude-opus-5-5', efforts: ALL_EFFORTS } },
+    },
+    {
+      id: 'codex',
+      kind: 'codex',
+      label: 'Codex',
+      drivers: ['batch'],
+      defaultDriver: 'batch',
+      capabilities: ['resume'],
+      models: {
+        'gpt-6-astra': { id: 'gpt-6-astra', efforts: ['low', 'medium', 'high', 'xhigh'] },
+        'gpt-6-luna': { id: 'gpt-6-luna', efforts: ['low', 'medium', 'high'] },
+      },
+    },
+    {
+      id: 'pi',
+      kind: 'pi',
+      label: 'Pi',
+      drivers: ['batch'],
+      defaultDriver: 'batch',
+      capabilities: ['resume', 'skill:advanced-team-skills'],
+      models: { 'gpt-6-luna': { id: 'openai-codex/gpt-6-luna', efforts: ['low', 'medium'] } },
+    },
+  ],
+  accounts: [
+    { id: 'claude-work', label: 'Claude (work)', provider: 'anthropic', serves: ['work'], harnesses: ['claude'] },
+    { id: 'claude-personal', label: 'Claude (personal)', provider: 'anthropic', serves: ['personal'], harnesses: ['claude'] },
+    { id: 'chatgpt', label: 'ChatGPT', provider: 'openai', serves: ['work', 'personal'], harnesses: ['codex', 'pi'] },
+  ],
+};
+
+const MODELS = 'fable, opus, gpt-6-astra, gpt-6-luna';
 
 function agentStep(id: string, name: string, over: Partial<Step> = {}): Step {
   return {
     id,
     name,
     kind: 'agent',
-    agent: 'claude',
+    model: 'opus',
     dispatch: `Do the ${name.toLowerCase()} work.`,
     script: '',
     position: { x: 0, y: 0 },
@@ -45,7 +82,7 @@ function agentStep(id: string, name: string, over: Partial<Step> = {}): Step {
 }
 
 function scriptStep(id: string, name: string, over: Partial<Step> = {}): Step {
-  return { ...agentStep(id, name), kind: 'script', dispatch: '', script: 'echo ok', ...over };
+  return { ...agentStep(id, name), kind: 'script', model: '', dispatch: '', script: 'echo ok', ...over };
 }
 
 const always: EdgeRule = { kind: 'always' };
@@ -66,8 +103,8 @@ function workflow(steps: Step[], edges: Edge[] = [], over: Partial<WorkflowInput
 function validWorkflow(): WorkflowInput {
   return workflow(
     [
-      agentStep('plan', 'Plan', { model: 'opus', effort: 'max' }),
-      agentStep('impl', 'Implement', { agent: 'codex', model: 'gpt-5.5', effort: 'high' }),
+      agentStep('plan', 'Plan', { model: 'fable', effort: 'max', needs: ['interactive'] }),
+      agentStep('impl', 'Implement', { model: 'gpt-6-astra', effort: 'high', personal: true }),
       agentStep('review', 'Review'),
       scriptStep('notify', 'Notify'),
       scriptStep('cleanup', 'Cleanup'),
@@ -92,30 +129,30 @@ function loose<T>(value: unknown): T {
 
 describe('validateWorkflow', () => {
   it('returns [] for a valid workflow', () => {
-    assert.deepEqual(validateWorkflow(validWorkflow(), agents), []);
+    assert.deepEqual(validateWorkflow(validWorkflow(), catalog), []);
   });
 
   it('accepts a workflow without an initial step or edges', () => {
-    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'A')], [], { initialStepId: null }), agents), []);
-    assert.deepEqual(validateWorkflow(workflow([]), agents), []);
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'A')], [], { initialStepId: null }), catalog), []);
+    assert.deepEqual(validateWorkflow(workflow([]), catalog), []);
   });
 
   it('requires a workflow name', () => {
     for (const name of ['', '   ']) {
-      assert.deepEqual(validateWorkflow({ ...validWorkflow(), name }, agents), ['The workflow needs a name.']);
+      assert.deepEqual(validateWorkflow({ ...validWorkflow(), name }, catalog), ['The workflow needs a name.']);
     }
   });
 
   it('requires unique step ids', () => {
     const input = workflow([agentStep('a', 'Plan'), agentStep('a', 'Review'), agentStep('b', 'Ship')]);
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       '"Plan" and "Review" share the step id "a"; step ids must be unique.',
     ]);
   });
 
   it('requires step names and refers to unnamed steps by position', () => {
     const input = workflow([agentStep('a', 'Plan'), agentStep('b', '  ', { dispatch: '' })]);
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'Step 2 has no name.',
       'Step 2 has no dispatch; an agent step needs instructions.',
     ]);
@@ -123,89 +160,99 @@ describe('validateWorkflow', () => {
 
   it('requires kind agent or script', () => {
     const input = workflow([agentStep('a', 'Plan', { kind: loose<Step['kind']>('human') })]);
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       '"Plan" has unknown kind "human"; it must be agent or script.',
     ]);
   });
 
-  it('requires the agent of an agent step to be configured', () => {
-    const input = workflow([agentStep('a', 'Plan', { agent: 'codex', model: 'anything' })]);
-    assert.deepEqual(validateWorkflow(input, agents.slice(0, 1)), [
-      '"Plan" uses agent "codex", which is not configured (available: claude).',
+  it('a step that names a model the broker does not offer is refused with the available models', () => {
+    const input = workflow([agentStep('a', 'Plan', { model: 'gpt-5.5', effort: 'max', needs: ['interactive'] })]);
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      `"Plan" uses model "gpt-5.5", which the broker does not offer (available: ${MODELS}).`,
     ]);
-    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Plan')]), []), [
-      '"Plan" uses agent "claude", which is not configured (available: none).',
-    ]);
-  });
-
-  it("requires the model to be one of the agent's models", () => {
-    const wrongAgent = workflow([agentStep('a', 'Plan', { model: 'gpt-5.5' })]);
-    assert.deepEqual(validateWorkflow(wrongAgent, agents), [
-      '"Plan" uses model "gpt-5.5", which Claude does not offer (available: opus, sonnet).',
-    ]);
-    const blank = workflow([agentStep('a', 'Plan', { model: ' ' })]);
-    assert.deepEqual(validateWorkflow(blank, agents), [
-      `"Plan" has a blank model; leave it unset to use Claude's default.`,
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Plan')]), { models: [], harnesses: [], accounts: [] }), [
+      '"Plan" uses model "opus", which the broker does not offer (available: none).',
     ]);
   });
 
-  it("requires the effort to be one of the agent's efforts", () => {
-    const unlisted = workflow([agentStep('a', 'Implement', { agent: 'codex', effort: 'max' })]);
-    assert.deepEqual(validateWorkflow(unlisted, agents), [
-      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high).',
+  it('requires an agent step to name a model', () => {
+    for (const model of ['', ' ', loose<string>(undefined)]) {
+      assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Plan', { model })]), catalog), [
+        `"Plan" has a blank model; an agent step needs one (available: ${MODELS}).`,
+      ]);
+    }
+  });
+
+  it('a step effort the model does not have is refused', () => {
+    const unlisted = workflow([agentStep('a', 'Implement', { model: 'gpt-6-luna', effort: 'max' })]);
+    assert.deepEqual(validateWorkflow(unlisted, catalog), [
+      '"Implement" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high).',
     ]);
     const unknown = workflow([agentStep('a', 'Plan', { effort: loose<Step['effort']>('ultra') })]);
-    assert.deepEqual(validateWorkflow(unknown, agents), [
-      '"Plan" uses effort "ultra", which Claude does not accept (available: low, medium, high, xhigh, max).',
+    assert.deepEqual(validateWorkflow(unknown, catalog), [
+      '"Plan" uses effort "ultra", which opus does not accept (available: low, medium, high, xhigh, max).',
     ]);
     const blank = workflow([agentStep('a', 'Plan', { effort: loose<Step['effort']>('') })]);
-    assert.deepEqual(validateWorkflow(blank, agents), [
-      `"Plan" has a blank effort; leave it unset to use Claude's default.`,
+    assert.deepEqual(validateWorkflow(blank, catalog), [
+      '"Plan" has a blank effort; leave it unset to use the harness default.',
     ]);
   });
 
-  it("requires the driver to be one of the agent's drivers", () => {
-    const accepted = workflow([
-      agentStep('a', 'Plan', { driver: 'interactive' }),
-      agentStep('b', 'Implement', { agent: 'codex', driver: 'batch' }),
-    ]);
-    assert.deepEqual(validateWorkflow(accepted, agents), []);
-    const unlisted = workflow([agentStep('a', 'Implement', { agent: 'codex', driver: 'interactive' })]);
-    assert.deepEqual(validateWorkflow(unlisted, agents), [
-      '"Implement" uses driver "interactive", which Codex does not offer (available: batch).',
-    ]);
-    const unknown = workflow([agentStep('a', 'Plan', { driver: loose<Step['driver']>('pty') })]);
-    assert.deepEqual(validateWorkflow(unknown, agents), [
-      '"Plan" uses driver "pty", which Claude does not offer (available: batch, interactive).',
-    ]);
-    const blank = workflow([agentStep('a', 'Plan', { driver: loose<Step['driver']>(' ') })]);
-    assert.deepEqual(validateWorkflow(blank, agents), [
-      `"Plan" has a blank driver; leave it unset to use Claude's default.`,
+  it('a step that needs the Artifact tool is accepted when claude runs the model, refused for a codex-only model', () => {
+    const claude = workflow([agentStep('a', 'Design', { model: 'fable', needs: ['interactive'] })]);
+    assert.deepEqual(validateWorkflow(claude, catalog), []);
+    const codex = workflow([agentStep('a', 'Design', { model: 'gpt-6-astra', needs: ['interactive', 'resume'] })]);
+    assert.deepEqual(validateWorkflow(codex, catalog), [
+      '"Design" needs "interactive", which no harness running gpt-6-astra offers.',
     ]);
   });
 
-  it('ignores the driver on script steps', () => {
-    const input = workflow([scriptStep('a', 'Build', { agent: 'codex', driver: loose<Step['driver']>('pty') })]);
-    assert.deepEqual(validateWorkflow(input, agents), []);
+  it('a need is accepted when any harness running the model offers it', () => {
+    const skill = 'skill:advanced-team-skills';
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Team', { model: 'gpt-6-luna', needs: [skill] })]), catalog), []);
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Team', { model: 'gpt-6-astra', needs: [skill, skill] })]), catalog), [
+      '"Team" needs "skill:advanced-team-skills", which no harness running gpt-6-astra offers.',
+    ]);
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Team', { needs: loose<Step['needs']>('interactive') })]), catalog), [
+      '"Team" has needs that are not a list.',
+    ]);
   });
 
-  it('ignores agent, model and effort on script steps', () => {
+  it('a personal step is refused when no personal account can run its model', () => {
+    const steps = [
+      agentStep('a', 'Plan', { model: 'fable', personal: true }),
+      agentStep('b', 'Implement', { model: 'gpt-6-astra', personal: true }),
+      agentStep('c', 'Review', { model: 'opus', personal: false }),
+    ];
+    assert.deepEqual(validateWorkflow(workflow(steps), catalog), []);
+    // Without claude-personal only the work login runs the anthropic models; chatgpt serves
+    // personal but belongs to another provider.
+    const workOnly: Catalog = { ...catalog, accounts: catalog.accounts.filter((a) => a.id !== 'claude-personal') };
+    assert.deepEqual(validateWorkflow(workflow(steps), workOnly), [
+      '"Plan" is personal, but no personal account can run fable.',
+    ]);
+    const odd = workflow([agentStep('a', 'Plan', { personal: loose<boolean>('yes') })]);
+    assert.deepEqual(validateWorkflow(odd, catalog), ['"Plan" has a personal flag that is not true or false.']);
+  });
+
+  it("a script step's model, effort and flags are not checked", () => {
     const input = workflow([
-      scriptStep('a', 'Build', { agent: 'codex', model: 'opus', effort: loose<Step['effort']>('ultra') }),
+      scriptStep('a', 'Build', { model: 'gpt-9', effort: loose<Step['effort']>('ultra'), needs: ['skill:none'], personal: true }),
+      scriptStep('b', 'Lint', { model: loose<string>(undefined), needs: loose<Step['needs']>('odd') }),
     ]);
-    assert.deepEqual(validateWorkflow(input, agents.slice(0, 1)), []);
+    assert.deepEqual(validateWorkflow(input, { models: [], harnesses: [], accounts: [] }), []);
   });
 
   it('requires a dispatch on agent steps', () => {
     const input = workflow([agentStep('a', 'Plan', { dispatch: ' \n ', script: 'echo ignored' })]);
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       '"Plan" has no dispatch; an agent step needs instructions.',
     ]);
   });
 
   it('requires a script on script steps', () => {
     const input = workflow([scriptStep('a', 'Build', { script: '', dispatch: 'ignored' })]);
-    assert.deepEqual(validateWorkflow(input, agents), ['"Build" has no script; a script step needs bash source.']);
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Build" has no script; a script step needs bash source.']);
   });
 
   it('requires edges to reference existing steps', () => {
@@ -213,7 +260,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review')],
       [edge('a', 'zz', always), edge('yy', 'b', always), edge('xx', 'ww', always)],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'An edge from "Plan" leads to unknown step "zz".',
       'An edge to "Review" comes from unknown step "yy".',
       'An edge from unknown step "xx" leads to unknown step "ww".',
@@ -225,7 +272,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
       [edge('a', 'b', always, 'e'), edge('b', 'c', always, 'e')],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'The edge id "e" is used by 2 edges; edge ids must be unique.',
     ]);
   });
@@ -235,7 +282,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review')],
       [edge('a', 'b', loose<EdgeRule>({ kind: 'sometimes' })), { id: 'x', from: 'b', to: 'a', rule: loose<EdgeRule>(undefined) }],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'The edge from "Plan" to "Review" has unknown rule "sometimes"; it must be always, outcome, fallback or error.',
       'The edge from "Review" to "Plan" has unknown rule "undefined"; it must be always, outcome, fallback or error.',
     ]);
@@ -246,7 +293,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
       [edge('a', 'b', always), edge('a', 'c', always)],
     );
-    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 2 "always" edges; a step may have at most one.']);
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Plan" has 2 "always" edges; a step may have at most one.']);
   });
 
   it('allows at most one fallback edge per step', () => {
@@ -254,7 +301,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
       [edge('a', 'b', outcome('ok')), edge('a', 'b', fallback), edge('a', 'c', fallback)],
     );
-    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 2 "fallback" edges; a step may have at most one.']);
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Plan" has 2 "fallback" edges; a step may have at most one.']);
   });
 
   it('allows at most one error edge per step', () => {
@@ -262,7 +309,7 @@ describe('validateWorkflow', () => {
       [agentStep('a', 'Plan'), agentStep('b', 'Review'), agentStep('c', 'Ship')],
       [edge('a', 'b', always), edge('a', 'b', error), edge('a', 'c', error), edge('a', 'a', error)],
     );
-    assert.deepEqual(validateWorkflow(input, agents), ['"Plan" has 3 "error" edges; a step may have at most one.']);
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Plan" has 3 "error" edges; a step may have at most one.']);
   });
 
   it('allows an always edge only as the step\'s only non-error edge', () => {
@@ -270,19 +317,19 @@ describe('validateWorkflow', () => {
     const message =
       '"Plan" has an "always" edge next to other edges; "always" must be the step\'s only edge apart from "error".';
     const withOutcome = workflow(steps, [edge('a', 'b', always), edge('a', 'c', outcome('done'))]);
-    assert.deepEqual(validateWorkflow(withOutcome, agents), [message]);
+    assert.deepEqual(validateWorkflow(withOutcome, catalog), [message]);
     const withFallback = workflow(steps, [edge('a', 'b', always), edge('a', 'c', fallback)]);
-    assert.deepEqual(validateWorkflow(withFallback, agents), [message]);
+    assert.deepEqual(validateWorkflow(withFallback, catalog), [message]);
     const withError = workflow(steps, [edge('a', 'b', always), edge('a', 'c', error)]);
-    assert.deepEqual(validateWorkflow(withError, agents), []);
+    assert.deepEqual(validateWorkflow(withError, catalog), []);
   });
 
   it('requires outcome labels', () => {
     const steps = [agentStep('a', 'Review'), agentStep('b', 'Ship'), agentStep('c', 'Fix')];
     const one = workflow(steps, [edge('a', 'b', outcome('approved')), edge('a', 'c', outcome('  '))]);
-    assert.deepEqual(validateWorkflow(one, agents), ['"Review" has an outcome edge with no label.']);
+    assert.deepEqual(validateWorkflow(one, catalog), ['"Review" has an outcome edge with no label.']);
     const two = workflow(steps, [edge('a', 'b', outcome('')), edge('a', 'c', loose<EdgeRule>({ kind: 'outcome' }))]);
-    assert.deepEqual(validateWorkflow(two, agents), ['"Review" has 2 outcome edges with no label.']);
+    assert.deepEqual(validateWorkflow(two, catalog), ['"Review" has 2 outcome edges with no label.']);
   });
 
   it('requires outcome labels to be unique per step, ignoring case and spaces', () => {
@@ -293,16 +340,16 @@ describe('validateWorkflow', () => {
       edge('b', 'c', outcome('approved')),
       edge('b', 'a', outcome('rejected')),
     ]);
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       '"Review" has 2 outcome edges labelled "Approved"; outcome labels must be unique (ignoring case).',
     ]);
   });
 
   it('requires the initial step to be null or an existing step', () => {
     const steps = [agentStep('a', 'Plan')];
-    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'a' }), agents), []);
-    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: null }), agents), []);
-    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'gone' }), agents), [
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'a' }), catalog), []);
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: null }), catalog), []);
+    assert.deepEqual(validateWorkflow(workflow(steps, [], { initialStepId: 'gone' }), catalog), [
       'The initial step id "gone" does not match any step.',
     ]);
   });
@@ -312,13 +359,17 @@ describe('validateWorkflow', () => {
       name: '',
       initialStepId: 'nope',
       variables: [],
-      steps: [agentStep('a', 'Plan', { dispatch: '', model: 'gpt-5.5' }), scriptStep('b', 'Build', { script: '' })],
+      steps: [
+        agentStep('a', 'Plan', { dispatch: '', model: 'gpt-6-luna', effort: 'max', needs: ['interactive'] }),
+        scriptStep('b', 'Build', { script: '' }),
+      ],
       edges: [edge('a', 'b', outcome('ok')), edge('a', 'b', outcome('OK'))],
     };
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'The workflow needs a name.',
       '"Plan" has no dispatch; an agent step needs instructions.',
-      '"Plan" uses model "gpt-5.5", which Claude does not offer (available: opus, sonnet).',
+      '"Plan" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high).',
+      '"Plan" needs "interactive", which no harness running gpt-6-luna offers.',
       '"Build" has no script; a script step needs bash source.',
       '"Plan" has 2 outcome edges labelled "ok"; outcome labels must be unique (ignoring case).',
       'The initial step id "nope" does not match any step.',
@@ -334,28 +385,52 @@ describe('validateWorkflow with run variables', () => {
     const input = withVars(
       [
         effortVar,
-        { name: 'reviewer', type: 'agent', default: 'codex', description: 'Who reviews' },
-        { name: 'reviewer_model', type: 'model', default: '' },
+        { name: 'reviewer_model', type: 'model', default: 'gpt-6-astra', description: 'Who reviews' },
         { name: 'task', type: 'string', default: 'Review it.' },
         { name: 'check', type: 'string', default: 'npm test' },
       ],
       [
         agentStep('plan', 'Plan', { bindings: { effort: 'planning_effort' } }),
-        agentStep('review', 'Review', { bindings: { agent: 'reviewer', model: 'reviewer_model', dispatch: 'task' } }),
+        agentStep('review', 'Review', { bindings: { model: 'reviewer_model', dispatch: 'task' } }),
         scriptStep('test', 'Test', { script: '', bindings: { script: 'check' } }),
       ],
     );
-    assert.deepEqual(validateWorkflow(input, agents), []);
+    assert.deepEqual(validateWorkflow(input, catalog), []);
   });
 
-  it('checks the driver against the agent a bound agent resolves to', () => {
+  it('a model variable may default to any catalog model or to the agent default (\'\')', () => {
+    const defaults = ['', ...catalog.models.map((m) => m.id)];
     const input = withVars(
-      [{ name: 'reviewer', type: 'agent', default: 'claude' }],
-      [agentStep('review', 'Review', { driver: 'interactive', bindings: { agent: 'reviewer' } })],
+      defaults.map((value, i) => ({ name: `model_${i}`, type: 'model', default: value })),
+      [],
     );
-    assert.deepEqual(validateWorkflow(input, agents), []);
-    assert.deepEqual(validateWorkflow(input, agents, { reviewer: 'codex' }), [
-      '"Review" uses driver "interactive", which Codex does not offer (available: batch).',
+    assert.deepEqual(validateWorkflow(input, catalog), []);
+    const unknown = withVars([{ name: 'reviewer', type: 'model', default: 'claude' }], []);
+    assert.deepEqual(validateWorkflow(unknown, catalog), [
+      `Variable "reviewer" must name a model the broker offers, not "claude" (available: ${MODELS}).`,
+    ]);
+  });
+
+  it('a step bound to a model variable that is empty has a blank model', () => {
+    const input = withVars(
+      [{ name: 'reviewer', type: 'model', default: '' }],
+      [agentStep('review', 'Review', { bindings: { model: 'reviewer' } })],
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      `"Review" has a blank model; an agent step needs one (available: ${MODELS}). (bound to variable "reviewer")`,
+    ]);
+    assert.deepEqual(validateWorkflow(input, catalog, { reviewer: 'fable' }), []);
+  });
+
+  it('checks needs and effort against the model a bound model resolves to', () => {
+    const input = withVars(
+      [{ name: 'reviewer', type: 'model', default: 'opus' }],
+      [agentStep('review', 'Review', { effort: 'max', needs: ['interactive'], bindings: { model: 'reviewer' } })],
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), []);
+    assert.deepEqual(validateWorkflow(input, catalog, { reviewer: 'gpt-6-astra' }), [
+      '"Review" uses effort "max", which gpt-6-astra does not accept (available: low, medium, high, xhigh).',
+      '"Review" needs "interactive", which no harness running gpt-6-astra offers.',
     ]);
   });
 
@@ -370,7 +445,7 @@ describe('validateWorkflow with run variables', () => {
       ],
       [],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       'Variable 1 has no name.',
       'Variable "2nd-try" has an invalid name; use letters, digits and _, starting with a letter or _.',
       'Variable "cwd" uses a reserved name.',
@@ -382,16 +457,18 @@ describe('validateWorkflow with run variables', () => {
     const input = withVars(
       [
         { name: 'size', type: loose<VariableDef['type']>('number'), default: '3' },
+        { name: 'who', type: loose<VariableDef['type']>('agent'), default: 'claude' },
         { name: 'effort', type: 'effort', default: 'turbo' },
-        { name: 'who', type: 'agent', default: '' },
+        { name: 'model', type: 'model', default: 'gpt-5.5' },
         { name: 'text', type: 'string', default: loose<string>(undefined) },
       ],
       [],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
-      'Variable "size" has unknown type "number"; it must be string, agent, model or effort.',
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      'Variable "size" has unknown type "number"; it must be string, model or effort.',
+      'Variable "who" has unknown type "agent"; it must be string, model or effort.',
       'Variable "effort" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
-      'Variable "who" must name a configured agent, not "" (available: claude, codex).',
+      `Variable "model" must name a model the broker offers, not "gpt-5.5" (available: ${MODELS}).`,
       'Variable "text" has a default that is not text.',
     ]);
   });
@@ -401,12 +478,12 @@ describe('validateWorkflow with run variables', () => {
       [effortVar, { name: 'task', type: 'string', default: 'Go.' }],
       [
         agentStep('plan', 'Plan', {
-          bindings: loose<Step['bindings']>({ effort: 'task', model: 'missing', dispatch: ' ', name: 'task' }),
+          bindings: loose<Step['bindings']>({ effort: 'task', model: 'missing', dispatch: ' ', agent: 'task' }),
         }),
       ],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
-      '"Plan" binds "name", which cannot be bound (bindable: agent, model, effort, dispatch).',
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      '"Plan" binds "agent", which cannot be bound (bindable: model, effort, dispatch).',
       '"Plan" binds model to variable "missing", which the workflow does not declare.',
       '"Plan" binds effort to variable "task" of type string; effort needs a variable of type effort.',
       '"Plan" binds dispatch to a variable with no name.',
@@ -414,8 +491,8 @@ describe('validateWorkflow with run variables', () => {
   });
 
   it('ignores bindings of fields the step kind ignores', () => {
-    const input = withVars([], [scriptStep('a', 'Build', { bindings: { effort: 'nope', agent: 'nope' } })]);
-    assert.deepEqual(validateWorkflow(input, agents), []);
+    const input = withVars([], [scriptStep('a', 'Build', { bindings: { effort: 'nope', model: 'nope' } })]);
+    assert.deepEqual(validateWorkflow(input, catalog), []);
   });
 
   it('checks bound steps as a run with the defaults would dispatch them', () => {
@@ -424,32 +501,36 @@ describe('validateWorkflow with run variables', () => {
         { name: 'impl_effort', type: 'effort', default: 'max' },
         { name: 'task', type: 'string', default: '' },
       ],
-      [agentStep('impl', 'Implement', { agent: 'codex', bindings: { effort: 'impl_effort', dispatch: 'task' } })],
+      [agentStep('impl', 'Implement', { model: 'gpt-6-luna', bindings: { effort: 'impl_effort', dispatch: 'task' } })],
     );
-    assert.deepEqual(validateWorkflow(input, agents), [
+    assert.deepEqual(validateWorkflow(input, catalog), [
       '"Implement" has no dispatch; an agent step needs instructions. (bound to variable "task")',
-      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high). (bound to variable "impl_effort")',
+      '"Implement" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high). (bound to variable "impl_effort")',
     ]);
   });
 });
 
 describe('validateWorkflow with given variable values', () => {
   it('checks bound steps with the given values instead of the defaults', () => {
-    const input = workflow([agentStep('impl', 'Implement', { agent: 'codex', bindings: { effort: 'e' } })], [], {
+    const input = workflow([agentStep('impl', 'Implement', { model: 'gpt-6-luna', bindings: { effort: 'e' } })], [], {
       variables: [{ name: 'e', type: 'effort', default: 'low' }],
     });
-    assert.deepEqual(validateWorkflow(input, agents, { e: 'high' }), []);
-    assert.deepEqual(validateWorkflow(input, agents, { e: 'max' }), [
-      '"Implement" uses effort "max", which Codex does not accept (available: low, medium, high). (bound to variable "e")',
+    assert.deepEqual(validateWorkflow(input, catalog, { e: 'high' }), []);
+    assert.deepEqual(validateWorkflow(input, catalog, { e: 'max' }), [
+      '"Implement" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high). (bound to variable "e")',
     ]);
   });
 });
 
 describe('validateStep', () => {
   it('reports the problems of one step as it would be dispatched', () => {
-    assert.deepEqual(validateStep(agentStep('a', 'Plan', { effort: 'high' }), agents), []);
-    assert.deepEqual(validateStep(agentStep('a', 'Plan', { agent: 'codex', effort: 'max' }), agents), [
-      '"Plan" uses effort "max", which Codex does not accept (available: low, medium, high).',
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { effort: 'high' }), catalog), []);
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { model: 'gpt-6-luna', effort: 'max', personal: true }), catalog), [
+      '"Plan" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high).',
+    ]);
+    const { model: _model, ...unset } = agentStep('a', 'Plan');
+    assert.deepEqual(validateStep(loose<Step>(unset), catalog), [
+      `"Plan" has a blank model; an agent step needs one (available: ${MODELS}).`,
     ]);
   });
 });

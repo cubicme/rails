@@ -9,9 +9,14 @@
 //
 // Steps are checked as a run would dispatch them: bound fields take the value of their
 // variable (the default unless given), and a problem with a bound field names it.
+//
+// An agent step's model, effort and flags are checked against the broker's catalog: the model
+// exists, the effort is one the model has, every need is offered by a harness that runs the
+// model, and a personal step has an account that serves personal and can run the model.
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
-import type { Agent, BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
+import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
+import type { Catalog, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
@@ -20,7 +25,7 @@ const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'
 const SINGLE_RULE_KINDS: EdgeRule['kind'][] = ['always', 'fallback', 'error'];
 
 /** `values` are the variable values the steps are checked with; the declared defaults when absent. */
-export function validateWorkflow(input: WorkflowInput, agents: Agent[], values?: Vars): string[] {
+export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?: Vars): string[] {
   const problems: string[] = [];
   if (isBlank(input.name)) problems.push('The workflow needs a name.');
 
@@ -38,7 +43,7 @@ export function validateWorkflow(input: WorkflowInput, agents: Agent[], values?:
   }
 
   const variables = Array.isArray(input.variables) ? input.variables : [];
-  problems.push(...variableProblems(variables, agents));
+  problems.push(...variableProblems(variables, catalog));
   const vars = values ?? variableDefaults(variables);
 
   input.steps.forEach((step, index) => {
@@ -46,7 +51,7 @@ export function validateWorkflow(input: WorkflowInput, agents: Agent[], values?:
     const binding = bindingProblems(step, label, variables);
     problems.push(...binding.problems);
     const resolved = resolveStep({ ...step, bindings: binding.valid }, vars);
-    for (const { field, text } of stepProblems(resolved, label, agents)) {
+    for (const { field, text } of stepProblems(resolved, label, catalog)) {
       if (field && binding.reported.has(field)) continue;
       const name = field && binding.valid[field];
       problems.push(name ? `${text} (bound to variable "${name}")` : text);
@@ -84,15 +89,15 @@ export function validateContextInput(input: ContextInput): string[] {
  * Problems of one step as it would be dispatched: literal values, bindings ignored.
  * The engine runs it on the step resolved with the run's current variables.
  */
-export function validateStep(step: Step, agents: Agent[]): string[] {
-  return stepProblems(step, stepLabel(step, 0), agents).map((p) => p.text);
+export function validateStep(step: Step, catalog: Catalog): string[] {
+  return stepProblems(step, stepLabel(step, 0), catalog).map((p) => p.text);
 }
 
 // ---------------------------------------------------------------------------
 // Variables
 // ---------------------------------------------------------------------------
 
-function variableProblems(variables: VariableDef[], agents: Agent[]): string[] {
+function variableProblems(variables: VariableDef[], catalog: Catalog): string[] {
   const problems: string[] = [];
   const firstByKey = new Map<string, string>();
   variables.forEach((def, index) => {
@@ -118,7 +123,7 @@ function variableProblems(variables: VariableDef[], agents: Agent[]): string[] {
     } else if (typeof def.default !== 'string') {
       problems.push(`${label} has a default that is not text.`);
     } else {
-      const problem = variableValueProblem(def, def.default, agents);
+      const problem = variableValueProblem(def, def.default, catalog);
       if (problem) problems.push(problem);
     }
   });
@@ -173,16 +178,16 @@ interface StepProblem {
   text: string;
 }
 
-function stepProblems(step: Step, label: string, agents: Agent[]): StepProblem[] {
+function stepProblems(step: Step, label: string, catalog: Catalog): StepProblem[] {
   const problems: StepProblem[] = [];
   if (isBlank(step.name)) problems.push({ text: `${label} has no name.` });
   if (step.kind === 'agent') {
     if (isBlank(step.dispatch)) {
       problems.push({ field: 'dispatch', text: `${label} has no dispatch; an agent step needs instructions.` });
     }
-    problems.push(...agentSettingProblems(step, label, agents));
+    problems.push(...modelProblems(step, label, catalog));
   } else if (step.kind === 'script') {
-    // Agent, model, effort and driver are ignored for script steps, so they are not checked.
+    // Model, effort, personal and needs are ignored for script steps, so they are not checked.
     if (isBlank(step.script)) {
       problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
     }
@@ -192,51 +197,65 @@ function stepProblems(step: Step, label: string, agents: Agent[]): StepProblem[]
   return problems;
 }
 
-function agentSettingProblems(step: Step, label: string, agents: Agent[]): StepProblem[] {
-  const agent = agents.find((a) => a.id === step.agent);
-  if (!agent) {
+/** Model, effort, needs and personal of an agent step, against the broker's catalog. */
+function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem[] {
+  const available = listOrNone(catalog.models.map((m) => m.id));
+  const id: unknown = step.model;
+  if (isBlank(id)) {
+    return [{ field: 'model', text: `${label} has a blank model; an agent step needs one (available: ${available}).` }];
+  }
+  const model = catalog.models.find((m) => m.id === id);
+  if (!model) {
     return [
-      {
-        field: 'agent',
-        text: `${label} uses agent "${String(step.agent)}", which is not configured (available: ${listOrNone(agents.map((a) => a.id))}).`,
-      },
+      { field: 'model', text: `${label} uses model "${String(id)}", which the broker does not offer (available: ${available}).` },
     ];
   }
+
   const problems: StepProblem[] = [];
-  const model: unknown = step.model;
-  if (model !== undefined) {
-    if (isBlank(model)) {
-      problems.push({ field: 'model', text: `${label} has a blank model; leave it unset to use ${agent.label}'s default.` });
-    } else if (!agent.models.some((m) => m.id === model)) {
-      problems.push({
-        field: 'model',
-        text: `${label} uses model "${String(model)}", which ${agent.label} does not offer (available: ${listOrNone(agent.models.map((m) => m.id))}).`,
-      });
-    }
-  }
   const effort: unknown = step.effort;
   if (effort !== undefined) {
     if (isBlank(effort)) {
-      problems.push({ field: 'effort', text: `${label} has a blank effort; leave it unset to use ${agent.label}'s default.` });
-    } else if (!agent.efforts.some((e) => e === effort)) {
+      problems.push({ field: 'effort', text: `${label} has a blank effort; leave it unset to use the harness default.` });
+    } else if (!model.efforts.some((e) => e === effort)) {
       problems.push({
         field: 'effort',
-        text: `${label} uses effort "${String(effort)}", which ${agent.label} does not accept (available: ${listOrNone(agent.efforts)}).`,
+        text: `${label} uses effort "${String(effort)}", which ${model.id} does not accept (available: ${listOrNone(model.efforts)}).`,
       });
     }
   }
-  // No `field`: the driver is a literal, never bound.
-  const driver: unknown = step.driver;
-  if (driver !== undefined) {
-    if (isBlank(driver)) {
-      problems.push({ text: `${label} has a blank driver; leave it unset to use ${agent.label}'s default.` });
-    } else if (!agent.drivers.some((d) => d === driver)) {
-      problems.push({
-        text: `${label} uses driver "${String(driver)}", which ${agent.label} does not offer (available: ${listOrNone(agent.drivers)}).`,
-      });
+
+  // No `field` for needs and personal: they are literals, never bound.
+  const harnesses = catalog.harnesses.filter((h) => Object.hasOwn(h.models, model.id));
+  const needs: unknown = step.needs;
+  if (needs !== undefined) {
+    if (!Array.isArray(needs)) {
+      problems.push({ text: `${label} has needs that are not a list.` });
+    } else {
+      for (const need of new Set<unknown>(needs)) {
+        if (!harnesses.some((h) => h.capabilities.some((c) => c === need))) {
+          problems.push({ text: `${label} needs "${String(need)}", which no harness running ${model.id} offers.` });
+        }
+      }
     }
+  }
+
+  const personal: unknown = step.personal;
+  if (personal !== undefined && typeof personal !== 'boolean') {
+    problems.push({ text: `${label} has a personal flag that is not true or false.` });
+  } else if (personal === true && !personalAccountRuns(catalog, model, harnesses.map((h) => h.id))) {
+    problems.push({ text: `${label} is personal, but no personal account can run ${model.id}.` });
   }
   return problems;
+}
+
+/** True when an account of the model's provider serves personal and lists one of `harnessIds`. */
+function personalAccountRuns(catalog: Catalog, model: Model, harnessIds: string[]): boolean {
+  return catalog.accounts.some(
+    (a) =>
+      a.provider === model.provider &&
+      a.serves.includes('personal') &&
+      a.harnesses.some((id) => harnessIds.includes(id)),
+  );
 }
 
 // ---------------------------------------------------------------------------

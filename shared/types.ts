@@ -11,7 +11,7 @@
 
 export type { Capability, Driver, Effort, HarnessKind, TokenUsage } from './broker';
 export { DRIVERS, EFFORT_LEVELS } from './broker';
-import type { Capability, Driver, Effort, HarnessKind, Runner, TokenUsage } from './broker';
+import type { Capability, Effort, Runner, TokenUsage } from './broker';
 
 // ---------------------------------------------------------------------------
 // Context: the stored seed of a run

@@ -129,9 +129,10 @@ describe('migrateWorkflow', () => {
       { id: 'e5', from: 'check', to: 'review', rule: { kind: 'error' } },
       { id: 'e6', from: 'review', to: 'plan', rule: { kind: 'outcome', label: 'NEEDS_WORK' } },
     ]);
-    // Everything else is untouched apart from the added variables, and the input is not mutated.
-    const { edges: _e, ...rest } = wf;
-    const { edges: _b, ...restBefore } = before;
+    // Everything else is untouched apart from the added variables and the steps' models, and the
+    // input is not mutated.
+    const { edges: _e, steps: _s, ...rest } = wf;
+    const { edges: _b, steps: _t, ...restBefore } = before;
     assert.deepEqual(rest, { ...restBefore, variables: [] });
     assert.deepEqual(raw, before);
   });
@@ -199,11 +200,17 @@ describe('migrateRun', () => {
         stepId: 'plan',
         stepName: 'Plan',
         kind: 'agent',
-        preferredAgent: 'claude',
-        agent: 'claude',
-        allocationReason: 'preferred agent claude has quota',
-        model: 'opus',
-        effort: 'max',
+        runner: {
+          assignmentId: 'legacy',
+          harness: 'claude',
+          kind: 'claude',
+          account: 'claude-work',
+          model: 'opus',
+          harnessModel: 'opus',
+          effort: 'max',
+          driver: 'batch',
+          reason: 'preferred agent claude has quota',
+        },
         context: { vars, artifacts: [] },
         protocol: { outcomes: [], outcomeRequired: false, artifactsDir },
         startedAt: T(2),
@@ -219,9 +226,16 @@ describe('migrateRun', () => {
         stepId: 'review',
         stepName: 'Review & Fix: API v2!',
         kind: 'agent',
-        preferredAgent: 'claude',
-        agent: 'codex',
-        allocationReason: 'claude over quota, using fallback codex',
+        runner: {
+          assignmentId: 'legacy',
+          harness: 'codex',
+          kind: 'codex',
+          account: 'chatgpt',
+          model: 'gpt-6-astra',
+          harnessModel: 'gpt-6-astra',
+          driver: 'batch',
+          reason: 'claude over quota, using fallback codex',
+        },
         context: { vars, artifacts: [art0] },
         // v1 prompts listed outcome labels once, case-insensitively.
         protocol: { outcomes: ['needs_work', 'Approved'], outcomeRequired: true, artifactsDir },
@@ -238,9 +252,6 @@ describe('migrateRun', () => {
         stepId: 'check',
         stepName: 'Check',
         kind: 'script',
-        preferredAgent: 'codex',
-        agent: 'codex',
-        allocationReason: 'script',
         context: { vars, artifacts: [art0, art1] },
         protocol: { outcomes: [], outcomeRequired: false, artifactsDir },
         startedAt: T(6),
@@ -383,5 +394,225 @@ describe('migrateRun', () => {
     for (const bad of [null, [], 'x']) {
       await assert.rejects(migrateRun(bad, artifactsDir), /not a JSON object/);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 7: a step names a model; a record keeps the runner the broker assigned
+// ---------------------------------------------------------------------------
+
+describe('round 7: models instead of agents', () => {
+  /** A workflow as round 6 saved it: v2 edges and variables, steps that name an agent. */
+  function round6Workflow() {
+    return {
+      id: 'w6',
+      name: 'Plan and build',
+      version: 12,
+      initialStepId: 'plan',
+      variables: [
+        { name: 'planning_agent', type: 'agent', default: 'claude', description: 'Who plans' },
+        { name: 'planning_model', type: 'model', default: 'fable' },
+        { name: 'reviewer', type: 'agent', default: 'codex' },
+        { name: 'odd', type: 'agent', default: 'gemini' },
+        { name: 'planning_effort', type: 'effort', default: 'xhigh' },
+      ],
+      steps: [
+        {
+          id: 'plan',
+          name: 'Plan',
+          kind: 'agent',
+          agent: 'claude',
+          model: 'fable',
+          effort: 'xhigh',
+          dispatch: 'Plan it',
+          script: '',
+          bindings: { effort: 'planning_effort', agent: 'planning_agent', model: 'planning_model' },
+          position: { x: 0, y: 0 },
+        },
+        { id: 'design', name: 'Design', kind: 'agent', agent: 'claude', driver: 'interactive', dispatch: 'Draw it', script: '', position: { x: 100, y: 0 } },
+        { id: 'build', name: 'Build', kind: 'agent', agent: 'codex', dispatch: 'Build it', script: '', position: { x: 200, y: 0 } },
+        { id: 'review', name: 'Review', kind: 'agent', agent: 'codex', driver: 'batch', dispatch: 'Review', script: '', bindings: { agent: 'reviewer' }, position: { x: 300, y: 0 } },
+        { id: 'check', name: 'Check', kind: 'script', agent: 'claude', dispatch: '', script: 'npm test', position: { x: 400, y: 0 } },
+      ],
+      edges: [{ id: 'e1', from: 'plan', to: 'design', rule: { kind: 'always' } }],
+      createdAt: T(0),
+      updatedAt: T(1),
+    };
+  }
+
+  const stepOf = (wf: Workflow, id: string) => wf.steps.find((s) => s.id === id)!;
+
+  it('an old claude step without a model now names opus; an old codex step names gpt-6-astra', () => {
+    const raw = round6Workflow();
+    const before = structuredClone(raw);
+    const wf = migrateWorkflow(raw);
+
+    assert.deepEqual(stepOf(wf, 'design').model, 'opus');
+    assert.deepEqual(stepOf(wf, 'build'), {
+      id: 'build',
+      name: 'Build',
+      kind: 'agent',
+      model: 'gpt-6-astra',
+      dispatch: 'Build it',
+      script: '',
+      position: { x: 200, y: 0 },
+    });
+    assert.deepEqual(Object.keys(stepOf(wf, 'build')).slice(0, 4), ['id', 'name', 'kind', 'model'], 'the model takes the place of the agent');
+    // A step that named a model keeps it; a script step maps like any other.
+    assert.equal(stepOf(wf, 'plan').model, 'fable');
+    assert.equal(stepOf(wf, 'check').model, 'opus');
+    for (const step of wf.steps) assert.ok(!('agent' in step) && !('driver' in step), step.id);
+
+    assert.equal(wf.version, 12, 'a migration is not a save');
+    assert.deepEqual(raw, before, 'input not mutated');
+  });
+
+  it('an old step of an unknown agent keeps a blank model for validation to report', () => {
+    const wf = migrateWorkflow({
+      ...round6Workflow(),
+      steps: [
+        { id: 'a', name: 'A', kind: 'agent', agent: 'gemini', dispatch: 'Go', script: '', position: { x: 0, y: 0 } },
+        { id: 'b', name: 'B', kind: 'agent', agent: 'gemini', model: 'gemini-3', dispatch: 'Go', script: '', position: { x: 0, y: 0 } },
+        { id: 'c', name: 'C', kind: 'agent', agent: 'constructor', model: ' ', dispatch: 'Go', script: '', position: { x: 0, y: 0 } },
+      ],
+    });
+    assert.deepEqual(wf.steps.map((s) => s.model), ['', 'gemini-3', '']);
+  });
+
+  it('an old interactive claude step now needs interactive', () => {
+    const wf = migrateWorkflow(round6Workflow());
+    assert.deepEqual(stepOf(wf, 'design').needs, ['interactive']);
+    assert.ok(!('needs' in stepOf(wf, 'review')), 'a batch driver needs nothing');
+
+    const merged = migrateWorkflow({
+      ...round6Workflow(),
+      steps: [
+        { id: 'a', name: 'A', kind: 'agent', agent: 'claude', driver: 'interactive', needs: ['skill:x'], dispatch: 'Go', script: '', position: { x: 0, y: 0 } },
+        { id: 'b', name: 'B', kind: 'agent', agent: 'claude', driver: 'interactive', needs: ['interactive'], dispatch: 'Go', script: '', position: { x: 0, y: 0 } },
+      ],
+    });
+    assert.deepEqual(merged.steps.map((s) => s.needs), [['skill:x', 'interactive'], ['interactive']]);
+  });
+
+  it('an old agent variable becomes a model variable with the mapped default and its bindings follow', () => {
+    const wf = migrateWorkflow(round6Workflow());
+    assert.deepEqual(wf.variables, [
+      { name: 'planning_agent', type: 'model', default: 'opus', description: 'Who plans' },
+      { name: 'planning_model', type: 'model', default: 'fable' },
+      { name: 'reviewer', type: 'model', default: 'gpt-6-astra' },
+      { name: 'odd', type: 'model', default: '' },
+      { name: 'planning_effort', type: 'effort', default: 'xhigh' },
+    ]);
+    // A step that binds its model already drops the agent binding; otherwise the model takes it.
+    assert.deepEqual(stepOf(wf, 'plan').bindings, { effort: 'planning_effort', model: 'planning_model' });
+    assert.deepEqual(stepOf(wf, 'review').bindings, { model: 'reviewer' });
+  });
+
+  it('an old step record shows the harness, the account and the reason it ran with', async () => {
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    // The records as round 6 wrote them: no runner, the agent and what it ran.
+    const [plan, review, check] = migrated.history.map(({ runner: _runner, ...rec }) => rec);
+    const history = [
+      {
+        ...plan,
+        preferredAgent: 'claude',
+        agent: 'claude',
+        allocationReason: 'preferred agent claude has weekly quota left (67/1000 used)',
+        model: 'fable',
+        effort: 'high',
+        driver: 'interactive',
+      },
+      { ...review, preferredAgent: 'codex', agent: 'codex', allocationReason: 'continues step 0', driver: 'batch' },
+      { ...review, agent: 'claude-personal', model: '' },
+      { ...review, agent: 'pi' },
+      { ...check, preferredAgent: 'claude', agent: 'claude', allocationReason: 'script' },
+    ];
+    const raw = { ...migrated, history };
+    const before = structuredClone(raw);
+    const run = await migrateRun(raw, artifactsDir);
+
+    assert.deepEqual(
+      run.history.map((rec) => rec.runner),
+      [
+        {
+          assignmentId: 'legacy',
+          harness: 'claude',
+          kind: 'claude',
+          account: 'claude-work',
+          model: 'fable',
+          harnessModel: 'fable',
+          effort: 'high',
+          driver: 'interactive',
+          reason: 'preferred agent claude has weekly quota left (67/1000 used)',
+        },
+        {
+          assignmentId: 'legacy',
+          harness: 'codex',
+          kind: 'codex',
+          account: 'chatgpt',
+          model: 'gpt-6-astra',
+          harnessModel: 'gpt-6-astra',
+          driver: 'batch',
+          reason: 'continues step 0',
+        },
+        // An unknown agent id is kept as harness and account; its kind follows its name.
+        {
+          assignmentId: 'legacy',
+          harness: 'claude-personal',
+          kind: 'claude',
+          account: 'claude-personal',
+          model: '',
+          harnessModel: '',
+          driver: 'batch',
+          reason: 'legacy',
+        },
+        { assignmentId: 'legacy', harness: 'pi', kind: 'codex', account: 'pi', model: '', harnessModel: '', driver: 'batch', reason: 'legacy' },
+        // A script record gets no runner.
+        undefined,
+      ],
+    );
+    for (const rec of run.history) {
+      for (const key of ['preferredAgent', 'agent', 'allocationReason', 'model', 'effort', 'driver']) {
+        assert.ok(!(key in rec), `${rec.index}: ${key}`);
+      }
+    }
+    assert.deepEqual(Object.keys(run.history[0]).slice(3, 5), ['kind', 'runner'], 'the runner follows the kind');
+    assert.deepEqual(raw, before, 'input not mutated');
+  });
+
+  it("a run's values of an old agent variable name the agent's model", async () => {
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const raw = {
+      ...migrated,
+      workflow: round6Workflow(),
+      variables: { planning_agent: 'codex', planning_model: 'fable', reviewer: 'someone', planning_effort: 'high' },
+      current: { ...migrated.current, vars: { ...migrated.current.vars, planning_agent: 'codex', reviewer: 'claude' } },
+    };
+    const run = await migrateRun(raw, artifactsDir);
+    assert.deepEqual(run.variables, { planning_agent: 'gpt-6-astra', planning_model: 'fable', reviewer: 'someone', planning_effort: 'high' });
+    assert.deepEqual(run.current.vars, { ...migrated.current.vars, planning_agent: 'gpt-6-astra', reviewer: 'opus' });
+    assert.deepEqual(run.workflow, migrateWorkflow(round6Workflow()));
+    assert.equal(run.history, raw.history, 'records in the new shape are not touched');
+    assert.equal(raw.variables.planning_agent, 'codex', 'input not mutated');
+  });
+
+  it('a workflow and a run already in the new shape are returned unchanged (same reference)', async () => {
+    const wf = JSON.parse(JSON.stringify(migrateWorkflow(round6Workflow()))) as Workflow;
+    assert.equal(migrateWorkflow(wf), wf);
+    const fresh: Workflow = {
+      ...wf,
+      steps: [{ id: 'a', name: 'A', kind: 'agent', model: '', effort: 'low', personal: true, needs: ['interactive'], dispatch: 'Go', script: '', position: { x: 0, y: 0 } }],
+    };
+    assert.equal(migrateWorkflow(fresh), fresh);
+
+    const migrated = await migrateRun({ ...v1Run(), workflow: round6Workflow() }, path.join(tmp, 'first'));
+    const run = JSON.parse(JSON.stringify(migrated)) as Run;
+    assert.equal(await migrateRun(run, artifactsDir), run);
+    const withRunner: Run = {
+      ...run,
+      history: [{ ...run.history[0], runner: { ...run.history[0].runner!, assignmentId: 'a-1', reason: 'preference' } }],
+    };
+    assert.equal(await migrateRun(withRunner, artifactsDir), withRunner);
+    assert.equal(existsSync(artifactsDir), false, 'nothing written');
   });
 });
