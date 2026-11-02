@@ -212,8 +212,8 @@ function parseModels(raw: unknown, problems: string[]): { models: ModelConfig[];
 interface DeclaredDrivers {
   /** Every key that is a known driver, valid templates or not. */
   names: Driver[];
-  /** Some driver entry has a `resume` key. */
-  hasResume: boolean;
+  /** Drivers whose entry is an object without a `resume` key. */
+  withoutResume: Driver[];
 }
 
 /**
@@ -228,7 +228,7 @@ function parseDrivers(
   const where = `${at}.drivers`;
   const known = DRIVERS.join(', ');
   const drivers: HarnessConfig['drivers'] = {};
-  const declared: DeclaredDrivers = { names: [], hasResume: false };
+  const declared: DeclaredDrivers = { names: [], withoutResume: [] };
   if (raw === undefined) {
     problems.push(`${where} is missing (expected a non-empty object keyed by: ${known})`);
     return { drivers, declared };
@@ -250,7 +250,7 @@ function parseDrivers(
     }
     checkKeys(entry, DRIVER_KEYS, dAt, problems);
     const { command, resume } = entry;
-    if (resume !== undefined) declared.hasResume = true;
+    if (resume === undefined) declared.withoutResume.push(key);
     let ok = true;
     if (command === undefined) {
       problems.push(`${dAt}.command is missing`);
@@ -291,7 +291,9 @@ function parseDefaultDriver(raw: unknown, declared: DeclaredDrivers, at: string,
 
 /**
  * A harness only claims what it can do: `interactive` needs an interactive driver, and `resume`
- * needs a driver with a resume template. `[]` is a valid list (no capabilities).
+ * needs a resume template on every driver. A need is matched against the capabilities whatever
+ * driver is picked, so a step that needs interactive and resume must get a resume template on the
+ * interactive driver too. `[]` is a valid list (no capabilities).
  */
 function parseCapabilities(raw: unknown, declared: DeclaredDrivers, at: string, problems: string[]): Capability[] {
   const where = `${at}.capabilities`;
@@ -318,8 +320,10 @@ function parseCapabilities(raw: unknown, declared: DeclaredDrivers, at: string, 
     if (capability === 'interactive' && !declared.names.includes('interactive')) {
       problems.push(`${where} lists "interactive" but the harness has no interactive driver`);
     }
-    if (capability === 'resume' && !declared.hasResume) {
-      problems.push(`${where} lists "resume" but none of the harness's drivers has a resume template`);
+    if (capability === 'resume') {
+      for (const driver of declared.withoutResume) {
+        problems.push(`${where} lists "resume" but driver ${driver} has no resume template`);
+      }
     }
     capabilities.push(capability);
   });

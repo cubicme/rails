@@ -103,6 +103,28 @@ test('the same key asked twice returns the same runner, even after the account b
   assert.equal(store.records.length, 1);
 });
 
+test('a replayed key returns its stored assignment even after its model left the catalog', async () => {
+  const { store, broker } = setup();
+  const request: RunnerRequest = { key: 'run-1/0', model: 'gpt-6-luna', effort: 'high', pin: { harness: 'codex', account: 'chatgpt' } };
+  const first = await broker.requestRunner(request);
+
+  // A restart with a broker.json that no longer has the model (nor its harness entry), on the same store.
+  const changed = testConfig();
+  changed.models = changed.models.filter((m) => m.id !== 'gpt-6-luna');
+  delete changed.harnesses.codex.models['gpt-6-luna'];
+  const usage = new FakeUsageReader();
+  const restarted = createBroker({ config: changed, usage, assignments: store, clock: new FixedClock(), ids: new SequenceIds() });
+
+  assert.deepEqual(await restarted.requestRunner(request), first);
+  assert.equal(usage.reads, 0);
+  assert.equal(store.records.length, 1);
+  // A new key with that model is refused as it should be.
+  await assert.rejects(
+    restarted.requestRunner({ ...request, key: 'run-2/0' }),
+    (err: unknown) => err instanceof InvalidRequest && err.problems.includes('unknown model "gpt-6-luna"'),
+  );
+});
+
 test('a none answer is kept too, and the same key gets it again', async () => {
   const { usage, store, broker } = setup();
   usage.set('chatgpt', { unavailableModels: ['gpt-6-astra'] });

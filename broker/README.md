@@ -173,8 +173,8 @@ What each part means:
     contain `{session}`; `command` must not. Placeholders: `{prompt_file}`, `{log_file}`, `{last_message_file}`,
     `{cwd}`, `{model_args}`, and `{session}` in `resume`. These are today's templates from `config.json`, moved.
   - `defaultDriver`: the driver used when the step does not need `interactive`.
-  - `capabilities`: what the harness can do. `interactive` needs an interactive driver; `resume` needs a driver
-    with a `resume` template.
+  - `capabilities`: what the harness can do. `interactive` needs an interactive driver; `resume` needs a
+    `resume` template on every driver.
   - `models`: the models this harness runs. `id` is the name its CLI wants (it may differ from the model id).
     `efforts` are the efforts it accepts for that model, in any order; the broker sorts them from `low` to `max`.
 - `accounts`: the logins. The order is the order of preference.
@@ -243,6 +243,7 @@ Also:
   account.
 - **Pins.** A continuation or a retry pins the harness and the account of the earlier attempt, so the session
   can be resumed. The broker still refuses when that account is exhausted.
+- **Resume.** `resume` means every driver of the harness can continue a session.
 
 ## Where things live
 

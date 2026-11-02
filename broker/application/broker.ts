@@ -68,14 +68,18 @@ export function createBroker(deps: {
     },
 
     async requestRunner(input) {
-      const problems = problemsOf(input, config, catalog);
-      if (problems.length > 0) throw new InvalidRequest(problems);
-      const request = contractFields(input);
+      // Without a key there is nothing to look up, so every problem is reported at once.
+      if (!isObject(input) || !isKey(input.key)) throw new InvalidRequest(problemsOf(input, config, catalog));
+      const key = input.key;
       const requestedAt = clock.now().toISOString();
       return serial(async () => {
-        // The same key gets the same answer, whatever changed since.
-        const stored = await assignments.byKey(request.key);
+        // The same key gets the same answer, whatever changed since: even when broker.json changed
+        // and the stored request would no longer be valid. So the lookup comes before the checks.
+        const stored = await assignments.byKey(key);
         if (stored) return stored.assignment;
+        const problems = problemsOf(input, config, catalog);
+        if (problems.length > 0) throw new InvalidRequest(problems);
+        const request = contractFields(input);
         const decision = decideRunner({ request, catalog, availability: await usage.read() });
         const assignment: Assignment =
           decision.kind === 'runner'
@@ -115,6 +119,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isKey(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 /**
  * Every problem with the request, all at once, so a client fixes them in one go. The request comes
  * from HTTP, so nothing about its shape is trusted. A need no harness has is not a problem here:
@@ -125,7 +133,7 @@ function problemsOf(request: unknown, config: BrokerConfig, catalog: Catalog): s
   const problems: string[] = [];
   const { key, model, effort, personal, needs, pin } = request;
 
-  if (typeof key !== 'string' || key.trim() === '') problems.push('key must be a non-blank string');
+  if (!isKey(key)) problems.push('key must be a non-blank string');
 
   const known = typeof model === 'string' ? catalog.models.find((m) => m.id === model) : undefined;
   if (typeof model !== 'string') problems.push('model must be a string');

@@ -41,7 +41,10 @@ function base(): Raw {
             command: 'claude -p {model_args} < "{prompt_file}"',
             resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"',
           },
-          interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
+          interactive: {
+            command: 'claude-step "{prompt_file}" {model_args}',
+            resume: 'claude-step "{prompt_file}" {model_args} --resume "{session}"',
+          },
         },
         defaultDriver: 'batch',
         capabilities: ['interactive', 'resume'],
@@ -330,7 +333,10 @@ describe('loadBrokerConfig', () => {
           command: 'claude -p {model_args} < "{prompt_file}"',
           resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"',
         },
-        interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
+        interactive: {
+          command: 'claude-step "{prompt_file}" {model_args}',
+          resume: 'claude-step "{prompt_file}" {model_args} --resume "{session}"',
+        },
       });
     });
 
@@ -415,7 +421,26 @@ describe('loadBrokerConfig', () => {
         }),
       );
       assert.match(message, /harnesses\.codex\.capabilities lists "interactive" but the harness has no interactive driver/);
-      assert.match(message, /harnesses\.codex\.capabilities lists "resume" but none of the harness's drivers has a resume template/);
+      assert.match(message, /harnesses\.codex\.capabilities lists "resume" but driver batch has no resume template/);
+    });
+
+    it('rejects resume when any driver has no resume template, with one problem per driver', () => {
+      const one = problems(edit((r) => delete r.harnesses.claude.drivers.interactive.resume));
+      assert.match(one, /harnesses\.claude\.capabilities lists "resume" but driver interactive has no resume template/);
+      assert.doesNotMatch(one, /driver batch has no resume template/);
+      const both = problems(
+        edit((r) => {
+          delete r.harnesses.claude.drivers.batch.resume;
+          delete r.harnesses.claude.drivers.interactive.resume;
+        }),
+      );
+      assert.match(both, /harnesses\.claude\.capabilities lists "resume" but driver batch has no resume template/);
+      assert.match(both, /harnesses\.claude\.capabilities lists "resume" but driver interactive has no resume template/);
+      const withoutResume = edit((r) => {
+        delete r.harnesses.claude.drivers.interactive.resume;
+        r.harnesses.claude.capabilities = ['interactive'];
+      });
+      assert.deepEqual(loadBrokerConfig(write(withoutResume)).harnesses.claude.capabilities, ['interactive']);
     });
 
     it('rejects missing or empty harness models, and a model that is not in models', () => {
