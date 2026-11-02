@@ -93,10 +93,10 @@ describe('renderCommand', () => {
   });
 
   it('inserts values verbatim, without $-pattern or recursive expansion', () => {
-    const odd: AgentInvocation = { promptFile: '/p/my prompt', logFile: '/l/{cwd}', lastMessageFile: '/m/{session}', cwd: '/c' };
+    const plain: AgentInvocation = { promptFile: '/p/my prompt', logFile: '/l/log', lastMessageFile: '/m/last', cwd: '/c' };
     assert.equal(
-      renderCommand('"{prompt_file}" "{log_file}" "{last_message_file}" "{cwd}" {model_args}', odd, "'$&$1$$' {session}", {}, 's'),
-      `"/p/my prompt" "/l/{cwd}" "/m/{session}" "/c" '$&$1$$' {session}`,
+      renderCommand('"{prompt_file}" "{log_file}" "{last_message_file}" "{cwd}" {model_args}', plain, "'$&$1$$' {session} {cwd}", {}, 's'),
+      `"/p/my prompt" "/l/log" "/m/last" "/c" '$&$1$$' {session} {cwd}`,
     );
   });
 
@@ -111,6 +111,11 @@ describe('renderCommand', () => {
       ['/repo/a\\b', 'contains a backslash'],
       ['/repo/a\nb', 'contains a newline'],
       ['/repo/a\rb', 'contains a newline'],
+      ...[';', '&', '|', '<', '>', '(', ')', '{', '}', '*', '?', '[', ']', '~', '!', '#'].map(
+        (c): [string, string] => [`/repo/a${c}b`, 'contains a shell character'],
+      ),
+      ['/tmp; printf INJECTED;#', 'contains a shell character'],
+      ['~/repo', 'contains a shell character'],
     ];
     for (const field of ['promptFile', 'logFile', 'lastMessageFile', 'cwd'] as const) {
       const name = { promptFile: 'prompt_file', logFile: 'log_file', lastMessageFile: 'last_message_file', cwd: 'cwd' }[field];
@@ -148,8 +153,6 @@ describe('renderCommand', () => {
       ['run | tee "{log_file} x"', '{log_file}'],
       ['run -o "x{last_message_file}"', '{last_message_file}'],
       [`run "{prompt_file}' | tee '{log_file}"`, '{prompt_file}'],
-      ['cd ""{cwd}""', '{cwd}'],
-      [`cd ''{cwd}''`, '{cwd}'],
       ['cd \\"{cwd}\\"', '{cwd}'],
       ['cat "$(cat {cwd})"', '{cwd}'],
       ['cd "{cwd}" && ls {cwd}', '{cwd}'],
@@ -172,18 +175,28 @@ describe('renderCommand', () => {
     );
   });
 
-  it('renders a path with a ; or spaces safely inside the quotes', async () => {
-    const odd = path.join(tmp, 'a b; touch pwned; c');
-    await mkdir(odd, { recursive: true });
-    const marker = path.join(tmp, 'pwned');
+  it('renders a path with spaces inside the quotes', async () => {
+    const spaced = path.join(tmp, 'my  repo', 'run 1');
+    await mkdir(spaced, { recursive: true });
     for (const run of [`cd "{cwd}" && pwd # {model_args}`, `cd '{cwd}' && pwd # {model_args}`]) {
       for (const kind of ['claude', 'codex'] as const) {
         const runner = (kind === 'claude' ? claudeRunner : codexRunner)({ command: { run } });
-        const res = spawnSync('bash', ['-c', harnesses.get(kind).command({ ...inv, cwd: odd }, runner)], { encoding: 'utf8', cwd: tmp });
+        const res = spawnSync('bash', ['-c', harnesses.get(kind).command({ ...inv, cwd: spaced }, runner)], { encoding: 'utf8', cwd: tmp });
         assert.equal(res.status, 0, res.stderr);
-        assert.equal(res.stdout, `${odd}\n`, `${kind}: ${run}`);
-        assert.equal(existsSync(marker), false, `${kind}: ${run} ran no command`);
+        assert.equal(res.stdout, `${spaced}\n`, `${kind}: ${run}`);
       }
+    }
+  });
+
+  it('a quote in a comment cannot make an unquoted path look quoted: the path itself is refused', () => {
+    // `# "` opens nothing (it is a comment), so ""{cwd}"" is really unquoted. The template passes the
+    // "{x}" rule; the value is what is refused.
+    const template = `# "\ncd ""{cwd}"" && run < "{prompt_file}" {model_args}`;
+    const cwd = '/tmp; printf INJECTED;#';
+    assert.throws(() => renderCommand(template, { ...inv, cwd }, '', {}), /^Error: unsafe path for \{cwd\}: contains a shell character$/);
+    for (const kind of ['claude', 'codex'] as const) {
+      const runner = (kind === 'claude' ? claudeRunner : codexRunner)({ command: { run: template } });
+      assert.throws(() => harnesses.get(kind).command({ ...inv, cwd }, runner), /^Error: unsafe path for \{cwd\}: contains a shell character$/, kind);
     }
   });
 
@@ -351,6 +364,26 @@ describe('the shipped broker.json templates', () => {
     const templates = Object.values(shipped).flatMap((h) => Object.values(h.drivers).flatMap((d) => [d.command, d.resume ?? '']));
     assert.ok(templates.length >= 6);
     for (const template of templates) assert.doesNotThrow(() => renderCommand(template, inv, '', {}, 'sess-1'), template);
+  });
+
+  it('render a normal path with spaces under every template', () => {
+    const spaced: AgentInvocation = {
+      promptFile: '/Users/me/My Projects/data/runs/r 1/steps/0/prompt.md',
+      logFile: '/Users/me/My Projects/data/runs/r 1/steps/0/log.txt',
+      lastMessageFile: '/Users/me/My Projects/data/runs/r 1/steps/0/last.md',
+      cwd: '/Users/me/My Projects/repo',
+    };
+    const runners = shippedRunners();
+    assert.ok(runners.length >= 3);
+    for (const runner of runners) {
+      const adapter = harnesses.get(runner.kind);
+      for (const cmd of [adapter.command(spaced, runner), adapter.resumeCommand(spaced, runner, session)]) {
+        assert.ok(cmd !== undefined, `${runner.harness} ${runner.driver}`);
+        assert.ok(cmd.includes(`"${spaced.promptFile}"`), cmd);
+        assert.ok(cmd.includes(`"${spaced.logFile}"`), cmd);
+        assert.doesNotMatch(cmd, /\{(prompt_file|log_file|last_message_file|cwd|model_args|session)\}/);
+      }
+    }
   });
 
   it('render with the runner model, the session and no placeholders left over', () => {

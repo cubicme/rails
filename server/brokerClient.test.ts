@@ -207,6 +207,42 @@ describe('createBrokerClient', () => {
     });
   });
 
+  it('a runner answer without the fields the engine uses fails the request with a message naming the key', async () => {
+    const good = runner.kind === 'runner' ? runner.runner : assert.fail('runner fixture');
+    const broken: unknown[] = [
+      {},
+      { ...good, assignmentId: undefined },
+      { ...good, harness: 7 },
+      { ...good, kind: 'gemini' },
+      { ...good, account: null },
+      { ...good, model: undefined },
+      { ...good, harnessModel: undefined },
+      { ...good, driver: 'tmux' },
+      { ...good, env: 'CLAUDE_CONFIG_DIR=/x' },
+      { ...good, env: { CLAUDE_CONFIG_DIR: 1 } },
+      { ...good, command: { resume: 'x {session}' } },
+      { ...good, command: { run: 'x', resume: 3 } },
+      { ...good, modelArgs: undefined },
+      { ...good, reason: undefined },
+      'runner',
+    ];
+    const net = fakeFetch(() => json(200, runner));
+    const client = createBrokerClient(BASE, { fetch: net.fetch });
+    for (const body of broken) {
+      net.handler = () => json(200, { kind: 'runner', runner: body });
+      await assert.rejects(
+        client.requestRunner(request),
+        { message: 'broker: request for runner run-1/0 failed: the answer is not a runner' },
+        JSON.stringify(body),
+      );
+    }
+    // A runner without a resume template, or with fields the contract does not name, is passed on as given.
+    const { resume: _resume, ...noResume } = good.command;
+    const lean = { kind: 'runner', runner: { ...good, command: noResume, extra: 'kept' } };
+    net.handler = () => json(200, lean);
+    assert.deepEqual(await client.requestRunner(request), lean);
+  });
+
   it('a broker that cannot be reached fails the request with a message naming the key', async () => {
     const net = fakeFetch(() => {
       throw refused();

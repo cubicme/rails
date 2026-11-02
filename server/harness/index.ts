@@ -14,60 +14,42 @@ const MODEL_ARGS = '{model_args}';
 /** A resume token goes into the command line inside double quotes, so only these characters are let through. */
 const SESSION_TOKEN = /^[A-Za-z0-9_-]+$/;
 
-/** Path placeholders. Templates put them inside quotes, so a value must not be able to end the quotes or expand. */
+/** Path placeholders. Each must be written as a quoted word of its own, "{x}" or '{x}'. */
 const PATH_PLACEHOLDERS = new Set(['prompt_file', 'log_file', 'last_message_file', 'cwd']);
 const PATH_PLACEHOLDER = /\{(prompt_file|log_file|last_message_file|cwd)\}/g;
 
 /**
- * The quote a template is inside before each of its characters: `'`, `"` or undefined (unquoted).
- * A backslash outside single quotes escapes the next character. Enough to tell whether a
- * placeholder's own quotes really open a quoted word (`""{cwd}""` does not).
- */
-function quoteStates(template: string): (string | undefined)[] {
-  const states: (string | undefined)[] = [];
-  let quote: string | undefined;
-  for (let i = 0; i < template.length; i++) {
-    states[i] = quote;
-    const c = template[i];
-    if (c === '\\' && quote !== "'") {
-      states[i + 1] = quote;
-      i++;
-    } else if (quote === undefined && (c === '"' || c === "'")) {
-      quote = c;
-    } else if (c === quote) {
-      quote = undefined;
-    }
-  }
-  return states;
-}
-
-/**
  * Throws `template must quote {x} ("{x}" or '{x}')` unless every path placeholder in the template
- * is a quoted word of its own: a quote, the placeholder, the same quote, with that quote opening a
- * quoted word. An unquoted path with a `;` or a space would otherwise change the command.
+ * is written as "{x}" or '{x}': the same quote right before and right after it. No comment or
+ * nesting analysis: the value rule (checkPath) is what keeps a path from changing the command.
  */
 function checkTemplateQuotesPaths(template: string): void {
-  const states = quoteStates(template);
   for (const match of template.matchAll(PATH_PLACEHOLDER)) {
     const start = match.index;
     const quote = template[start - 1];
-    const quoted = (quote === '"' || quote === "'") && states[start] === quote && template[start + match[0].length] === quote;
-    if (!quoted) throw new Error(`template must quote ${match[0]} ("${match[0]}" or '${match[0]}')`);
+    if ((quote !== '"' && quote !== "'") || template[start + match[0].length] !== quote) {
+      throw new Error(`template must quote ${match[0]} ("${match[0]}" or '${match[0]}')`);
+    }
   }
 }
 
-/** What makes a path unsafe inside double or single quotes, and why. Spaces are fine. */
-const UNSAFE_IN_QUOTES: [RegExp, string][] = [
+/**
+ * What makes a path value unsafe, and why. Without these a path cannot end its quotes, expand, or
+ * add a command, even where the template's quotes are not what they look like (a quote inside a
+ * comment, say). Spaces are allowed: at worst they split a word, they never add a command.
+ */
+const UNSAFE_IN_PATH: [RegExp, string][] = [
   [/["']/, 'contains a quote'],
   [/\$/, 'contains $'],
   [/`/, 'contains a backtick'],
   [/\\/, 'contains a backslash'],
   [/[\n\r]/, 'contains a newline'],
+  [/[;&|<>(){}*?[\]~!#]/, 'contains a shell character'],
 ];
 
-/** Throws `unsafe path for {<name>}: <reason>` for a path value that could run a command inside the template's quotes. */
+/** Throws `unsafe path for {<name>}: <reason>` for a path value that could change the command. */
 function checkPath(name: string, value: string): string {
-  for (const [pattern, reason] of UNSAFE_IN_QUOTES) {
+  for (const [pattern, reason] of UNSAFE_IN_PATH) {
     if (pattern.test(value)) throw new Error(`unsafe path for {${name}}: ${reason}`);
   }
   return value;
@@ -83,9 +65,10 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
  * single pass, so placeholder-like text inside a value is never expanded again.
  *
  * Paths are refused, never escaped. Before anything is rendered, every path placeholder the
- * template uses must be quoted on its own, "{x}" or '{x}'. A path value is refused when it holds
- * `"`, `'`, `$`, a backtick, `\` or a newline: inside those quotes they could end the quotes or run
- * a command. Anything else, a space or a `;`, stays inside the quotes.
+ * template uses must be written as "{x}" or '{x}'. A path value is refused when it holds a quote,
+ * `$`, a backtick, `\`, a newline or carriage return, or a shell character
+ * (`; & | < > ( ) { } * ? [ ] ~ !` or `#`), so it cannot change the command however the template
+ * quotes it. Spaces are allowed.
  *
  * When `env` has keys, the command is preceded by one line `export K='v' K2='v2'`. Values are
  * single-quoted, so a value can never add a command; a key that is not a plain variable name throws.

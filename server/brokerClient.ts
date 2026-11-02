@@ -6,7 +6,8 @@
 // failed runner request throws `broker: request for runner <key> failed: <reason>`. A report never
 // throws; a failure is logged once. Nothing here logs or quotes a request body.
 
-import type { Assignment, AttemptReport, Catalog, RunnerRequest } from '../shared/broker';
+import { DRIVERS, HARNESS_KINDS } from '../shared/broker';
+import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest } from '../shared/broker';
 import type { BrokerClient } from './interfaces';
 
 const DEFAULT_CATALOG_TTL_MS = 60_000;
@@ -100,8 +101,19 @@ function isCatalog(body: unknown): body is Catalog {
 
 function isAssignment(body: unknown): body is Assignment {
   if (!isObject(body)) return false;
-  if (body.kind === 'runner') return isObject(body.runner);
+  if (body.kind === 'runner') return 'runner' in body;
   return body.kind === 'none' && typeof body.reason === 'string';
+}
+
+/** The runner fields the engine uses, with their types; anything else in the runner is passed on as given. */
+function isRunner(value: unknown): value is Runner {
+  if (!isObject(value)) return false;
+  const strings = ['assignmentId', 'harness', 'account', 'model', 'harnessModel', 'modelArgs', 'reason'] as const;
+  if (!strings.every((field) => typeof value[field] === 'string')) return false;
+  if (!(HARNESS_KINDS as unknown[]).includes(value.kind) || !(DRIVERS as unknown[]).includes(value.driver)) return false;
+  const { env, command } = value;
+  if (!isObject(env) || !Object.values(env).every((v) => typeof v === 'string')) return false;
+  return isObject(command) && typeof command.run === 'string' && (command.resume === undefined || typeof command.resume === 'string');
 }
 
 export function createBrokerClient(url: string, options: BrokerClientOptions = {}): BrokerClient {
@@ -190,6 +202,7 @@ export function createBrokerClient(url: string, options: BrokerClientOptions = {
       if (answer.status !== 200) throw failed(httpReason(answer));
       if (answer.body === NOT_JSON) throw failed('the answer is not JSON');
       if (!isAssignment(answer.body)) throw failed('the answer is not an assignment');
+      if (answer.body.kind === 'runner' && !isRunner(answer.body.runner)) throw failed('the answer is not a runner');
       return answer.body;
     },
 

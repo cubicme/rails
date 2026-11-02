@@ -20,7 +20,9 @@ import type {
   RunnerRequest,
   TokenUsage,
 } from '../../shared/broker';
+import { EFFORT_LEVELS } from '../../shared/broker';
 import { RESERVED_VARS } from '../../shared/types';
+import { BrokerRequestError } from '../brokerClient';
 import type {
   Agent,
   AgentFailure,
@@ -561,7 +563,9 @@ function fakeModelArgs(kind: HarnessKind, harnessModel: string, effort: Effort |
 /**
  * A broker in memory. `requestRunner` records every request. The first answer for a key sticks, as with
  * the broker: it comes from `answers` when the test set one for the key, else from `decide`, and a later
- * change of `answers` does not change it.
+ * change of `answers` does not change it. Before `decide`, a request the broker would refuse (an unknown
+ * model, an effort that is not a level or that no harness accepts for the model) throws a
+ * BrokerRequestError with the broker's problems, as the HTTP client does on a 400; a refusal is not kept.
  */
 export class FakeBrokerClient implements BrokerClient {
   /** What `catalog()` serves and `decide` reads; a test may replace or change it. */
@@ -597,10 +601,29 @@ export class FakeBrokerClient implements BrokerClient {
     this.throwIfFailing();
     let assignment = this.given.get(request.key);
     if (assignment === undefined) {
-      assignment = structuredClone(this.answers.get(request.key) ?? this.decide(request));
+      const set = this.answers.get(request.key);
+      if (set === undefined) {
+        const problems = this.problemsOf(request);
+        if (problems.length > 0) throw new BrokerRequestError(`Invalid runner request: ${problems.join('; ')}`, problems);
+      }
+      assignment = structuredClone(set ?? this.decide(request));
       this.given.set(request.key, assignment);
     }
     return structuredClone(assignment);
+  }
+
+  /** The model and effort problems of broker/application/broker.ts, with its wording. */
+  private problemsOf(request: RunnerRequest): string[] {
+    const problems: string[] = [];
+    const model = this.catalogValue.models.find((m) => m.id === request.model);
+    if (model === undefined) problems.push(`unknown model ${JSON.stringify(request.model)}`);
+    if (request.effort !== undefined) {
+      if (!EFFORT_LEVELS.includes(request.effort)) problems.push(`effort must be one of ${EFFORT_LEVELS.join(', ')}`);
+      else if (model !== undefined && !model.efforts.includes(request.effort)) {
+        problems.push(`no harness accepts effort ${request.effort} for ${model.id}`);
+      }
+    }
+    return problems;
   }
 
   async report(assignmentId: string, report: AttemptReport): Promise<void> {
