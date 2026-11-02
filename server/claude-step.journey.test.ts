@@ -1,6 +1,6 @@
-// User journey for an interactive claude step, end to end below the engine: the shipped
-// config.json interactive driver, the real claude adapter and executor, a real tmux server on a private
-// socket, and the bin/ scripts. Only `claude` is a stub: it plays the Stop hook from its
+// User journey for an interactive claude step, end to end below the engine: a runner with the shipped
+// broker.json interactive driver, the real claude harness adapter and executor, a real tmux server on a
+// private socket, and the bin/ scripts. Only `claude` is a stub: it plays the Stop hook from its
 // --settings file and then, like the real CLI, waits at its prompt until /exit is typed.
 
 import assert from 'node:assert/strict';
@@ -11,12 +11,30 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createAgentRegistry } from './agents/index';
+import type { Runner } from '../shared/broker';
 import { createExecutor } from './executor';
-import type { AgentInvocation, AppConfig } from './interfaces';
+import { createHarnessAdapters } from './harness/index';
+import type { AgentInvocation } from './interfaces';
 
-const shippedConfig: AppConfig = JSON.parse(readFileSync(fileURLToPath(new URL('../config.json', import.meta.url)), 'utf8'));
+const brokerJson = JSON.parse(readFileSync(fileURLToPath(new URL('../broker.json', import.meta.url)), 'utf8'));
 const hasTmux = spawnSync('tmux', ['-V']).status === 0;
+
+/** A work runner on the shipped claude interactive driver, as the broker hands it out, on a model the stub accepts. */
+const runner: Runner = {
+  assignmentId: 'asg-journey',
+  key: 'journey/0',
+  harness: 'claude',
+  kind: 'claude',
+  account: 'claude-work',
+  model: 'haiku',
+  harnessModel: 'haiku',
+  driver: 'interactive',
+  env: {},
+  command: { run: brokerJson.harnesses.claude.drivers.interactive.command, resume: brokerJson.harnesses.claude.drivers.interactive.resume },
+  modelArgs: "--model 'haiku'",
+  reason: 'journey',
+  assignedAt: '2026-11-02T09:00:00.000Z',
+};
 
 const FINAL_MESSAGE = 'FOUND\nOUTCOME: ok';
 
@@ -65,7 +83,7 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
   await Promise.all([mkdir(stubs), mkdir(cwd)]);
   await writeStubClaude(stubs);
 
-  const claude = createAgentRegistry(shippedConfig).get('claude');
+  const claude = createHarnessAdapters().get('claude');
   const executor = createExecutor({ socketName });
   const runId = `journey-${process.pid}`;
   const env = { PATH: `${stubs}:${process.env.PATH}`, STUB_DIR: stubs, STUB_MESSAGE: FINAL_MESSAGE, CLAUDE_STEP_EXIT_DELAY_MS: '200' };
@@ -81,7 +99,7 @@ test('journey: a claude step runs interactively in its tmux window, ends itself 
       cwd,
     };
     await writeFile(inv.promptFile, 'Reply with FOUND or MISSING.\n');
-    await executor.runStep({ runId, stepIndex, stepName: 'Implement', cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, { model: 'haiku', driver: 'interactive' }) });
+    await executor.runStep({ runId, stepIndex, stepName: 'Implement', cwd, stepDir, env: { ...env, ...extraEnv }, command: claude.command(inv, runner) });
     const code = await waitForExit(() => executor.stepExit(stepDir));
     return { inv, code };
   }

@@ -1,59 +1,89 @@
-// Continuation: how an answered step is dispatched again. The continuation is pinned to the
-// asking record (its agent, driver, model and effort; no allocation, because a fallback agent
-// cannot resume another agent's session). It resumes the asking session when the adapter captured
-// a token, the driver has a resume template and the cwd did not move; otherwise it starts fresh
-// and the prompt carries the answer next to the asking step's message. Both paths must work.
+// Continuation and retry: how a step runs again after an earlier attempt. An answered step (a
+// continuation) and a capacity retry are pinned to the earlier attempt's runner: the engine asks the
+// broker again with that runner's harness and account as the pin and its model and effort, so a
+// fresh runner (current templates) lands on the same login and its session can be resumed; the
+// broker still answers none when that account is exhausted. A legacy record without a runner is not
+// pinned. The command resumes the earlier session when the adapter captured a token, the new runner
+// has a resume template, runs on the same harness and account, and the cwd did not move; otherwise it
+// starts fresh and the prompt carries the answer next to the asking step's message. Both paths must work.
 
+import type { Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { ModelSettings, Step, StepRecord } from '../shared/types';
-import type { AgentAdapter, AgentInvocation, PromptInput } from './interfaces';
+import type { Step, StepRecord } from '../shared/types';
+import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
 import type { Continuation } from './requests';
 
-/** The settings the asking step ran with, so the continuation runs on the same model, effort and driver. */
-export function pinnedSettings(asking: Continuation['asking']): ModelSettings {
+/** The runner of an earlier agent attempt, when it has one. */
+function runnerOf(record: StepRecord): StepRecord['runner'] {
+  return record.kind === 'agent' ? record.runner : undefined;
+}
+
+/** The earlier attempt's harness and account; undefined for a script record or a legacy record without a runner. */
+export function pinOf(record: StepRecord): RunnerRequest['pin'] {
+  const runner = runnerOf(record);
+  return runner === undefined ? undefined : { harness: runner.harness, account: runner.account };
+}
+
+/**
+ * The resolved step with the earlier attempt's model and effort in place of whatever the current
+ * variables bind them to, so validating the step checks what will run. personal, needs and every
+ * other field keep their current value. A script record, or one without a runner, leaves the step as it is.
+ */
+export function pinStep(step: Step, pinned: StepRecord): Step {
+  const runner = runnerOf(pinned);
+  if (runner === undefined || step.kind !== 'agent') return step;
+  const { effort: _effort, ...rest } = step;
+  return { ...rest, model: runner.model, ...(runner.effort !== undefined ? { effort: runner.effort } : {}) };
+}
+
+/**
+ * What the engine asks the broker for an agent step: its model, effort, personal flag and needs as
+ * given (absent fields stay absent), pinned to the earlier attempt's harness and account for a
+ * continuation or a retry. `step` is the step to dispatch, so for a pinned dispatch it is already
+ * the pinStep of `pinned`.
+ */
+export function runnerRequest(key: string, step: Step, pinned?: StepRecord): RunnerRequest {
+  const pin = pinned === undefined ? undefined : pinOf(pinned);
   return {
-    ...(asking.model !== undefined ? { model: asking.model } : {}),
-    ...(asking.effort !== undefined ? { effort: asking.effort } : {}),
-    ...(asking.driver !== undefined ? { driver: asking.driver } : {}),
+    key,
+    model: step.model,
+    ...(step.effort !== undefined ? { effort: step.effort } : {}),
+    ...(step.personal !== undefined ? { personal: step.personal } : {}),
+    ...(step.needs !== undefined ? { needs: [...step.needs] } : {}),
+    ...(pin !== undefined ? { pin } : {}),
   };
 }
 
 /**
- * The resolved step with the asking record's agent and settings in place of whatever the current
- * variables bind them to, so validating the continuation checks what it will actually run with.
- * Every other field keeps its current value. Script continuations are left as they are.
+ * The command for an agent continuation running in `inv.cwd` on `runner`: see commandForSession,
+ * with the asking record. `resumed` says which, and decides the prompt's shape.
  */
-export function pinStep(step: Step, asking: Continuation['asking']): Step {
-  if (asking.kind !== 'agent') return step;
-  const { model: _model, effort: _effort, driver: _driver, ...rest } = step;
-  return { ...rest, agent: asking.agent, ...pinnedSettings(asking) };
+export function continuationCommand(
+  adapter: HarnessAdapter,
+  inv: AgentInvocation,
+  runner: Runner,
+  c: Continuation,
+): { command: string; resumed: boolean } {
+  return commandForSession(adapter, inv, runner, c.asking);
 }
 
 /**
- * The command for an agent continuation running in `inv.cwd`: the adapter's resume command when
- * the asking record has a session, ran in the same directory, and the driver can resume; else the
- * fresh command. `resumed` says which, and decides the prompt's shape.
+ * Resumes the earlier attempt `record` when it has a session, ran in the same directory and on the
+ * same harness and account as `runner`, and the runner can resume (the adapter renders its resume
+ * template); otherwise the fresh command. A session never moves to another login or harness.
  */
-export function continuationCommand(
-  adapter: AgentAdapter,
-  inv: AgentInvocation,
-  settings: ModelSettings,
-  c: Continuation,
-): { command: string; resumed: boolean } {
-  return commandForSession(adapter, inv, settings, c.asking);
-}
-
-/** Resume a completed attempt when its session and working directory still match. */
 export function commandForSession(
-  adapter: AgentAdapter,
+  adapter: HarnessAdapter,
   inv: AgentInvocation,
-  settings: ModelSettings,
+  runner: Runner,
   record: StepRecord,
 ): { command: string; resumed: boolean } {
   const { session, context } = record;
+  const earlier = runnerOf(record);
   const sameCwd = inv.cwd === (context.vars[RESERVED_VARS.cwd] ?? '');
-  const resume = session && sameCwd ? adapter.resumeCommand(inv, settings, session) : undefined;
-  return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, settings), resumed: false };
+  const sameLogin = earlier !== undefined && earlier.harness === runner.harness && earlier.account === runner.account;
+  const resume = session && sameCwd && sameLogin ? adapter.resumeCommand(inv, runner, session) : undefined;
+  return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, runner), resumed: false };
 }
 
 /** The prompt's answer section input: the request, its answer and the asking step's message artifact. */

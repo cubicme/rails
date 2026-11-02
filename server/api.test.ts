@@ -3,22 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import express from 'express';
 import type { AnswerInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, StepLog } from '../shared/api';
-import type {
-  Agent,
-  AgentId,
-  AgentUsage,
-  Artifact,
-  Context,
-  ModelSettings,
-  Request,
-  Run,
-  RunContext,
-  Step,
-  StepRecord,
-  Workflow,
-} from '../shared/types';
+import type { Artifact, Context, Request, Run, RunContext, StepRecord, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
-import type { AgentAllocator, AgentCatalog, Collection, RunService, StartRunOptions, Store } from './interfaces';
+import type { Collection, RunService, StartRunOptions, Store } from './interfaces';
+import { FAKE_CATALOG, FakeBrokerClient } from './testing/fakes';
 
 // ---------------------------------------------------------------------------
 // In-memory fakes
@@ -55,55 +43,6 @@ class FakeStore implements Store {
   }
   artifactsDir(runId: string): string {
     return `/fake/runs/${runId}/artifacts`;
-  }
-}
-
-const USAGE: Record<AgentId, AgentUsage> = {
-  claude: { used: 3, quota: 1000, weekStart: '2026-10-12' },
-  codex: { used: 7, quota: 500, weekStart: '2026-10-12' },
-};
-
-class FakeAllocator implements AgentAllocator {
-  async allocate() {
-    return { agent: 'claude' as AgentId, preferred: 'claude' as AgentId, isFallback: false, reason: 'preferred' };
-  }
-  async recordUsage(): Promise<void> {}
-  async usage() {
-    return structuredClone(USAGE);
-  }
-}
-
-const AGENTS: Agent[] = [
-  {
-    id: 'claude',
-    label: 'Claude Code',
-    drivers: ['batch', 'interactive'],
-    defaultDriver: 'batch',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    models: [{ id: 'sonnet' }, { id: 'opus', label: 'Opus' }],
-  },
-  {
-    id: 'codex',
-    label: 'Codex',
-    drivers: ['batch'],
-    defaultDriver: 'batch',
-    efforts: ['low', 'medium', 'high', 'xhigh'],
-    models: [{ id: 'gpt-5.5' }],
-  },
-];
-
-class FakeCatalog implements AgentCatalog {
-  all(): Agent[] {
-    return structuredClone(AGENTS);
-  }
-  get(id: AgentId): Agent | undefined {
-    return this.all().find((a) => a.id === id);
-  }
-  settingsFor(step: Step, agent: AgentId): ModelSettings {
-    const settings: ModelSettings = {};
-    if (step.model && agent === step.agent) settings.model = step.model;
-    if (step.effort && this.get(agent)?.efforts.includes(step.effort)) settings.effort = step.effort;
-    return settings;
   }
 }
 
@@ -207,8 +146,8 @@ function makeWorkflow(over: Partial<Workflow> = {}): Workflow {
     initialStepId: 'implement',
     variables: [],
     steps: [
-      { id: 'implement', name: 'Implement', kind: 'agent', agent: 'claude', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
-      { id: 'review', name: 'Review', kind: 'agent', agent: 'codex', dispatch: 'Check it', script: '', position: { x: 200, y: 0 } },
+      { id: 'implement', name: 'Implement', kind: 'agent', model: 'opus', dispatch: 'Do it', script: '', position: { x: 0, y: 0 } },
+      { id: 'review', name: 'Review', kind: 'agent', model: 'gpt-6-astra', dispatch: 'Check it', script: '', position: { x: 200, y: 0 } },
     ],
     edges: [{ id: 'e1', from: 'implement', to: 'review', rule: { kind: 'always' } }],
     createdAt: T0,
@@ -235,9 +174,16 @@ function makeRecord(over: Partial<StepRecord>): StepRecord {
     stepId: 'implement',
     stepName: 'Implement',
     kind: 'agent',
-    preferredAgent: 'claude',
-    agent: 'claude',
-    allocationReason: 'preferred',
+    runner: {
+      assignmentId: 'asg-1',
+      harness: 'claude',
+      kind: 'claude',
+      account: 'claude-work',
+      model: 'opus',
+      harnessModel: 'claude-opus-5-5',
+      driver: 'batch',
+      reason: 'preferred: claude on claude-work',
+    },
     context: makeCurrent(),
     protocol: { outcomes: [], outcomeRequired: false, artifactsDir: '/fake/runs/run-1/artifacts' },
     startedAt: T0,
@@ -304,12 +250,11 @@ interface Reply<T = any> {
 
 async function setup(t: TestContext) {
   const store = new FakeStore();
-  const allocator = new FakeAllocator();
-  const catalog = new FakeCatalog();
+  const broker = new FakeBrokerClient();
   const runs = new FakeRuns(store);
   const app = express();
   app.use(express.json({ limit: '2mb' }));
-  app.use('/api', createApi({ store, allocator, catalog, runs }));
+  app.use('/api', createApi({ store, broker, runs }));
   app.use(apiErrorHandler);
 
   const server = app.listen(0);
@@ -332,7 +277,7 @@ async function setup(t: TestContext) {
     return { status: res.status, body: parsed, text, type, headers: res.headers };
   }
 
-  return { store, runs, call };
+  return { store, runs, broker, call };
 }
 
 function assertError(reply: Reply, status: number, pattern?: RegExp): void {
@@ -359,21 +304,53 @@ function assertInvalid(reply: Reply, status = 400, label = ''): string[] {
 }
 
 // ---------------------------------------------------------------------------
-// Agents
+// The broker
 // ---------------------------------------------------------------------------
 
-test('agents: GET /agents returns the catalog', async (t) => {
+test('the agent routes are gone: models, harnesses, accounts and usage are the broker\'s', async (t) => {
   const { call } = await setup(t);
-  const reply = await call<Agent[]>('GET', '/agents');
-  assert.equal(reply.status, 200);
-  assert.deepEqual(reply.body, AGENTS);
+  assertError(await call('GET', '/agents'), 404, /No route for GET \/api\/agents/);
+  assertError(await call('GET', '/agents/usage'), 404, /No route for GET \/api\/agents\/usage/);
 });
 
-test('agents: GET /agents/usage returns allocator usage', async (t) => {
-  const { call } = await setup(t);
-  const reply = await call('GET', '/agents/usage');
-  assert.equal(reply.status, 200);
-  assert.deepEqual(reply.body, USAGE);
+test("the API validates a workflow against the broker's catalog and answers 503 when the broker cannot be read", async (t) => {
+  const { call, store, broker } = await setup(t);
+  await store.contexts.put(makeContext());
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const onFable = { ...input, steps: [{ ...implement, model: 'fable' }, review] };
+
+  // A model the catalog has is accepted; once the broker drops it, the same workflow is refused, naming it.
+  const created = await call<Workflow>('POST', '/workflows', onFable);
+  assert.equal(created.status, 201, created.text);
+  broker.catalogValue = { ...structuredClone(FAKE_CATALOG), models: FAKE_CATALOG.models.filter((m) => m.id !== 'fable') };
+  const refused = await call('POST', '/workflows', onFable);
+  const problems = assertInvalid(refused, 400, 'fable gone');
+  assert.ok(problems.some((p) => p.includes('Implement') && p.includes('fable')), String(problems));
+  const stale = await call('POST', '/runs', { workflowId: created.body.id, contextId: 'ctx-1', request: '' });
+  assertInvalid(stale, 409, 'a saved workflow on a model the broker dropped');
+
+  // A broker that cannot be read: every route that checks against the catalog answers 503.
+  const quiet = console.error;
+  console.error = () => {};
+  t.after(() => {
+    console.error = quiet;
+  });
+  broker.catalogValue = structuredClone(FAKE_CATALOG);
+  broker.down = new Error('broker: catalog read failed: fetch failed (ECONNREFUSED)');
+  for (const [method, route, body] of [
+    ['POST', '/workflows', input],
+    ['PUT', `/workflows/${created.body.id}`, input],
+    ['POST', '/runs', { workflowId: created.body.id, contextId: 'ctx-1', request: '' }],
+  ] as const) {
+    const reply = await call(method, route, body);
+    assertError(reply, 503, /^broker unavailable: broker: catalog read failed: fetch failed \(ECONNREFUSED\)$/);
+    assert.equal(reply.body.problems, undefined);
+  }
+  // A malformed body is refused before the broker is asked; reads never need it.
+  assertMalformed(await call('POST', '/workflows', { name: 3 }), /name must be a string/);
+  assert.equal((await call('GET', `/workflows/${created.body.id}`)).status, 200);
+  assert.equal((await call('GET', '/workflows')).body.length, 1, 'nothing was saved while the broker was down');
 });
 
 // ---------------------------------------------------------------------------
@@ -446,13 +423,14 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['step not an object', { ...base, steps: ['implement', step1] }, /steps\[0\] must be an object/],
     ['missing step id', { ...base, steps: [{ ...step0, id: '' }, step1] }, /steps\[0\]\.id must be a non-empty string/],
     ['kind not a string', { ...base, steps: [{ ...step0, kind: 1 }, step1] }, /steps\[0\]\.kind must be a string/],
-    ['missing agent', { ...base, steps: [{ ...step0, agent: undefined }, step1] }, /steps\[0\]\.agent must be a string/],
     ['missing dispatch', { ...base, steps: [{ ...step0, dispatch: undefined }, step1] }, /steps\[0\]\.dispatch must be a string/],
     ['missing script', { ...base, steps: [{ ...step0, script: null }, step1] }, /steps\[0\]\.script must be a string/],
     ['bad position', { ...base, steps: [{ ...step0, position: { x: '1', y: 2 } }, step1] }, /steps\[0\]\.position/],
     ['model not a string', { ...base, steps: [{ ...step0, model: 5 }, step1] }, /steps\[0\]\.model must be a string/],
     ['effort not a string', { ...base, steps: [step0, { ...step1, effort: ['high'] }] }, /steps\[1\]\.effort must be a string/],
-    ['driver not a string', { ...base, steps: [{ ...step0, driver: true }, step1] }, /steps\[0\]\.driver must be a string/],
+    ['personal not a boolean', { ...base, steps: [{ ...step0, personal: 'yes' }, step1] }, /steps\[0\]\.personal must be true or false/],
+    ['needs not a list', { ...base, steps: [step0, { ...step1, needs: 'interactive' }] }, /steps\[1\]\.needs must be a list of strings/],
+    ['need not a string', { ...base, steps: [step0, { ...step1, needs: ['resume', 3] }] }, /steps\[1\]\.needs\[1\] must be a string/],
     ['edge not an object', { ...base, edges: [null] }, /edges\[0\] must be an object/],
     ['edge from not a string', { ...base, edges: [{ ...edge0, from: 3 }] }, /edges\[0\]\.from must be a step id/],
     ['v1 edge with outcome', { ...base, edges: [{ id: 'e1', from: 'implement', to: 'review', outcome: '' }] }, /edges\[0\]\.rule must be an object whose kind is one of: always, outcome, fallback, error/],
@@ -483,11 +461,12 @@ test('workflows: definitions that break the rules get 400 with problems from val
   const cases: Array<[string, unknown, string?]> = [
     ['blank name', { ...base, name: '  ' }],
     ['unknown kind', { ...base, steps: [{ ...implement, kind: 'human' }, review] }, 'Implement'],
-    ['unknown agent', { ...base, steps: [{ ...implement, agent: 'gpt' }, review] }, 'Implement'],
-    ['model of another agent', { ...base, steps: [{ ...implement, model: 'gpt-5.5' }, review] }, 'Implement'],
+    ['model the broker does not know', { ...base, steps: [{ ...implement, model: 'gpt-5.5' }, review] }, 'Implement'],
     ['model with shell syntax', { ...base, steps: [{ ...implement, model: '$(curl evil)' }, review] }, 'Implement'],
-    ['effort the agent does not list', { ...base, steps: [implement, { ...review, effort: 'max' }] }, 'Review'],
+    ['agent step without a model', { ...base, steps: [{ ...implement, model: '' }, review] }, 'Implement'],
+    ['effort the model does not have', { ...base, steps: [implement, { ...review, effort: 'max' }] }, 'Review'],
     ['unknown effort', { ...base, steps: [{ ...implement, effort: 'extreme' }, review] }, 'Implement'],
+    ['a need no harness of the model offers', { ...base, steps: [implement, { ...review, needs: ['interactive'] }] }, 'Review'],
     ['agent step without dispatch', { ...base, steps: [{ ...implement, dispatch: '  ' }, review] }, 'Implement'],
     ['blank step name', { ...base, steps: [{ ...implement, name: ' ' }, review] }],
     ['duplicate step id', { ...base, steps: [implement, { ...review, id: implement.id }] }],
@@ -519,7 +498,7 @@ test('workflows: definitions that break the rules get 400 with problems from val
 
   const created = await call<Workflow>('POST', '/workflows', base);
   assert.equal(created.status, 201, created.text);
-  const bad = await call('PUT', `/workflows/${created.body.id}`, { ...base, steps: [implement, { ...review, model: 'opus' }] });
+  const bad = await call('PUT', `/workflows/${created.body.id}`, { ...base, steps: [implement, { ...review, model: 'gpt-9' }] });
   assertInvalid(bad, 400, 'PUT');
   assert.equal((await call<Workflow>('GET', `/workflows/${created.body.id}`)).body.version, 1);
 });
@@ -622,36 +601,33 @@ test('workflows: edges keep only their rule, and outcome labels are trimmed', as
   ]);
 });
 
-test('workflows: keeps a listed model and effort, and treats blank ones as the agent default', async (t) => {
+test('workflows: keeps the model, effort, personal flag and needs trimmed; a blank effort is the harness default', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();
   const [implement, review] = input.steps;
   const created = await call<Workflow>('POST', '/workflows', {
     ...input,
-    steps: [{ ...implement, model: ' opus ', effort: 'max' }, { ...review, model: '', effort: null }],
+    steps: [
+      { ...implement, model: ' opus ', effort: 'max', personal: true, needs: [' interactive ', ''] },
+      { ...review, effort: null, personal: false, needs: [], agent: 'codex', driver: 'batch' },
+    ],
   });
   assert.equal(created.status, 201, created.text);
-  assert.equal(created.body.steps[0].model, 'opus');
-  assert.equal(created.body.steps[0].effort, 'max');
-  assert.ok(!('model' in created.body.steps[1]) && !('effort' in created.body.steps[1]));
+  const [saved, plain] = created.body.steps;
+  assert.deepEqual([saved.model, saved.effort, saved.personal, saved.needs], ['opus', 'max', true, ['interactive']]);
+  assert.equal(plain.model, 'gpt-6-astra');
+  for (const key of ['effort', 'personal', 'needs', 'agent', 'driver']) {
+    assert.ok(!(key in plain), `${key}: ${JSON.stringify(plain)}`);
+  }
 });
 
-test('workflows: keeps a driver the agent lists, treats a blank one as the default, and refuses one it does not list', async (t) => {
+test('workflows: a script step needs no model', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();
-  const [implement, review] = input.steps;
-  const created = await call<Workflow>('POST', '/workflows', {
-    ...input,
-    steps: [{ ...implement, driver: ' interactive ' }, { ...review, driver: '' }],
-  });
+  const check = { id: 'check', name: 'Check', kind: 'script', dispatch: '', script: 'npm test', position: { x: 0, y: 0 } };
+  const created = await call<Workflow>('POST', '/workflows', { ...input, steps: [...input.steps, check] });
   assert.equal(created.status, 201, created.text);
-  assert.equal(created.body.steps[0].driver, 'interactive');
-  assert.ok(!('driver' in created.body.steps[1]), JSON.stringify(created.body.steps[1]));
-
-  // codex has no interactive driver.
-  const refused = await call('POST', '/workflows', { ...input, steps: [implement, { ...review, driver: 'interactive' }] });
-  const problems = assertInvalid(refused, 400, 'codex interactive');
-  assert.ok(problems.some((p) => p.includes('Review') && p.includes('interactive')), String(problems));
+  assert.equal(created.body.steps[2].model, '', 'a step always carries the key');
 });
 
 // ---------------------------------------------------------------------------
@@ -886,7 +862,7 @@ test('runs: step prompt returns PromptText for agent steps only', async (t) => {
     makeRun({
       history: [
         makeRecord({ index: 0 }),
-        makeRecord({ index: 1, stepId: 'review', stepName: 'Check', kind: 'script', allocationReason: 'script', status: 'running' }),
+        makeRecord({ index: 1, stepId: 'review', stepName: 'Check', kind: 'script', runner: undefined, status: 'running' }),
       ],
     }),
   );

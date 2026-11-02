@@ -8,6 +8,8 @@ import { createClaudeAdapter } from './claude';
 import { createCodexAdapter } from './codex';
 import { singleQuote } from './shell';
 
+export { createScriptRunner } from './script';
+
 const PLACEHOLDER = /\{(prompt_file|log_file|last_message_file|cwd|model_args|session)\}/g;
 const MODEL_ARGS = '{model_args}';
 

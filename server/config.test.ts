@@ -16,39 +16,8 @@ function write(content: unknown): string {
   return file;
 }
 
-type RawAgent = Record<string, unknown>;
-
-function valid(claude: RawAgent = {}, codex: RawAgent = {}): Record<string, unknown> {
-  return {
-    port: 3001,
-    tickMs: 2000,
-    maxStepsPerRun: 30,
-    agents: {
-      // `undefined` values vanish in JSON.stringify, so a patch can remove a field.
-      claude: {
-        label: 'Claude Code',
-        drivers: {
-          batch: { command: 'claude -p {model_args} < "{prompt_file}"', resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"' },
-          interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
-        },
-        defaultDriver: 'batch',
-        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-        models: ['sonnet', { id: 'opus', label: 'Opus' }],
-        weeklyQuota: 10,
-        ...claude,
-      },
-      codex: {
-        label: 'Codex',
-        drivers: { batch: { command: 'codex exec {model_args} - < "{prompt_file}"' } },
-        defaultDriver: 'batch',
-        efforts: ['low', 'medium', 'high', 'xhigh'],
-        models: ['gpt-5.5'],
-        weeklyQuota: 10,
-        ...codex,
-      },
-    },
-    fallback: { claude: 'codex', codex: 'claude' },
-  };
+function valid(): Record<string, unknown> {
+  return { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } };
 }
 
 /** The problems loadConfig reports for `raw`; fails the test when it loads. */
@@ -64,16 +33,17 @@ function problems(raw: unknown): string {
 describe('loadConfig', () => {
   it('loads the shipped config.json', () => {
     const config = loadConfig(fileURLToPath(new URL('../config.json', import.meta.url)));
-    assert.equal(config.agents.claude.label, 'Claude Code');
-    assert.ok(config.agents.claude.efforts.includes('max'));
-    assert.ok(!config.agents.codex.efforts.includes('max'));
-    assert.ok(config.agents.codex.models.length > 0);
-    assert.deepEqual(Object.keys(config.agents.claude.drivers), ['batch', 'interactive']);
-    assert.equal(config.agents.claude.defaultDriver, 'batch');
-    assert.match(config.agents.claude.drivers.batch?.resume ?? '', /--resume "\{session\}"/);
-    assert.deepEqual(Object.keys(config.agents.codex.drivers), ['batch']);
-    assert.equal(config.onRequest, undefined);
-    assert.deepEqual(config.broker, { url: 'http://127.0.0.1:3002/broker' });
+    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } });
+  });
+
+  it('config.json with agents or fallback is refused with a pointer to broker.json', () => {
+    const agents = { claude: { label: 'Claude Code', drivers: { batch: { command: 'claude -p' } }, weeklyQuota: 10 } };
+    const both = problems({ ...valid(), agents, fallback: { claude: 'codex' } });
+    assert.match(both, /agents moved to broker\.json/);
+    assert.match(both, /fallback moved to broker\.json/);
+    assert.match(problems({ ...valid(), agents: {} }), /agents moved to broker\.json: .*remove agents from config\.json/);
+    assert.match(problems({ ...valid(), fallback: null }), /fallback moved to broker\.json: .*remove fallback from config\.json/);
+    assert.doesNotMatch(problems({ ...valid(), agents }), /fallback/, 'only what is there is named');
   });
 
   it('the default broker is the local broker', () => {
@@ -142,158 +112,29 @@ describe('loadConfig', () => {
     assert.match(problems({ ...valid(), broker: {} }), /broker\.url is missing \(expected an http or https URL on this machine/);
   });
 
-  it('keeps drivers, their resume templates and the default driver', () => {
-    const config = loadConfig(write(valid()));
-    assert.deepEqual(config.agents.claude.drivers, {
-      batch: { command: 'claude -p {model_args} < "{prompt_file}"', resume: 'claude -p {model_args} --resume "{session}" < "{prompt_file}"' },
-      interactive: { command: 'claude-step "{prompt_file}" {model_args}' },
-    });
-    assert.equal(config.agents.claude.defaultDriver, 'batch');
-    assert.equal(loadConfig(write(valid({ defaultDriver: 'interactive' }))).agents.claude.defaultDriver, 'interactive');
-  });
-
-  it('rejects the old command key and names drivers', () => {
-    const message = problems(valid({ command: 'claude -p' }));
-    assert.match(
-      message,
-      /agents\.claude\.command is no longer supported; move it to agents\.claude\.drivers\.<driver>\.command \(drivers: batch, interactive\)/,
-    );
-  });
-
-  it('rejects missing, empty or non-object drivers', () => {
-    assert.match(problems(valid({ drivers: undefined })), /agents\.claude\.drivers is missing/);
-    assert.match(problems(valid({ drivers: {} })), /agents\.claude\.drivers must be a non-empty object/);
-    assert.match(problems(valid({}, { drivers: ['batch'] })), /agents\.codex\.drivers must be a non-empty object/);
-  });
-
-  it('rejects an unknown driver key and a driver that is not an object', () => {
-    const message = problems(valid({}, { drivers: { batch: { command: 'codex' }, tmux: { command: 'x' }, interactive: 'codex' } }));
-    assert.match(message, /agents\.codex\.drivers\.tmux is not a known driver \(expected one of: batch, interactive\)/);
-    assert.match(message, /agents\.codex\.drivers\.interactive must be an object with a command \(got "codex"\)/);
-  });
-
-  it('rejects a missing or blank driver command, and {session} in a command', () => {
-    assert.match(problems(valid({}, { drivers: { batch: {} } })), /agents\.codex\.drivers\.batch\.command is missing/);
-    assert.match(problems(valid({}, { drivers: { batch: { command: ' ' } } })), /agents\.codex\.drivers\.batch\.command must be a non-empty string/);
-    assert.match(
-      problems(valid({}, { drivers: { batch: { command: 'codex --resume {session}' } } })),
-      /agents\.codex\.drivers\.batch\.command must not use \{session\}; only a resume template gets it/,
-    );
-  });
-
-  it('rejects a resume template that is blank or has no {session}', () => {
-    assert.match(
-      problems(valid({}, { drivers: { batch: { command: 'codex', resume: 'codex resume' } } })),
-      /agents\.codex\.drivers\.batch\.resume has no \{session\} placeholder/,
-    );
-    assert.match(
-      problems(valid({}, { drivers: { batch: { command: 'codex', resume: '' } } })),
-      /agents\.codex\.drivers\.batch\.resume must be a non-empty string when given/,
-    );
-  });
-
-  it('rejects a missing default driver, or one the agent does not have', () => {
-    assert.match(
-      problems(valid({ defaultDriver: undefined })),
-      /agents\.claude\.defaultDriver is missing \(expected one of its drivers: batch, interactive\)/,
-    );
-    assert.match(
-      problems(valid({}, { defaultDriver: 'interactive' })),
-      /agents\.codex\.defaultDriver must be one of its drivers: batch \(got "interactive"\)/,
-    );
-  });
-
   it('keeps an onRequest command and rejects a blank one', () => {
     assert.equal(loadConfig(write({ ...valid(), onRequest: 'terminal-notifier -message "$WF_REQUEST_TITLE"' })).onRequest, 'terminal-notifier -message "$WF_REQUEST_TITLE"');
     assert.match(problems({ ...valid(), onRequest: ' ' }), /onRequest must be a non-empty string when given \(got " "\)/);
     assert.match(problems({ ...valid(), onRequest: 3 }), /onRequest must be a non-empty string when given/);
   });
 
-  it('keeps label, efforts and models, and normalizes model objects', () => {
-    const config = loadConfig(
-      write(valid({ models: ['sonnet', { id: 'opus', label: 'Opus', extra: true }, { id: 'fable' }] })),
-    );
-    assert.equal(config.agents.codex.label, 'Codex');
-    assert.deepEqual(config.agents.codex.efforts, ['low', 'medium', 'high', 'xhigh']);
-    assert.deepEqual(config.agents.claude.models, ['sonnet', { id: 'opus', label: 'Opus' }, { id: 'fable' }]);
-    assert.deepEqual(config.fallback, { claude: 'codex', codex: 'claude' });
+  it('defaults port, tickMs, maxStepsPerRun and the broker', () => {
+    const config = loadConfig(write({}));
+    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } });
   });
 
-  it('defaults port, tickMs and maxStepsPerRun and allows no fallback', () => {
-    const raw = valid();
-    for (const key of ['port', 'tickMs', 'maxStepsPerRun', 'fallback']) delete raw[key];
-    const config = loadConfig(write(raw));
-    assert.equal(config.port, 3001);
-    assert.equal(config.tickMs, 2000);
-    assert.equal(config.maxStepsPerRun, 30);
-    assert.deepEqual(config.fallback, {});
-  });
-
-  it('rejects a missing or empty models list', () => {
-    assert.match(problems(valid({ models: undefined })), /agents\.claude\.models is missing/);
-    assert.match(problems(valid({}, { models: [] })), /agents\.codex\.models must be a non-empty list/);
-  });
-
-  it('rejects an effort outside EFFORT_LEVELS', () => {
-    const message = problems(valid({}, { efforts: ['low', 'ultra'] }));
-    assert.match(message, /agents\.codex\.efforts\[1\] must be one of: low, medium, high, xhigh, max \(got "ultra"\)/);
-  });
-
-  it('rejects missing, empty or repeated efforts', () => {
-    assert.match(problems(valid({ efforts: undefined })), /agents\.claude\.efforts is missing/);
-    assert.match(problems(valid({ efforts: [] })), /agents\.claude\.efforts must be a non-empty list/);
-    assert.match(problems(valid({ efforts: ['high', 'high'] })), /agents\.claude\.efforts lists "high" more than once/);
-  });
-
-  it('rejects duplicate model ids, within an agent and across agents', () => {
-    assert.match(
-      problems(valid({ models: ['opus', { id: 'opus', label: 'Opus again' }] })),
-      /agents\.claude\.models lists "opus" more than once/,
-    );
-    assert.match(
-      problems(valid({}, { models: ['gpt-5.5', 'sonnet'] })),
-      /agents\.codex\.models\[1\] "sonnet" is already a model of agents\.claude/,
-    );
-  });
-
-  it('rejects model entries that are not a safe id or an { id, label } object', () => {
-    for (const bad of [42, null, { label: 'no id' }, '', 'op us', '-m', "o'pus", '$(id)', 'a'.repeat(101)]) {
-      assert.match(problems(valid({ models: [bad] })), /agents\.claude\.models\[0\]/, JSON.stringify(bad));
-    }
-    assert.match(problems(valid({ models: [{ id: 'opus', label: '' }] })), /models\[0\]\.label must be a non-empty string/);
-  });
-
-  it('accepts aliases and full model ids', () => {
-    const models = ['opus', 'claude-opus-5-5', 'claude-opus-5-5[1m]', 'openai/gpt-5:latest'];
-    assert.deepEqual(loadConfig(write(valid({ models }))).agents.claude.models, models);
-  });
-
-  it('rejects a missing or blank label', () => {
-    assert.match(problems(valid({ label: undefined })), /agents\.claude\.label is missing/);
-    assert.match(problems(valid({}, { label: '  ' })), /agents\.codex\.label must be a non-empty string/);
-  });
-
-  it('rejects unknown agent ids in agents and fallback', () => {
-    const raw = valid();
-    (raw.agents as Record<string, unknown>).gemini = { label: 'Gemini' };
-    raw.fallback = { claude: 'gemini', gemini: 'claude' };
-    const message = problems(raw);
-    assert.match(message, /agents\.gemini is not a known agent/);
-    assert.match(message, /fallback\.claude must be one of: claude, codex \(got "gemini"\)/);
-    assert.match(message, /fallback\.gemini is not a known agent/);
-  });
-
-  it('rejects a missing agent', () => {
-    const raw = valid();
-    delete (raw.agents as Record<string, unknown>).codex;
-    assert.match(problems(raw), /agents\.codex is missing/);
+  it('rejects port, tickMs and maxStepsPerRun out of range', () => {
+    assert.match(problems({ ...valid(), port: 0 }), /port must be an integer between 1 and 65535 \(got 0\)/);
+    assert.match(problems({ ...valid(), tickMs: 1.5 }), /tickMs must be an integer >= 1 \(got 1\.5\)/);
+    assert.match(problems({ ...valid(), maxStepsPerRun: '30' }), /maxStepsPerRun must be an integer >= 1 \(got "30"\)/);
   });
 
   it('reports every problem at once', () => {
-    const message = problems({ ...valid({ models: undefined }, { efforts: ['max', 'ultra'] }), port: 0 });
+    const message = problems({ ...valid(), port: 0, agents: {}, broker: { url: 'http://10.0.0.5/broker' }, onRequest: '' });
     assert.match(message, /port must be an integer between 1 and 65535/);
-    assert.match(message, /agents\.claude\.models is missing/);
-    assert.match(message, /agents\.codex\.efforts\[1\] must be one of/);
+    assert.match(message, /agents moved to broker\.json/);
+    assert.match(message, /broker\.url must point at this machine/);
+    assert.match(message, /onRequest must be a non-empty string when given/);
   });
 
   it('reports unreadable, non-JSON and non-object files', () => {

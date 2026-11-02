@@ -4,6 +4,8 @@
 // Request bodies go through two gates:
 //   1. shape: types and required fields, checked here -> 400 { error }
 //   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
+// Workflows are checked against the broker's catalog (models, efforts, needs, personal accounts).
+// When the catalog cannot be read, the routes that need it answer 503 { error: 'broker unavailable: ...' }.
 // Run variable values are checked against the workflow by runs.start, whose 400 { error, problems }
 // passes through. Answers are checked against their request by runs.answer (400/404/409 pass through).
 
@@ -21,9 +23,10 @@ import type {
   StepLog,
   WorkflowInput,
 } from '../shared/api';
+import type { Catalog } from '../shared/broker';
 import type {
+  Capability,
   Context,
-  Driver,
   Edge,
   EdgeRule,
   Effort,
@@ -37,7 +40,7 @@ import type {
   Workflow,
 } from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
-import type { AgentAllocator, AgentCatalog, Collection, RunService, Store } from './interfaces';
+import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -149,10 +152,11 @@ function failIfInvalid(problems: string[], subject: string, status = 400): void 
 }
 
 /**
- * Optional model/effort/driver: absent, null or blank means "agent default" (undefined).
- * Anything else must be a string; it is trimmed. Membership is a validation rule.
+ * Optional model/effort: absent, null or blank means unset (undefined): no effort is the harness
+ * default, no model is an agent step that validation refuses. Anything else must be a string; it is
+ * trimmed. Membership is a validation rule.
  */
-function optionalSetting(raw: Json, key: 'model' | 'effort' | 'driver', at: string, problems: string[]): string | undefined {
+function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problems: string[]): string | undefined {
   const value = raw[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') {
@@ -161,6 +165,36 @@ function optionalSetting(raw: Json, key: 'model' | 'effort' | 'driver', at: stri
   }
   const trimmed = value.trim();
   return trimmed === '' ? undefined : trimmed;
+}
+
+/** Optional personal flag: absent or null is a work step. Only `true` is kept, so a work step never carries the key. */
+function optionalPersonal(raw: Json, at: string, problems: string[]): boolean | undefined {
+  const value = raw.personal;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    problems.push(`${at}.personal must be true or false`);
+    return undefined;
+  }
+  return value ? true : undefined;
+}
+
+/**
+ * Optional list of needs: absent or null means none. Entries must be strings; they are trimmed and
+ * blank ones dropped; an empty list is absent. Which needs exist is a validation rule.
+ */
+function optionalNeeds(raw: Json, at: string, problems: string[]): Capability[] | undefined {
+  const value = raw.needs;
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    problems.push(`${at}.needs must be a list of strings`);
+    return undefined;
+  }
+  const needs: string[] = [];
+  value.forEach((need: unknown, i) => {
+    if (typeof need !== 'string') problems.push(`${at}.needs[${i}] must be a string`);
+    else if (need.trim() !== '') needs.push(need.trim());
+  });
+  return needs.length > 0 ? (needs as Capability[]) : undefined;
 }
 
 /** Optional field -> variable map. Blank names mean unbound and are dropped; an empty map is absent. */
@@ -226,12 +260,12 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (!isNonEmptyString(raw.id)) problems.push(`${at}.id must be a non-empty string`);
   if (typeof raw.name !== 'string') problems.push(`${at}.name must be a string`);
   if (typeof raw.kind !== 'string') problems.push(`${at}.kind must be a string`);
-  if (typeof raw.agent !== 'string') problems.push(`${at}.agent must be a string`);
   if (typeof raw.dispatch !== 'string') problems.push(`${at}.dispatch must be a string`);
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
-  const driver = optionalSetting(raw, 'driver', at, problems);
+  const personal = optionalPersonal(raw, at, problems);
+  const needs = optionalNeeds(raw, at, problems);
   const bindings = optionalBindings(raw, at, problems);
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
@@ -239,15 +273,16 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   }
   if (problems.length > before) return undefined;
   const pos = position as { x: number; y: number };
-  // kind and agent are only known to be strings here; validateWorkflow rejects unknown ones.
+  // kind, model, effort and needs are only known to be strings here; validateWorkflow rejects unknown ones.
+  // The model of a script step is ignored, so it may be blank; Step always carries the key.
   return {
     id: raw.id as string,
     name: (raw.name as string).trim(),
     kind: raw.kind as StepKind,
-    agent: raw.agent as Step['agent'],
-    ...(model !== undefined && { model }),
+    model: model ?? '',
     ...(effort !== undefined && { effort: effort as Effort }),
-    ...(driver !== undefined && { driver: driver as Driver }),
+    ...(personal !== undefined && { personal }),
+    ...(needs !== undefined && { needs }),
     dispatch: raw.dispatch as string,
     script: raw.script as string,
     ...(bindings && { bindings }),
@@ -447,13 +482,8 @@ export function toRunSummary(run: Run): RunSummary {
 // Router
 // ---------------------------------------------------------------------------
 
-export function createApi(deps: {
-  store: Store;
-  allocator: AgentAllocator;
-  catalog: AgentCatalog;
-  runs: RunService;
-}): Router {
-  const { store, allocator, catalog, runs } = deps;
+export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService }): Router {
+  const { store, broker, runs } = deps;
   const router = express.Router();
   const now = () => new Date().toISOString();
 
@@ -463,21 +493,21 @@ export function createApi(deps: {
     return input;
   }
 
-  function workflowInput(body: unknown): WorkflowInput {
-    const input = parseWorkflowInput(body);
-    failIfInvalid(validateWorkflow(input, catalog.all()), 'Workflow');
-    return input;
+  /** The broker's catalog; 503 when it cannot be read, since nothing can be checked without it. */
+  async function catalog(): Promise<Catalog> {
+    try {
+      return await broker.catalog();
+    } catch (err) {
+      throw new HttpError(503, `broker unavailable: ${messageOf(err)}`);
+    }
   }
 
-  // Agents ------------------------------------------------------------------
-
-  router.get('/agents', (_req, res) => {
-    res.json(catalog.all());
-  });
-
-  router.get('/agents/usage', wrap(async (_req, res) => {
-    res.json(await allocator.usage());
-  }));
+  /** Shape first (400 without asking the broker), then the rules against the catalog. */
+  async function workflowInput(body: unknown): Promise<WorkflowInput> {
+    const input = parseWorkflowInput(body);
+    failIfInvalid(validateWorkflow(input, await catalog()), 'Workflow');
+    return input;
+  }
 
   // Contexts ----------------------------------------------------------------
 
@@ -520,7 +550,7 @@ export function createApi(deps: {
   }));
 
   router.post('/workflows', wrap(async (req, res) => {
-    const input = workflowInput(req.body);
+    const input = await workflowInput(req.body);
     const at = now();
     const workflow: Workflow = { id: randomUUID(), version: 1, ...input, createdAt: at, updatedAt: at };
     await store.workflows.put(workflow);
@@ -529,7 +559,7 @@ export function createApi(deps: {
 
   router.put('/workflows/:id', wrap(async (req, res) => {
     const existing = await mustGet(store.workflows, req.params.id, 'Workflow');
-    const input = workflowInput(req.body);
+    const input = await workflowInput(req.body);
     const workflow: Workflow = {
       ...input,
       id: existing.id,
@@ -584,8 +614,8 @@ export function createApi(deps: {
     const input = parseStartRunInput(req.body);
     const workflow = await mustGet(store.workflows, input.workflowId, 'Workflow');
     await mustGet(store.contexts, input.contextId, 'Context');
-    // A saved workflow can become invalid later, e.g. when config.json drops a model.
-    failIfInvalid(validateWorkflow(workflow, catalog.all()), `Workflow "${workflow.name}"`, 409);
+    // A saved workflow can become invalid later, e.g. when broker.json drops a model.
+    failIfInvalid(validateWorkflow(workflow, await catalog()), `Workflow "${workflow.name}"`, 409);
     if (workflow.initialStepId === null || !workflow.steps.some((s) => s.id === workflow.initialStepId)) {
       throw new HttpError(409, `Workflow "${workflow.name}" has no initial step`);
     }

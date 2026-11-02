@@ -1,8 +1,10 @@
-// User journeys over HTTP with every real module wired as in index.ts, except tmux:
-// a recording executor stands in for it, and the test plays each agent by leaving the
-// files its CLI would leave: the stream-json log `claude -p` tees (batch), the last-message
-// and session files claude-step's Stop hook writes (interactive), or the -o file and the
-// JSONL log of `codex exec --json`.
+// User journeys over HTTP with every real module wired as in index.ts, except tmux and usage:
+// a recording executor stands in for tmux, and the real broker runs in-process on the shipped
+// broker.json with usage the test sets (every account has room unless a journey exhausts it).
+// Rails talks to it through the real HTTP client. The test plays each agent by leaving the files
+// its CLI would leave: the stream-json log `claude -p` tees (batch), the last-message and session
+// files claude-step's Stop hook writes (interactive), or the -o file and the JSONL log of
+// `codex exec --json`.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -13,44 +15,28 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import { createBroker } from '../broker/application/broker';
+import { loadBrokerConfig } from '../broker/config';
+import type { BrokerConfig } from '../broker/config.types';
+import { createAssignmentStore } from '../broker/infra/assignments';
+import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
+import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
-import type { Agent, Context, Run, Step, Workflow } from '../shared/types';
-import { createCatalog } from './agents/catalog';
-import { createAgentRegistry, createScriptRunner } from './agents/index';
-import { createAllocator } from './allocator';
+import type { AssignmentRecord } from '../shared/broker';
+import type { Context, Run, Step, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
+import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
+import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import type { AppConfig, Executor, RunStepOptions } from './interfaces';
 import { createStore } from './store';
 
-const shippedConfig: AppConfig = JSON.parse(
-  readFileSync(fileURLToPath(new URL('../config.json', import.meta.url)), 'utf8'),
-);
+const BROKER_JSON = fileURLToPath(new URL('../broker.json', import.meta.url));
+const shippedConfig = JSON.parse(readFileSync(fileURLToPath(new URL('../config.json', import.meta.url)), 'utf8')) as AppConfig;
 
-/**
- * The shipped command templates (so flags render exactly as in production) with a
- * fixed model and effort list, so the journeys do not depend on what config.json offers today.
- */
-const journeyConfig: AppConfig = {
-  ...shippedConfig,
-  maxStepsPerRun: 30,
-  agents: {
-    claude: {
-      ...shippedConfig.agents.claude,
-      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-      models: ['sonnet', { id: 'opus', label: 'Opus' }],
-      weeklyQuota: 1000,
-    },
-    codex: {
-      ...shippedConfig.agents.codex,
-      efforts: ['low', 'medium', 'high', 'xhigh'],
-      models: ['gpt-5.5'],
-      weeklyQuota: 1000,
-    },
-  },
-  fallback: { claude: 'codex', codex: 'claude' },
-};
+/** The shipped config.json, so a journey runs with what production reads. The broker url is the in-process broker's. */
+const journeyConfig: AppConfig = { ...shippedConfig, maxStepsPerRun: 30 };
 
 /** Records launches instead of opening tmux windows; a step finishes when the test writes its exit file. */
 class RecordingExecutor implements Executor {
@@ -84,40 +70,70 @@ class RecordingExecutor implements Executor {
   }
 }
 
-async function app(t: TestContext, config: AppConfig = journeyConfig, now: () => number = Date.now) {
+/** Listens on a free loopback port and closes when the test ends. Returns the base URL. */
+async function serve(t: TestContext, app: express.Express): Promise<string> {
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+/**
+ * The real broker on the shipped broker.json (changed by `brokerConfig` when a journey needs it),
+ * with an in-memory assignment store and usage the test sets.
+ */
+async function startBroker(t: TestContext, brokerConfig: (config: BrokerConfig) => void = () => {}) {
+  const config = loadBrokerConfig(BROKER_JSON);
+  brokerConfig(config);
+  const usage = new FakeUsageReader(config.accounts.map((a) => a.id));
+  const assignments = createAssignmentStore(':memory:');
+  let ids = 0;
+  const service = createBroker({ config, usage, assignments, clock: { now: () => new Date() }, ids: { next: () => `asg-${++ids}` } });
+  const url = `${await serve(t, express().use(express.json()).use('/broker', createBrokerRouter(service)).use(brokerErrorHandler))}/broker`;
+  return { config, usage, url };
+}
+
+async function app(
+  t: TestContext,
+  opts: { now?: () => number; brokerConfig?: (config: BrokerConfig) => void } = {},
+) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'rails-journey-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const projectDir = path.join(root, 'project');
   await mkdir(projectDir);
   const dataDir = path.join(root, 'data');
 
+  const broker = await startBroker(t, opts.brokerConfig);
+  const config: AppConfig = { ...journeyConfig, broker: { url: broker.url } };
+  const client = createBrokerClient(config.broker.url);
   const store = createStore(dataDir);
-  const allocator = createAllocator(config, dataDir);
-  const catalog = createCatalog(config);
   const executor = new RecordingExecutor();
   const engine = createEngine({
     store,
-    allocator,
-    catalog,
-    agents: createAgentRegistry(config),
+    broker: client,
+    harnesses: createHarnessAdapters(),
     scripts: createScriptRunner(),
     executor,
     fsm: createFsm(),
     config,
-    now,
+    now: opts.now ?? Date.now,
   });
 
-  const server = express()
-    .use(express.json())
-    .use('/api', createApi({ store, allocator, catalog, runs: engine }))
-    .use(apiErrorHandler)
-    .listen(0);
-  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const base = `${await serve(t, express().use(express.json()).use('/api', createApi({ store, broker: client, runs: engine })).use(apiErrorHandler))}/api`;
+
+  /** The broker's assignments, oldest first, once `count` of them carry a report (reports are sent without waiting). */
+  async function reported(count: number): Promise<AssignmentRecord[]> {
+    let records: AssignmentRecord[] = [];
+    for (let i = 0; i < 50; i++) {
+      records = (await (await fetch(`${broker.url}/assignments?limit=500`)).json()) as AssignmentRecord[];
+      if (records.filter((r) => r.report !== undefined).length >= count) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return records.reverse();
+  }
 
   async function call<T = any>(method: string, route: string, body?: unknown) {
     const res = await fetch(base + route, {
@@ -166,26 +182,34 @@ async function app(t: TestContext, config: AppConfig = journeyConfig, now: () =>
    */
   async function agentFinishes(runId: string, index: number, message: string, session: string | null = `session-${index}`): Promise<void> {
     const { command, stepDir } = launch(runId, index);
-    const { agent, driver } = (await getRun(runId)).history[index];
+    const runner = (await getRun(runId)).history[index].runner;
+    assert.ok(runner, `step ${index} has a runner`);
+    const { kind, driver } = runner;
     const named = (pattern: RegExp, what: string) => {
       const file = pattern.exec(command)?.[1];
-      assert.ok(file, `${agent} ${driver} command names its ${what}: ${command}`);
+      assert.ok(file, `${kind} ${driver} command names its ${what}: ${command}`);
       return file;
     };
-    if (agent === 'claude' && driver === 'interactive') {
+    if (kind === 'claude' && driver === 'interactive') {
       await writeFile(named(/claude-step "[^"]+" "([^"]+)"/, 'last-message file'), message);
       if (session !== null) await writeFile(path.join(stepDir, 'session'), `${session}\n`);
-    } else if (agent === 'claude') {
+    } else if (kind === 'claude') {
       const events = [
         ...(session !== null ? [{ type: 'system', subtype: 'init', session_id: session }] : []),
         { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
-        { type: 'result', subtype: 'success', result: message, ...(session !== null && { session_id: session }) },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: message,
+          usage: { input_tokens: 10, cache_read_input_tokens: 900, cache_creation_input_tokens: 90, output_tokens: 40 },
+          ...(session !== null && { session_id: session }),
+        },
       ];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     } else {
       await writeFile(named(/ -o "([^"]+)"/, 'last-message file'), message);
       const thread = session !== null ? [{ type: 'thread.started', thread_id: session }] : [];
-      const events = [...thread, { type: 'turn.completed' }];
+      const events = [...thread, { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     }
     await writeFile(path.join(stepDir, 'exit'), '0\n');
@@ -215,6 +239,8 @@ async function app(t: TestContext, config: AppConfig = journeyConfig, now: () =>
   }
 
   return {
+    broker,
+    reported,
     call,
     getRun,
     settle,
@@ -230,22 +256,25 @@ async function app(t: TestContext, config: AppConfig = journeyConfig, now: () =>
   };
 }
 
-/** A step as the editor sends it; blank model/effort fields mean the agent default. Extras may be invalid on purpose. */
+/** A step as the editor sends it, on opus unless `extra` says otherwise. Extras may be invalid on purpose. */
 function step(id: string, extra: Record<string, unknown> = {}): Step {
-  return { id, name: id, kind: 'agent', agent: 'claude', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra } as Step;
+  return { id, name: id, kind: 'agent', model: 'opus', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra } as Step;
 }
+
+/** The claude subshell around a rendered command: the two unset lines, then bin/ on PATH. */
+const CLAUDE_SUBSHELL = String.raw`^\(\nunset CLAUDECODE [^\n]+\nunset CLAUDE_CONFIG_DIR [^\n]+\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\n`;
 
 function always(id: string, from: string, to: string) {
   return { id, from, to, rule: { kind: 'always' } };
 }
 
-test('journey: a capacity retry persists its deadline, respects Pause, and resumes the Codex session', async (t) => {
+test('journey: a capacity retry persists its deadline, respects Pause, and resumes the Codex session on the same login', async (t) => {
   let time = Date.now();
-  const h = await app(t, journeyConfig, () => time);
+  const h = await app(t, { now: () => time });
   const context = await h.createProject();
   const workflow = await h.saveWorkflow({
     name: 'Review', initialStepId: 'review',
-    steps: [step('review', { agent: 'codex', model: 'gpt-5.5', effort: 'high' })], edges: [],
+    steps: [step('review', { model: 'gpt-6-astra', effort: 'high' })], edges: [],
   });
   const run = await h.startRun(workflow, context, 'Review the existing changes');
   await h.settle(run.id, h.dispatched(0), 'the first attempt starts');
@@ -272,7 +301,11 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
   const retried = await h.settle(run.id, h.dispatched(1), 'the retry starts');
   assert.equal(retried.pendingRetry, undefined);
   assert.deepEqual(retried.history[1].retry, { of: 0, attempt: 1, resumed: true });
-  assert.match(h.launch(run.id, 1).command, /exec resume .* -m 'gpt-5\.5'.*"capacity-thread" -/);
+  assert.deepEqual(
+    [retried.history[1].runner?.harness, retried.history[1].runner?.account],
+    [retried.history[0].runner?.harness, retried.history[0].runner?.account],
+  );
+  assert.match(h.launch(run.id, 1).command, /exec resume .* -m 'gpt-6-astra' -c 'model_reasoning_effort="high"'.*"capacity-thread" -/);
   const prompt = await h.call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`);
   assert.match(prompt.body.text, /Review the existing changes/);
   assert.match(prompt.body.text, /Do not repeat completed actions/);
@@ -280,120 +313,161 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
   const finished = await h.settle(run.id, h.ended, 'the run completes');
   assert.equal(finished.status, 'done');
   assert.deepEqual(finished.history.map((r) => r.status), ['failed', 'succeeded']);
+
+  // The broker knows both attempts and how they ended: the retry asked with a pin on the first one's login.
+  const records = await h.reported(2);
+  assert.deepEqual(records.map((r) => [r.key, r.request.pin, r.report?.status, r.report?.failure?.kind]), [
+    [`${run.id}/0`, undefined, 'failed', 'capacity'],
+    [`${run.id}/1`, { harness: 'codex', account: 'chatgpt' }, 'succeeded', undefined],
+  ]);
+  assert.deepEqual(records[1].report?.tokens, { input: 500, output: 70, cached: 200 });
 });
 
-test('journey: a planner on opus at max effort hands over to an implementer on codex at high effort', async (t) => {
-  const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+test('journey: a planner on opus at max effort hands over to an implementer on codex at high effort, and the broker hears how each went', async (t) => {
+  const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
   const context = await createProject();
 
   const saved = await saveWorkflow({
     name: 'Plan then implement',
     initialStepId: 'plan',
     steps: [
-      step('plan', { agent: 'claude', model: 'opus', effort: 'max' }),
-      step('implement', { agent: 'codex', model: 'gpt-5.5', effort: 'high' }),
+      step('plan', { model: 'opus', effort: 'max' }),
+      step('implement', { model: 'gpt-6-astra', effort: 'high' }),
     ],
     edges: [always('e1', 'plan', 'implement')],
   });
   const reloaded = (await call<Workflow>('GET', `/workflows/${saved.id}`)).body;
   assert.deepEqual(
     reloaded.steps.map((s) => [s.id, s.model, s.effort]),
-    [['plan', 'opus', 'max'], ['implement', 'gpt-5.5', 'high']],
+    [['plan', 'opus', 'max'], ['implement', 'gpt-6-astra', 'high']],
   );
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the planner is dispatched');
   assert.match(
     launch(run.id, 0).command,
-    /^\(\nunset CLAUDECODE [^\n]+\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\nclaude -p --output-format stream-json --verbose --model 'opus' --effort max < "[^"]+" \| tee "[^"]+"\n\)$/,
+    new RegExp(`${CLAUDE_SUBSHELL}claude -p --output-format stream-json --verbose --model 'opus' --effort max < "[^"]+" \\| tee "[^"]+"\\n\\)$`),
   );
 
   await agentFinishes(run.id, 0, 'Plan ready.');
   await settle(run.id, dispatched(1), 'the implementer is dispatched');
-  assert.match(launch(run.id, 1).command, /^codex .*exec .*-m 'gpt-5\.5' -c 'model_reasoning_effort="high"' -o /);
+  assert.match(launch(run.id, 1).command, /\ncodex .*exec .*-m 'gpt-6-astra' -c 'model_reasoning_effort="high"' -o /);
 
   await agentFinishes(run.id, 1, 'Implemented.');
   const finished = await settle(run.id, ended, 'the run ends');
   assert.equal(finished.status, 'done', finished.error);
   assert.deepEqual(
-    finished.history.map((r) => [r.stepName, r.agent, r.model, r.effort, r.status]),
+    finished.history.map((r) => [r.stepName, r.runner?.harness, r.runner?.account, r.runner?.model, r.runner?.effort, r.status]),
     [
-      ['plan', 'claude', 'opus', 'max', 'succeeded'],
-      ['implement', 'codex', 'gpt-5.5', 'high', 'succeeded'],
+      ['plan', 'claude', 'claude-work', 'opus', 'max', 'succeeded'],
+      ['implement', 'codex', 'chatgpt', 'gpt-6-astra', 'high', 'succeeded'],
+    ],
+  );
+  assert.deepEqual(finished.history.map((r) => r.tokens), [{ input: 1000, output: 40, cached: 900 }, { input: 500, output: 70, cached: 200 }]);
+
+  const records = await reported(2);
+  assert.deepEqual(
+    records.map((r) => [r.key, r.assignment.kind === 'runner' ? r.assignment.runner.assignmentId : '', r.report?.status, r.report?.exitCode, r.report?.tokens]),
+    [
+      [`${run.id}/0`, finished.history[0].runner?.assignmentId, 'succeeded', 0, { input: 1000, output: 40, cached: 900 }],
+      [`${run.id}/1`, finished.history[1].runner?.assignmentId, 'succeeded', 0, { input: 500, output: 70, cached: 200 }],
     ],
   );
 });
 
-test('journey: when claude is out of quota, codex keeps an effort it lists but never the claude model', async (t) => {
-  const outOfClaude: AppConfig = {
-    ...journeyConfig,
-    agents: { ...journeyConfig.agents, claude: { ...journeyConfig.agents.claude, weeklyQuota: 0 } },
-  };
-  const { settle, dispatched, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t, outOfClaude);
+test('journey: when the work login is out, a work step runs on the personal login under its config dir, and the record says why', async (t) => {
+  const { broker, settle, dispatched, launch, createProject, saveWorkflow, startRun } = await app(t);
+  broker.usage.exhaust('claude-work');
+  const context = await createProject();
+  const saved = await saveWorkflow({ name: 'Review', initialStepId: 'review', steps: [step('review', { effort: 'high' })], edges: [] });
+
+  const run = await startRun(saved, context);
+  const running = await settle(run.id, dispatched(0), 'the review is dispatched');
+  const personal = broker.config.accounts.find((a) => a.id === 'claude-personal');
+  assert.ok(personal?.env.CLAUDE_CONFIG_DIR, 'sanity: the personal login has a config dir');
+  const lines = launch(run.id, 0).command.split('\n');
+  const unset = lines.findIndex((l) => l.startsWith('unset CLAUDE_CONFIG_DIR'));
+  const exported = lines.indexOf(`export CLAUDE_CONFIG_DIR='${personal.env.CLAUDE_CONFIG_DIR}'`);
+  assert.ok(unset >= 0 && exported > unset, 'the inherited login is cleared, then the runner sets its own');
+  assert.ok(!(`CLAUDE_CONFIG_DIR` in (launch(run.id, 0).env ?? {})));
+  const runner = running.history[0].runner;
+  assert.deepEqual([runner?.harness, runner?.account, runner?.model, runner?.effort], ['claude', 'claude-personal', 'opus', 'high']);
+  assert.match(runner?.reason ?? '', /work accounts exhausted/);
+});
+
+test('journey: a fable step whose logins are out of their Fable week takes its error edge, while opus runs on the same logins', async (t) => {
+  const { broker, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
+  broker.usage.exhaust('claude-work', fableWeek()).exhaust('claude-personal', fableWeek());
   const context = await createProject();
   const saved = await saveWorkflow({
-    name: 'Review twice',
-    initialStepId: 'review',
-    steps: [step('review', { model: 'opus', effort: 'high' }), step('recheck', { model: 'sonnet', effort: 'max' })],
-    edges: [always('e1', 'review', 'recheck')],
+    name: 'Fable first',
+    initialStepId: 'think',
+    steps: [step('think', { model: 'fable' }), step('done'), step('fallback', { name: 'On opus' })],
+    edges: [always('e1', 'think', 'done'), { id: 'e2', from: 'think', to: 'fallback', rule: { kind: 'error' } }],
   });
 
   const run = await startRun(saved, context);
-  await settle(run.id, dispatched(0), 'the review is dispatched');
-  const review = launch(run.id, 0).command;
-  assert.match(review, /^codex /);
-  assert.match(review, /-c 'model_reasoning_effort="high"'/);
-  assert.doesNotMatch(review, /opus| -m /);
+  const moved = await settle(run.id, dispatched(1), 'the error edge is taken');
+  const [think, fallback] = moved.history;
+  assert.equal(think.status, 'failed');
+  assert.equal(think.exitCode, 1);
+  assert.equal(think.runner, undefined);
+  assert.match(think.error ?? '', /^no runner: .*claude-work.*Fable/);
+  assert.equal(moved.pendingRetry, undefined, 'no runner is not a capacity failure');
+  assert.ok(!wasLaunched(launch, run.id, 0), 'nothing ran for the step without a runner');
+  assert.deepEqual([fallback.stepId, fallback.runner?.account, fallback.runner?.model], ['fallback', 'claude-work', 'opus']);
 
-  await agentFinishes(run.id, 0, 'Looks fine.');
-  const after = await settle(run.id, dispatched(1), 'the recheck is dispatched');
-  const recheck = launch(run.id, 1).command;
-  assert.match(recheck, /^codex /);
-  // codex does not list max, so it runs at its default effort rather than a made-up one.
-  assert.doesNotMatch(recheck, /model_reasoning_effort|sonnet| -m /);
+  await agentFinishes(run.id, 1, 'Thought on opus.');
+  assert.equal((await settle(run.id, ended, 'the run ends')).status, 'done');
+  const records = await reported(1);
+  assert.deepEqual(records.map((r) => [r.key, r.assignment.kind, r.report?.status]), [
+    [`${run.id}/0`, 'none', undefined],
+    [`${run.id}/1`, 'runner', 'succeeded'],
+  ]);
 
-  assert.deepEqual(
-    after.history.map((r) => [r.preferredAgent, r.agent, r.model, r.effort]),
-    [
-      ['claude', 'codex', undefined, 'high'],
-      ['claude', 'codex', undefined, undefined],
-    ],
-  );
+  // Without an error edge the run fails with the broker's reason.
+  broker.usage.exhaust('claude-work', exhaustedWindow()).exhaust('claude-personal', exhaustedWindow());
+  const alone = await saveWorkflow({ name: 'Opus alone', initialStepId: 'a', steps: [step('a')], edges: [] });
+  const failed = await settle((await startRun(alone, context)).id, ended, 'the run ends');
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error ?? '', /^no runner: no account can run opus/);
 });
 
-test('journey: steps left on defaults run their agents without model or effort flags', async (t) => {
+/** Whether step `index` of the run was launched, without failing when it was not. */
+function wasLaunched(launch: (runId: string, index: number) => RunStepOptions, runId: string, index: number): boolean {
+  try {
+    launch(runId, index);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('journey: a step without an effort runs its model at the harness default effort', async (t) => {
   const { settle, dispatched, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
   const context = await createProject();
   const saved = await saveWorkflow({
     name: 'Defaults',
     initialStepId: 'work',
-    steps: [step('work', { model: '', effort: '' }), step('check', { agent: 'codex', model: '', effort: '' })],
+    steps: [step('work', { effort: '' }), step('check', { model: 'gpt-6-astra', effort: null })],
     edges: [always('e1', 'work', 'check')],
   });
-  assert.ok(saved.steps.every((s) => !('model' in s) && !('effort' in s)), JSON.stringify(saved.steps));
+  assert.ok(saved.steps.every((s) => !('effort' in s)), JSON.stringify(saved.steps));
 
   const run = await startRun(saved, context);
   await settle(run.id, dispatched(0), 'the claude step is dispatched');
-  assert.match(launch(run.id, 0).command, /^claude -p --output-format stream-json --verbose +< "[^"]+" \| tee "[^"]+"$/m);
-  assert.doesNotMatch(launch(run.id, 0).command, /--model|--effort/);
+  assert.match(launch(run.id, 0).command, /\nclaude -p --output-format stream-json --verbose --model 'opus' < "[^"]+" \| tee "[^"]+"\n/);
+  assert.doesNotMatch(launch(run.id, 0).command, /--effort/);
 
   await agentFinishes(run.id, 0, 'Done.');
   await settle(run.id, dispatched(1), 'the codex step is dispatched');
-  assert.match(launch(run.id, 1).command, /^codex /);
-  assert.doesNotMatch(launch(run.id, 1).command, / -m |model_reasoning_effort/);
+  assert.match(launch(run.id, 1).command, /\ncodex .* -m 'gpt-6-astra' -o /);
+  assert.doesNotMatch(launch(run.id, 1).command, /model_reasoning_effort/);
 });
 
-test('journey: a model or effort the agent does not offer is refused at save', async (t) => {
+test('journey: a model, effort or need the broker does not offer is refused at save', async (t) => {
   const { call } = await app(t);
-
-  const agents = (await call<Agent[]>('GET', '/agents')).body;
-  assert.deepEqual(
-    agents.map((a) => [a.id, a.models.map((m) => m.id), a.efforts]),
-    [
-      ['claude', ['sonnet', 'opus'], ['low', 'medium', 'high', 'xhigh', 'max']],
-      ['codex', ['gpt-5.5'], ['low', 'medium', 'high', 'xhigh']],
-    ],
-  );
+  assert.equal((await call('GET', '/agents')).status, 404, 'the old agent catalog is gone');
 
   const save = (extra: Record<string, unknown>) =>
     call<{ error: string; problems: string[] }>('POST', '/workflows', {
@@ -405,9 +479,11 @@ test('journey: a model or effort the agent does not offer is refused at save', a
 
   for (const [label, extra, offending] of [
     ['an effort nobody knows', { effort: 'ultra' }, 'ultra'],
-    ['a codex model on a claude step', { model: 'gpt-5.5' }, 'gpt-5.5'],
-    ['an effort codex does not list', { agent: 'codex', effort: 'max' }, 'max'],
+    ['a model the broker does not run', { model: 'gpt-5.5' }, 'gpt-5.5'],
+    ['an effort codex does not accept for the model', { model: 'gpt-6-astra', effort: 'max' }, 'max'],
+    ['the Artifact tool on a codex model', { model: 'gpt-6-astra', needs: ['interactive'] }, 'interactive'],
     ['shell syntax as a model', { model: '$(curl evil)' }, '$(curl evil)'],
+    ['no model', { model: '' }, 'model'],
   ] as const) {
     const res = await save(extra);
     assert.equal(res.status, 400, `${label}: ${res.text}`);
@@ -424,7 +500,7 @@ test('journey: a plan the planner writes to the artifacts dir is listed in the r
   const saved = await saveWorkflow({
     name: 'Plan then review',
     initialStepId: 'plan',
-    steps: [step('plan', { dispatch: 'Write the plan to plan.md.' }), step('review', { agent: 'codex', dispatch: 'Review the plan.' })],
+    steps: [step('plan', { dispatch: 'Write the plan to plan.md.' }), step('review', { model: 'gpt-6-astra', dispatch: 'Review the plan.' })],
     edges: [always('e1', 'plan', 'review')],
   });
 
@@ -491,11 +567,11 @@ function orbitTask() {
     initialStepId: 'planning',
     variables: [
       { name: 'planning_effort', type: 'effort', default: 'medium', description: 'How hard Planning thinks' },
-      { name: 'reviewer_model', type: 'model', default: '' },
+      { name: 'reviewer_model', type: 'model', default: 'gpt-6-astra' },
     ],
     steps: [
       step('planning', { name: 'Planning', bindings: { effort: 'planning_effort' } }),
-      step('review', { name: 'Review', agent: 'codex', bindings: { model: 'reviewer_model' } }),
+      step('review', { name: 'Review', model: 'gpt-6-astra', bindings: { model: 'reviewer_model' } }),
       step('report', { name: 'Report', kind: 'script', script: 'echo "$WF_VAR_PLANNING_EFFORT"' }),
     ],
     edges: [always('e1', 'planning', 'review'), always('e2', 'review', 'report')],
@@ -508,44 +584,44 @@ test('journey: one workflow, two runs at different planning efforts', async (t) 
   const saved = await saveWorkflow(orbitTask());
   assert.deepEqual(saved.variables.map((v) => [v.name, v.type, v.default]), [
     ['planning_effort', 'effort', 'medium'],
-    ['reviewer_model', 'model', ''],
+    ['reviewer_model', 'model', 'gpt-6-astra'],
   ]);
   assert.deepEqual(saved.steps[0].bindings, { effort: 'planning_effort' });
 
   // An easy task: the defaults.
   const easy = await startRun(saved, context, 'Rename a label');
-  assert.deepEqual(easy.variables, { planning_effort: 'medium', reviewer_model: '' });
-  assert.deepEqual(easy.current.vars, { cwd: projectDir, planning_effort: 'medium', reviewer_model: '' });
+  assert.deepEqual(easy.variables, { planning_effort: 'medium', reviewer_model: 'gpt-6-astra' });
+  assert.deepEqual(easy.current.vars, { cwd: projectDir, planning_effort: 'medium', reviewer_model: 'gpt-6-astra' });
   await settle(easy.id, dispatched(0), 'easy planning is dispatched');
   assert.match(launch(easy.id, 0).command, / --effort medium < /);
 
   // A hard task: the same workflow, Planning at xhigh, the reviewer on a chosen model.
-  const hard = await startRun(saved, context, 'Rework notifications', { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
-  assert.deepEqual(hard.variables, { planning_effort: 'xhigh', reviewer_model: 'gpt-5.5' });
+  const hard = await startRun(saved, context, 'Rework notifications', { planning_effort: 'xhigh', reviewer_model: 'gpt-6-luna' });
+  assert.deepEqual(hard.variables, { planning_effort: 'xhigh', reviewer_model: 'gpt-6-luna' });
   await settle(hard.id, dispatched(0), 'hard planning is dispatched');
   assert.match(launch(hard.id, 0).command, / --effort xhigh < /);
   const prompt = (await call<PromptText>('GET', `/runs/${hard.id}/steps/0/prompt`)).body.text;
-  assert.match(prompt, /# Variables\n\n.*\n\nplanning_effort: xhigh\nreviewer_model: gpt-5\.5/);
+  assert.match(prompt, /# Variables\n\n.*\n\nplanning_effort: xhigh\nreviewer_model: gpt-6-luna/);
 
   await agentFinishes(hard.id, 0, 'Planned.');
   await settle(hard.id, dispatched(1), 'the review is dispatched');
-  assert.match(launch(hard.id, 1).command, /^codex .* -m 'gpt-5\.5' /);
+  assert.match(launch(hard.id, 1).command, /\ncodex .* -m 'gpt-6-luna' /);
   await agentFinishes(hard.id, 1, 'Reviewed.');
   const reporting = await settle(hard.id, dispatched(2), 'the report script is dispatched');
   assert.equal(launch(hard.id, 2).env?.WF_VAR_PLANNING_EFFORT, 'xhigh');
   assert.deepEqual(
-    reporting.history.map((r) => [r.stepName, r.effort, r.model]),
+    reporting.history.map((r) => [r.stepName, r.runner?.effort, r.runner?.model]),
     [
-      ['Planning', 'xhigh', undefined],
-      ['Review', undefined, 'gpt-5.5'],
+      ['Planning', 'xhigh', 'opus'],
+      ['Review', undefined, 'gpt-6-luna'],
       ['Report', undefined, undefined],
     ],
   );
 
-  // The easy run's review leaves codex on its default model.
+  // The easy run's review runs on the variable's default model.
   await agentFinishes(easy.id, 0, 'Planned.');
   await settle(easy.id, dispatched(1), 'the easy review is dispatched');
-  assert.doesNotMatch(launch(easy.id, 1).command, / -m /);
+  assert.match(launch(easy.id, 1).command, /\ncodex .* -m 'gpt-6-astra' /);
 });
 
 test('journey: values a run cannot use are refused at start, and bindings to nothing at save', async (t) => {
@@ -553,7 +629,7 @@ test('journey: values a run cannot use are refused at start, and bindings to not
   const context = await createProject();
   const saved = await saveWorkflow({
     ...orbitTask(),
-    steps: [step('planning', { name: 'Planning', agent: 'codex', bindings: { effort: 'planning_effort' } })],
+    steps: [step('planning', { name: 'Planning', model: 'gpt-6-astra', bindings: { effort: 'planning_effort' } })],
     edges: [],
   });
   const start = (variables: Record<string, unknown>) =>
@@ -561,9 +637,9 @@ test('journey: values a run cannot use are refused at start, and bindings to not
 
   for (const [label, variables, pattern] of [
     ['an effort nobody knows', { planning_effort: 'turbo' }, /"planning_effort".*"turbo"/],
-    ['an effort the bound agent does not list', { planning_effort: 'max' }, /"Planning" uses effort "max".*bound to variable "planning_effort"/],
+    ['an effort the model does not accept', { planning_effort: 'max' }, /"Planning" uses effort "max".*bound to variable "planning_effort"/],
     ['a variable the workflow does not declare', { fable_effort: 'high' }, /"fable_effort"/],
-    ['a model no agent offers', { reviewer_model: 'gpt-9' }, /"reviewer_model".*"gpt-9"/],
+    ['a model the broker does not offer', { reviewer_model: 'gpt-9' }, /"reviewer_model".*"gpt-9"/],
   ] as const) {
     const res = await start(variables);
     assert.equal(res.status, 400, `${label}: ${res.text}`);
@@ -590,7 +666,7 @@ test('journey: a reviewer raises the implementer effort for the retry, and a bad
     variables: [{ name: 'impl_effort', type: 'effort', default: 'medium' }],
     steps: [
       step('implement', { name: 'Implement', bindings: { effort: 'impl_effort' } }),
-      step('review', { name: 'Review', agent: 'codex' }),
+      step('review', { name: 'Review', model: 'gpt-6-astra' }),
       step('ship', { name: 'Ship' }),
     ],
     edges: [
@@ -609,7 +685,7 @@ test('journey: a reviewer raises the implementer effort for the retry, and a bad
 
   const retrying = await settle(run.id, dispatched(2), 'the retry is dispatched');
   assert.match(launch(run.id, 2).command, / --effort xhigh < /);
-  assert.equal(retrying.history[2].effort, 'xhigh');
+  assert.equal(retrying.history[2].runner?.effort, 'xhigh');
   assert.equal(retrying.variables.impl_effort, 'medium', 'the run keeps the values it started with');
 
   await agentFinishes(run.id, 2, 'Done again.');
@@ -656,7 +732,7 @@ function implementThenShip(implement: Record<string, unknown> = {}) {
   return {
     name: 'Implement then ship',
     initialStepId: 'implement',
-    steps: [step('implement', { name: 'Implement', ...implement }), step('ship', { name: 'Ship', agent: 'codex' })],
+    steps: [step('implement', { name: 'Implement', ...implement }), step('ship', { name: 'Ship', model: 'gpt-6-astra' })],
     edges: [outcome('e1', 'implement', 'ship', 'done')],
   };
 }
@@ -671,11 +747,12 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
 
   await settle(run.id, dispatched(0), 'the implementer is dispatched');
   assert.match(launch(run.id, 0).command, /^claude -p .*\| tee "[^"]+"$/m, 'batch is the default claude driver');
+  assert.equal(launch(run.id, 0).env?.CLAUDE_CONFIG_DIR, undefined);
   await agentFinishes(run.id, 0, ASK_DEVICE, 'claude-session-1');
   const asked = await settle(run.id, waiting, 'the run waits for the answer');
   assert.equal(asked.pendingStepId, null);
   assert.equal(asked.history[0].status, 'succeeded');
-  assert.equal(asked.history[0].driver, 'batch');
+  assert.equal(asked.history[0].runner?.driver, 'batch');
   assert.equal(asked.history[0].session, 'claude-session-1');
   const [request] = asked.requests;
   assert.equal(asked.history[0].asked, request.id);
@@ -715,15 +792,16 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
   // The continuation resumes the asking session with only the answer and the protocol.
   const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
   const continuation = launch(run.id, 1);
-  assert.match(continuation.command, /\nclaude -p --output-format stream-json --verbose +--resume "claude-session-1" < "[^"]+" \| tee "[^"]+"\n/);
+  assert.match(continuation.command, /\nclaude -p --output-format stream-json --verbose --model 'opus' --resume "claude-session-1" < "[^"]+" \| tee "[^"]+"\n/);
   assert.equal(continuation.env?.WF_ANSWER, 'The button does nothing.');
   assert.equal(continuation.env?.WF_ANSWER_OPTION, 'broken');
   assert.equal(continuation.env?.WF_REQUEST_TITLE, 'Does login work on the device?');
   const rec = continuing.history[1];
   assert.deepEqual(
-    [rec.stepName, rec.agent, rec.driver, rec.allocationReason, rec.continues],
-    ['Implement', 'claude', 'batch', 'continues step 0', { request: request.id, resumed: true }],
+    [rec.stepName, rec.runner?.harness, rec.runner?.account, rec.runner?.driver, rec.continues],
+    ['Implement', 'claude', 'claude-work', 'batch', { request: request.id, resumed: true }],
   );
+  assert.notEqual(rec.runner?.assignmentId, asked.history[0].runner?.assignmentId, 'a fresh runner on the same login');
   const prompt = (await call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`)).body.text;
   assert.match(prompt, /^# Answer\n/);
   assert.match(prompt, /Chosen option: broken\nAnswer:\nThe button does nothing\./);
@@ -740,23 +818,22 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
       ['Ship', 'running', false, undefined],
     ],
   );
-  assert.match(launch(run.id, 2).command, /^codex /);
+  assert.match(launch(run.id, 2).command, /\ncodex /);
 });
 
 test('journey: a codex step asks, and without a resume template the continuation starts fresh with the answer', async (t) => {
-  const noCodexResume: AppConfig = {
-    ...journeyConfig,
-    agents: {
-      ...journeyConfig.agents,
-      codex: { ...journeyConfig.agents.codex, drivers: { batch: { command: journeyConfig.agents.codex.drivers.batch!.command } } },
-    },
+  // A broker.json whose codex cannot continue a session: no resume template, so no `resume` capability.
+  const noCodexResume = (config: BrokerConfig) => {
+    const codex = config.harnesses.codex;
+    codex.drivers = { batch: { command: codex.drivers.batch!.command } };
+    codex.capabilities = codex.capabilities.filter((c) => c !== 'resume');
   };
-  const { call, settle, dispatched, waiting, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t, noCodexResume);
+  const { call, settle, dispatched, waiting, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t, { brokerConfig: noCodexResume });
   const context = await createProject();
   const saved = await saveWorkflow({
     name: 'Release',
     initialStepId: 'release',
-    steps: [step('release', { name: 'Release', agent: 'codex', dispatch: 'Cut the release.' })],
+    steps: [step('release', { name: 'Release', model: 'gpt-6-astra', dispatch: 'Cut the release.' })],
     edges: [],
   });
   const run = await startRun(saved, context, 'Ship 1.2');
@@ -775,10 +852,10 @@ test('journey: a codex step asks, and without a resume template the continuation
 
   const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
   const command = launch(run.id, 1).command;
-  assert.match(command, /^codex --no-daemon exec --skip-git-repo-check --json /);
+  assert.match(command, /\ncodex --no-daemon exec --skip-git-repo-check --json /);
   assert.doesNotMatch(command, /resume|codex-thread-1/);
   assert.deepEqual(continuing.history[1].continues, { request: request.id, resumed: false });
-  assert.equal(continuing.history[1].agent, 'codex');
+  assert.deepEqual([continuing.history[1].runner?.harness, continuing.history[1].runner?.account], ['codex', 'chatgpt']);
 
   const prompt = (await call<PromptText>('GET', `/runs/${run.id}/steps/1/prompt`)).body.text;
   assert.match(prompt, /# Task\n\nCut the release\./, 'a fresh session gets the whole prompt');
@@ -816,26 +893,33 @@ test('journey: a step that asks and moves the cwd in the same message gets a fre
 test('journey: an interactive claude step runs claude-step and resumes with the session its Stop hook saved', async (t) => {
   const { call, settle, dispatched, waiting, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
   const context = await createProject();
-  const saved = await saveWorkflow(implementThenShip({ driver: 'interactive', model: 'opus' }));
-  assert.equal(saved.steps[0].driver, 'interactive');
+  const saved = await saveWorkflow(implementThenShip({ needs: ['interactive'], model: 'opus' }));
+  assert.deepEqual(saved.steps[0].needs, ['interactive']);
   const run = await startRun(saved, context);
 
   await settle(run.id, dispatched(0), 'the implementer is dispatched');
   assert.match(launch(run.id, 0).command, /\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus'\n\)$/);
   await agentFinishes(run.id, 0, ASK_DEVICE, 'interactive-session');
   const asked = await settle(run.id, waiting, 'the run waits');
-  assert.equal(asked.history[0].driver, 'interactive');
+  assert.equal(asked.history[0].runner?.driver, 'interactive');
   await call('POST', `/requests/${asked.requests[0].id}/answer`, { option: 'works', text: 'Looks good.' });
 
   const continuing = await settle(run.id, dispatched(1), 'the continuation is dispatched');
   assert.match(launch(run.id, 1).command, /\nclaude-step "[^"]+" "[^"]+" "[^"]+" --model 'opus' --resume "interactive-session"\n\)$/);
-  assert.deepEqual([continuing.history[1].driver, continuing.history[1].model], ['interactive', 'opus']);
+  assert.deepEqual([continuing.history[1].runner?.driver, continuing.history[1].runner?.model], ['interactive', 'opus']);
 });
 
 test('journey: cancelling a waiting run cancels its request, and declining one fails the run', async (t) => {
-  const { call, getRun, settle, dispatched, waiting, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const { call, getRun, settle, dispatched, waiting, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
   const context = await createProject();
   const saved = await saveWorkflow(implementThenShip());
+
+  // Cancelling a running step tells the broker the attempt was cancelled.
+  const running = await startRun(saved, context, 'Zeroth');
+  await settle(running.id, dispatched(0), 'the zeroth run is dispatched');
+  assert.equal((await call<Run>('POST', `/runs/${running.id}/cancel`)).body.status, 'cancelled');
+  const [cancelReport] = await reported(1);
+  assert.deepEqual([cancelReport.key, cancelReport.report?.status], [`${running.id}/0`, 'cancelled']);
 
   const cancelled = await startRun(saved, context, 'First');
   await settle(cancelled.id, dispatched(0), 'the first run is dispatched');

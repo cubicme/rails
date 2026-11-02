@@ -1,4 +1,8 @@
 // Capacity retry policy. The engine persists this schedule and dispatches it on a later tick.
+// A retry is pinned to the failed attempt's runner like a continuation (continuation.ts: pinStep,
+// runnerRequest, commandForSession): the same harness and account, model and effort, so the failed
+// session can be resumed. A step the broker could not serve (`none`) has no provider failure and is
+// never retried here.
 import type { PendingRetry, Step, StepRecord } from '../shared/types';
 
 export const CAPACITY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const;

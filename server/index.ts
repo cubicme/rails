@@ -4,14 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
-import { createCatalog } from './agents/catalog';
-import { createAgentRegistry, createScriptRunner } from './agents/index';
-import { createAllocator } from './allocator';
 import { apiErrorHandler, createApi } from './api';
+import { createBrokerClient } from './brokerClient';
 import { loadConfig } from './config';
 import { createEngine } from './engine';
 import { createExecutor } from './executor';
 import { createFsm } from './fsm';
+import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createStore } from './store';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -19,19 +18,18 @@ const config = loadConfig(path.join(repoRoot, 'config.json'));
 const dataDir = path.join(repoRoot, 'data');
 
 const store = createStore(dataDir);
-const allocator = createAllocator(config, dataDir);
-// One catalog for both sides: the API validates workflows against it, the engine resolves step settings.
-const catalog = createCatalog(config);
-const agents = createAgentRegistry(config);
+// One broker for both sides: the API validates workflows against its catalog, the engine asks it for runners.
+const broker = createBrokerClient(config.broker.url);
+const harnesses = createHarnessAdapters();
 const scripts = createScriptRunner();
 const executor = createExecutor();
 const fsm = createFsm();
-const runs = createEngine({ store, allocator, catalog, agents, scripts, executor, fsm, config });
+const runs = createEngine({ store, broker, harnesses, scripts, executor, fsm, config });
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
-app.use('/api', createApi({ store, allocator, catalog, runs }));
+app.use('/api', createApi({ store, broker, runs }));
 // Catches errors raised before the router, e.g. malformed JSON or an oversized body.
 app.use(apiErrorHandler);
 

@@ -3,25 +3,20 @@
 //
 // Dependency direction (arrows = "uses"):
 //
-//   api ──> RunService (engine) ──> Store, AgentAllocator, AgentCatalog, AgentRegistry,
+//   api ──> RunService (engine) ──> Store, BrokerClient, HarnessAdapters,
 //                                   ScriptRunner, Executor, Fsm, validateWorkflow
-//   api ──> Store, AgentAllocator, AgentCatalog, validateWorkflow
+//   api ──> Store, BrokerClient, validateWorkflow
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
-// Store, AgentAllocator, AgentCatalog, AgentRegistry, ScriptRunner, Executor and Fsm
+// Store, BrokerClient, HarnessAdapters, ScriptRunner, Executor and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
-  Agent,
   AgentFailure,
-  AgentId,
-  AgentUsage,
   Answer,
   Context,
-  Driver,
-  ModelSettings,
   Prompt,
   Protocol,
   Report,
@@ -57,53 +52,8 @@ export interface Store {
 }
 
 // ---------------------------------------------------------------------------
-// AgentCatalog: the agents and models the runner can use, from config.json.
-// ---------------------------------------------------------------------------
-
-export interface AgentCatalog {
-  all(): Agent[];
-  get(id: AgentId): Agent | undefined;
-  /**
-   * Settings for `agent` serving `step` (the resolved step, bindings applied). The model applies only when `agent` is
-   * the step's preferred agent; the effort applies only when `agent` lists it. For agent steps `driver` is always set:
-   * the step's when `agent` lists it, otherwise `agent`'s defaultDriver. Script steps get {}.
-   */
-  settingsFor(step: Step, agent: AgentId): ModelSettings;
-}
-
-// ---------------------------------------------------------------------------
-// AgentAllocator: decides which agent serves a step. Unchanged in this round.
-// ---------------------------------------------------------------------------
-
-export interface AllocationRequest {
-  preferred: AgentId;
-  runId: string;
-  stepId: string;
-}
-
-export interface Allocation {
-  agent: AgentId;
-  preferred: AgentId;
-  isFallback: boolean;
-  /** Human-readable, stored on the StepRecord. */
-  reason: string;
-}
-
-export interface AgentAllocator {
-  /**
-   * Returns the preferred agent while it has weekly quota left, otherwise the
-   * configured fallback if it has quota, otherwise the preferred agent anyway
-   * with a reason saying quota is exceeded. Never throws for a known agent.
-   */
-  allocate(req: AllocationRequest): Promise<Allocation>;
-  /** Count one dispatch against the agent's weekly quota. */
-  recordUsage(agent: AgentId, runId: string): Promise<void>;
-  usage(): Promise<Record<AgentId, AgentUsage>>;
-}
-
-// ---------------------------------------------------------------------------
-// AgentRegistry / AgentAdapter: how to invoke each CLI agent and read its result.
-// Adapters know nothing about tmux, the Fsm or the store.
+// AgentInvocation: the files and directory of one agent or script step. Harness adapters and the
+// script runner know nothing about tmux, the Fsm or the store.
 // ---------------------------------------------------------------------------
 
 export interface AgentInvocation {
@@ -117,44 +67,8 @@ export interface AgentInvocation {
   cwd: string;
 }
 
-export interface AgentAdapter {
-  id: AgentId;
-  /**
-   * A bash command line that runs the agent on the prompt with the driver's `command` template
-   * (settings.driver, else the agent's default), writes raw output to logFile, and exits with the
-   * agent's exit code. Must not contain `cd`; the executor sets cwd. `settings` become agent-specific
-   * flags in the template's {model_args}; throws when settings are given but the
-   * template has no {model_args}, rather than silently running the default model.
-   * Throws when the agent has no such driver.
-   */
-  command(inv: AgentInvocation, settings: ModelSettings): string;
-  /**
-   * Like `command`, but continues the session `session` with the driver's `resume` template.
-   * Undefined when the driver has no resume template, or `session` is not a safe token
-   * (/^[A-Za-z0-9_-]+$/).
-   */
-  resumeCommand(inv: AgentInvocation, settings: ModelSettings, session: string): string | undefined;
-  /**
-   * The resume token of the session the finished command ran, read from its output files.
-   * Undefined when none can be found. Never throws for a missing file.
-   */
-  readSession(inv: AgentInvocation): Promise<string | undefined>;
-  /**
-   * Extracts the agent's final assistant message after the command finished.
-   * Returns undefined when no message can be found.
-   */
-  readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
-  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
-  readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
-}
-
-export interface AgentRegistry {
-  get(id: AgentId): AgentAdapter;
-  ids(): AgentId[];
-}
-
 /**
- * Runs a script step. Same shape as an agent adapter so the engine treats both
+ * Runs a script step. Same shape as a harness adapter so the engine treats both
  * alike: build a command, run it through the executor, read the last message.
  */
 export interface ScriptRunner {
@@ -182,7 +96,7 @@ export interface RunStepOptions {
   /** Step name; the window is named `<stepIndex>-<slug(stepName)>`. */
   stepName: string;
   cwd: string;
-  /** Bash command line from AgentAdapter.command or ScriptRunner.command. */
+  /** Bash command line from HarnessAdapter.command or ScriptRunner.command. */
   command: string;
   /** Exported in run.sh before the command. Values are single-quote escaped by the executor. */
   env?: Record<string, string>;
@@ -292,8 +206,9 @@ export interface StartRunOptions {
 export interface RunService {
   /**
    * 404 when workflow or context is missing; 409 when validateWorkflow reports problems.
-   * vars = runVariables(workflow.variables, variables); 400 with its problems, or with the
-   * problems of validateWorkflow(workflow, agents, vars) (a value makes a bound step invalid).
+   * vars = runVariables(workflow.variables, variables, catalog); 400 with its problems, or with the
+   * problems of validateWorkflow(workflow, catalog, vars) (a value makes a bound step invalid).
+   * catalog = broker.catalog(); 503 `broker unavailable: ...` when it cannot be read.
    * Snapshots workflow + context, run.request = request, run.variables = vars,
    * current = { vars: { cwd: context.cwd, ...vars }, artifacts: [] },
    * pendingStepId = initialStepId, status running. Does not dispatch.
@@ -321,6 +236,7 @@ export interface RunService {
    * One pass over all runs with status running or paused:
    *
    *  - running step finished (exit file present, or session dead -> exit 137):
+   *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
    *        as an artifact (producedBy = this step) -> record.messageArtifact;
@@ -334,6 +250,10 @@ export interface RunService {
    *        delays of 30, 60 and 120 seconds before evaluating error edges. Save the deadline
    *        and retry count in the run; each attempt keeps its own history record and files.
    *        On exhaustion, take the normal error edge or fail with the provider's message.
+   *      every finished agent attempt (success, failure, and cancel through RunService.cancel):
+   *        record.tokens = adapter.readTokenUsage when the log has them; then, best effort and
+   *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
+   *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
    *      exit 0 and report.ask: fail the run when a request is already open; else push an open
    *        Request, record.asked, status waiting, pendingStepId null, no transition; after the
    *        save, run config.onRequest detached (WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
@@ -341,31 +261,53 @@ export interface RunService {
    *      otherwise transition -> pendingStepId / done / failed; record status, exitCode, report.
    *
    *  - pendingStepId set and status running and !pauseRequested:
-   *      if pendingRetry exists, wait for its deadline; pin the failed attempt's agent and
-   *        settings, resume its session when possible, retain any user answer, then clear
-   *        pendingRetry at dispatch. Retries count toward maxStepsPerRun and usage.
+   *      if pendingRetry exists, wait for its deadline; the retry is pinned to the failed
+   *        attempt (see "continuation and retry" below), resumes its session when possible,
+   *        retains any user answer and the full prompt, then clears pendingRetry at dispatch.
+   *        Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
-   *      step = resolveStep(snapshot step, current.vars); fail the run when validateStep reports
-   *        problems ('step "X" cannot be dispatched with the current variables: ...');
-   *        everything below uses the resolved step;
+   *      step = resolveStep(snapshot step, current.vars), with a continuation's or retry's pinned
+   *        model and effort; fail the run when validateStep(step, catalog) reports problems
+   *        ('step "X" cannot be dispatched with the current variables: ...'), where catalog is
+   *        broker.catalog() for an agent step (a script step never asks the broker);
+   *        everything below uses this step;
    *      cwd = current.vars.cwd; fail if it is not an existing absolute directory;
    *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
    *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST (run.request),
    *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
    *            WF_VAR_<KEY> per var;
-   *      agent step: allocate; settings = catalog.settingsFor(step, agent);
+   *      agent step: broker.requestRunner({ key: `<runId>/<index>`, model, effort, personal, needs,
+   *        pin? }) with the step's fields;
+   *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
+   *          an unreachable broker fails the run with the client's error; other runs go on;
+   *        `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,
+   *          startedAt = finishedAt, context, protocol) without starting a process, then
+   *          fsm.transition(workflow, stepId, { exitCode: 1, report: { vars: {} } }): the error
+   *          edge when there is one, else the run fails with that error. It counts toward
+   *          maxStepsPerRun and is never retried as a capacity failure;
+   *        a runner: adapter = harnesses.get(runner.kind); record.runner = the runner's identity
+   *          (assignmentId, harness, kind, account, model, harnessModel, effort, driver, reason;
+   *          never env, command templates or model args);
    *        prompt = fsm.composePrompt({ step, project: { text: context.text, cwd },
    *                                     request: run.request, context: current, protocol, previous });
-   *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command; recordUsage;
-   *      script step: scriptRunner.command; no allocation; agent = preferredAgent; reason "script";
+   *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command(inv, runner);
+   *      script step: scriptRunner.command; no runner;
    *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
    *
-   *  - continuation (pendingAnswer set): the asking record pins agent, driver, model and effort
-   *      (reason "continues step <i>"); no allocate, recordUsage still; adapter.resumeCommand when the
-   *      asking record has a session and cwd equals the asking cwd, else a fresh command; prompt with
-   *      `answer` (resumed: answer + protocol only); env + WF_ANSWER, WF_ANSWER_OPTION, WF_REQUEST_TITLE,
-   *      WF_REQUEST_JSON; record.continues = { request, resumed }; pendingAnswer = null. Script
-   *      continuations re-run the script with the extra env. Continuations count toward maxStepsPerRun.
+   *  - continuation (pendingAnswer set) and retry (pendingRetry set) are pinned to the earlier
+   *      attempt (the asking record, or the failed one): the request takes model and effort from its
+   *      record.runner and pin = { harness, account } of it, while personal and needs stay the
+   *      resolved step's; the broker hands out a fresh runner with current templates and still
+   *      answers none when that account is exhausted. A legacy record without a runner is
+   *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
+   *      session, the new runner has the same harness and account, and cwd equals the earlier cwd;
+   *      else a fresh command.
+   *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
+   *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
+   *      pendingAnswer = null. Script continuations re-run the script with the extra env.
+   *      Continuations count toward maxStepsPerRun.
+   *    Retry: the prompt is the full prompt with the retry note (resumed or not); record.retry =
+   *      { of, attempt, resumed }.
    *
    *  - pendingStepId set and pauseRequested -> status paused.
    *
@@ -386,37 +328,11 @@ export interface RunService {
 // Config shape (config.json at repo root).
 // ---------------------------------------------------------------------------
 
-/**
- * One way to run an agent's CLI. Bash command templates. Placeholders: {prompt_file} {log_file}
- * {last_message_file} {cwd}, and {model_args} for the step's model and effort flags (empty when
- * the step has none). `resume` continues a session and must also contain {session}.
- */
-export interface DriverConfig {
-  command: string;
-  resume?: string;
-}
-
-export interface AgentConfig {
-  label: string;
-  /** Non-empty; keyed by known drivers. */
-  drivers: Partial<Record<Driver, DriverConfig>>;
-  /** One of `drivers`. */
-  defaultDriver: Driver;
-  efforts: string[];
-  /** Model ids, or { id, label } objects. */
-  models: Array<string | { id: string; label?: string }>;
-  weeklyQuota: number;
-}
-
 export interface AppConfig {
   port: number;
   tickMs: number;
   /** A run that would dispatch more steps than this fails with "step limit reached". Guards loops. */
   maxStepsPerRun: number;
-  /** @deprecated Until wave 2.2 switches the engine to the broker. */
-  agents: Record<AgentId, AgentConfig>;
-  /** @deprecated Until wave 2.2. */
-  fallback: Partial<Record<AgentId, AgentId>>;
   /** Where the model broker listens. Loopback only: rails never asks a broker on another machine. Default http://127.0.0.1:3002/broker. */
   broker: { url: string };
   /**
@@ -428,8 +344,7 @@ export interface AppConfig {
 
 // ---------------------------------------------------------------------------
 // Round 7: the model broker. BrokerClient asks the broker for a runner; a HarnessAdapter renders the
-// runner's command and reads its logs. These replace AgentCatalog, AgentAllocator, AgentRegistry and
-// AgentAdapter, which stay until wave 2.2 switches the engine.
+// runner's command and reads its logs.
 // ---------------------------------------------------------------------------
 
 /** Rails's view of the broker (output port). Implemented over HTTP in server/brokerClient.ts. */

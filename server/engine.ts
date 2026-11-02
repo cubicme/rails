@@ -1,30 +1,34 @@
 // Engine (RunService): owns run lifecycle. tick() advances every active run one boundary
 // at a time; start/pause/resume/cancel and answer/decline are the only other mutations. All
 // mutations of one run are serialized through a per-run lock so a tick never overwrites an API change.
-// The rules of a run that asks live in requests.ts, and how an answered step runs again in
-// continuation.ts; this module orchestrates them with the store, the agents and the executor.
+// The rules of a run that asks live in requests.ts, and how an answered or retried step runs again
+// in continuation.ts; this module orchestrates them with the store, the broker, the harness adapters
+// and the executor. Every agent step asks the broker for a runner; every attempt that ran (or was
+// assigned) is reported back to it, best effort.
 
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
+import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { AgentId, Artifact, ModelSettings, Prompt, Request, Run, RunContext, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { resolveStep, runVariables } from '../shared/variables';
-import { commandForSession, continuationCommand, continuationEnv, pinnedSettings, pinStep, promptAnswer } from './continuation';
+import { BrokerRequestError } from './brokerClient';
+import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
 import { EngineError } from './errors';
 import { runDetached } from './hooks';
 import { messageArtifactName } from './names';
 import type {
-  AgentAllocator,
-  AgentCatalog,
   AgentInvocation,
-  AgentRegistry,
   AppConfig,
+  BrokerClient,
   Executor,
   Fsm,
+  HarnessAdapter,
+  HarnessAdapters,
   PromptInput,
   RunService,
   ScriptRunner,
@@ -36,9 +40,8 @@ import { nextCapacityRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
   store: Store;
-  allocator: AgentAllocator;
-  catalog: AgentCatalog;
-  agents: AgentRegistry;
+  broker: BrokerClient;
+  harnesses: HarnessAdapters;
   scripts: ScriptRunner;
   executor: Executor;
   fsm: Fsm;
@@ -58,6 +61,9 @@ export const LOST_SESSION_EXIT_CODE = 137;
 
 const TERMINAL: ReadonlySet<Run['status']> = new Set(['done', 'failed', 'cancelled']);
 
+/** What a script step is validated against: it names no model, so it never asks the broker. */
+const NO_CATALOG: Catalog = { models: [], harnesses: [], accounts: [] };
+
 /** WF_VAR_<KEY>: key upper-cased, anything outside [A-Z0-9] replaced by `_`. */
 export function varEnvName(key: string): string {
   return `WF_VAR_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
@@ -69,6 +75,22 @@ function nowIso(): string {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** The runner's identity as a record keeps it: never its env, command templates or model args. */
+export function runnerRecordOf(runner: Runner): RunnerRecord {
+  const record: RunnerRecord = {
+    assignmentId: runner.assignmentId,
+    harness: runner.harness,
+    kind: runner.kind,
+    account: runner.account,
+    model: runner.model,
+    harnessModel: runner.harnessModel,
+    driver: runner.driver,
+    reason: runner.reason,
+  };
+  if (runner.effort !== undefined) record.effort = runner.effort;
+  return record;
 }
 
 function lastRunning(run: Run): StepRecord | undefined {
@@ -114,7 +136,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 }
 
 export function createEngine(deps: EngineDeps): RunService {
-  const { store, allocator, catalog, agents, scripts, executor, fsm, config } = deps;
+  const { store, broker, harnesses, scripts, executor, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
   const now = deps.now ?? Date.now;
 
@@ -187,15 +209,74 @@ export function createEngine(deps: EngineDeps): RunService {
     return step;
   }
 
-  /** Resolve variables, pin any continuation or retry settings, then validate the step. */
-  function stepToDispatch(run: Run, stepId: string, pinned: StepRecord | undefined): Step {
+  /**
+   * Resolve variables, pin a continuation's or retry's model and effort, then validate the step:
+   * an agent step against the broker's catalog (a catalog that cannot be read fails the run with the
+   * client's error), a script step against no catalog, so it runs whatever the broker's state.
+   */
+  async function stepToDispatch(run: Run, stepId: string, pinned: StepRecord | undefined): Promise<Step> {
     const resolved = resolveStep(findStep(run, stepId), run.current.vars);
     const step = pinned ? pinStep(resolved, pinned) : resolved;
-    const problems = validateStep(step, catalog.all());
+    const catalog = step.kind === 'agent' ? await broker.catalog() : NO_CATALOG;
+    const problems = validateStep(step, catalog);
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
     }
     return step;
+  }
+
+  /** The broker's answer for an agent step. A refusal (400) names the step; an unreachable broker throws the client's error. */
+  async function requestRunner(step: Step, request: RunnerRequest): Promise<Assignment> {
+    try {
+      return await broker.requestRunner(request);
+    } catch (err) {
+      if (err instanceof BrokerRequestError) throw new Error(`broker refused step "${step.name}": ${err.message}`);
+      throw err;
+    }
+  }
+
+  // ---- attempt reports -------------------------------------------------------
+
+  function invocationOf(run: Run, rec: StepRecord): AgentInvocation {
+    return { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: cwdOf(rec.context) };
+  }
+
+  /** The adapter of an agent record's runner; undefined for a script record or an agent record without a runner. */
+  function adapterOf(rec: StepRecord): HarnessAdapter | undefined {
+    return rec.kind === 'agent' && rec.runner !== undefined ? harnesses.get(rec.runner.kind) : undefined;
+  }
+
+  /**
+   * Closes an agent attempt with the broker: reads its token counts onto the record when the harness
+   * log has them, then reports status, exit code, the classified provider failure, tokens and finish
+   * time. Best effort: the report is not awaited and nothing here throws. Script records and records
+   * without a runner are skipped.
+   */
+  async function reportAttempt(run: Run, rec: StepRecord, status: AttemptReport['status']): Promise<void> {
+    const runner = rec.kind === 'agent' ? rec.runner : undefined;
+    if (runner === undefined) return;
+    try {
+      const tokens = await adapterOf(rec)?.readTokenUsage?.(invocationOf(run, rec));
+      if (tokens !== undefined) rec.tokens = tokens;
+    } catch {
+      // Token counts are optional: a log that cannot be read only means none are reported.
+    }
+    sendReport(run.id, rec.index, runner, {
+      status,
+      ...(rec.exitCode !== undefined ? { exitCode: rec.exitCode } : {}),
+      ...(rec.failure !== undefined ? { failure: { kind: rec.failure.kind, message: rec.failure.message } } : {}),
+      ...(rec.tokens !== undefined ? { tokens: { ...rec.tokens } } : {}),
+      finishedAt: rec.finishedAt ?? nowIso(),
+    });
+  }
+
+  /** Sends one report without waiting for it. The client never throws; a rejection is logged all the same. */
+  function sendReport(runId: string, index: number, runner: RunnerRecord, report: AttemptReport): void {
+    // A record migrated from before the broker has no assignment the broker knows.
+    if (runner.assignmentId === '') return;
+    broker.report(runner.assignmentId, report).catch((err: unknown) => {
+      console.error(`[engine] run ${runId}: report for step ${index} failed:`, err);
+    });
   }
 
   function endRun(run: Run, status: 'done' | 'failed', error?: string): void {
@@ -254,9 +335,10 @@ export function createEngine(deps: EngineDeps): RunService {
     const errors: string[] = [];
     if (lostSession) errors.push('session ended before the step wrote an exit code');
 
+    const adapter = adapterOf(rec);
     let output: string | undefined;
     try {
-      output = rec.kind === 'script' ? await scripts.readLastMessage(inv) : await agents.get(rec.agent).readLastMessage(inv);
+      output = rec.kind === 'script' ? await scripts.readLastMessage(inv) : await adapter?.readLastMessage(inv);
     } catch (err) {
       errors.push(`could not read last message: ${errorText(err)}`);
     }
@@ -272,16 +354,13 @@ export function createEngine(deps: EngineDeps): RunService {
     known.add(messageName);
     const produced = await newArtifacts(artifactsDir, known, producedBy);
 
-    if (rec.kind === 'agent') {
+    if (adapter !== undefined) {
       // A session that cannot be read only means the continuation starts fresh.
-      const session = await agents
-        .get(rec.agent)
-        .readSession(inv)
-        .catch(() => undefined);
+      const session = await adapter.readSession(inv).catch(() => undefined);
       if (session) rec.session = session;
       if (exitCode !== 0 && !lostSession) {
         try {
-          const failure = await agents.get(rec.agent).readFailure?.(inv);
+          const failure = await adapter.readFailure?.(inv);
           if (failure) {
             rec.failure = failure;
             errors.push(failure.message);
@@ -305,6 +384,7 @@ export function createEngine(deps: EngineDeps): RunService {
     if (message) rec.messageArtifact = messageName;
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
+    await reportAttempt(run, rec, exitCode === 0 ? 'succeeded' : 'failed');
 
     const retry = nextCapacityRetry(rec, now());
     if (retry && run.history.length < config.maxStepsPerRun) {
@@ -343,7 +423,9 @@ export function createEngine(deps: EngineDeps): RunService {
     if (retry && (!failed || failed.stepId !== stepId || failed.status !== 'failed' || failed.failure?.kind !== 'capacity')) {
       throw new Error('pending retry does not name a failed capacity attempt');
     }
-    const step = stepToDispatch(run, stepId, failed ?? continuation?.asking);
+    // A retry and a continuation run on the earlier attempt's runner (continuation.ts).
+    const pinned = failed ?? continuation?.asking;
+    const step = await stepToDispatch(run, stepId, pinned);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -359,62 +441,58 @@ export function createEngine(deps: EngineDeps): RunService {
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
     const env = { ...buildEnv(run, index, stepDir, cwd, artifactsDir), ...(continuation ? continuationEnv(continuation) : {}) };
+    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry'> => ({
+      ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
+      ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
+    });
 
-    let preferredAgent: AgentId = step.agent;
-    let agent = step.agent;
-    let allocationReason = continuation ? `continues step ${continuation.asking.index}` : 'script';
-    let settings: ModelSettings = {};
+    let runner: Runner | undefined;
+    if (step.kind === 'agent') {
+      const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, pinned));
+      if (assignment.kind === 'none') {
+        noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
+        return;
+      }
+      runner = assignment.runner;
+    }
+
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
-    if (step.kind === 'script') {
-      command = await scripts.command(inv, step.script);
-    } else {
-      if (failed || continuation) {
-        // Keep the actual agent and settings: a fallback cannot resume another agent's session.
-        const pinned = failed ?? continuation!.asking;
-        ({ preferredAgent, agent } = pinned);
-        settings = pinnedSettings(pinned);
-        if (retry) allocationReason = `capacity retry ${retry.attempt}/${retry.maxAttempts} of step ${failed!.index}`;
+    try {
+      if (runner === undefined) {
+        command = await scripts.command(inv, step.script);
       } else {
-        const allocation = await allocator.allocate({ preferred: step.agent, runId: run.id, stepId: step.id });
-        agent = allocation.agent;
-        allocationReason = allocation.reason;
-        settings = catalog.settingsFor(step, agent);
+        const adapter = harnesses.get(runner.kind);
+        if (failed) ({ command, resumed } = commandForSession(adapter, inv, runner, failed));
+        else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
+        else command = adapter.command(inv, runner);
+        prompt = fsm.composePrompt({
+          step: failed ? stepForRetry(step, failed) : step,
+          project: { text: run.context.text, cwd },
+          request: run.request,
+          context,
+          protocol,
+          previous: previousOf(run, failed ? failed.retry?.of ?? failed.index : undefined),
+          // Retry prompts retain full context and any user answer, even when resuming a session.
+          ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
+        });
+        await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       }
-      const adapter = agents.get(agent);
-      if (failed) ({ command, resumed } = commandForSession(adapter, inv, settings, failed));
-      else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, settings, continuation));
-      else command = adapter.command(inv, settings);
-      prompt = fsm.composePrompt({
-        step: failed ? stepForRetry(step, failed) : step,
-        project: { text: run.context.text, cwd },
-        request: run.request,
-        context,
-        protocol,
-        previous: previousOf(run, failed ? failed.retry?.of ?? failed.index : undefined),
-        // Retry prompts retain full context and any user answer, even when resuming a session.
-        ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
-      });
-      await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
-      await allocator.recordUsage(agent, run.id);
+      await executor.ensureSession(run.id, cwd);
+    } catch (err) {
+      // The broker assigned a runner that never runs: close its assignment, then fail the run.
+      if (runner !== undefined) sendReport(run.id, index, runnerRecordOf(runner), { status: 'failed', finishedAt: nowIso() });
+      throw err;
     }
-
-    await executor.ensureSession(run.id, cwd);
 
     const rec: StepRecord = {
       index,
       stepId: step.id,
       stepName: step.name,
       kind: step.kind,
-      preferredAgent,
-      agent,
-      allocationReason,
-      ...(settings.model !== undefined ? { model: settings.model } : {}),
-      ...(settings.effort !== undefined ? { effort: settings.effort } : {}),
-      ...(settings.driver !== undefined ? { driver: settings.driver } : {}),
-      ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
-      ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
+      ...(runner ? { runner: runnerRecordOf(runner) } : {}),
+      ...attempt(resumed),
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -437,7 +515,39 @@ export function createEngine(deps: EngineDeps): RunService {
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
       endRun(run, 'failed', rec.error);
+      await reportAttempt(run, rec, 'failed');
     }
+  }
+
+  /**
+   * The broker has no runner for the step: the attempt is recorded as failed without starting a
+   * process, then the run moves on as after any failed step (exit 1): the error edge when there is
+   * one, else the run fails with the record's error. It is not a provider failure, so it is never
+   * retried as one.
+   */
+  function noRunner(
+    run: Run,
+    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'context' | 'protocol'>,
+    reason: string,
+  ): void {
+    const at = nowIso();
+    const rec: StepRecord = {
+      ...base,
+      startedAt: at,
+      finishedAt: at,
+      exitCode: 1,
+      status: 'failed',
+      artifactsOut: [],
+      error: `no runner: ${reason}`,
+    };
+    run.history.push(rec);
+    run.pendingStepId = null;
+    run.pendingAnswer = null;
+    delete run.pendingRetry;
+    const t = fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } });
+    if (t.kind === 'next') run.pendingStepId = t.stepId;
+    else if (t.kind === 'done') endRun(run, 'done');
+    else endRun(run, 'failed', rec.error);
   }
 
   // ---- tick ------------------------------------------------------------------
@@ -488,6 +598,7 @@ export function createEngine(deps: EngineDeps): RunService {
         rec.status = 'failed';
         rec.finishedAt = nowIso();
         rec.error = message;
+        await reportAttempt(run, rec, 'failed');
       }
       endRun(run, 'failed', message);
       await save(run);
@@ -560,12 +671,20 @@ export function createEngine(deps: EngineDeps): RunService {
 
   // ---- public API --------------------------------------------------------------
 
+  /** The broker's catalog for start; 503 when it cannot be read. */
+  async function startCatalog(): Promise<Catalog> {
+    try {
+      return await broker.catalog();
+    } catch (err) {
+      throw new EngineError(503, `broker unavailable: ${errorText(err)}`);
+    }
+  }
+
   /** The values a run of `workflow` starts with. 400 when a value is invalid or makes a bound step invalid. */
-  function startVariables(workflow: Workflow, given: Record<string, string>): Vars {
-    const agents = catalog.all();
-    const { vars, problems } = runVariables(workflow.variables, given, agents);
+  function startVariables(workflow: Workflow, given: Record<string, string>, catalog: Catalog): Vars {
+    const { vars, problems } = runVariables(workflow.variables, given, catalog);
     if (problems.length) throw new EngineError(400, `run variables are invalid: ${problems.join(' ')}`, problems);
-    const stepProblems = validateWorkflow(workflow, agents, vars);
+    const stepProblems = validateWorkflow(workflow, catalog, vars);
     if (stepProblems.length) {
       throw new EngineError(400, `run variables make the workflow invalid: ${stepProblems.join(' ')}`, stepProblems);
     }
@@ -577,11 +696,12 @@ export function createEngine(deps: EngineDeps): RunService {
     if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
     const context = await store.contexts.get(opts.contextId);
     if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
-    const problems = validateWorkflow(workflow, catalog.all());
+    const catalog = await startCatalog();
+    const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
-    const variables = startVariables(workflow, opts.variables ?? {});
+    const variables = startVariables(workflow, opts.variables ?? {}, catalog);
     const initial = workflow.initialStepId;
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
@@ -651,6 +771,7 @@ export function createEngine(deps: EngineDeps): RunService {
         rec.status = 'failed';
         rec.finishedAt = nowIso();
         rec.error = 'cancelled';
+        await reportAttempt(run, rec, 'cancelled');
       }
       cancelOpenRequest(run);
       run.status = 'cancelled';
