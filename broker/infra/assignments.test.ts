@@ -5,8 +5,17 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import type { AssignmentRecord, AttemptReport, Runner } from '../../shared/broker';
+import { createBroker } from '../application/broker';
 import type { AssignmentStore } from '../application/ports';
-import { MemoryAssignmentStore, TEST_NOW } from '../testing/fakes';
+import {
+  FakeUsageReader,
+  FixedClock,
+  MemoryAssignmentStore,
+  SequenceIds,
+  TEST_NOW,
+  exhaustedWindow,
+  testConfig,
+} from '../testing/fakes';
 import { createAssignmentStore } from './assignments';
 
 // ---------------------------------------------------------------------------
@@ -249,5 +258,49 @@ describe('sqlite assignment store on a file', () => {
     );
     assert.deepEqual(JSON.parse(String(rows[0].record)), { ...runnerRecord('run-1/0', 'a-1'), report: FAILED });
     assert.deepEqual(JSON.parse(String(rows[1].record)), noneRecord('run-1/1'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Through the service: what the store keeps is what a restarted broker answers with
+// ---------------------------------------------------------------------------
+
+describe('the broker on a sqlite file', () => {
+  test('a replayed key survives a broker restart', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'rails-broker-replay-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const file = join(root, 'broker', 'broker.sqlite');
+    const request = { key: 'run-1/0', model: 'opus', effort: 'high' } as const;
+
+    const usage = new FakeUsageReader();
+    const before = createBroker({
+      config: testConfig(),
+      usage,
+      assignments: createAssignmentStore(file),
+      clock: new FixedClock(),
+      ids: new SequenceIds('a-'),
+    });
+    const first = await before.requestRunner(request);
+    assert.equal(first.kind, 'runner');
+    assert.equal(usage.reads, 1);
+
+    // The restart: a new store on the same file and a new broker. The store has no close(), so the
+    // first one is simply dropped. Should the new broker decide again, it would answer differently:
+    // its ids start with b- and the account the first answer used is out now.
+    const usageAfter = new FakeUsageReader().exhaust('claude-work', exhaustedWindow());
+    const after = createBroker({
+      config: testConfig(),
+      usage: usageAfter,
+      assignments: createAssignmentStore(file),
+      clock: new FixedClock('2026-11-02T12:00:00.000Z'),
+      ids: new SequenceIds('b-'),
+    });
+    const replayed = await after.requestRunner(request);
+
+    assert.deepEqual(replayed, first);
+    assert.equal(replayed.kind === 'runner' && replayed.runner.assignmentId, 'a-1');
+    assert.equal(usageAfter.reads, 0);
+    assert.deepEqual(await after.runner('a-1'), first.kind === 'runner' ? first.runner : undefined);
+    assert.equal((await after.assignments(50)).length, 1);
   });
 });

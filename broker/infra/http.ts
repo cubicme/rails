@@ -55,9 +55,24 @@ function problemsOf(err: unknown): string[] | undefined {
 }
 
 /**
- * Renders any error as `{ error, problems? }`. An InvalidRequest is 400 with its problems; an error
- * with a numeric 4xx/5xx `status` keeps it (body-parser sets one for malformed JSON and a body too
- * large); anything else is 500 and is logged. Also install it on the app, after the router.
+ * body-parser's own messages quote a piece of the body, which may hold a secret, so its errors get
+ * a fixed message instead. The status stays body-parser's (400 for broken JSON, 413 for too large).
+ */
+const BODY_ERRORS: Record<string, string> = {
+  'entity.parse.failed': 'the request body is not valid JSON',
+  'entity.too.large': 'the request body is too large',
+};
+
+function bodyErrorOf(err: unknown): string | undefined {
+  if (typeof err !== 'object' || err === null || !('type' in err)) return undefined;
+  const type = (err as { type: unknown }).type;
+  return typeof type === 'string' && Object.hasOwn(BODY_ERRORS, type) ? BODY_ERRORS[type] : undefined;
+}
+
+/**
+ * Renders any error as `{ error, problems? }`. An InvalidRequest is 400 with its problems; a body
+ * that is not JSON or is too large gets a fixed message; an error with a numeric 4xx/5xx `status`
+ * keeps it; anything else is 500 and is logged. Also install it on the app, after the router.
  */
 export const brokerErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   if (res.headersSent) {
@@ -65,6 +80,11 @@ export const brokerErrorHandler: ErrorRequestHandler = (err, req, res, next) => 
     return;
   }
   const status = statusOf(err);
+  const bodyError = bodyErrorOf(err);
+  if (bodyError !== undefined) {
+    res.status(status).json({ error: bodyError });
+    return;
+  }
   if (status >= 500) console.error(`[broker] ${req.method} ${req.originalUrl} failed:`, err);
   const problems = status < 500 ? problemsOf(err) : undefined;
   res.status(status).json(problems ? { error: messageOf(err), problems } : { error: messageOf(err) });

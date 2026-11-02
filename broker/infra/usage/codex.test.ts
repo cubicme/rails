@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import type { Model } from '../../../shared/broker';
+import { exhaustedFor } from '../../domain/availability';
 import { TEST_NOW } from '../../testing/fakes';
 import { CODEX_USAGE_URL, createCodexUsage } from './codex';
 
@@ -203,7 +205,7 @@ test('a body without rate_limit, or with no usable window and no model_usage, is
   const cases: [unknown, string][] = [
     [{ model_usage: FIXTURE.model_usage }, 'codex: the usage body has no rate_limit'],
     [bodyWith({ rate_limit: { primary_window: null }, model_usage: undefined }), 'codex: the usage body has no usable window and no model_usage'],
-    [bodyWith({ rate_limit: { primary_window: { used_percent: 4 } }, model_usage: {} }), 'codex: the usage body has no usable window and no model_usage'],
+    [bodyWith({ rate_limit: { primary_window: { limit_window_seconds: 604_800 } }, model_usage: {} }), 'codex: the usage body has no usable window and no model_usage'],
   ];
   for (const [body, message] of cases) {
     await assert.rejects(source(body).source.fetch(signal()), { message });
@@ -301,4 +303,20 @@ test('limit_reached with no usable window gives one exhausted Limit window', asy
   assert.deepEqual(refused.windows, [
     { kind: 'rate_limit', label: 'Limit', percent: 100, severity: 'critical', exhausted: true },
   ]);
+});
+
+test('a full window without limit_window_seconds is one exhausted Limit window, and it blocks the model', async () => {
+  const body = bodyWith({
+    rate_limit: { primary_window: { used_percent: 100, reset_after_seconds: 3_600 }, secondary_window: null },
+    model_usage: undefined,
+  });
+
+  const usage = await source(body).source.fetch(signal());
+
+  assert.deepEqual(usage.windows, [
+    { kind: 'limit', label: 'Limit', percent: 100, severity: 'critical', exhausted: true, resetsAt: '2026-11-02T10:00:00.000Z' },
+  ]);
+  const astra: Model = { id: 'gpt-6-astra', provider: 'openai', label: 'GPT-6 Astra', efforts: ['high'] };
+  const availability = { accountId: 'chatgpt', fetchedAt: TEST_NOW, ...usage };
+  assert.equal(exhaustedFor(availability, astra), 'Limit is exhausted until 2026-11-02T10:00:00.000Z');
 });

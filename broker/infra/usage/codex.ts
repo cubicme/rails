@@ -143,7 +143,7 @@ async function readCapped(response: Response): Promise<string> {
 
 /**
  * The windows of `rate_limit` (primary, then secondary) and the models `model_usage` marks
- * unavailable. A window without used_percent or limit_window_seconds is skipped. limit_reached or
+ * unavailable. A window without a used_percent is skipped. limit_reached or
  * allowed: false exhausts the first usable window, which is the one the provider enforces; with no
  * usable window it becomes a Limit window of its own, so an explicit refusal always reaches the
  * availability.
@@ -179,20 +179,22 @@ function limitWindow(primary: unknown, now: Date): UsageWindow {
   return window;
 }
 
+/**
+ * The span decides only the kind: under a day the Session, else the Week. A window without a span is
+ * still a limit the provider enforces, so it stays, as Limit.
+ */
+function kindOf(span: unknown): Pick<UsageWindow, 'kind' | 'label'> {
+  if (!isFiniteNumber(span)) return { kind: 'limit', label: 'Limit' };
+  return span < SESSION_WINDOW_SECONDS ? { kind: 'session', label: 'Session' } : { kind: 'weekly', label: 'Week' };
+}
+
 function toWindow(slot: unknown, blocked: boolean, now: Date): UsageWindow | undefined {
   if (!isRecord(slot)) return undefined;
   const { used_percent: percent, limit_window_seconds: span } = slot;
-  if (!isFiniteNumber(percent) || !isFiniteNumber(span)) return undefined;
-  const session = span < SESSION_WINDOW_SECONDS;
+  if (!isFiniteNumber(percent)) return undefined;
   const exhausted = percent >= 100 || blocked;
   const severity: WindowSeverity = exhausted ? 'critical' : percent >= WARNING_PERCENT ? 'warning' : 'normal';
-  const window: UsageWindow = {
-    kind: session ? 'session' : 'weekly',
-    label: session ? 'Session' : 'Week',
-    percent,
-    severity,
-    exhausted,
-  };
+  const window: UsageWindow = { ...kindOf(span), percent, severity, exhausted };
   const resetsAt = resetTime(slot, now);
   if (resetsAt) window.resetsAt = resetsAt;
   return window;

@@ -282,6 +282,27 @@ test('POST /runners needs a JSON object body', async (t) => {
   assert.equal(store.records.length, 0);
 });
 
+test('a body that is not valid JSON, or is too large, gets a fixed message that never echoes the body', async (t) => {
+  const { store, call } = await setup(t);
+  // The parser's own message would quote this ("... "token": sk-ant-oat"... is not valid JSON").
+  const broken = await call('POST', '/runners', undefined, '{"key": "run-1/0", "token": sk-ant-oat01-SECRET}');
+  assert.equal(broken.status, 400, broken.text);
+  assert.deepEqual(broken.body, { error: 'the request body is not valid JSON' });
+  assert.ok(!broken.text.includes('sk-ant'), broken.text);
+
+  const report = await call('POST', '/runners/a-1/report', undefined, '{"status": sk-ant-oat01-SECRET}');
+  assert.equal(report.status, 400, report.text);
+  assert.deepEqual(report.body, { error: 'the request body is not valid JSON' });
+  assert.ok(!report.text.includes('sk-ant'), report.text);
+
+  const big = await call('POST', '/runners', { key: 'run-1/0', model: 'opus', token: 'sk-ant-oat01-SECRET', pad: 'x'.repeat(300 * 1024) });
+  assert.equal(big.status, 413, big.text);
+  assert.deepEqual(big.body, { error: 'the request body is too large' });
+  assert.ok(!big.text.includes('sk-ant'), big.text);
+
+  assert.equal(store.records.length, 0);
+});
+
 test('a none answer comes back as { kind: none, reason, retryAt }, and GET /runners has nothing for it', async (t) => {
   const { usage, call } = await setup(t);
   usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
