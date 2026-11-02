@@ -1,10 +1,12 @@
 import type { Catalog } from '../../../shared/broker';
 import type { BindableStepField, StepKind, VariableDef } from '../../../shared/types';
+import { fittingHarnesses } from '../../../shared/validate';
 import { BINDING_TYPES, providerLabel } from '../../../shared/variables';
 import {
   bindableVariables,
   bindingValue,
   chooseFieldValue,
+  effectiveEffort,
   effectiveModel,
   extractedVariableName,
   fieldValue,
@@ -44,6 +46,20 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
   const unknownModel = data.model !== '' && !models.some((m) => m.id === data.model);
   const unknownEffort = data.effort !== '' && !model?.efforts.includes(data.effort);
   const boundModel = data.bindings.model;
+  const interactive = data.needs.includes('interactive');
+  // Which harnesses could run the step as an interactive session comes from the catalog alone: the
+  // step's model and effort, its other needs, and the `interactive` capability. A ticked box stays
+  // enabled when no harness fits, so the need can be cleared.
+  const effort = effectiveEffort(data, variables);
+  const interactiveHarnesses =
+    catalog && model ? fittingHarnesses(catalog, model.id, effort || undefined, withNeed(data.needs, 'interactive', true)) : [];
+  const interactiveHelp = !catalog
+    ? 'Waiting for the harnesses from the broker.'
+    : !model
+      ? 'Choose a model to see whether it can run interactively.'
+      : interactiveHarnesses.length > 0
+        ? `Runs ${interactiveHarnesses.map((h) => h.label).join(' or ')} as an interactive session in the step's pane instead of in batch mode. The Artifact tool needs this.`
+        : `No harness runs ${model.label} as an interactive session${effort ? ` with effort ${effort}` : ''}.${interactive ? ' Untick it or change the model.' : ''}`;
 
   return (
     <aside className="side-panel">
@@ -126,12 +142,16 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
             <span>
               <input
                 type="checkbox"
-                checked={data.needs.includes('interactive')}
+                checked={interactive}
+                disabled={!catalog || (!interactive && interactiveHarnesses.length === 0)}
+                aria-describedby="interactive-help"
                 onChange={(e) => onChange({ needs: withNeed(data.needs, 'interactive', e.target.checked) })}
               />
-              Needs the Artifact tool
+              Interactive
             </span>
-            <small className="help">Runs claude in the step's tmux pane.</small>
+            <small id="interactive-help" className="help">
+              {interactiveHelp}
+            </small>
           </label>
           <label className="field">
             {head('Dispatch', 'dispatch')}

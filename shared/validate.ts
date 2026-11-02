@@ -16,7 +16,7 @@
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
 import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
-import type { Catalog, Harness, Model } from './broker';
+import type { Capability, Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
@@ -231,11 +231,8 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
     problems.push({ text: `${label} has needs that are not a list.` });
   }
   const wanted = Array.isArray(needs) ? [...new Set<unknown>(needs)] : [];
-  // The effort narrows the harnesses only when it is one the model has (else the effort problem above says so).
-  const checkEffort = typeof effort === 'string' && model.efforts.some((e) => e === effort);
   const withNeeds = harnesses.filter((h) => wanted.every((need) => h.capabilities.some((c) => c === need)));
-  /** Harnesses that can run the step as it is: the model, the effort and every need. */
-  const fitting = withNeeds.filter((h) => !checkEffort || h.models[model.id].efforts.some((e) => e === effort));
+  const fitting = fittingHarnesses(catalog, model.id, typeof effort === 'string' ? effort : undefined, wanted as Capability[]);
   if (wanted.length > 0) {
     const missing = wanted.filter((need) => !harnesses.some((h) => h.capabilities.some((c) => c === need)));
     for (const need of missing) {
@@ -265,6 +262,23 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
     problems.push({ text: `${label} is personal, but no personal account can run ${model.id} with what the step needs.` });
   }
   return problems;
+}
+
+/**
+ * The harnesses that can run a step as it is: they run `modelId`, have every need, and accept
+ * `effort` when the model has it. An effort the model lacks narrows nothing: it is reported on its
+ * own. The web editor uses the same rule to say which flags a step can still take.
+ */
+export function fittingHarnesses(catalog: Catalog, modelId: string, effort: string | undefined, needs: Capability[]): Harness[] {
+  const model = catalog.models.find((m) => m.id === modelId);
+  if (!model) return [];
+  const checkEffort = effort !== undefined && model.efforts.some((e) => e === effort);
+  return catalog.harnesses.filter(
+    (h) =>
+      Object.hasOwn(h.models, modelId) &&
+      needs.every((need) => h.capabilities.some((c) => c === need)) &&
+      (!checkEffort || h.models[modelId].efforts.some((e) => e === effort)),
+  );
 }
 
 /** True when an account of the model's provider serves personal and lists one of `harnesses`. */
