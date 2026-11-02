@@ -1,10 +1,13 @@
 import { useMemo } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
+import { AvailabilityPanel } from '../components/AvailabilityPanel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { RunsTable } from '../components/RunsTable';
 import { StartRunForm } from '../components/StartRunForm';
 import { dispatchedContextId } from '../dispatch';
+import { useAvailability } from '../hooks/useAvailability';
+import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { rerunOf, rerunPath } from '../rerun';
 
@@ -14,6 +17,8 @@ export default function RunsPage() {
   const location = useLocation();
   const rerun = rerunOf(search);
   const { data, error } = usePoll(api.listRuns, 3000, []);
+  const usage = useAvailability();
+  const { catalog } = useCatalog();
   const runs = useMemo(
     () => [...(data ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [data],
@@ -24,6 +29,12 @@ export default function RunsPage() {
       <h1>Runs</h1>
       <div className="two-col runs-layout">
         <section>
+          <AvailabilityPanel
+            availability={usage.availability}
+            catalog={catalog}
+            error={usage.error}
+            onRefresh={usage.refresh}
+          />
           <ErrorBanner error={error} />
           {!data ? (
             <p className="muted">Loading...</p>

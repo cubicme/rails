@@ -17,6 +17,32 @@ export function formatDuration(ms: number): string {
   return `${hours}h ${String(minutes % 60).padStart(2, '0')}m`;
 }
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/**
+ * A short time span in its largest whole unit, rounded down: 45m, 2h, 4d. "now" when nothing is
+ * left; '' for a span that is not a number (an unreadable time).
+ */
+export function compactDuration(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  if (ms <= 0) return 'now';
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m`;
+  if (ms < DAY) return `${Math.floor(ms / HOUR)}h`;
+  return `${Math.floor(ms / DAY)}d`;
+}
+
+/** A count in few characters: 950, 12.3k, 1.2M. A round value drops its ".0": 12k, 2M. */
+export function compactCount(n: number): string {
+  if (!Number.isFinite(n)) return '';
+  const short = (value: number, unit: string) => `${value.toFixed(1).replace(/\.0$/, '')}${unit}`;
+  // Rounding can carry into the next unit: 999,950 is 1M, not 1000k.
+  if (Math.abs(n) < 999.5) return String(Math.round(n));
+  if (Math.abs(n) < 999_950) return short(n / 1000, 'k');
+  return short(n / 1_000_000, 'M');
+}
+
 /** Duration of an interval; an open interval is measured up to now. */
 export function elapsed(startIso: string, endIso?: string): string {
   const start = Date.parse(startIso);

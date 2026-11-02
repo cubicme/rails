@@ -1,7 +1,35 @@
 // Run with: node --import tsx --test web/src/format.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatBytes, modelSettingsLabel, sortVars, splitPromptSections } from './format';
+import { compactCount, compactDuration, formatBytes, modelSettingsLabel, sortVars, splitPromptSections } from './format';
+
+test('compactDuration keeps the largest whole unit, rounded down, and says now when nothing is left', () => {
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  assert.equal(compactDuration(45 * minute + 59_000), '45m');
+  assert.equal(compactDuration(30_000), '0m');
+  assert.equal(compactDuration(hour), '1h');
+  assert.equal(compactDuration(2 * hour + 59 * minute), '2h');
+  assert.equal(compactDuration(day - 1), '23h');
+  assert.equal(compactDuration(4 * day + 23 * hour), '4d');
+  assert.equal(compactDuration(0), 'now');
+  assert.equal(compactDuration(-5 * minute), 'now');
+  assert.equal(compactDuration(Number.NaN), '', 'an unreadable time shows nothing');
+});
+
+test('compactCount shortens thousands to k and millions to M', () => {
+  assert.equal(compactCount(0), '0');
+  assert.equal(compactCount(950), '950');
+  assert.equal(compactCount(999), '999');
+  assert.equal(compactCount(1_000), '1k');
+  assert.equal(compactCount(1_234), '1.2k');
+  assert.equal(compactCount(12_345), '12.3k');
+  assert.equal(compactCount(999_949), '999.9k');
+  assert.equal(compactCount(999_950), '1M', 'rounding carries into the next unit');
+  assert.equal(compactCount(1_234_567), '1.2M');
+  assert.equal(compactCount(2_000_000), '2M');
+});
 
 test('modelSettingsLabel names the model and effort, or nothing for agent defaults', () => {
   assert.equal(modelSettingsLabel({ model: 'opus', effort: 'max' }), 'opus · max effort');
