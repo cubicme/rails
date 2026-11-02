@@ -212,8 +212,10 @@ An account is **exhausted for a model** when it cannot run that model right now:
 
 What the providers say:
 
-- Claude: a limit is exhausted when it is active or at 100% or more.
+- Claude: a limit is exhausted at 100% or more. Its `is_active` flag is not read: it marks the window the
+  provider shows first, at any percent.
 - Codex: the weekly window is exhausted when the limit is reached, when it is not allowed, or at 100% or more.
+  When the provider says the limit is reached but gives no usable window, a `Limit` window at 100% stands in.
   A model marked not available goes on the account's unavailable list.
 
 ### How a runner is picked

@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
+    "dev": "concurrently -n api,broker,web -c blue,magenta,green \"npm:dev:api\" \"npm:dev:broker\" \"npm:dev:web\"",
     "dev:api": "tsx watch server/index.ts",
     "dev:broker": "tsx watch broker/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
