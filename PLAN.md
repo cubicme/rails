@@ -1033,8 +1033,8 @@ out `env`, and the keychain service name is hashed on the expanded path, as Clau
 Exhausted (`availability.ts`): an account is exhausted **for a model** when any window with `exhausted: true`
 applies to it: an unscoped window applies to every model; a scoped window applies when `scopeModel` equals the
 model's label (case-insensitive). A model listed in `unavailableModels` is exhausted on that account. An account
-with `error` (usage unknown) is not exhausted. Claude: a limit is exhausted when `is_active` is true or `percent >= 100`;
-`severity` maps as given. Codex: the weekly window is exhausted when `limit_reached` is true, `allowed` is false or
+with `error` (usage unknown) is not exhausted. Claude: a limit is exhausted when `percent >= 100` (`is_active` marks the leading window, not a reached limit;
+live data showed 28% windows with it true); `severity` maps as given. Codex: the weekly window is exhausted when `limit_reached` is true, `allowed` is false or
 `used_percent >= 100`; `model_usage[model].available === false` puts the model in `unavailableModels`.
 
 Selection (`selection.ts`), in order; the first runner wins; every skip has a reason that ends up in `reason`
