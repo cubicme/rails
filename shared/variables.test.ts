@@ -127,7 +127,7 @@ describe('variableValueProblem', () => {
     }
   });
 
-  it("a model variable may default to any catalog model or to the agent default ('')", () => {
+  it("a model variable may default to any catalog model or stay blank ('', no model yet)", () => {
     for (const value of ['', ...catalog.models.map((m) => m.id)]) {
       assert.equal(variableValueProblem({ ...modelVar, default: value }, value, catalog), undefined);
     }
@@ -190,7 +190,7 @@ describe('variableOptions', () => {
       variableOptions(effortVar, workflow, catalog).map((o) => o.value),
       ['', 'low', 'medium', 'high'],
     );
-    assert.deepEqual(variableOptions(effortVar, workflow, catalog)[0], { value: '', label: 'agent default' });
+    assert.deepEqual(variableOptions(effortVar, workflow, catalog)[0], { value: '', label: 'harness default' });
   });
 
   it('offers every effort of the catalog when no step binds the variable with a literal model', () => {
