@@ -17,7 +17,7 @@ const ALL_EFFORTS: Catalog['models'][number]['efforts'] = ['low', 'medium', 'hig
 
 /**
  * A small broker catalog: claude runs fable and opus and offers the Artifact tool; codex runs the GPT
- * models; pi runs gpt-6-luna with a skill. claude-work serves work only, claude-personal personal only,
+ * models; pi runs opus and gpt-6-luna, up to medium effort, with a skill. claude-work serves work only, claude-personal personal only,
  * chatgpt both (codex and pi).
  */
 const catalog: Catalog = {
@@ -56,7 +56,10 @@ const catalog: Catalog = {
       drivers: ['batch'],
       defaultDriver: 'batch',
       capabilities: ['resume', 'skill:advanced-team-skills'],
-      models: { 'gpt-6-luna': { id: 'openai-codex/gpt-6-luna', efforts: ['low', 'medium'] } },
+      models: {
+        opus: { id: 'anthropic/claude-opus-5-5', efforts: ['low', 'medium'] },
+        'gpt-6-luna': { id: 'openai-codex/gpt-6-luna', efforts: ['low', 'medium'] },
+      },
     },
   ],
   accounts: [
@@ -216,6 +219,43 @@ describe('validateWorkflow', () => {
     assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Team', { needs: loose<Step['needs']>('interactive') })]), catalog), [
       '"Team" has needs that are not a list.',
     ]);
+  });
+
+  it('needs split across two harnesses are refused', () => {
+    const skill = 'skill:advanced-team-skills';
+    // claude has the Artifact tool and pi has the skill, but no one harness running opus has both.
+    const split = workflow([agentStep('a', 'Team', { model: 'opus', needs: ['interactive', skill, 'interactive'] })]);
+    assert.deepEqual(validateWorkflow(split, catalog), [
+      '"Team" needs "interactive" and "skill:advanced-team-skills", which no single harness running opus offers.',
+    ]);
+    // Only pi has the skill, and pi does not run opus at max effort.
+    const effort = workflow([agentStep('a', 'Team', { model: 'opus', effort: 'max', needs: [skill] })]);
+    assert.deepEqual(validateWorkflow(effort, catalog), [
+      '"Team" needs "skill:advanced-team-skills", which no single harness running opus offers with effort max.',
+    ]);
+    // A bound effort is named like any effort problem.
+    const bound = workflow([agentStep('a', 'Team', { model: 'opus', needs: [skill], bindings: { effort: 'e' } })], [], {
+      variables: [{ name: 'e', type: 'effort', default: 'xhigh' }],
+    });
+    assert.deepEqual(validateWorkflow(bound, catalog), [
+      '"Team" needs "skill:advanced-team-skills", which no single harness running opus offers with effort xhigh. (bound to variable "e")',
+    ]);
+    // A need no harness has at all keeps its own sentence, and the split is not reported on top.
+    const unknown = workflow([agentStep('a', 'Team', { model: 'opus', needs: ['interactive', 'skill:none'] })]);
+    assert.deepEqual(validateWorkflow(unknown, catalog), [
+      '"Team" needs "skill:none", which no harness running opus offers.',
+    ]);
+  });
+
+  it('needs a single harness offers pass', () => {
+    const skill = 'skill:advanced-team-skills';
+    const steps = [
+      agentStep('a', 'Team', { model: 'opus', effort: 'medium', needs: ['resume', skill] }),
+      agentStep('b', 'Design', { model: 'opus', effort: 'max', needs: ['interactive', 'resume'] }),
+      agentStep('c', 'Luna', { model: 'gpt-6-luna', needs: [skill, 'resume'] }),
+      agentStep('d', 'Plain', { model: 'opus', effort: 'max', needs: [] }),
+    ];
+    assert.deepEqual(validateWorkflow(workflow(steps), catalog), []);
   });
 
   it('a personal step is refused when no personal account can run its model', () => {

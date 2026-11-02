@@ -24,8 +24,9 @@
 //   VariableDef type 'agent' becomes 'model' with the mapped default ('' for an unknown agent); a run's
 //               values of such a variable (run.variables, current.vars) map the same way when they name
 //               a known agent. A model variable whose default is '' (the old "agent default") takes the
-//               model of the first agent step that binds it, so its steps still resolve to a model; a
-//               run's '' values of it are filled the same way. No binding step: the default stays ''
+//               model of the first agent step that binds it, so its steps still resolve to a model. No
+//               binding step: the default stays ''. A run's '' value of any model variable (started with
+//               the agent default) takes the variable's migrated default when that is not ''
 //   StepRecord  { preferredAgent, agent, allocationReason, model?, effort?, driver? } becomes
 //               `runner` (agent records only) with the account the agent ran with (LEGACY_AGENT_ACCOUNT)
 // The workflow version is not bumped: a migration is not a save.
@@ -242,7 +243,20 @@ function blankModelDefaults(steps: unknown[], variables: unknown[]): Map<string,
   return fills;
 }
 
-/** The migrated workflow, and the defaults given to its blank model variables (see the header). */
+/** Model variables -> their default, for those whose default is not blank. */
+function modelDefaults(variables: unknown[]): Map<string, string> {
+  const defaults = new Map<string, string>();
+  for (const def of variables) {
+    if (!isObject(def) || def.type !== 'model' || typeof def.name !== 'string') continue;
+    if (typeof def.default === 'string' && def.default.trim() !== '') defaults.set(def.name, def.default);
+  }
+  return defaults;
+}
+
+/**
+ * The migrated workflow, and for a workflow written before round 7 the model a run's '' value of each
+ * model variable becomes: the variable's migrated default when it is not blank (see the header).
+ */
 function migrateWorkflowParts(raw: unknown): { workflow: Workflow; fills: Map<string, string> } {
   let wf = migrateEdges(expectObject(raw, 'workflow'));
   let fills = new Map<string, string>();
@@ -255,10 +269,11 @@ function migrateWorkflowParts(raw: unknown): { workflow: Workflow; fills: Map<st
   let variables = mapSame(wf.variables, migrateVariable);
   // Only a workflow written before round 7: a new one keeps a blank default for the editor to ask about.
   if (stepsChanged || variables !== wf.variables) {
-    fills = blankModelDefaults(steps, variables);
+    const defaults = blankModelDefaults(steps, variables);
     variables = mapSame(variables, (def) =>
-      isObject(def) && typeof def.name === 'string' && fills.has(def.name) ? { ...def, default: fills.get(def.name) } : def,
+      isObject(def) && typeof def.name === 'string' && defaults.has(def.name) ? { ...def, default: defaults.get(def.name) } : def,
     );
+    fills = modelDefaults(variables);
   }
   if (variables !== wf.variables) wf = { ...wf, variables };
   return { workflow: wf as unknown as Workflow, fills };
@@ -430,7 +445,7 @@ function agentVariableNames(workflow: unknown): Set<string> {
 
 /**
  * Copy of `vars` with each value of an old agent variable that names a known agent mapped to its model,
- * and each '' value of a filled model variable set to its new default.
+ * and each '' value of a model variable set to `fills` (its migrated default).
  */
 function migrateValues(vars: unknown, agentNames: Set<string>, fills: Map<string, string>): unknown {
   if (!isObject(vars)) return vars;
@@ -457,7 +472,7 @@ function migrateValues(vars: unknown, agentNames: Set<string>, fills: Map<string
  * `<artifactsDir>/<index>-<slug>.md` and registered as the record's messageArtifact.
  * Round 7: the snapshot's steps and variables name models; agent records get a `runner`; the values
  * of old agent variables in `variables` and `current.vars` name the agent's model, and '' values of a
- * blank model variable take its new default.
+ * model variable take its migrated default.
  * `artifactsDir` is created only when a message is written. Throws when `raw` is not a JSON object.
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {

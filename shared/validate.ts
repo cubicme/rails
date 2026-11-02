@@ -227,14 +227,27 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
   // No `field` for needs and personal: they are literals, never bound.
   const harnesses = catalog.harnesses.filter((h) => Object.hasOwn(h.models, model.id));
   const needs: unknown = step.needs;
-  if (needs !== undefined) {
-    if (!Array.isArray(needs)) {
-      problems.push({ text: `${label} has needs that are not a list.` });
-    } else {
-      for (const need of new Set<unknown>(needs)) {
-        if (!harnesses.some((h) => h.capabilities.some((c) => c === need))) {
-          problems.push({ text: `${label} needs "${String(need)}", which no harness running ${model.id} offers.` });
-        }
+  if (needs !== undefined && !Array.isArray(needs)) {
+    problems.push({ text: `${label} has needs that are not a list.` });
+  } else if (Array.isArray(needs) && needs.length > 0) {
+    const wanted = [...new Set<unknown>(needs)];
+    const missing = wanted.filter((need) => !harnesses.some((h) => h.capabilities.some((c) => c === need)));
+    for (const need of missing) {
+      problems.push({ text: `${label} needs "${String(need)}", which no harness running ${model.id} offers.` });
+    }
+    // Every need is offered somewhere: one harness must have them all, and accept the effort when it is
+    // one the model has (else the effort problem above already says so).
+    if (missing.length === 0) {
+      const list = joinAnd(wanted.map((need) => `"${String(need)}"`));
+      const fit = harnesses.filter((h) => wanted.every((need) => h.capabilities.some((c) => c === need)));
+      const checkEffort = typeof effort === 'string' && model.efforts.some((e) => e === effort);
+      if (fit.length === 0) {
+        problems.push({ text: `${label} needs ${list}, which no single harness running ${model.id} offers.` });
+      } else if (checkEffort && !fit.some((h) => h.models[model.id].efforts.some((e) => e === effort))) {
+        problems.push({
+          field: 'effort',
+          text: `${label} needs ${list}, which no single harness running ${model.id} offers with effort ${effort}.`,
+        });
       }
     }
   }

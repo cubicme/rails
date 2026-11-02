@@ -598,6 +598,48 @@ describe('round 7: models instead of agents', () => {
     assert.equal(chosen.variables.reviewer_model, 'gpt-6-luna');
   });
 
+  it('an old run started with the agent default for a model variable with its own default gets that default', async () => {
+    const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const position = { x: 0, y: 0 };
+    const snapshot = {
+      ...round6Workflow(),
+      variables: [
+        { name: 'reviewer_model', type: 'model', default: 'gpt-6-luna' },
+        { name: 'planning_agent', type: 'agent', default: 'claude' },
+        { name: 'spare_model', type: 'model', default: '' },
+      ],
+      steps: [
+        { id: 'review', name: 'Review', kind: 'agent', agent: 'claude', dispatch: 'Review', script: '', bindings: { model: 'reviewer_model' }, position },
+        { id: 'plan', name: 'Plan', kind: 'agent', agent: 'claude', dispatch: 'Plan', script: '', bindings: { agent: 'planning_agent' }, position },
+      ],
+    };
+    const raw = {
+      ...migrated,
+      workflow: snapshot,
+      // Started with "agent default" for the model, which the old engine let the agent fill in.
+      variables: { reviewer_model: '', planning_agent: 'codex', spare_model: '' },
+      current: { ...migrated.current, vars: { ...migrated.current.vars, reviewer_model: '', planning_agent: 'codex' } },
+    };
+    const before = structuredClone(raw);
+    const run = await migrateRun(raw, artifactsDir);
+
+    // The declared default wins over the bound step's model; an unbound blank variable stays blank.
+    assert.deepEqual(run.variables, { reviewer_model: 'gpt-6-luna', planning_agent: 'gpt-6-astra', spare_model: '' });
+    assert.equal(run.current.vars.reviewer_model, 'gpt-6-luna');
+    assert.equal(run.current.vars.planning_agent, 'gpt-6-astra');
+    // Every agent step of the snapshot resolves to a model with the run's values.
+    assert.deepEqual(
+      run.workflow.steps.map((step) => resolveStep(step, run.current.vars).model),
+      ['gpt-6-luna', 'gpt-6-astra'],
+    );
+    assert.deepEqual(raw, before, 'input not mutated');
+
+    // A run already in the new shape keeps a blank value: same object.
+    const fresh = JSON.parse(JSON.stringify(run)) as Run;
+    fresh.variables = { ...fresh.variables, reviewer_model: '' };
+    assert.equal(await migrateRun(fresh, artifactsDir), fresh);
+  });
+
   it('an old step record shows the harness, the account and the reason it ran with', async () => {
     const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
     // The records as round 6 wrote them: no runner, the agent and what it ran.
