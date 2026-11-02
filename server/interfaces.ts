@@ -12,6 +12,7 @@
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
   Agent,
   AgentFailure,
@@ -412,11 +413,61 @@ export interface AppConfig {
   tickMs: number;
   /** A run that would dispatch more steps than this fails with "step limit reached". Guards loops. */
   maxStepsPerRun: number;
+  /** @deprecated Until wave 2.2 switches the engine to the broker. */
   agents: Record<AgentId, AgentConfig>;
+  /** @deprecated Until wave 2.2. */
   fallback: Partial<Record<AgentId, AgentId>>;
+  /** Where the model broker listens. Loopback only: rails never asks a broker on another machine. Default http://127.0.0.1:3002/broker. */
+  broker: { url: string };
   /**
    * Bash run detached when a step raises a request, with WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
    * WF_STEP_NAME and WF_WORKFLOW_NAME. Fire and forget: a failure is logged, never fails the run.
    */
   onRequest?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Round 7: the model broker. BrokerClient asks the broker for a runner; a HarnessAdapter renders the
+// runner's command and reads its logs. These replace AgentCatalog, AgentAllocator, AgentRegistry and
+// AgentAdapter, which stay until wave 2.2 switches the engine.
+// ---------------------------------------------------------------------------
+
+/** Rails's view of the broker (output port). Implemented over HTTP in server/brokerClient.ts. */
+export interface BrokerClient {
+  /** Cached for a minute. Throws `broker: ...` when the broker cannot be read and nothing is cached. */
+  catalog(): Promise<Catalog>;
+  /**
+   * The broker's answer, runner or none, as given. A request the broker refuses (400) throws a
+   * BrokerRequestError carrying its problems; an unreachable broker throws `broker: request for runner <key> failed: ...`.
+   */
+  requestRunner(request: RunnerRequest): Promise<Assignment>;
+  /** Tells the broker how the attempt ended. Never throws: a failure is logged once. */
+  report(assignmentId: string, report: AttemptReport): Promise<void>;
+}
+
+/**
+ * One per HarnessKind. Renders a runner's command for an invocation and reads what the harness
+ * wrote. Knows nothing about tmux, the engine, the store or the broker.
+ */
+export interface HarnessAdapter {
+  kind: HarnessKind;
+  /**
+   * runner.command.run rendered with the invocation, runner.modelArgs and runner.env (exported,
+   * single-quoted, inside the command's own subshell for claude). Throws when the runner has model
+   * args and the template has no {model_args}: the model must never fall back to the CLI default.
+   */
+  command(inv: AgentInvocation, runner: Runner): string;
+  /** Like command with runner.command.resume. Undefined when there is none or `session` is not /^[A-Za-z0-9_-]+$/. */
+  resumeCommand(inv: AgentInvocation, runner: Runner, session: string): string | undefined;
+  readSession(inv: AgentInvocation): Promise<string | undefined>;
+  readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
+  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
+  readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
+  /** The attempt's token counts from the log, when the log has them. Reported to the broker. */
+  readTokenUsage?(inv: AgentInvocation): Promise<TokenUsage | undefined>;
+}
+
+export interface HarnessAdapters {
+  /** Throws for a kind without an adapter (pi, in this round). */
+  get(kind: HarnessKind): HarnessAdapter;
 }

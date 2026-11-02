@@ -52,6 +52,7 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
   const config: AppConfig = {
     port: 0,
     tickMs: 1000,
+    broker: { url: 'http://127.0.0.1:3002/broker' },
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
     agents: { claude: agentConfig('claude'), codex: agentConfig('codex') },
     fallback: { claude: 'codex', codex: 'claude' },
