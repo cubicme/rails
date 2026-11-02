@@ -23,10 +23,12 @@
 //               no model binding, else it is dropped (the step's own model stays)
 //   VariableDef type 'agent' becomes 'model' with the mapped default ('' for an unknown agent); a run's
 //               values of such a variable (run.variables, current.vars) map the same way when they name
-//               a known agent. A model variable whose default is '' (the old "agent default") takes the
-//               model of the first agent step that binds it, so its steps still resolve to a model. No
-//               binding step: the default stays ''. A run's '' value of any model variable (started with
-//               the agent default) takes the variable's migrated default when that is not ''
+//               a known agent. A model variable whose default is '' (the old "agent default"): each agent
+//               step bound to it ran its agent's default (LEGACY_AGENT_MODEL). One model for all of them
+//               becomes the default; different models leave the default '' and each step drops the
+//               binding and names its model. No binding step: the default stays ''. A run's '' value of
+//               any model variable (started with the agent default) takes the variable's migrated default
+//               when that is not ''
 //   StepRecord  { preferredAgent, agent, allocationReason, model?, effort?, driver? } becomes
 //               `runner` (agent records only) with the account the agent ran with (LEGACY_AGENT_ACCOUNT)
 // The workflow version is not bumped: a migration is not a save.
@@ -222,25 +224,42 @@ function mapSame(items: unknown[], fn: (item: unknown) => unknown): unknown[] {
 }
 
 /**
- * Model variables with a '' default -> the model of the first agent step (already migrated) whose
- * model binding names them and whose model is not blank. Variables no such step binds are left out.
+ * Blank ('' = the old "agent default") model variables of a workflow written before round 7. Each agent
+ * step bound to one ran its agent's default: LEGACY_AGENT_MODEL[agent], or its own model when the agent
+ * is unknown. When those models agree, the variable defaults to it and the bindings stay. When they
+ * differ, the variable keeps '' and each such step drops the binding and names its model as a literal.
+ * `rawSteps` are the steps before migrateStep, index for index with `steps`.
  */
-function blankModelDefaults(steps: unknown[], variables: unknown[]): Map<string, string> {
-  const fills = new Map<string, string>();
+function settleBlankModelVariables(
+  rawSteps: unknown[],
+  steps: unknown[],
+  variables: unknown[],
+): { steps: unknown[]; defaults: Map<string, string> } {
+  const defaults = new Map<string, string>();
+  let out = steps;
   for (const def of variables) {
     if (!isObject(def) || def.type !== 'model' || def.default !== '' || typeof def.name !== 'string') continue;
-    const step = steps.find(
-      (s): s is Obj =>
-        isObject(s) &&
-        s.kind === 'agent' &&
-        isObject(s.bindings) &&
-        s.bindings.model === def.name &&
-        typeof s.model === 'string' &&
-        s.model.trim() !== '',
-    );
-    if (step) fills.set(def.name, step.model as string);
+    const bound = new Map<number, string>();
+    out.forEach((step, i) => {
+      if (!isObject(step) || step.kind !== 'agent' || !isObject(step.bindings) || step.bindings.model !== def.name) return;
+      const raw = rawSteps[i];
+      const own = typeof step.model === 'string' && step.model.trim() !== '' ? step.model : undefined;
+      const model = legacyModel(isObject(raw) ? raw.agent : undefined) ?? own;
+      if (model !== undefined) bound.set(i, model);
+    });
+    const models = new Set(bound.values());
+    if (models.size === 1) {
+      defaults.set(def.name, [...models][0]);
+    } else if (models.size > 1) {
+      out = out.map((step, i) => {
+        const model = bound.get(i);
+        if (model === undefined || !isObject(step) || !isObject(step.bindings)) return step;
+        const { model: _bound, ...bindings } = step.bindings;
+        return { ...step, model, bindings };
+      });
+    }
   }
-  return fills;
+  return { steps: out, defaults };
 }
 
 /** Model variables -> their default, for those whose default is not blank. */
@@ -260,21 +279,26 @@ function modelDefaults(variables: unknown[]): Map<string, string> {
 function migrateWorkflowParts(raw: unknown): { workflow: Workflow; fills: Map<string, string> } {
   let wf = migrateEdges(expectObject(raw, 'workflow'));
   let fills = new Map<string, string>();
-  const steps = Array.isArray(wf.steps) ? mapSame(wf.steps, migrateStep) : [];
-  const stepsChanged = Array.isArray(wf.steps) && steps !== wf.steps;
-  if (stepsChanged) wf = { ...wf, steps };
+  const rawSteps: unknown[] = Array.isArray(wf.steps) ? wf.steps : [];
+  let steps = mapSame(rawSteps, migrateStep);
+  const stepsChanged = steps !== rawSteps;
   if (!Array.isArray(wf.variables)) {
+    if (stepsChanged) wf = { ...wf, steps };
     return { workflow: withKeyAfter(wf, 'initialStepId', 'variables', []) as unknown as Workflow, fills };
   }
   let variables = mapSame(wf.variables, migrateVariable);
   // Only a workflow written before round 7: a new one keeps a blank default for the editor to ask about.
   if (stepsChanged || variables !== wf.variables) {
-    const defaults = blankModelDefaults(steps, variables);
+    const settled = settleBlankModelVariables(rawSteps, steps, variables);
+    steps = settled.steps;
     variables = mapSame(variables, (def) =>
-      isObject(def) && typeof def.name === 'string' && defaults.has(def.name) ? { ...def, default: defaults.get(def.name) } : def,
+      isObject(def) && typeof def.name === 'string' && settled.defaults.has(def.name)
+        ? { ...def, default: settled.defaults.get(def.name) }
+        : def,
     );
     fills = modelDefaults(variables);
   }
+  if (steps !== rawSteps) wf = { ...wf, steps };
   if (variables !== wf.variables) wf = { ...wf, variables };
   return { workflow: wf as unknown as Workflow, fills };
 }

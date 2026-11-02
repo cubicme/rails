@@ -353,6 +353,32 @@ test("the API validates a workflow against the broker's catalog and answers 503 
   assert.equal((await call('GET', '/workflows')).body.length, 1, 'nothing was saved while the broker was down');
 });
 
+test('a script-only workflow saves and starts while the broker is down', async (t) => {
+  const { call, store, broker, runs } = await setup(t);
+  await store.contexts.put(makeContext());
+  broker.down = new Error('broker: catalog read failed: fetch failed (ECONNREFUSED)');
+  const check = { id: 'check', name: 'Check', kind: 'script', dispatch: '', script: 'npm test', position: { x: 0, y: 0 } };
+  const scripts = { name: 'Checks', initialStepId: 'check', steps: [check], edges: [], variables: [{ name: 'ticket', type: 'string', default: 'T-1' }] };
+
+  const created = await call<Workflow>('POST', '/workflows', scripts);
+  assert.equal(created.status, 201, created.text);
+  assert.equal((await call('PUT', `/workflows/${created.body.id}`, scripts)).status, 200);
+  const started = await call<Run>('POST', '/runs', { workflowId: created.body.id, contextId: 'ctx-1', request: '' });
+  assert.equal(started.status, 201, started.text);
+  assert.equal(runs.calls.at(-1)?.method, 'start');
+  // Still checked by the rules: a blank script is refused without the broker.
+  assertInvalid(await call('POST', '/workflows', { ...scripts, steps: [{ ...check, script: ' ' }] }), 400, 'blank script');
+
+  // A model or effort variable needs the catalog, even with script steps only.
+  const quiet = console.error;
+  console.error = () => {};
+  t.after(() => {
+    console.error = quiet;
+  });
+  const withEffort = { ...scripts, variables: [{ name: 'how', type: 'effort', default: 'high' }] };
+  assertError(await call('POST', '/workflows', withEffort), 503, /^broker unavailable: /);
+});
+
 // ---------------------------------------------------------------------------
 // Contexts
 // ---------------------------------------------------------------------------

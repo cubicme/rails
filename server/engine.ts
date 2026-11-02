@@ -61,8 +61,19 @@ export const LOST_SESSION_EXIT_CODE = 137;
 
 const TERMINAL: ReadonlySet<Run['status']> = new Set(['done', 'failed', 'cancelled']);
 
-/** What a script step is validated against: it names no model, so it never asks the broker. */
-const NO_CATALOG: Catalog = { models: [], harnesses: [], accounts: [] };
+/** What a script step, or a workflow of script steps, is validated against: it names no model, so it never asks the broker. */
+export const NO_CATALOG: Catalog = { models: [], harnesses: [], accounts: [] };
+
+/**
+ * Whether checking `workflow` needs the broker's catalog: it has an agent step, or a model or effort
+ * variable. A workflow of script steps with string variables is checked against NO_CATALOG, so it
+ * saves and starts while the broker is down. Used by the API and by start.
+ */
+export function needsCatalog(workflow: Pick<Workflow, 'steps' | 'variables'>): boolean {
+  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
+  const variables = Array.isArray(workflow.variables) ? workflow.variables : [];
+  return steps.some((step) => step.kind === 'agent') || variables.some((v) => v.type === 'model' || v.type === 'effort');
+}
 
 /** WF_VAR_<KEY>: key upper-cased, anything outside [A-Z0-9] replaced by `_`. */
 export function varEnvName(key: string): string {
@@ -704,7 +715,7 @@ export function createEngine(deps: EngineDeps): RunService {
     if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
     const context = await store.contexts.get(opts.contextId);
     if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
-    const catalog = await startCatalog();
+    const catalog = needsCatalog(workflow) ? await startCatalog() : NO_CATALOG;
     const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);

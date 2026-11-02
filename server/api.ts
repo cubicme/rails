@@ -6,6 +6,7 @@
 //   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
 // Workflows are checked against the broker's catalog (models, efforts, needs, personal accounts).
 // When the catalog cannot be read, the routes that need it answer 503 { error: 'broker unavailable: ...' }.
+// A workflow without agent steps and without model or effort variables never needs it (needsCatalog).
 // Run variable values are checked against the workflow by runs.start, whose 400 { error, problems }
 // passes through. Answers are checked against their request by runs.answer (400/404/409 pass through).
 
@@ -40,6 +41,7 @@ import type {
   Workflow,
 } from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
+import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 
 // ---------------------------------------------------------------------------
@@ -493,8 +495,12 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     return input;
   }
 
-  /** The broker's catalog; 503 when it cannot be read, since nothing can be checked without it. */
-  async function catalog(): Promise<Catalog> {
+  /**
+   * The catalog `workflow` is checked against: the broker's when it needs one (needsCatalog), 503 when
+   * that cannot be read; otherwise an empty one, without asking the broker.
+   */
+  async function catalog(workflow: Pick<Workflow, 'steps' | 'variables'>): Promise<Catalog> {
+    if (!needsCatalog(workflow)) return NO_CATALOG;
     try {
       return await broker.catalog();
     } catch (err) {
@@ -505,7 +511,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   /** Shape first (400 without asking the broker), then the rules against the catalog. */
   async function workflowInput(body: unknown): Promise<WorkflowInput> {
     const input = parseWorkflowInput(body);
-    failIfInvalid(validateWorkflow(input, await catalog()), 'Workflow');
+    failIfInvalid(validateWorkflow(input, await catalog(input)), 'Workflow');
     return input;
   }
 
@@ -615,7 +621,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     const workflow = await mustGet(store.workflows, input.workflowId, 'Workflow');
     await mustGet(store.contexts, input.contextId, 'Context');
     // A saved workflow can become invalid later, e.g. when broker.json drops a model.
-    failIfInvalid(validateWorkflow(workflow, await catalog()), `Workflow "${workflow.name}"`, 409);
+    failIfInvalid(validateWorkflow(workflow, await catalog(workflow)), `Workflow "${workflow.name}"`, 409);
     if (workflow.initialStepId === null || !workflow.steps.some((s) => s.id === workflow.initialStepId)) {
       throw new HttpError(409, `Workflow "${workflow.name}" has no initial step`);
     }

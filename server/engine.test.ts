@@ -291,6 +291,20 @@ describe('engine start', () => {
     assert.equal((await h.store.runs.list()).length, 0);
   });
 
+  test('a script-only workflow saves and starts while the broker is down', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([scriptStep('check', 'npm test')], [], 'check', [{ name: 'ticket', type: 'string', default: 'T-1' }]);
+    h.broker.down = new Error('broker: catalog read failed: fetch failed (ECONNREFUSED)');
+    const run = await h.start(wf, '', { ticket: 'T-7' });
+    assert.deepEqual(run.variables, { ticket: 'T-7' });
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'running', r.error);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['check', 'running']]);
+    assert.equal(h.broker.requests.length, 0);
+    assert.equal(h.executor.launched(run.id, 0)?.env?.WF_VAR_TICKET, 'T-7');
+  });
+
   test('start answers 503 when the broker cannot be read', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
