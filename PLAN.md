@@ -1374,22 +1374,25 @@ Written by the coordinator before the waves; the agents fill the bodies and keep
   unknown). New `CostReport { since: string; until: string; accounts: CostLine[]; models: CostLine[] }`,
   `CostLine { id: string; label: string; attempts: number; tokens: TokenUsage; usd?: number }` (`usd` absent
   when any model in the line has no price).
-- `shared/cost.ts` (pure, coordinator-written): `sumTokens(list: TokenUsage[]): TokenUsage`,
-  `costUsd(tokens: TokenUsage, price: ModelPrice): number` (fresh = input − cached − cacheWrite, each part at
-  its rate), `formatUsd(usd: number): string` ("≈ $1.23", "≈ $0.004" below a cent, "≈ $0" for zero),
-  `countedTokens(history: StepRecord[]): TokenUsage | undefined` (succeeded agent attempts with counts; undefined
-  when none).
+- `shared/cost.ts` (pure, coordinator-written): `sumTokens`, `costUsd(tokens, price)` (fresh = input − cached −
+  cacheWrite, each part at its rate), `counts(attempt)` (the one rule: succeeded with counts), `countedTokens`,
+  `countedByModel(attempts, modelOf): ModelTokens[]`, `totalOf(lines)`, `priceLookup(models)` and
+  `pricedUsd(lines, priceOf)` (undefined when a model has no price). `formatUsd` ("≈ $1.23", "≈ $0.004" below a
+  cent, "≈ $0") lives in `web/src/format.ts`, since only the web shows money. `ModelTokens { model, attempts,
+  tokens }` is in `shared/broker.ts`. (As integrated; the first draft had `countedTokens(history)` and `formatUsd` here.)
 - `shared/types.ts`: `StepRecord.tokens` is what the attempt added; new `sessionTokens?: TokenUsage`, the
   harness's cumulative total at the end of the attempt, never shown, subtracted by the next resumed attempt.
-- `shared/api.ts`: `RunSummary` (the runs list) gains `tokens?: TokenUsage`, the run's counted total.
+- `shared/api.ts`: `RunSummary` (the runs list) gains `counted?: ModelTokens[]`, the run's counted tokens per model, so
+  the runs table prices a run like the run page does (integration; the first draft had one `tokens` sum, which the
+  wave 9.3 review found unpriceable).
 - `server/interfaces.ts`: `HarnessAdapter.readTokenUsage` becomes `readSessionTokens(inv): Promise<TokenUsage |
   undefined>`: the session's cumulative total at the end of this attempt. The engine owns the subtraction.
 - `broker/config.types.ts`: `ModelConfig.price?: ModelPrice`. `broker/application/ports.ts`: `BrokerService.costs(range:
   { since: string; until: string }): Promise<CostReport>`; `AssignmentStore.reportedBetween(since, until):
   Promise<AssignmentRecord[]>` (reports with `finishedAt` in the range). HTTP: `GET /broker/costs?since=<iso>&until=<iso>`
   (400 on a bad range; `until` defaults to now).
-- `web/src/ports/broker.ts`: `costs(since: string, until?: string): Promise<CostReport>`; the fake broker gets
-  `costReads(): number`.
+- `web/src/ports/broker.ts`: `costs(range: { since: string; until: string }): Promise<CostReport>`, the same shape as
+  the broker's; the fake broker gets a `costs` answer and `costReads(): number`.
 
 ### Business tests
 

@@ -28,8 +28,7 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
           <th>Context</th>
           <th>Current step</th>
           <th>Steps done</th>
-          {/* A summary has one token sum and not the models that spent it, so the money is on the run page. */}
-          <th title="Succeeded attempts only; the run page shows their cost">Tokens</th>
+          <th title="Succeeded attempts only, with their list-price cost">Tokens</th>
           <th>Started</th>
           <th>Updated</th>
           <th />

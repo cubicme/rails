@@ -322,7 +322,7 @@ When an attempt ends, rails counts in three moves:
 The counts: `input` is all input (fresh, read from cache and written to cache), `output` includes thinking,
 `cached` is the part of input read from cache, and `cacheWrite` the part written to cache (codex says 0).
 
-Only attempts that **succeeded** count toward a run's total (`tokens` in the runs list) and the broker's
+Only attempts that **succeeded** count toward a run's total (`counted` in the runs list, per model) and the broker's
 sums. A failed or cancelled attempt keeps its counts on its record, so a later resume can take them away,
 but no total includes them.
 
