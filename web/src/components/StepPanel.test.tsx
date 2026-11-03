@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { Catalog } from '../../../shared/broker';
 import type { VariableDef } from '../../../shared/types';
 import { nodeToStep, stepToNode, type StepNode } from '../flow/convert';
 import { CATALOG } from '../testing/fakeBroker';
@@ -107,7 +108,10 @@ test('a bound field has no extract button; a script step offers only its script'
 });
 
 /** The panel mounted with its node kept up to date, as the editor does; `step()` is the node as saved. */
-async function mount(start: StepNode) {
+async function mount(
+  start: StepNode,
+  { catalog = CATALOG, loading = false, variables = [] }: { catalog?: Catalog; loading?: boolean; variables?: VariableDef[] } = {},
+) {
   let node = start;
   const container = document.createElement('div');
   document.body.replaceChildren(container);
@@ -116,8 +120,8 @@ async function mount(start: StepNode) {
     root.render(
       <StepPanel
         node={node}
-        catalog={CATALOG}
-        variables={[]}
+        catalog={loading ? undefined : catalog}
+        variables={variables}
         isInitial
         onChange={(patch) => {
           node = { ...node, data: { ...node.data, ...patch } };
@@ -129,39 +133,149 @@ async function mount(start: StepNode) {
       />,
     );
   await act(async () => draw());
+  // A field's title is the text of its own span, beside a checkbox or an extract button.
+  const title = (span: Element | null) =>
+    [...(span?.childNodes ?? [])]
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent)
+      .join('')
+      .trim();
+  const field = (label: string) =>
+    [...container.querySelectorAll('label.field')].find((l) => title(l.querySelector('span')) === label);
   const box = (label: string) => {
-    const field = [...container.querySelectorAll('label.field')].find((l) => l.querySelector('span')?.textContent === label);
-    const input = field?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    const input = field(label)?.querySelector<HTMLInputElement>('input[type="checkbox"]');
     assert.ok(input, `a ${label} checkbox`);
     return input;
   };
   return {
     box,
+    help: () => container.querySelector('#interactive-help')?.textContent ?? '',
     tick: (label: string) => act(async () => box(label).click()),
+    choose: (label: string, value: string) =>
+      act(async () => {
+        const select = field(label)?.querySelector<HTMLSelectElement>('select');
+        assert.ok(select, `a ${label} select`);
+        select.value = value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }),
     step: () => nodeToStep(node),
     unmount: () => act(() => root.unmount()),
   };
 }
 
-test('ticking "Needs the Artifact tool" adds the interactive need; unticking removes it; Personal round-trips', async () => {
-  const saved = nodeToStep(stepToNode({ ...nodeToStep(opus), personal: true, needs: ['skill:review'] }));
+test('ticking Interactive adds the interactive need; unticking removes it; Personal round-trips', async () => {
+  // `resume` is a need claude has, so Interactive stays available beside it.
+  const saved = nodeToStep(stepToNode({ ...nodeToStep(opus), personal: true, needs: ['resume'] }));
   const panel = await mount(stepToNode(saved));
   try {
     assert.equal(panel.box('Personal').checked, true, 'a saved personal step shows ticked');
-    assert.equal(panel.box('Needs the Artifact tool').checked, false);
+    assert.equal(panel.box('Interactive').checked, false);
 
-    await panel.tick('Needs the Artifact tool');
-    assert.equal(panel.box('Needs the Artifact tool').checked, true);
-    assert.deepEqual(panel.step().needs, ['skill:review', 'interactive']);
+    await panel.tick('Interactive');
+    assert.equal(panel.box('Interactive').checked, true);
+    assert.deepEqual(panel.step().needs, ['resume', 'interactive']);
 
-    await panel.tick('Needs the Artifact tool');
-    assert.deepEqual(panel.step().needs, ['skill:review'], 'other needs stay');
+    await panel.tick('Interactive');
+    assert.deepEqual(panel.step().needs, ['resume'], 'other needs stay');
 
     await panel.tick('Personal');
     assert.equal(panel.box('Personal').checked, false);
     assert.equal('personal' in panel.step(), false, 'a work step saves no flag');
     await panel.tick('Personal');
     assert.equal(panel.step().personal, true);
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test('Interactive is greyed out for a model no interactive harness runs, and the help line says so', async () => {
+  const panel = await mount(opusWith({ model: 'gpt-6-astra' }));
+  try {
+    assert.equal(panel.box('Interactive').disabled, true);
+    assert.equal(panel.help(), 'No harness runs GPT-6 Astra as an interactive session.');
+
+    await panel.choose('Model', 'opus');
+    assert.equal(panel.box('Interactive').disabled, false);
+    assert.equal(
+      panel.help(),
+      "Runs Claude Code as an interactive session in the step's pane instead of in batch mode. The Artifact tool needs this.",
+    );
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test('a ticked Interactive stays clickable after the model changed to one that cannot run it, so it can be cleared', async () => {
+  const panel = await mount(opus);
+  try {
+    await panel.tick('Interactive');
+    await panel.choose('Model', 'gpt-6-astra');
+    assert.equal(panel.box('Interactive').checked, true);
+    assert.equal(panel.box('Interactive').disabled, false);
+    assert.match(panel.help(), /Untick it or change the model/);
+
+    await panel.tick('Interactive');
+    assert.equal(panel.step().needs, undefined);
+    assert.equal(panel.box('Interactive').disabled, true, 'once cleared it cannot be ticked again');
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test('Interactive follows the bound model and the effort: support comes from the catalog, not the model name', async () => {
+  // claude runs opus interactively only at low effort here.
+  const catalog = structuredClone(CATALOG);
+  catalog.harnesses[0].models.opus.efforts = ['low'];
+  const vars: VariableDef[] = [
+    { name: 'worker', type: 'model', default: 'gpt-6-luna' },
+    { name: 'level', type: 'effort', default: 'high' },
+  ];
+  const panel = await mount(opusWith({ bindings: { model: 'worker' } }), { catalog, variables: vars });
+  try {
+    assert.equal(panel.box('Interactive').disabled, true, 'the bound default gpt-6-luna has no interactive harness');
+
+    await panel.choose('Model', 'opus');
+    assert.equal(panel.box('Interactive').disabled, false, 'opus with the default effort');
+
+    await panel.choose('Effort', 'var:level');
+    assert.equal(panel.box('Interactive').disabled, true, 'the bound default effort high is too much for claude');
+    assert.equal(panel.help(), 'No harness runs Opus as an interactive session with effort high.');
+
+    await panel.choose('Effort', 'low');
+    assert.equal(panel.box('Interactive').disabled, false);
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test('while the catalog loads, Interactive waits like the selects; a step without a model is told to choose one', async () => {
+  const loading = await mount(opus, { loading: true });
+  try {
+    assert.equal(loading.box('Interactive').disabled, true);
+    assert.equal(loading.help(), 'Waiting for the harnesses from the broker.');
+  } finally {
+    await loading.unmount();
+  }
+  const blank = await mount(opusWith({ model: '' }));
+  try {
+    assert.equal(blank.box('Interactive').disabled, true);
+    assert.equal(blank.help(), 'Choose a model to see whether it can run interactively.');
+  } finally {
+    await blank.unmount();
+  }
+});
+
+test('an effort the model does not offer at all greys Interactive out too, instead of being ignored', async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.models.find((m) => m.id === 'opus')!.efforts = ['low'];
+  catalog.harnesses[0].models.opus.efforts = ['low'];
+  const panel = await mount(opusWith({ effort: 'high' }), { catalog });
+  try {
+    assert.equal(panel.box('Interactive').disabled, true);
+    assert.equal(panel.help(), 'No harness runs Opus as an interactive session with effort high.');
+
+    await panel.choose('Effort', 'low');
+    assert.equal(panel.box('Interactive').disabled, false);
   } finally {
     await panel.unmount();
   }

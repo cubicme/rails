@@ -56,7 +56,7 @@ tmux attach -t wf-<run id>
   with the account's environment and the command templates. Rails renders it and runs it.
 
 A step names a **model**, an **effort** (how hard the model thinks, `low` to `max`; none means the
-harness default) and two flags: **personal** and **needs the Artifact tool**. The broker picks the
+harness default) and two flags: **personal** and **interactive**. The broker picks the
 harness and the account. See [Models, harnesses and accounts](#models-harnesses-and-accounts).
 
 - **Context**: the stored seed of a run: a working directory and project text.
@@ -308,7 +308,9 @@ when it resets, and "exhausted" when the provider refuses it; a login whose usag
 
 ### The interactive claude driver
 
-A step asks for it with the **Needs the Artifact tool** box in the step panel (`needs: ['interactive']`).
+A step asks for it with the **Interactive** box in the step panel (`needs: ['interactive']`). The box
+is greyed out when no harness in the catalog runs the step's model (and effort) with the `interactive`
+capability; the help line under it names the harness that would run it, or says why none can.
 The broker then picks a harness with the `interactive` capability, today only claude, with its
 `interactive` driver. The step runs the interactive `claude` CLI in the step's tmux window, not
 `claude -p`, so the agent gets the interactive tool set (the `Artifact` tool above all, which `claude -p`

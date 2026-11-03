@@ -55,7 +55,7 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
           </span>
         )}
         {isAgent && interactive && (
-          <span className="badge flag" title="Needs the Artifact tool: runs claude in the step's tmux pane">
+          <span className="badge flag" title="Interactive: the harness runs as an interactive session in the step's pane (the Artifact tool works)">
             interactive
           </span>
         )}

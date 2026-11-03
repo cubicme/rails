@@ -60,6 +60,13 @@ export function effectiveModel(data: StepNodeData, variables: VariableDef[]): st
   return variables.find((v) => v.name === name && v.type === 'model')?.default ?? '';
 }
 
+/** The effort the step runs with by default: its own, or the default of the variable it is bound to. '' means the harness default. */
+export function effectiveEffort(data: StepNodeData, variables: VariableDef[]): string {
+  const name = data.bindings.effort;
+  if (!name) return data.effort;
+  return variables.find((v) => v.name === name && v.type === 'effort')?.default ?? '';
+}
+
 /** The variables and the step nodes bound to them, which a rename changes together. */
 export interface VariableGraph {
   variables: VariableDef[];
