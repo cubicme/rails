@@ -125,7 +125,7 @@ export type WindowSeverity = 'normal' | 'warning' | 'critical';
 export interface UsageWindow {
   /** Provider's own kind: `session`, `weekly_all`, `weekly_scoped` (claude); `weekly` (codex). */
   kind: string;
-  /** Short name for the UI: Session, Week, Week (Fable). */
+  /** Short name for the UI: Session, Week, or the model's name for a week scoped to it (Fable). */
   label: string;
   /** Used share, 0..100. */
   percent: number;

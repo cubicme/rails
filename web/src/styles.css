@@ -879,7 +879,7 @@ tr.row-link.row-active > th {
 /* The labels share one width, so every bar starts in the same column. */
 .usage-window .usage-label {
   flex: none;
-  min-width: 11ch;
+  min-width: 8ch;
 }
 
 .usage-label,

@@ -105,7 +105,7 @@ export function exhaustedWindow(overrides: Partial<UsageWindow> = {}): UsageWind
 export function fableWeek(resetsAt?: string): UsageWindow {
   return exhaustedWindow({
     kind: 'weekly_scoped',
-    label: 'Week (Fable)',
+    label: 'Fable',
     scopeModel: 'Fable',
     ...(resetsAt ? { resetsAt } : {}),
   });

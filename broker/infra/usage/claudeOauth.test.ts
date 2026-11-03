@@ -88,7 +88,7 @@ test('the work Claude login at its 5h limit shows a critical, exhausted Session 
       },
       {
         kind: 'weekly_scoped',
-        label: 'Week (Fable)',
+        label: 'Fable',
         percent: 28,
         severity: 'normal',
         resetsAt: '2026-11-05T15:00:00.246451+00:00',
@@ -118,7 +118,7 @@ test('the Fable week is a scoped window that names Fable, so an opus step is not
   assert.equal(scoped?.scopeModel, 'Fable');
   assert.equal(scoped?.exhausted, true);
   assert.equal(exhaustedFor(availability, opus), undefined);
-  assert.equal(exhaustedFor(availability, fable), 'Week (Fable) is exhausted until 2026-11-05T15:00:00.246451+00:00');
+  assert.equal(exhaustedFor(availability, fable), 'Fable is exhausted until 2026-11-05T15:00:00.246451+00:00');
 });
 
 test('only a limit at 100 % is exhausted; is_active marks the leading window, not a full one', async () => {
@@ -137,7 +137,7 @@ test('only a limit at 100 % is exhausted; is_active marks the leading window, no
     [
       ['Session', 82, 'warning', false],
       ['Week', 28, 'normal', false],
-      ['Week (Fable)', 100, 'critical', true],
+      ['Fable', 100, 'critical', true],
     ],
   );
 });

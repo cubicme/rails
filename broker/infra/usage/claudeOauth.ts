@@ -131,11 +131,11 @@ function toWindow(limit: unknown): UsageWindow | undefined {
   return window;
 }
 
-/** Session, Week, Week (Fable); any other kind is its own label. */
+/** Session, Week, or the model's own name for a week scoped to it (Fable); any other kind is its own label. */
 function labelOf(kind: string, scopeModel: string | undefined): string {
   if (kind === 'session') return 'Session';
   if (kind === 'weekly_all') return 'Week';
-  if (kind === 'weekly_scoped' && scopeModel) return `Week (${scopeModel})`;
+  if (kind === 'weekly_scoped' && scopeModel) return scopeModel;
   return kind;
 }
 
