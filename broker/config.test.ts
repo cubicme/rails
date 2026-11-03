@@ -290,6 +290,35 @@ describe('loadBrokerConfig', () => {
       assert.match(message, /models\[0\]\.label must be a non-empty string \(got " "\)/);
       assert.match(problems(edit((r) => delete r.models[0].provider)), /models\[0\]\.provider is missing \(expected one of: anthropic, openai\)/);
     });
+
+    it('keeps a price of four rates in USD per million tokens; a model without one has none', () => {
+      const price = { input: 4, cached: 0.2, cacheWrite: 8, output: 20 };
+      const free = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
+      const config = loadBrokerConfig(write(edit((r) => (r.models[0].price = price))));
+      assert.deepEqual(config.models[0], { id: 'opus', provider: 'anthropic', label: 'Opus', price });
+      assert.equal('price' in config.models[1], false);
+      assert.deepEqual(loadBrokerConfig(write(edit((r) => (r.models[1].price = free)))).models[1].price, free);
+    });
+
+    it('rejects a price that is not four numbers >= 0, with every problem at once', () => {
+      const message = problems(
+        edit((r) => {
+          r.models[0].price = { input: -1, cached: '0.2', output: 20, cacheWrites: 8 };
+          r.models[1].price = 10;
+        }),
+      );
+      assert.match(message, /models\[0\]\.price\.input must be a number >= 0 \(got -1\)/);
+      assert.match(message, /models\[0\]\.price\.cached must be a number >= 0 \(got "0\.2"\)/);
+      assert.match(message, /models\[0\]\.price\.cacheWrite is missing/);
+      assert.match(message, /models\[0\]\.price\.cacheWrites is not a known key \(known keys: input, cached, cacheWrite, output\)/);
+      assert.doesNotMatch(message, /price\.output/);
+      assert.match(
+        message,
+        /models\[1\]\.price must be an object \{ input, cached, cacheWrite, output \} in USD per million tokens \(got 10\)/,
+      );
+      assert.match(problems(edit((r) => (r.models[0].price = null))), /models\[0\]\.price must be an object/);
+      assert.match(problems(edit((r) => (r.models[0].price = [1, 1, 1, 1]))), /models\[0\]\.price must be an object/);
+    });
   });
 
   describe('harnesses', () => {
