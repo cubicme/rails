@@ -83,6 +83,7 @@ This is the real file:
     { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra" },
     { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna" },
     { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol" },
+    { "id": "gpt-6.1-terra", "provider": "openai", "label": "GPT-6.1 Terra" },
     { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol" }
   ],
   "harnesses": {
@@ -122,6 +123,7 @@ This is the real file:
         "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6-luna": { "id": "gpt-6-luna", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6.1-sol": { "id": "gpt-6.1-sol", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6.1-terra": { "id": "gpt-6.1-terra", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-5.6-sol": { "id": "gpt-5.6-sol", "efforts": ["low", "medium", "high", "xhigh"] }
       }
     }
