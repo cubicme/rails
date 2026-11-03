@@ -58,6 +58,7 @@ POST /runners          RunnerRequest    -> Assignment              (400 with pro
 GET  /runners/:assignmentId             -> Runner                  (404 unknown)
 POST /runners/:assignmentId/report  AttemptReport -> 204           (404 unknown; a repeat replaces)
 GET  /assignments?limit=<n>             -> AssignmentRecord[]      (newest first; default 50)
+GET  /costs?since=<iso>&until=<iso>     -> CostReport              (until defaults to now; 400 on a bad range)
 GET  /health                            -> { ok: true }
 ```
 
@@ -77,14 +78,22 @@ This is the real file:
   "usageTtlMs": 300000,
   "usageTimeoutMs": 5000,
   "models": [
-    { "id": "fable", "provider": "anthropic", "label": "Fable" },
-    { "id": "opus", "provider": "anthropic", "label": "Opus" },
-    { "id": "sonnet", "provider": "anthropic", "label": "Sonnet" },
-    { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra" },
-    { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna" },
-    { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol" },
-    { "id": "gpt-6.1-terra", "provider": "openai", "label": "GPT-6.1 Terra" },
-    { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol" }
+    { "id": "fable", "provider": "anthropic", "label": "Fable",
+      "price": { "input": 10, "cached": 0.25, "cacheWrite": 20, "output": 50 } },
+    { "id": "opus", "provider": "anthropic", "label": "Opus",
+      "price": { "input": 4, "cached": 0.2, "cacheWrite": 8, "output": 20 } },
+    { "id": "sonnet", "provider": "anthropic", "label": "Sonnet",
+      "price": { "input": 2, "cached": 0.1, "cacheWrite": 4, "output": 10 } },
+    { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra",
+      "price": { "input": 10, "cached": 1, "cacheWrite": 0, "output": 50 } },
+    { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna",
+      "price": { "input": 0.1, "cached": 0.01, "cacheWrite": 0, "output": 0.5 } },
+    { "id": "gpt-6.1-sol", "provider": "openai", "label": "GPT-6.1 Sol",
+      "price": { "input": 2, "cached": 0.1, "cacheWrite": 0, "output": 10 } },
+    { "id": "gpt-6.1-terra", "provider": "openai", "label": "GPT-6.1 Terra",
+      "price": { "input": 1, "cached": 0.05, "cacheWrite": 0, "output": 5 } },
+    { "id": "gpt-5.6-sol", "provider": "openai", "label": "GPT-5.6 Sol",
+      "price": { "input": 4, "cached": 0.4, "cacheWrite": 0, "output": 20 } }
   ],
   "harnesses": {
     "claude": {
@@ -171,6 +180,9 @@ What each part means:
   the folder of `broker.json`.
 - `models`: every model a step can name, with its `provider` and its `label` (shown in the UI; a window for one
   model names it by this label). The order is the order of preference.
+  - `price`: optional. What a million tokens cost at the list price, in USD: `input` (fresh input), `cached`
+    (cache reads), `cacheWrite` (cache writes) and `output`. Four numbers, each 0 or more. Without it the model's
+    cost is unknown. See [Prices and costs](#prices-and-costs).
 - `harnesses`: one entry per harness, keyed by its id. The order is the order of preference.
   - `kind`: which family of code rails uses to run it and read its logs: `claude`, `codex` or `pi`.
   - `drivers`: the command templates per driver. `command` starts a step. `resume` continues a session and must
@@ -254,6 +266,67 @@ Also:
 - **Pins.** A continuation or a retry pins the harness and the account of the earlier attempt, so the session
   can be resumed. The broker still refuses when that account is exhausted.
 - **Resume.** `resume` means every driver of the harness can continue a session.
+
+## Prices and costs
+
+The broker can say what the work cost, per account and per model. It is a **list-price equivalent**: every
+account is a subscription, so nobody pays these amounts. It is what the same tokens would cost on the provider's
+API at its public price. Read it as "how much work was done", not as a bill.
+
+**What is stored: tokens, never money.** Rails reports each attempt with the tokens it used (`input`, `output`,
+`cached`, `cacheWrite`; `input` holds all three kinds of input). The broker keeps them on the assignment.
+
+**What is computed: money, every time it is listed.** `broker.json` holds one price per model. The cost of an
+attempt is worked out from today's price each time it is asked for (`costUsd` in `shared/cost.ts`):
+
+```
+fresh input  = input - cached - cacheWrite
+cost         = (fresh input x input price + cached x cached price
+                + cacheWrite x cacheWrite price + output x output price) / 1,000,000
+```
+
+So when you change a price and restart the broker, every cost changes, old attempts too. The broker never tells
+you what a price was back then.
+
+**The prices** are the official list prices of 2026-11-03, per million tokens:
+
+| model         | input | cache read | cache write | output | source |
+| ------------- | ----: | ---------: | ----------: | -----: | ------ |
+| fable         |    10 |       0.25 |          20 |     50 | Claude Fable 5.1, [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
+| opus          |     4 |       0.20 |           8 |     20 | Claude Opus 5.5, same page |
+| sonnet        |     2 |       0.10 |           4 |     10 | Claude Sonnet 5.5, same page |
+| gpt-6-astra   |    10 |       1    |           0 |     50 | [OpenAI pricing](https://developers.openai.com/api/docs/pricing), Standard |
+| gpt-6-luna    |  0.10 |       0.01 |           0 |   0.50 | same page |
+| gpt-6.1-sol   |     2 |       0.10 |           0 |     10 | same page |
+| gpt-6.1-terra |     1 |       0.05 |           0 |      5 | same page |
+| gpt-5.6-sol   |     4 |       0.40 |           0 |     20 | same page, short context (up to 272K input tokens) |
+
+- Claude's cache write is the **1-hour** rate. That is the cache Claude Code uses on a subscription.
+- OpenAI's cache write is 0: Codex reports no cache writes, so there is nothing to price.
+- One price per model. Higher prices for very long prompts, batch or fast modes are not modelled.
+
+**What counts.** Only attempts whose report says `succeeded` and that have token counts. A failed or cancelled
+attempt keeps its tokens on its record, but no sum includes them (`countedTokens` in `shared/cost.ts` holds this
+rule for the broker and for rails). A runner without a report does not count either.
+
+**The route.** `GET /broker/costs?since=<iso>&until=<iso>` sums the attempts whose report's `finishedAt` is in
+`[since, until)`: `since` is in, `until` is out. `until` defaults to now. Times may carry an offset; the answer
+gives both in UTC. A missing or broken `since`, a broken `until`, or a `since` that is not before `until` is a
+400 with the problems.
+
+```
+curl 'http://127.0.0.1:3002/broker/costs?since=2026-11-01T00:00:00Z'
+```
+
+The answer (`CostReport` in `shared/broker.ts`) has one line per account and one line per model, in the order
+of `broker.json`. A line has its `id`, `label`, `attempts` (how many attempts counted), the summed `tokens` and
+`usd`. A line with no counted attempt is left out.
+
+- `usd` is **absent** when any attempt in the line is on a model without a price. The tokens are still there.
+- An attempt on a model or an account that is no longer in `broker.json` still counts. Its line comes after the
+  others, is labelled with the id, and has no price.
+- The search reads every assignment (no index). That took about 60 ms for 50,000 assignments; the broker keeps
+  a few dozen a day.
 
 ## Where things live
 
