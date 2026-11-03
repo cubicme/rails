@@ -5,7 +5,7 @@ import './testing/dom';
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { Run, Workflow } from '../../shared/types';
-import { button, click, mountApp, waitFor, type MountedApp } from './testing/app';
+import { button, click, field, mountApp, row, waitFor, type MountedApp } from './testing/app';
 import { serveFakeApi } from './testing/fakeApi';
 import { fakeBroker } from './testing/fakeBroker';
 
@@ -76,6 +76,31 @@ async function sidebarUsage(): Promise<HTMLElement> {
   }, 'the account usage in the sidebar');
 }
 
+test('on Runs the start-run form is in the sidebar, the account usage under it, and the runs alone in the main column', async () => {
+  app = await mountApp('/runs');
+  const usage = await sidebarUsage();
+  const form = await waitFor(() => heading('Start a run', sidebar()!)?.closest('form'), 'the start-run form in the sidebar');
+  assert.ok(before(form, usage), 'the form is above the usage');
+  await waitFor(() => mainColumn()?.textContent?.includes('No runs yet.'), 'the runs in the main column');
+  assert.equal(usageIn(mainColumn()!), null, 'the main column has no usage panel');
+  assert.equal(heading('Start a run', mainColumn()!), undefined, 'the main column has no start-run form');
+});
+
+test('on Contexts the context form is in the sidebar above the usage, and the table in the main column', async () => {
+  app = await mountApp('/contexts');
+  const usage = await sidebarUsage();
+  const form = await waitFor(() => heading('New context', sidebar()!)?.closest('form'), 'the context form in the sidebar');
+  assert.ok(before(form, usage), 'the form is above the usage');
+  await waitFor(() => mainColumn()?.textContent?.includes('/work/rails'), 'the contexts table in the main column');
+  assert.equal(usageIn(mainColumn()!), null);
+  assert.equal(mainColumn()!.querySelector('form'), null, 'the main column has no form');
+
+  // A row of the main column still drives the form in the sidebar.
+  await click(button('rails', row('/work/rails')!)!);
+  assert.ok(heading('Edit context', sidebar()!), 'the sidebar form edits the row');
+  assert.equal(field<HTMLInputElement>('Name', sidebar()!)?.value, 'rails');
+});
+
 for (const [page, path, title] of [
   ['Workflows', '/', 'Workflows'],
   ['Inbox', '/inbox', 'Inbox'],
@@ -116,6 +141,22 @@ function countingBroker() {
     },
   };
 }
+
+const navLink = (label: string) =>
+  [...document.querySelectorAll<HTMLAnchorElement>('.topbar nav a')].find((a) => a.textContent?.trim() === label)!;
+
+test('moving Runs, Workflows, Runs asks the broker for the usage once', async () => {
+  const { broker, reads } = countingBroker();
+  app = await mountApp('/runs', { broker });
+  await sidebarUsage();
+  await waitFor(() => reads.length > 0, 'the first usage read');
+  await click(navLink('Workflows'));
+  await waitFor(() => heading('Workflows', mainColumn()!), 'the Workflows page');
+  await click(navLink('Runs'));
+  await waitFor(() => heading('Runs', mainColumn()!), 'the Runs page');
+  await sidebarUsage();
+  assert.deepEqual(reads, [false]);
+});
 
 test('Refresh in the sidebar asks the broker to read the providers again', async () => {
   const { broker, reads } = countingBroker();
