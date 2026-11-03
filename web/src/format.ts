@@ -1,4 +1,4 @@
-import { RESERVED_VARS, type Effort, type Vars } from '../../shared/types';
+import { RESERVED_VARS, type Effort, type TokenUsage, type Vars } from '../../shared/types';
 
 export function formatDateTime(iso: string | undefined): string {
   if (!iso) return '';
@@ -123,4 +123,18 @@ export function splitPromptSections(text: string): PromptTextSection[] {
 export function formatUsd(usd: number): string {
   if (usd === 0) return '≈ $0';
   return `≈ $${usd < 0.01 ? usd.toPrecision(1) : usd.toFixed(2)}`;
+}
+
+/** The input and output of some tokens in few characters: "1.2M in / 30k out". */
+export function formatTokens({ input, output }: TokenUsage): string {
+  return `${compactCount(input)} in / ${compactCount(output)} out`;
+}
+
+/** The exact counts, for the hover text of the short ones, with the cache reads and writes when known. */
+export function tokensTitle({ input, output, cached, cacheWrite }: TokenUsage): string {
+  const exact = (n: number) => n.toLocaleString('en-US');
+  const parts = [`${exact(input)} in / ${exact(output)} out`];
+  if (cached !== undefined) parts.push(`${exact(cached)} of the input read from cache`);
+  if (cacheWrite !== undefined) parts.push(`${exact(cacheWrite)} written to cache`);
+  return parts.join('; ');
 }
