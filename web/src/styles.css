@@ -135,11 +135,12 @@ pre {
   overflow: auto;
 }
 
-/* The page on the left, the app sidebar on the right. Each scrolls on its own, so a long page
-   does not push the usage out of sight. The editor has no sidebar and keeps .main as above. */
+/* The page on the left, the app sidebar on the right: one third of the width, as the old two-column
+   pages had it. Each scrolls on its own, so a long page does not push the usage out of sight. The
+   editor has no sidebar and keeps .main as above. */
 .main.with-sidebar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
