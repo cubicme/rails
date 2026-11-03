@@ -17,6 +17,7 @@
 //   - `snapshot()` returns the same object until something changed (useSyncExternalStore needs that).
 
 import type { AccountAvailability } from '../../../shared/broker';
+import { errorMessage } from '../api';
 import type { BrokerPort } from '../ports/broker';
 
 export interface AvailabilitySnapshot {
@@ -64,6 +65,8 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   const listeners = new Set<() => void>();
   let current: AvailabilitySnapshot = { availability: undefined, error: undefined, reading: false, answeredAt: undefined };
   let timer: unknown;
+  /** When the last read ended, with an answer or a failure: the next one is due an interval later. */
+  let endedAt = 0;
 
   /** A new snapshot object for each change, then every listener hears of it. */
   function change(patch: Partial<AvailabilitySnapshot>) {
@@ -88,19 +91,41 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   function read() {
     if (current.reading) return;
     stopTimer();
-    broker.availability(false).then((availability) => {
-      // Plan the next read before telling the listeners: one of them may leave and must find the timer to stop.
-      if (listeners.size > 0) startTimer(intervalMs);
-      change({ availability, reading: false, answeredAt: now() });
-    });
+    let asked: Promise<AccountAvailability[]>;
+    try {
+      asked = broker.availability(false);
+    } catch (err) {
+      asked = Promise.reject(err);
+    }
+    asked.then(
+      (availability) => finish({ availability, error: undefined, answeredAt: now() }),
+      (err: unknown) => finish({ error: errorMessage(err) }),
+    );
     change({ reading: true });
+  }
+
+  /** The end of a read. A failure keeps the last answer: `patch` then holds only the error. */
+  function finish(patch: Partial<AvailabilitySnapshot>) {
+    endedAt = now();
+    // Plan the next read before telling the listeners: one of them may leave and must find the timer to stop.
+    if (listeners.size > 0) startTimer(intervalMs);
+    change({ ...patch, reading: false });
+  }
+
+  /** The last answer is younger than the interval, so a new listener can have it without a read. */
+  function fresh(): boolean {
+    return current.answeredAt !== undefined && now() - current.answeredAt < intervalMs;
   }
 
   return {
     snapshot: () => current,
     subscribe(listener) {
       listeners.add(listener);
-      if (listeners.size === 1) read();
+      if (listeners.size === 1 && !current.reading) {
+        // The first listener after a quiet time: keep the rhythm of one read an interval after the last.
+        if (fresh()) startTimer(Math.max(0, endedAt + intervalMs - now()));
+        else read();
+      }
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) stopTimer();

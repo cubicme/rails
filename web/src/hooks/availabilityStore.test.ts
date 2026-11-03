@@ -161,6 +161,57 @@ test('while someone listens the store reads again one interval after each answer
   assert.equal(broker.asks.length, 3, 'nothing reads when nobody looks');
 });
 
+test('a listener that leaves and comes back within the interval gets the last answer and starts no read', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  await broker.last().answer(WORK);
+  const answeredAt = time.now();
+  page.leave();
+
+  // Moving to the next page: the old one stops listening, the new one starts.
+  await time.advance(INTERVAL - 10 * SECOND);
+  const next = listen(store);
+  assert.equal(broker.asks.length, 1, 'no read');
+  assert.equal(store.snapshot().availability, WORK);
+  assert.equal(store.snapshot().reading, false);
+  assert.equal(store.snapshot().answeredAt, answeredAt);
+
+  // The next read still comes one interval after that answer.
+  await time.advance(10 * SECOND - 1);
+  assert.equal(broker.asks.length, 1);
+  await time.advance(1);
+  assert.equal(broker.asks.length, 2);
+  await broker.last().answer(LATER);
+  next.leave();
+});
+
+test('a listener that comes back after the interval, or before any answer, gets a read at once', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  await broker.last().answer(WORK);
+  page.leave();
+
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 1, 'nobody looked, so nothing read');
+  const back = listen(store);
+  assert.equal(broker.asks.length, 2);
+  assert.equal(broker.last().refresh, false);
+  assert.equal(store.snapshot().availability, WORK, 'the old answer shows while the new one comes');
+  await broker.last().answer(LATER);
+  back.leave();
+
+  // A store whose first read failed has no answer to give, so a listener that comes back reads again.
+  const fresh = setup();
+  const first = listen(fresh.store);
+  await fresh.broker.last().fail(new Error('broker unreachable'));
+  first.leave();
+  await fresh.time.advance(SECOND);
+  const again = listen(fresh.store);
+  assert.equal(fresh.broker.asks.length, 2);
+  await fresh.broker.last().answer(WORK);
+  again.leave();
+});
+
 test('two ports have two stores; the same port has one', () => {
   const one = slowBroker().port;
   const two = slowBroker().port;
