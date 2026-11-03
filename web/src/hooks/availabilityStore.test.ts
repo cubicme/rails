@@ -276,6 +276,29 @@ test('a refresh queued during a read is dropped when the last listener leaves be
   assert.equal(broker.asks.length, 1);
 });
 
+for (const [outcome, settleRead] of [
+  ['answers', (ask: Ask) => ask.answer(WORK)],
+  ['fails', (ask: Ask) => ask.fail(new Error('broker unreachable'))],
+] as const) {
+  test(`a refresh dropped when everyone left stays dropped when a listener returns before the read ${outcome}`, async () => {
+    const { time, broker, store } = setup();
+    const page = listen(store);
+    store.refresh();
+    page.leave();
+    const back = listen(store);
+    assert.equal(broker.asks.length, 1, 'the returning listener joins the read already out');
+
+    await settleRead(broker.last());
+    assert.equal(broker.asks.length, 1, 'the dropped refresh does not run for the new listener');
+    assert.equal(store.snapshot().reading, false);
+    assert.equal(time.pending(), 1, 'the next timed read is planned for the listener');
+    await time.advance(INTERVAL);
+    assert.equal(broker.asks.length, 2);
+    assert.equal(broker.last().refresh, false, 'a plain timed read, not a provider read');
+    back.leave();
+  });
+}
+
 test('refresh with no listeners reads nothing', async () => {
   const { time, broker, store } = setup();
   const idle = store.snapshot();

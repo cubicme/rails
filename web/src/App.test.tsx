@@ -158,6 +158,21 @@ test('moving Runs, Workflows, Runs asks the broker for the usage once', async ()
   assert.deepEqual(reads, [false]);
 });
 
+test('moving Runs, the editor (no sidebar), Runs asks the broker for the usage once: the store keeps the answer while the usage is unmounted', async () => {
+  const { broker, reads } = countingBroker();
+  app = await mountApp('/runs', { broker });
+  await sidebarUsage();
+  await waitFor(() => reads.length > 0, 'the first usage read');
+  await click(navLink('Workflows'));
+  await click((await waitFor(() => row('build', mainColumn()!), 'the build workflow row')) as HTMLElement);
+  await waitFor(() => document.querySelector('main .editor'), 'the editor');
+  assert.equal(sidebar(), null, 'the usage is unmounted in the editor');
+  await click(navLink('Runs'));
+  await waitFor(() => heading('Runs', mainColumn()!), 'the Runs page');
+  await sidebarUsage();
+  assert.deepEqual(reads, [false], 'the answer is younger than 120 s, so coming back reads nothing');
+});
+
 test('Refresh in the sidebar asks the broker to read the providers again', async () => {
   const { broker, reads } = countingBroker();
   app = await mountApp('/inbox', { broker });
