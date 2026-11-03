@@ -587,6 +587,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   /** When set, `readSession` rejects with this message. */
   sessionError?: string;
   failure?: AgentFailure;
+  /** What `readSessionTokens` returns: the session total in the step's log. */
   tokens?: TokenUsage;
   /** When set, `readSessionTokens` rejects with this message. */
   tokensError?: string;

@@ -1,7 +1,7 @@
 // Codex CLI harness adapter, batch driver only. The runner's command runs in a subshell of its
 // own and runs `codex exec --json ... -o {last_message_file}`, so the final message is read from that file
 // rather than parsed from the log, the thread id (the resume token) from the `thread.started`
-// event of the JSONL log, and the token counts from its `turn.completed` event.
+// event of the JSONL log, and the thread's token total from its last `turn.completed` event.
 
 import { readFile } from 'node:fs/promises';
 import type { TokenUsage } from '../../shared/broker';
@@ -77,11 +77,14 @@ function tokenCount(value: unknown): number | undefined {
 }
 
 /**
- * Token counts from `codex exec --json` output: the `usage` of the last `turn.completed` event.
- * Codex's `input_tokens` already include the cached ones (`cached_input_tokens`). Undefined when
- * no turn completed (a failed or killed turn) or its usage is not usable.
+ * The thread's token total at the end of an attempt, from `codex exec --json` output: the `usage` of
+ * the last `turn.completed` event, which covers every earlier turn of a resumed thread. Codex's
+ * `input_tokens` already include the cache reads (`cached_input_tokens`) and writes
+ * (`cache_write_input_tokens`). Undefined when no turn completed (a failed or killed turn) or its
+ * usage is not usable. A turn that fails after an earlier one completed leaves that earlier total:
+ * it is a true total of the thread, so the failed attempt keeps it and the next resume takes it away.
  */
-export function extractCodexTokenUsage(log: string): TokenUsage | undefined {
+export function extractCodexSessionTokens(log: string): TokenUsage | undefined {
   let usage: unknown;
   for (const rawLine of log.split('\n')) {
     const line = rawLine.trim();
@@ -98,8 +101,12 @@ export function extractCodexTokenUsage(log: string): TokenUsage | undefined {
   const input = tokenCount(usage.input_tokens);
   const output = tokenCount(usage.output_tokens);
   if (input === undefined || output === undefined) return undefined;
+  const tokens: TokenUsage = { input, output };
   const cached = tokenCount(usage.cached_input_tokens);
-  return cached === undefined ? { input, output } : { input, output, cached };
+  if (cached !== undefined) tokens.cached = cached;
+  const cacheWrite = tokenCount(usage.cache_write_input_tokens);
+  if (cacheWrite !== undefined) tokens.cacheWrite = cacheWrite;
+  return tokens;
 }
 
 /**
@@ -141,7 +148,7 @@ export function createCodexAdapter(templates: RunnerTemplates): HarnessAdapter {
     },
     async readSessionTokens(inv) {
       try {
-        return extractCodexTokenUsage(await readFile(inv.logFile, 'utf8'));
+        return extractCodexSessionTokens(await readFile(inv.logFile, 'utf8'));
       } catch {
         return undefined;
       }

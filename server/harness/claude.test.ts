@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
-import { CLAUDE_ACCOUNT_VARIABLES, extractClaudeResult, extractClaudeSession, extractClaudeTokenUsage, PARENT_SESSION_VARIABLES } from './claude';
+import { CLAUDE_ACCOUNT_VARIABLES, extractClaudeResult, extractClaudeSession, extractClaudeSessionTokens, PARENT_SESSION_VARIABLES } from './claude';
 import { createHarnessAdapters } from './index';
 
 let tmp: string;
@@ -85,6 +85,9 @@ const CLAUDE_LOG = [
   JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 18234, duration_api_ms: 15001, num_turns: 3, result: 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}', session_id: 'sess-1', total_cost_usd: 0.0421, usage: { input_tokens: 40, output_tokens: 35 }, permission_denials: [] }),
   '{"type":"assistant","message":{"id":"msg_3","content":[{"type":"text","text":"tru',
 ].join('\n');
+
+/** CLAUDE_LOG of a `claude -p` killed before its result event. */
+const KILLED_LOG = CLAUDE_LOG.split('\n').filter((l) => !l.startsWith('{"type":"result"')).join('\n');
 
 describe('claude subshell', () => {
   const bin = fileURLToPath(new URL('../../bin/', import.meta.url));
@@ -276,8 +279,7 @@ describe('claude readers', () => {
   });
 
   it('falls back to the last top-level assistant text when there is no usable result event', () => {
-    const killed = CLAUDE_LOG.split('\n').filter((l) => !l.startsWith('{"type":"result"')).join('\n');
-    assert.equal(extractClaudeResult(killed), 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}');
+    assert.equal(extractClaudeResult(KILLED_LOG), 'All tests pass.\nOUTCOME: approved\nVARS: {"branch":"feat/x"}');
 
     const errored = [
       JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Partial work.' }] }, parent_tool_use_id: null }),
@@ -295,31 +297,111 @@ describe('claude readers', () => {
   });
 });
 
-describe('claude token usage', () => {
-  it('the claude token usage is read from the last result event; a log without one reads as unknown', async () => {
-    await writeFile(inv.logFile, CLAUDE_LOG);
-    assert.deepEqual(await claude.readSessionTokens?.(inv), { input: 40, output: 35 });
+describe('claude session tokens', () => {
+  const lines = (...events: unknown[]) => events.map((e) => JSON.stringify(e)).join('\n');
 
-    // Cache reads and writes are counted apart from input_tokens; input is all three, cached the reads.
-    const resumed = [
-      JSON.stringify({ type: 'result', result: 'first', usage: { input_tokens: 1, output_tokens: 2 } }),
-      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'more' }], usage: { input_tokens: 999, output_tokens: 999 } } }),
-      JSON.stringify({
-        type: 'result',
-        result: 'second',
-        usage: { input_tokens: 12, cache_creation_input_tokens: 300, cache_read_input_tokens: 4000, output_tokens: 250, server_tool_use: { web_search_requests: 0 } },
-      }),
-      '{"type":"res',
-    ].join('\n');
-    assert.deepEqual(extractClaudeTokenUsage(resumed), { input: 4312, output: 250, cached: 4000 });
+  // Cut from a real `claude -p` log (claude 2.1.317): a planner on fable with four background subagents on
+  // opus. Each wake of the main loop ends in a `result` event; `usage` is that turn of the main loop alone,
+  // `modelUsage` the whole session so far, every model; the later delta field is empty.
+  const SUBAGENTS_SESSION = 'edb0d4ec-a7f1-4954-84c1-9e54c89f8de1';
+  const SUBAGENTS_MODEL_USAGE = {
+    'claude-fable-5-1': { inputTokens: 788, outputTokens: 84550, cacheReadInputTokens: 7111372, cacheCreationInputTokens: 349192, thinkingTokens: 36849 },
+    'claude-opus-5-5': { inputTokens: 492, outputTokens: 177286, cacheReadInputTokens: 29697970, cacheCreationInputTokens: 719354, thinkingTokens: 44310 },
+  };
+  const SUBAGENTS_LOG = lines(
+    { type: 'system', subtype: 'init', session_id: SUBAGENTS_SESSION, model: 'claude-fable-5-1' },
+    {
+      type: 'result', subtype: 'success', session_id: SUBAGENTS_SESSION, result: 'Plan ready.',
+      usage: { input_tokens: 482, cache_creation_input_tokens: 213589, cache_read_input_tokens: 2676876, output_tokens: 34763 },
+      modelUsage: SUBAGENTS_MODEL_USAGE, model_usage_since_last_result: SUBAGENTS_MODEL_USAGE,
+    },
+    {
+      type: 'result', subtype: 'success', session_id: SUBAGENTS_SESSION, result: 'Plan ready.',
+      usage: { input_tokens: 166, cache_creation_input_tokens: 61986, cache_read_input_tokens: 2295637, output_tokens: 43066 },
+      modelUsage: SUBAGENTS_MODEL_USAGE, model_usage_since_last_result: {},
+    },
+  );
 
-    // Killed before the result event, an interactive step's transcript, a result without usage, no log.
-    const killed = CLAUDE_LOG.split('\n').filter((l) => !l.startsWith('{"type":"result"')).join('\n');
-    const transcript = JSON.stringify({ type: 'assistant', isSidechain: false, message: { content: [{ type: 'text', text: 'Done.' }], usage: { input_tokens: 5, output_tokens: 6 } } });
-    for (const log of [killed, transcript, JSON.stringify({ type: 'result', result: 'x' }), JSON.stringify({ type: 'result', usage: { input_tokens: 'many', output_tokens: 1 } }), '']) {
-      assert.equal(extractClaudeTokenUsage(log), undefined, log);
+  // Cut from a real interactive step: the claude-step line, then the session transcript claude-step
+  // appended. Each content block of a message is its own record, with the message's usage repeated.
+  const TRANSCRIPT_SESSION = 'd49e6903-dd5f-4d5e-b46c-11ec1a635437';
+  const transcriptMessage = (id: string, blocks: string[], usage: Record<string, number>) =>
+    blocks.map((type) => ({
+      parentUuid: 'p', isSidechain: false, type: 'assistant', sessionId: TRANSCRIPT_SESSION,
+      message: { id, model: 'claude-fable-5-1', role: 'assistant', content: [{ type }], usage },
+    }));
+  const TRANSCRIPT_LOG = [
+    'claude-step: interactive claude in tmux pane %224; the transcript is appended here when claude exits',
+    lines(
+      { type: 'last-prompt', leafUuid: 'l', sessionId: TRANSCRIPT_SESSION },
+      { parentUuid: null, isSidechain: false, type: 'user', message: { role: 'user', content: 'The task.' } },
+      ...transcriptMessage('msg_011CgF2Bi27VhDrrSU8EX4jV', ['thinking', 'text', 'tool_use'], { input_tokens: 2, cache_creation_input_tokens: 60706, cache_read_input_tokens: 31518, output_tokens: 308 }),
+      { parentUuid: 'p', isSidechain: false, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } },
+      ...transcriptMessage('msg_011CgF2C9Z23138vYzBjeWBP', ['tool_use'], { input_tokens: 32, cache_creation_input_tokens: 2871, cache_read_input_tokens: 92224, output_tokens: 161 }),
+      { type: 'api-request', sessionId: TRANSCRIPT_SESSION, params: { model: 'claude-fable-5-1' } },
+      ...transcriptMessage('msg_011CgF3De8dU5NurVjqQC6KE', ['thinking', 'text'], { input_tokens: 32, cache_creation_input_tokens: 727, cache_read_input_tokens: 323034, output_tokens: 968 }),
+      { type: 'ai-title', aiTitle: 'A title', sessionId: TRANSCRIPT_SESSION },
+    ),
+  ].join('\n');
+
+  // Cut from a real limit crash: one synthetic zero record and a zero result, no model.
+  const CRASH_SESSION = 'a366c85e-f43b-4c7b-a3a2-dbf7b9a6f487';
+  const zero = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  const LIMIT_CRASH_LOG = lines(
+    { type: 'system', subtype: 'init', session_id: CRASH_SESSION, model: 'claude-opus-5-5' },
+    {
+      type: 'assistant', error: 'rate_limit', is_api_error_message: true, parent_tool_use_id: null, session_id: CRASH_SESSION,
+      message: { id: 'a4c02b3e-0b5a-49bd-b33a-13ca3c920985', model: '<synthetic>', content: [{ type: 'text', text: "You've hit your weekly limit" }], usage: zero },
+    },
+    { type: 'result', subtype: 'success', is_error: true, api_error_status: 429, session_id: CRASH_SESSION, result: "You've hit your weekly limit", usage: zero, modelUsage: {} },
+  );
+
+  it("a batch log counts the last result's modelUsage over all models: subagents are in, cache reads and writes are in input and apart", async () => {
+    await writeFile(inv.logFile, SUBAGENTS_LOG);
+    assert.deepEqual(await claude.readSessionTokens?.(inv), {
+      input: 788 + 7111372 + 349192 + 492 + 29697970 + 719354,
+      output: 84550 + 177286,
+      cached: 7111372 + 29697970,
+      cacheWrite: 349192 + 719354,
+    });
+    // The session grows from one result to the next: the last one has it all.
+    const growing = lines({ type: 'result', modelUsage: { opus: { inputTokens: 1, outputTokens: 2 } } }, { type: 'result', modelUsage: { opus: { inputTokens: 5, outputTokens: 7 } } });
+    assert.deepEqual(extractClaudeSessionTokens(growing), { input: 5, output: 7 });
+  });
+
+  it('a batch log without modelUsage falls back to the last result.usage', () => {
+    assert.deepEqual(extractClaudeSessionTokens(CLAUDE_LOG), { input: 40, output: 35 });
+    const older = lines(
+      { type: 'result', result: 'first', usage: { input_tokens: 1, output_tokens: 2 } },
+      { type: 'result', result: 'second', usage: { input_tokens: 12, cache_creation_input_tokens: 300, cache_read_input_tokens: 4000, output_tokens: 250, server_tool_use: { web_search_requests: 0 } } },
+    );
+    assert.deepEqual(extractClaudeSessionTokens(`${older}\n{"type":"res`), { input: 4312, output: 250, cached: 4000, cacheWrite: 300 });
+  });
+
+  it('an interactive log counts each message.id once across its thinking, text and tool_use records', async () => {
+    await writeFile(inv.logFile, TRANSCRIPT_LOG);
+    assert.deepEqual(await claude.readSessionTokens?.(inv), {
+      input: 2 + 31518 + 60706 + (32 + 92224 + 2871) + (32 + 323034 + 727),
+      output: 308 + 161 + 968,
+      cached: 31518 + 92224 + 323034,
+      cacheWrite: 60706 + 2871 + 727,
+    });
+  });
+
+  it('a limit crash, a killed batch log, a result without usable counts and a missing log have no counts', async () => {
+    // A killed `claude -p` has no result; its stream-json assistant events carry placeholder output counts.
+    for (const log of [
+      LIMIT_CRASH_LOG,
+      lines(...transcriptMessage('a4c02b3e', ['text'], zero)),
+      KILLED_LOG,
+      lines({ type: 'result', result: 'x' }),
+      lines({ type: 'result', usage: { input_tokens: 'many', output_tokens: 1 } }),
+      lines({ type: 'result', usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: { opus: { inputTokens: -1, outputTokens: 1 } } }),
+      '',
+    ]) {
+      assert.equal(extractClaudeSessionTokens(log), undefined, log);
     }
-    await writeFile(inv.logFile, killed);
+    await writeFile(inv.logFile, LIMIT_CRASH_LOG);
     assert.equal(await claude.readSessionTokens?.(inv), undefined);
     await rm(inv.logFile);
     assert.equal(await claude.readSessionTokens?.(inv), undefined);

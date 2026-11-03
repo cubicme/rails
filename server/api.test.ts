@@ -770,6 +770,32 @@ test('runs: GET /runs names the open request of a waiting run', async (t) => {
   assert.ok(!('openRequest' in reply.body[1]), 'no key when the run waits on nothing');
 });
 
+test("runs: GET /runs carries each run's counted tokens: succeeded attempts only; a run with no counted attempt carries none", async (t) => {
+  const { call, store } = await setup(t);
+  await store.runs.put(
+    makeRun({
+      id: 'counted',
+      createdAt: '2026-10-02T00:00:00.000Z',
+      history: [
+        makeRecord({ index: 0, tokens: { input: 1000, output: 100, cached: 800, cacheWrite: 50 } }),
+        makeRecord({ index: 1, status: 'failed', tokens: { input: 9000, output: 900 } }),
+        makeRecord({ index: 2, tokens: { input: 500, output: 10, cached: 400, cacheWrite: 0 } }),
+      ],
+    }),
+  );
+  await store.runs.put(
+    makeRun({ id: 'uncounted', createdAt: '2026-10-01T00:00:00.000Z', history: [makeRecord({ index: 0, status: 'failed', tokens: { input: 5, output: 5 } })] }),
+  );
+
+  const reply = await call<RunSummary[]>('GET', '/runs');
+  assert.equal(reply.status, 200);
+  assert.deepEqual(reply.body.map((r) => [r.id, r.tokens]), [
+    ['counted', { input: 1500, output: 110, cached: 1200, cacheWrite: 50 }],
+    ['uncounted', undefined],
+  ]);
+  assert.ok(!('tokens' in reply.body[1]), 'no key when no attempt counts');
+});
+
 test('runs: POST /runs checks the body and the stored workflow, then calls runs.start with the request', async (t) => {
   const { call, store, runs } = await setup(t);
   await store.workflows.put(makeWorkflow());
