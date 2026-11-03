@@ -39,7 +39,7 @@
 //
 // Errors: { error: string, problems?: string[] } with 400 (validation), 404 (missing), 409 (invalid state).
 
-import type { TokenUsage } from './broker';
+import type { ModelTokens } from './broker';
 import type { Context, Request, Run, RunStatus, Workflow } from './types';
 
 export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
@@ -66,8 +66,8 @@ export interface RunSummary {
   stepsCompleted: number;
   /** The request the run waits on, when it waits. */
   openRequest?: { id: string; title: string };
-  /** The run's counted tokens: succeeded agent attempts with counts (shared/cost.ts countedTokens). Absent when none. */
-  tokens?: TokenUsage;
+  /** The run's counted tokens per model: succeeded attempts with counts (shared/cost.ts countedByModel). Absent when none. */
+  counted?: ModelTokens[];
   createdAt: string;
   updatedAt: string;
 }

@@ -16,7 +16,7 @@ const failed: RunSummary = { ...run, id: 'r3', status: 'failed', currentStepName
 const noop = () => {};
 
 test('every run row opens with a click; no Details column is left', () => {
-  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[run, waiting]} onOpen={noop} onRerun={noop} /></MemoryRouter>);
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[run, waiting]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
   assert.deepEqual(rowClasses(html), ['row-link', 'row-link']);
   assert.doesNotMatch(html, /Details/);
   assert.match(html, /<a href="\/runs\/r1">Ship it<\/a>/, 'the name still links, for a new tab');
@@ -30,7 +30,7 @@ test('opening a run row opens that run', () => {
 });
 
 test('only the failed row has a Re-run button', () => {
-  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[run, waiting, failed]} onOpen={noop} onRerun={noop} /></MemoryRouter>);
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[run, waiting, failed]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
   const rows = [...html.matchAll(/<tr[^>]*>.*?<\/tr>/g)].map((m) => /Re-run/.test(m[0]));
   assert.deepEqual(rows, [false, false, false, true], 'header, running, waiting, failed');
 });
@@ -51,12 +51,31 @@ function cells(html: string): string[][] {
   );
 }
 
-test("the Tokens column shows a run's counted tokens, with the exact counts on hover, and is blank without counts", () => {
-  const counted: RunSummary = { ...run, tokens: { input: 1_234_567, output: 30_000, cached: 1_000_000 } };
-  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[counted, waiting]} onOpen={noop} onRerun={noop} /></MemoryRouter>);
+const FABLE = { input: 10, cached: 0.25, cacheWrite: 20, output: 50 };
+const OPUS = { input: 4, cached: 0.2, cacheWrite: 8, output: 20 };
+const counted: RunSummary = {
+  ...run,
+  counted: [
+    { model: 'fable', attempts: 1, tokens: { input: 1_000_000, output: 20_000, cached: 1_000_000 } },
+    { model: 'opus', attempts: 2, tokens: { input: 234_567, output: 10_000 } },
+  ],
+};
+
+test("the Tokens column shows a run's counted tokens with their cost, each model at its own price, and the exact counts on hover; blank without counts", () => {
+  const priceOf = (model: string) => (model === 'fable' ? FABLE : OPUS);
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[counted, waiting]} onOpen={noop} onRerun={noop} priceOf={priceOf} /></MemoryRouter>);
   const [header, ...rows] = cells(html);
   const column = header.indexOf('Tokens');
   assert.ok(column >= 0, `a Tokens column in ${JSON.stringify(header)}`);
-  assert.deepEqual(rows.map((r) => r[column]), ['1.2M in / 30k out', '']);
-  assert.match(html, /<td[^>]*title="1,234,567 in \/ 30,000 out; 1,000,000 of the input read from cache"[^>]*>1.2M in \/ 30k out<\/td>/);
+  // fable: 1M cache reads $0.25 + 20k out $1; opus: 234,567 fresh $0.94 + 10k out $0.20
+  assert.deepEqual(rows.map((r) => r[column]), ['1.2M in / 30k out · ≈ $2.39', '']);
+  assert.match(html, /<td[^>]*title="1,234,567 in \/ 30,000 out; 1,000,000 of the input read from cache"[^>]*>1.2M in \/ 30k out/);
+});
+
+test('the Tokens column shows tokens without money when a model has no price or the catalog is not read yet', () => {
+  const unpriced = renderToStaticMarkup(
+    <MemoryRouter><RunsTable runs={[counted]} onOpen={noop} onRerun={noop} priceOf={(model) => (model === 'fable' ? FABLE : undefined)} /></MemoryRouter>,
+  );
+  const noCatalog = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[counted]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  for (const html of [unpriced, noCatalog]) assert.deepEqual(cells(html)[1].filter((c) => c.includes(' in / ')), ['1.2M in / 30k out']);
 });

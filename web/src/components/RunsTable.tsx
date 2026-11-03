@@ -1,19 +1,24 @@
 import { Link } from 'react-router-dom';
 import type { RunSummary } from '../../../shared/api';
-import { formatDateTime, formatTokens, tokensTitle } from '../format';
+import type { ModelPrice } from '../../../shared/broker';
+import { pricedUsd, totalOf } from '../../../shared/cost';
+import { formatDateTime, tokensTitle } from '../format';
 import { canRerun } from '../rerun';
 import { OpenableRow } from './OpenableRow';
 import { StatusBadge } from './StatusBadge';
+import { TokensCost } from './TokensCost';
 
 interface Props {
   runs: RunSummary[];
   onOpen: (run: RunSummary) => void;
   /** Fills Start a run from `run`; offered on failed runs only. */
   onRerun: (run: RunSummary) => void;
+  /** Today's price of a model (shared/cost.ts priceLookup), for the Tokens column's cost. */
+  priceOf: (model: string) => ModelPrice | undefined;
 }
 
 /** The runs, one row each; a click on a row opens the run. A failed run can be re-run from its row. */
-export function RunsTable({ runs, onOpen, onRerun }: Props) {
+export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
   return (
     <table className="table">
       <thead>
@@ -49,8 +54,8 @@ export function RunsTable({ runs, onOpen, onRerun }: Props) {
               )}
             </td>
             <td>{run.stepsCompleted}</td>
-            <td className="nowrap" title={run.tokens && tokensTitle(run.tokens)}>
-              {run.tokens && formatTokens(run.tokens)}
+            <td className="nowrap" title={run.counted && tokensTitle(totalOf(run.counted).tokens)}>
+              {run.counted && <TokensCost tokens={totalOf(run.counted).tokens} usd={pricedUsd(run.counted, priceOf)} />}
             </td>
             <td className="nowrap">{formatDateTime(run.createdAt)}</td>
             <td className="nowrap">{formatDateTime(run.updatedAt)}</td>

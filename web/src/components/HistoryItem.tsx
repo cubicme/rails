@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ModelPrice } from '../../../shared/broker';
-import { costUsd, countedTokens } from '../../../shared/cost';
+import { costUsd, counts } from '../../../shared/cost';
 import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
 import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
@@ -104,7 +104,7 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
             <dt>Tokens</dt>
             <dd title={tokensTitle(tokens)}>
               <TokensCost tokens={tokens} usd={price && costUsd(tokens, price)} />
-              {!countedTokens([record]) && (
+              {!counts(record) && (
                 <span className="muted" title="Only succeeded attempts count in the run's total">
                   {' · not counted'}
                 </span>

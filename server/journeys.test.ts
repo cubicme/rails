@@ -276,13 +276,6 @@ function always(id: string, from: string, to: string) {
   return { id, from, to, rule: { kind: 'always' } };
 }
 
-/**
- * What the broker keeps of an attempt's counts: its report validation (broker/infra/http.ts) drops
- * `cacheWrite`. Remove this once the broker keeps it (wave 9.2), and compare the full counts.
- */
-function keptByBroker({ cacheWrite: _dropped, ...kept }: TokenUsage): TokenUsage {
-  return kept;
-}
 
 test('journey: a capacity retry persists its deadline, respects Pause, and resumes the Codex session on the same login', async (t) => {
   let time = Date.now();
@@ -385,7 +378,7 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
   assert.deepEqual(
     records.map((r) => [r.key, r.assignment.kind === 'runner' ? r.assignment.runner.assignmentId : '', r.report?.status, r.report?.exitCode, r.report?.tokens]),
     [
-      [`${run.id}/0`, finished.history[0].runner?.assignmentId, 'succeeded', 0, keptByBroker({ input: 1000, output: 40, cached: 900, cacheWrite: 90 })],
+      [`${run.id}/0`, finished.history[0].runner?.assignmentId, 'succeeded', 0, { input: 1000, output: 40, cached: 900, cacheWrite: 90 }],
       [`${run.id}/1`, finished.history[1].runner?.assignmentId, 'succeeded', 0, { input: 500, output: 70, cached: 200 }],
     ],
   );
@@ -870,13 +863,13 @@ test('journey: a resumed claude session records what each attempt added, a faile
 
   // The runs list counts the succeeded attempts: the whole claude session, not the failed shipper.
   const summaries = (await call<RunSummary[]>('GET', '/runs')).body;
-  assert.deepEqual(summaries.find((s) => s.id === run.id)?.tokens, sessionTotal);
+  assert.deepEqual(summaries.find((s) => s.id === run.id)?.counted, [{ model: 'opus', attempts: 2, tokens: sessionTotal }]);
 
   // The broker hears what each attempt added and how it ended.
   const records = await reported(3);
   assert.deepEqual(records.map((r) => [r.report?.status, r.report?.tokens]), [
-    ['succeeded', keptByBroker(asking)],
-    ['succeeded', keptByBroker(continued)],
+    ['succeeded', asking],
+    ['succeeded', continued],
     ['failed', shipped],
   ]);
 });

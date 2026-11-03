@@ -5,10 +5,11 @@
 // rails needs to run them: the login's env, the driver's command templates and the model flags.
 
 import { EFFORT_LEVELS } from '../../shared/broker';
-import type { Assignment, Catalog, CostLine, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
-import { costUsd, countedTokens, sumTokens } from '../../shared/cost';
+import type { Assignment, Catalog, Runner, RunnerRequest } from '../../shared/broker';
+import { priceLookup } from '../../shared/cost';
 import type { BrokerConfig } from '../config.types';
 import { buildCatalog } from '../domain/catalog';
+import { costLines } from '../domain/costs';
 import type { RunnerDecided } from '../domain/events';
 import { decideRunner } from '../domain/selection';
 import { modelArgs } from './commands';
@@ -24,7 +25,7 @@ export function createBroker(deps: {
 }): BrokerService {
   const { config, usage, assignments, clock, ids } = deps;
   const catalog = buildCatalog(config);
-  const prices = new Map(catalog.models.map((m) => [m.id, m.price]));
+  const priceOf = priceLookup(catalog.models);
 
   // One queue for every request: each one reads the store, decides and writes before the next starts.
   let queue: Promise<unknown> = Promise.resolve();
@@ -107,60 +108,18 @@ export function createBroker(deps: {
     },
 
     async costs(range) {
-      const accounts = talliesOf(catalog.accounts);
-      const models = talliesOf(catalog.models);
-      for (const record of await assignments.reportedBetween(range.since, range.until)) {
-        if (record.assignment.kind !== 'runner' || !record.report) continue;
-        // countedTokens holds the rule: only a succeeded attempt with counts adds to a cost.
-        const tokens = countedTokens([record.report]);
-        if (!tokens) continue;
+      const records = (await assignments.reportedBetween(range.since, range.until)).flatMap((record) => {
+        if (record.assignment.kind !== 'runner' || !record.report) return [];
         const { account, model } = record.assignment.runner;
-        // Today's price, every time: money is never stored, so a new price moves old reports too.
-        const price = prices.get(model);
-        const usd = price ? costUsd(tokens, price) : undefined;
-        tally(accounts, account, tokens, usd);
-        tally(models, model, tokens, usd);
-      }
-      return { since: range.since, until: range.until, accounts: linesOf(accounts), models: linesOf(models) };
+        return [{ account, model, status: record.report.status, tokens: record.report.tokens }];
+      });
+      return {
+        ...range,
+        accounts: costLines(catalog.accounts, records, (r) => r.account, priceOf),
+        models: costLines(catalog.models, records, (r) => r.model, priceOf),
+      };
     },
   };
-}
-
-/** One line of a cost report while it is summed. `usd` is undefined once an attempt has no price. */
-interface Tally {
-  label: string;
-  tokens: TokenUsage[];
-  usd: number | undefined;
-}
-
-function emptyTally(label: string): Tally {
-  return { label, tokens: [], usd: 0 };
-}
-
-/** An empty tally per catalog entry, so the lines come out in catalog order. */
-function talliesOf(entries: { id: string; label: string }[]): Map<string, Tally> {
-  return new Map(entries.map((e) => [e.id, emptyTally(e.label)]));
-}
-
-/** An id that left broker.json still counts: its tally comes after the catalog's, labelled by the id. */
-function tally(tallies: Map<string, Tally>, id: string, tokens: TokenUsage, usd: number | undefined): void {
-  let line = tallies.get(id);
-  if (!line) tallies.set(id, (line = emptyTally(id)));
-  line.tokens.push(tokens);
-  line.usd = line.usd === undefined || usd === undefined ? undefined : line.usd + usd;
-}
-
-/** The tallies that counted an attempt, as cost lines. */
-function linesOf(tallies: Map<string, Tally>): CostLine[] {
-  return [...tallies]
-    .filter(([, t]) => t.tokens.length > 0)
-    .map(([id, t]) => ({
-      id,
-      label: t.label,
-      attempts: t.tokens.length,
-      tokens: sumTokens(t.tokens),
-      ...(t.usd !== undefined ? { usd: t.usd } : {}),
-    }));
 }
 
 const NEED_HINT = 'a need is interactive, resume or skill:<name>';

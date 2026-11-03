@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import type { ModelPrice } from '../../../shared/broker';
-import { costUsd, countedTokens } from '../../../shared/cost';
-import type { Run, StepRecord } from '../../../shared/types';
+import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
+import type { Run } from '../../../shared/types';
 import { openRequest } from '../answer';
 import { api, errorMessage } from '../api';
 import { AnswerForm } from '../components/AnswerForm';
@@ -86,9 +85,10 @@ export default function RunDetailPage() {
   const current = currentStep(run);
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
-  const priceOf = (model: string | undefined) => catalog?.models.find((m) => m.id === model)?.price;
-  const counted = countedTokens(run.history);
-  const countedUsd = countedCost(run.history, priceOf);
+  const priceOf = priceLookup(catalog?.models);
+  const lines = countedByModel(run.history, (r) => r.runner?.model);
+  const counted = lines.length > 0 ? totalOf(lines).tokens : undefined;
+  const countedUsd = pricedUsd(lines, priceOf);
 
   return (
     <div className="page run-page">
@@ -219,7 +219,7 @@ export default function RunDetailPage() {
                   runId={run.id}
                   record={record}
                   requests={run.requests}
-                  price={priceOf(record.runner?.model)}
+                  price={record.runner && priceOf(record.runner.model)}
                   onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
                 />
@@ -265,22 +265,6 @@ function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
       <ArtifactText runId={run.id} name={name} bytes={bytes} />
     </details>
   );
-}
-
-/**
- * The list price of the attempts countedTokens counts, each at its own model's price. Undefined when
- * one of them ran on a model with no price.
- */
-function countedCost(history: StepRecord[], priceOf: (model: string | undefined) => ModelPrice | undefined): number | undefined {
-  let usd = 0;
-  for (const record of history) {
-    const tokens = countedTokens([record]);
-    if (!tokens) continue;
-    const price = priceOf(record.runner?.model);
-    if (!price) return undefined;
-    usd += costUsd(tokens, price);
-  }
-  return usd;
 }
 
 function currentStep(run: Run): string | undefined {

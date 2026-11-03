@@ -241,6 +241,13 @@ export interface ModelPrice {
   output: number;
 }
 
+/** The counted tokens of the attempts that ran on one model (shared/cost.ts countedByModel). */
+export interface ModelTokens {
+  model: string;
+  attempts: number;
+  tokens: TokenUsage;
+}
+
 /** Tokens counted over a period, per account or per model. `usd` is absent when a model in the line has no price. */
 export interface CostLine {
   id: string;

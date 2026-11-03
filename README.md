@@ -299,7 +299,9 @@ broker cannot be reached; script steps keep running.
 ### Token usage and the run page
 
 Every agent attempt keeps the tokens it **added** to its session. Rails stores tokens, never money: a cost
-is worked out from the tokens and today's prices each time it is shown.
+is worked out from the tokens and today's prices each time it is shown. The prices come with the broker's
+catalog, which a page reads once when it opens: after a price change (and the broker restart it needs),
+reload the page to see the new costs on the run page and the runs list; the sidebar follows on its own.
 
 When an attempt ends, rails counts in three moves:
 

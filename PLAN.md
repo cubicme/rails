@@ -1399,7 +1399,7 @@ Rails counting (wave 9.1, adapter and engine tests on real log shapes from `data
 - a Claude batch log without `modelUsage` falls back to `result.usage`; a log with only a synthetic zero
   result has no counts
 - an interactive Claude log counts each `message.id` once across its thinking, text and tool_use records
-- a Codex log counts the last `turn.completed`; a log that ends in `turn.failed` has no counts
+- a Codex log counts the last `turn.completed`; a Codex log with no `turn.completed` has no counts
 - a resumed attempt records only what it added: its session total minus the latest earlier record of the same
   session, per count, never below 0; the first attempt of a session records the whole total
 - a failed attempt keeps its counts and its session total; `countedTokens` leaves it out
