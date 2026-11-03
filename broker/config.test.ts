@@ -106,7 +106,7 @@ describe('loadBrokerConfig', () => {
     const file = fileURLToPath(new URL('../broker.json', import.meta.url));
     const config = loadBrokerConfig(file);
     assert.equal(config.port, 3002);
-    assert.equal(config.usageTtlMs, 300000);
+    assert.equal(config.usageTtlMs, 120000);
     assert.equal(config.usageTimeoutMs, 5000);
     assert.equal(config.dataDir, path.join(path.dirname(file), 'data', 'broker'));
     assert.deepEqual(
