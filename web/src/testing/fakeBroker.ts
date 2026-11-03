@@ -66,10 +66,7 @@ export interface FakeBrokerOptions {
   costs?: BrokerPort['costs'];
 }
 
-/**
- * A broker that answers `catalog`, `availability`, `assignments` and `costs` as given. Each
- * availability answer is a new array, as each HTTP answer is.
- */
+/** A broker that answers `catalog`, `availability`, `assignments` and `costs` as given. */
 export function fakeBroker(
   catalog: Catalog = CATALOG,
   availability: AccountAvailability[] = [],
@@ -87,7 +84,7 @@ export function fakeBroker(
     availability: async (refresh) => {
       usage.total += 1;
       if (refresh === true) usage.refreshes += 1;
-      return [...availability];
+      return availability;
     },
     assignments: async (limit) => assignments.slice(0, limit),
     costs: (range) => {

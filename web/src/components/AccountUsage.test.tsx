@@ -68,12 +68,13 @@ async function mountUsage(broker: BrokerPort, { strict = false } = {}) {
   const container = document.createElement('div');
   document.body.replaceChildren(container);
   root = createRoot(container);
-  const tree = (
+  // New elements each time, so React renders AccountUsage again instead of skipping the same subtree.
+  const tree = () => (
     <BrokerProvider port={broker}>
       <AccountUsage />
     </BrokerProvider>
   );
-  const render = () => act(async () => root!.render(strict ? <StrictMode>{tree}</StrictMode> : tree));
+  const render = () => act(async () => root!.render(strict ? <StrictMode>{tree()}</StrictMode> : tree()));
   await render();
   return {
     container,
@@ -165,4 +166,25 @@ test('when the usage cannot be read the costs are asked anyway, and do not wait 
   await waitFor(() => usage.values().length > 0, 'the costs');
   assert.deepEqual(usage.values(), ['≈ $12.30', '≈ $12.30']);
   assert.equal(fake.costReads(), 1);
+});
+
+test('each failed usage read asks the costs again, while the last usage answer stays', async () => {
+  const fake = fakeBroker(CATALOG, [], [], { costs: async (range) => week(range, 12.3) });
+  let reads = 0;
+  const broker: BrokerPort = {
+    ...fake,
+    availability: async () => {
+      reads += 1;
+      if (reads > 1) throw new Error('broker down');
+      return [];
+    },
+  };
+  const usage = await mountUsage(broker);
+  await waitFor(() => fake.costReads() === 1, 'the costs of the first read');
+  for (const read of [2, 3]) {
+    await click(button('Refresh', usage.container)!);
+    await waitFor(() => fake.costReads() === read, `the costs of read ${read}`);
+  }
+  assert.equal(reads, 3);
+  assert.deepEqual(usage.values(), ['≈ $12.30', '≈ $12.30']);
 });

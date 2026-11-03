@@ -1,10 +1,11 @@
 // The account usage of the app sidebar, and under it what the last days cost at list price. Only the
 // layout renders it, once for every page, so moving between pages keeps the same panels and does not
 // ask the broker again.
-import { useEffect, useState } from 'react';
-import type { AccountAvailability, CostReport } from '../../../shared/broker';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import type { CostReport } from '../../../shared/broker';
 import { useBroker } from '../BrokerContext';
 import { DAY } from '../format';
+import { availabilityStore, type AvailabilitySnapshot } from '../hooks/availabilityStore';
 import { useAvailability } from '../hooks/useAvailability';
 import { useCatalog } from '../hooks/useCatalog';
 import { useLoad } from '../hooks/useLoad';
@@ -24,10 +25,13 @@ export function AccountUsage() {
   const { catalog } = useCatalog();
   const now = useNow(TICK_MS);
   const broker = useBroker();
-  // The usage read the costs follow: its answer, or its failure while there is no answer. None
-  // before the first read ends. The last costs show while the next load, and stay when an ask fails.
-  const read = usage.availability ?? usage.error;
-  const costs = useLoad(() => (read ? askCosts(broker, read) : Promise.resolve(undefined)), [broker, read]);
+  // The costs follow the usage store's reads. Its snapshot is a new object each time a read starts
+  // and each time one ends, with an answer or a failure.
+  const store = availabilityStore(broker);
+  const snapshot = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  const ended = !snapshot.reading && (snapshot.answeredAt !== undefined || snapshot.error !== undefined);
+  // While a read is out the last ask answers again, so the last costs stay; a failed ask keeps them too.
+  const costs = useLoad(() => askCosts(broker, ended ? snapshot : undefined), [broker, snapshot]);
   return (
     <>
       <AvailabilityPanel
@@ -44,15 +48,16 @@ export function AccountUsage() {
 
 /**
  * The last ask of the costs of each port, with the usage read it followed. The usage store reads at
- * most every 120 s while someone looks, and each answer is a new array, so the costs follow its
- * clock: a render, the sidebar coming back after the editor, or StrictMode's second effect finds
- * the ask of the same read and asks nothing. One entry is enough: the reads only move forward.
+ * most every 120 s while someone looks, so the costs follow its clock: one ask per finished read.
+ * A render, the sidebar coming back after the editor, or StrictMode's second effect finds the ask of
+ * the same read and asks nothing. One entry is enough: the reads only move forward.
  */
-const lastAsk = new WeakMap<BrokerPort, { after: AccountAvailability[] | string; ask: Promise<CostReport> }>();
+const lastAsk = new WeakMap<BrokerPort, { after: AvailabilitySnapshot; ask: Promise<CostReport> }>();
 
-function askCosts(broker: BrokerPort, after: AccountAvailability[] | string): Promise<CostReport> {
+/** Asks for the costs after the finished read `after`; with no read (none yet, or one out), the last ask. */
+function askCosts(broker: BrokerPort, after: AvailabilitySnapshot | undefined): Promise<CostReport | undefined> {
   const last = lastAsk.get(broker);
-  if (last?.after === after) return last.ask;
+  if (!after || last?.after === after) return last?.ask ?? Promise.resolve(undefined);
   const until = Date.now();
   const ask = broker.costs({ since: new Date(until - COST_DAYS * DAY).toISOString(), until: new Date(until).toISOString() });
   lastAsk.set(broker, { after, ask });
