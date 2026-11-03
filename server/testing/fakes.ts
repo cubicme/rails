@@ -588,7 +588,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   sessionError?: string;
   failure?: AgentFailure;
   tokens?: TokenUsage;
-  /** When set, `readTokenUsage` rejects with this message. */
+  /** When set, `readSessionTokens` rejects with this message. */
   tokensError?: string;
   /** When set, `command` and `resumeCommand` throw this message, as an adapter that cannot render the runner. */
   commandError?: string;
@@ -622,7 +622,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   async readFailure(_inv: AgentInvocation): Promise<AgentFailure | undefined> {
     return this.failure;
   }
-  async readTokenUsage(_inv: AgentInvocation): Promise<TokenUsage | undefined> {
+  async readSessionTokens(_inv: AgentInvocation): Promise<TokenUsage | undefined> {
     if (this.tokensError) throw new Error(this.tokensError);
     return this.tokens;
   }

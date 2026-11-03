@@ -44,6 +44,10 @@ export function createAssignmentStore(file: string): AssignmentStore {
   const selectById = db.prepare('SELECT record FROM assignments WHERE assignment_id = ?');
   const updateRecord = db.prepare('UPDATE assignments SET record = ? WHERE assignment_id = ?');
   const selectNewest = db.prepare('SELECT record FROM assignments ORDER BY rowid DESC LIMIT ?');
+  // json_extract is NULL without a report, and NULL passes neither comparison.
+  const selectReportedBetween = db.prepare(
+    "SELECT record FROM assignments WHERE json_extract(record, '$.report.finishedAt') >= ? AND json_extract(record, '$.report.finishedAt') < ?",
+  );
 
   return {
     async byKey(key) {
@@ -75,6 +79,10 @@ export function createAssignmentStore(file: string): AssignmentStore {
       // sqlite reads a negative LIMIT as "no limit", so it is clamped here.
       const rows = Number.isNaN(limit) ? 0 : Math.min(Math.max(0, Math.trunc(limit)), Number.MAX_SAFE_INTEGER);
       return selectNewest.all(rows).map((row) => parse(row.record));
+    },
+
+    async reportedBetween(since, until) {
+      return selectReportedBetween.all(since, until).map((row) => parse(row.record));
     },
   };
 }

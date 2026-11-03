@@ -298,7 +298,7 @@ describe('claude readers', () => {
 describe('claude token usage', () => {
   it('the claude token usage is read from the last result event; a log without one reads as unknown', async () => {
     await writeFile(inv.logFile, CLAUDE_LOG);
-    assert.deepEqual(await claude.readTokenUsage?.(inv), { input: 40, output: 35 });
+    assert.deepEqual(await claude.readSessionTokens?.(inv), { input: 40, output: 35 });
 
     // Cache reads and writes are counted apart from input_tokens; input is all three, cached the reads.
     const resumed = [
@@ -320,8 +320,8 @@ describe('claude token usage', () => {
       assert.equal(extractClaudeTokenUsage(log), undefined, log);
     }
     await writeFile(inv.logFile, killed);
-    assert.equal(await claude.readTokenUsage?.(inv), undefined);
+    assert.equal(await claude.readSessionTokens?.(inv), undefined);
     await rm(inv.logFile);
-    assert.equal(await claude.readTokenUsage?.(inv), undefined);
+    assert.equal(await claude.readSessionTokens?.(inv), undefined);
   });
 });

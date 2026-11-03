@@ -1312,3 +1312,136 @@ Done when: the layout tests above pass; the dev app shows the sidebar on every p
 
 Integration (coordinator): merge both into `feat/usage-sidebar`, run the suite, check in the dev app that
 opening five pages in a row makes one availability request, open the final MR to `main`.
+
+## Round 9: token cost
+
+**Goal (repeat it at every wave):** every agent attempt keeps the tokens it added, nothing else. Prices live in
+`broker.json`, one row per model, and every cost is computed from today's prices at the moment it is shown or
+listed, never stored. A run's total counts only attempts that succeeded. The cost is a list-price equivalent
+(all accounts are subscriptions), labelled as such.
+
+Decisions taken with the user on 2026-11-03:
+
+- **Store tokens, never money.** The step record, the broker's report and the run summaries carry token counts.
+  `broker.json` carries a price per model; the catalog exposes it; a pure function in `shared/cost.ts` turns
+  tokens plus a price into USD wherever the UI or the broker needs a number. Changing a price changes every
+  shown cost, past runs included ("not what the price was back then", the user).
+- **Failed attempts do not count.** A run's total and the broker's sums add only attempts whose report says
+  `succeeded`. A failed or cancelled attempt keeps its counts on its record when they could be read, so a later
+  resume can subtract them, but no total includes them.
+- **Session totals in, deltas out.** Both CLIs report the cumulative total of the session or thread at the end
+  of an attempt (verified: Claude `modelUsage` since 2.1.277, Codex `turn.completed.usage` is the thread
+  total). The adapter reads that total; the engine subtracts the total the latest earlier attempt of the same
+  session saved, per count, floored at 0; the difference is what the attempt added. No transcript parsing, no
+  message-id dedupe, no three-field choice, no partial/pending state machine: an attempt has counts or it has
+  none.
+- **Interactive Claude** counts from the transcript the step wrapper appends to `log.txt`: the assistant
+  records' `message.usage`, once per `message.id`. Verified exact against `result.usage` of the same session.
+  The sum is the session total, so the same subtraction applies. No OpenTelemetry receiver.
+- **Known imprecision, accepted:** a Codex attempt that fails before any `turn.completed` saves no total, so the
+  next successful attempt of that thread reports the burn of the failed one as its own. The README says so.
+- **Where cost shows:** the run page (per attempt in the history, and the run total in the facts), the runs
+  table (one column), and the sidebar under the usage (last 7 days per account and per model, from the broker).
+- Work happens in a fresh treehouse worktree. Integration branch `feat/token-cost`; wave branches
+  `feat/token-cost-9-1`, `-9-2`, `-9-3`; draft MRs target the integration branch; codex review per MR; final MR
+  `feat/token-cost` → `main`. `/simplify` before every commit; commits gated on the suite's real exit code.
+
+### What was measured (2026-11-03, claude 2.1.317, codex-cli 0.166.0, 687 real step logs)
+
+- Claude `result.usage` is the main loop only (one step: 34763 output there, 261836 in `modelUsage`, which
+  includes the four subagents). `modelUsage` per model has `inputTokens, outputTokens, cacheReadInputTokens,
+  cacheCreationInputTokens, thinkingTokens, costUSD`; it is cumulative over a resumed session. Output already
+  includes thinking.
+- One `claude -p` invocation can emit several `result` events (background subagents wake the main loop); on
+  2.1.316 the later ones carry an empty `model_usage_since_last_result`. So the delta field is not used; the
+  last `result`'s `modelUsage` is.
+- Claude transcript records carry real usage; the stream-json assistant events carry placeholders. A limit or
+  auth crash leaves one synthetic zero record: nothing to count.
+- Codex `turn.completed.usage` has `input_tokens, cached_input_tokens, cache_write_input_tokens,
+  output_tokens, reasoning_output_tokens`; input includes cached; it is the thread total (a resumed step
+  reported 3.2M input that belonged mostly to two failed earlier attempts). A failed turn has no usage.
+- Prices (USD per million, official pages, 2026-11-03): Fable 10 in, 0.25 cache read, 12.50 cache write (5m)
+  or 20 (1h, what Claude Code uses on subscriptions), 50 out. Terra 1 in, 0.05 cached, 5 out. Codex reports
+  `cache_write_input_tokens: 0`.
+
+### Contracts
+
+Written by the coordinator before the waves; the agents fill the bodies and keep the signatures.
+
+- `shared/broker.ts`: `TokenUsage` gains `cacheWrite?: number` (cache writes, part of `input`; Claude only).
+  New `ModelPrice { input: number; cached: number; cacheWrite: number; output: number }` in USD per million
+  tokens. `Model` gains `price?: ModelPrice` (absent: the model has no price in `broker.json`; its cost is
+  unknown). New `CostReport { since: string; until: string; accounts: CostLine[]; models: CostLine[] }`,
+  `CostLine { id: string; label: string; attempts: number; tokens: TokenUsage; usd?: number }` (`usd` absent
+  when any model in the line has no price).
+- `shared/cost.ts` (pure, coordinator-written): `sumTokens(list: TokenUsage[]): TokenUsage`,
+  `costUsd(tokens: TokenUsage, price: ModelPrice): number` (fresh = input − cached − cacheWrite, each part at
+  its rate), `formatUsd(usd: number): string` ("≈ $1.23", "≈ $0.004" below a cent, "≈ $0" for zero),
+  `countedTokens(history: StepRecord[]): TokenUsage | undefined` (succeeded agent attempts with counts; undefined
+  when none).
+- `shared/types.ts`: `StepRecord.tokens` is what the attempt added; new `sessionTokens?: TokenUsage`, the
+  harness's cumulative total at the end of the attempt, never shown, subtracted by the next resumed attempt.
+- `shared/api.ts`: `RunSummary` (the runs list) gains `tokens?: TokenUsage`, the run's counted total.
+- `server/interfaces.ts`: `HarnessAdapter.readTokenUsage` becomes `readSessionTokens(inv): Promise<TokenUsage |
+  undefined>`: the session's cumulative total at the end of this attempt. The engine owns the subtraction.
+- `broker/config.types.ts`: `ModelConfig.price?: ModelPrice`. `broker/application/ports.ts`: `BrokerService.costs(range:
+  { since: string; until: string }): Promise<CostReport>`; `AssignmentStore.reportedBetween(since, until):
+  Promise<AssignmentRecord[]>` (reports with `finishedAt` in the range). HTTP: `GET /broker/costs?since=<iso>&until=<iso>`
+  (400 on a bad range; `until` defaults to now).
+- `web/src/ports/broker.ts`: `costs(since: string, until?: string): Promise<CostReport>`; the fake broker gets
+  `costReads(): number`.
+
+### Business tests
+
+Rails counting (wave 9.1, adapter and engine tests on real log shapes from `data/runs`):
+- a Claude batch log counts the last `result`'s `modelUsage` over all models: subagents are in, cache reads and
+  writes are in `input` and also in `cached` / `cacheWrite`
+- a Claude batch log without `modelUsage` falls back to `result.usage`; a log with only a synthetic zero
+  result has no counts
+- an interactive Claude log counts each `message.id` once across its thinking, text and tool_use records
+- a Codex log counts the last `turn.completed`; a log that ends in `turn.failed` has no counts
+- a resumed attempt records only what it added: its session total minus the latest earlier record of the same
+  session, per count, never below 0; the first attempt of a session records the whole total
+- a failed attempt keeps its counts and its session total; `countedTokens` leaves it out
+- the runs list carries each run's counted total; a run with no counted attempt carries none
+
+Broker prices (wave 9.2):
+- a model with a price in `broker.json` shows it in the catalog; one without shows none
+- `costs` sums only succeeded reports whose `finishedAt` is in the range, per account and per model; a line with
+  an unpriced model has tokens and no `usd`; changing the price in the config and restarting changes the `usd`
+  of old reports
+- a bad range answers 400 with the problem
+
+Web (wave 9.3):
+- the history item shows the attempt's tokens and "≈ $x" from the catalog price; an unpriced model shows the
+  tokens alone; a failed attempt's line says it is not counted
+- the run page facts show the counted total and its cost; the runs table has a cost column, blank without counts
+- the sidebar shows the last 7 days per account and per model under the usage; it asks the broker once per
+  availability read, never per render
+
+### Waves
+
+Three agents, disjoint files, in parallel against the contracts. Each wave: branch, draft MR to
+`feat/token-cost`, commit per step, push, codex review (gpt-6-astra, xhigh), fix blockers, mark ready.
+`npm run typecheck` and `npm test` green at the end.
+
+Wave 9.1, rails counting (~10 files, agent "counting"): `server/harness/claude.ts`, `server/harness/codex.ts`
+(+ tests with fixtures cut from real logs), `server/engine.ts` (the subtraction; the report sends the delta),
+`server/testing/fakes.ts`, `server/api.ts` (run summary tokens), `README.md` "Token usage" section rewritten
+around the rules above.
+Done when: the counting tests pass and a real resumed run in `data/runs` shows the delta on the resumed record.
+
+Wave 9.2, broker prices and costs (~9 files, agent "prices"): `broker/config.ts` (+ types, validation: four
+non-negative numbers), `broker/domain/catalog.ts`, `broker/application/broker.ts`, `broker/infra/assignments.ts`
+(the range query), `broker/infra/http.ts`, `broker.json` (prices for the eight models from the official pages;
+Claude cache write at the 1h rate), `broker/README.md`, `broker/config.test.ts`.
+Done when: the broker tests above pass and `curl localhost:3002/broker/costs?since=...` answers for real reports.
+
+Wave 9.3, web (~10 files, agent "web"): `web/src/components/HistoryItem.tsx`, `web/src/pages/RunDetailPage.tsx`,
+`web/src/components/RunsTable.tsx`, new `web/src/components/CostPanel.tsx` (presenter) rendered by
+`AccountUsage.tsx` under the usage, `web/src/adapters/brokerHttp.ts`, `web/src/testing/fakeBroker.ts`,
+`web/src/format.ts`, `web/src/styles.css`, tests.
+Done when: the web tests above pass against the fake broker and the dev app shows costs on a real run.
+
+Integration (coordinator): merge the three into `feat/token-cost`, run the suite, check in the dev app that a
+resumed run shows a delta and that a price change in `broker.json` moves every shown cost, open the final MR.

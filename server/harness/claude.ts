@@ -171,7 +171,7 @@ export function createClaudeAdapter(templates: RunnerTemplates): HarnessAdapter 
     async readLastMessage(inv) {
       return (await messageFromStopHook(inv)) ?? (await messageFromLog(inv));
     },
-    async readTokenUsage(inv) {
+    async readSessionTokens(inv) {
       const log = await readIfExists(inv.logFile);
       return log === undefined ? undefined : extractClaudeTokenUsage(log);
     },

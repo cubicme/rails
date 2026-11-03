@@ -28,6 +28,7 @@
 //   GET  /runners/:assignmentId             -> Runner                  (404 unknown)
 //   POST /runners/:assignmentId/report  AttemptReport -> 204           (404 unknown; a repeat replaces)
 //   GET  /assignments?limit=<n>             -> AssignmentRecord[]      (newest first; default 50)
+//   GET  /costs?since=<iso>&until=<iso>     -> CostReport              (until defaults to now; 400 bad range)
 //   GET  /health                            -> { ok: true }
 // Errors: { error: string, problems?: string[] } with 400, 404.
 
@@ -77,6 +78,8 @@ export interface Model {
   label: string;
   /** Union of the efforts the harnesses accept for this model, ascending. */
   efforts: Effort[];
+  /** Absent: not priced in broker.json; its cost is unknown. */
+  price?: ModelPrice;
 }
 
 /** How one harness runs one model. */
@@ -215,12 +218,45 @@ export type Assignment =
 // Reports: what happened with a runner
 // ---------------------------------------------------------------------------
 
-/** Token counts of one attempt, when the harness log gives them. Sums are the client's job. */
+/**
+ * Token counts of one attempt: what it added to its session, never the session total. Sums and
+ * prices are the client's job (shared/cost.ts).
+ */
 export interface TokenUsage {
+  /** Every input token: fresh ones, cache reads and cache writes. */
   input: number;
+  /** The provider's output total; thinking is inside it. */
   output: number;
   /** Part of `input` that was read from cache, when known. */
   cached?: number;
+  /** Part of `input` that was written to cache, when known (Claude; Codex reports 0). */
+  cacheWrite?: number;
+}
+
+/** USD per million tokens, from broker.json. `cached` and `cacheWrite` price the parts of input that hit the cache. */
+export interface ModelPrice {
+  input: number;
+  cached: number;
+  cacheWrite: number;
+  output: number;
+}
+
+/** Tokens counted over a period, per account or per model. `usd` is absent when a model in the line has no price. */
+export interface CostLine {
+  id: string;
+  label: string;
+  /** Succeeded attempts in the line. */
+  attempts: number;
+  tokens: TokenUsage;
+  usd?: number;
+}
+
+/** Succeeded attempts that finished in [since, until), summed per account and per model at today's prices. */
+export interface CostReport {
+  since: string;
+  until: string;
+  accounts: CostLine[];
+  models: CostLine[];
 }
 
 export interface AttemptReport {

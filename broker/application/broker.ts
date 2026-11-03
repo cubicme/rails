@@ -103,6 +103,11 @@ export function createBroker(deps: {
     assignments(limit) {
       return assignments.list(limit);
     },
+
+    async costs(range) {
+      // Wave 9.2: sum the succeeded reports of assignments.reportedBetween per account and model.
+      return { ...range, accounts: [], models: [] };
+    },
   };
 }
 

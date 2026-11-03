@@ -71,6 +71,7 @@ export function fakeBroker(
       return availability;
     },
     assignments: async (limit) => assignments.slice(0, limit),
+    costs: async (range) => ({ ...range, accounts: [], models: [] }),
     catalogReads: () => reads,
     availabilityReads: () => ({ ...usage }),
   };

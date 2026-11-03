@@ -139,7 +139,7 @@ export function createCodexAdapter(templates: RunnerTemplates): HarnessAdapter {
       const trimmed = text.trim();
       return trimmed === '' ? undefined : trimmed;
     },
-    async readTokenUsage(inv) {
+    async readSessionTokens(inv) {
       try {
         return extractCodexTokenUsage(await readFile(inv.logFile, 'utf8'));
       } catch {

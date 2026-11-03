@@ -260,8 +260,10 @@ export interface StepRecord {
   kind: StepKind;
   /** Agent steps only. Absent when the broker answered none (then `error` says why) and for script steps. */
   runner?: RunnerRecord;
-  /** Token counts of this attempt, when the harness log gave them. */
+  /** What this attempt added to its session: `sessionTokens` minus the latest earlier attempt's (see RunService). */
   tokens?: TokenUsage;
+  /** The session's cumulative total at the end of this attempt (HarnessAdapter.readSessionTokens). Never shown. */
+  sessionTokens?: TokenUsage;
   /** Opaque resume token the adapter read after the step finished, when it found one. */
   session?: string;
   /** Id of the request this step raised. */

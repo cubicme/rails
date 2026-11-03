@@ -276,8 +276,11 @@ export function createEngine(deps: EngineDeps): RunService {
     const runner = rec.kind === 'agent' ? rec.runner : undefined;
     if (runner === undefined) return;
     try {
-      const tokens = await adapterOf(rec)?.readTokenUsage?.(invocationOf(run, rec));
-      if (tokens !== undefined) rec.tokens = tokens;
+      const total = await adapterOf(rec)?.readSessionTokens?.(invocationOf(run, rec));
+      if (total !== undefined) {
+        rec.sessionTokens = total;
+        rec.tokens = total; // Wave 9.1 subtracts the latest earlier attempt of the same session.
+      }
     } catch {
       // Token counts are optional: a log that cannot be read only means none are reported.
     }

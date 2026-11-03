@@ -15,6 +15,7 @@ import type {
   AssignmentRecord,
   AttemptReport,
   Catalog,
+  CostReport,
   Runner,
   RunnerRequest,
 } from '../../shared/broker';
@@ -44,6 +45,8 @@ export interface BrokerService {
   report(assignmentId: string, report: AttemptReport): Promise<boolean>;
   /** Newest first. */
   assignments(limit: number): Promise<AssignmentRecord[]>;
+  /** See CostReport. */
+  costs(range: { since: string; until: string }): Promise<CostReport>;
 }
 
 // ---------------------------------------------------------------------------
@@ -88,6 +91,8 @@ export interface AssignmentStore {
   /** False when the assignment is unknown. */
   setReport(assignmentId: string, report: AttemptReport): Promise<boolean>;
   list(limit: number): Promise<AssignmentRecord[]>;
+  /** Records whose report finished in [since, until) (ISO times). */
+  reportedBetween(since: string, until: string): Promise<AssignmentRecord[]>;
 }
 
 export interface Clock {

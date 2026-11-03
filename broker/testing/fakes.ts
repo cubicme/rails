@@ -277,6 +277,12 @@ export class MemoryAssignmentStore implements AssignmentStore {
   async list(limit: number): Promise<AssignmentRecord[]> {
     return structuredClone([...this.records].reverse().slice(0, Math.max(0, limit)));
   }
+
+  async reportedBetween(since: string, until: string): Promise<AssignmentRecord[]> {
+    return structuredClone(
+      this.records.filter((r) => r.report !== undefined && r.report.finishedAt >= since && r.report.finishedAt < until),
+    );
+  }
 }
 
 /** Only a runner has an id; a `none` answer is found by its key. */

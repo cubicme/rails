@@ -1,7 +1,7 @@
 // Run with: node --import tsx --test web/src/format.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compactCount, compactDuration, formatBytes, modelSettingsLabel, sortVars, splitPromptSections } from './format';
+import { compactCount, compactDuration, formatBytes, formatUsd, modelSettingsLabel, sortVars, splitPromptSections } from './format';
 
 test('compactDuration keeps the largest whole unit, rounded down, and says now when nothing is left', () => {
   const minute = 60_000;
@@ -78,4 +78,10 @@ test('splitPromptSections splits a rendered prompt at the Fsm headings only', ()
   ]);
   assert.deepEqual(splitPromptSections('plain text'), [{ heading: '', body: 'plain text' }]);
   assert.deepEqual(splitPromptSections(''), []);
+});
+
+test('formatUsd shows cents, one digit below a cent, and a bare zero', () => {
+  assert.equal(formatUsd(12.3), '≈ $12.30');
+  assert.equal(formatUsd(0.0041), '≈ $0.004');
+  assert.equal(formatUsd(0), '≈ $0');
 });

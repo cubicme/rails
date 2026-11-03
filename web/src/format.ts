@@ -118,3 +118,9 @@ export function splitPromptSections(text: string): PromptTextSection[] {
   flush();
   return sections;
 }
+
+/** A list-price equivalent: "≈ $12.30"; below a cent one significant digit ("≈ $0.004"); zero "≈ $0". */
+export function formatUsd(usd: number): string {
+  if (usd === 0) return '≈ $0';
+  return `≈ $${usd < 0.01 ? usd.toPrecision(1) : usd.toFixed(2)}`;
+}

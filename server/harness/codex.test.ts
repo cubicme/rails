@@ -209,7 +209,7 @@ describe('codex token usage', () => {
       ].join('\n'),
     );
     // input_tokens already include the cached ones.
-    assert.deepEqual(await codex.readTokenUsage?.(inv), { input: 24763, output: 122, cached: 24448 });
+    assert.deepEqual(await codex.readSessionTokens?.(inv), { input: 24763, output: 122, cached: 24448 });
     assert.deepEqual(extractCodexTokenUsage(completed({ input_tokens: 7, output_tokens: 2 })), { input: 7, output: 2 });
 
     const failedTurn = [
@@ -218,11 +218,11 @@ describe('codex token usage', () => {
       JSON.stringify({ type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } }),
     ].join('\n');
     await writeFile(inv.logFile, failedTurn);
-    assert.equal(await codex.readTokenUsage?.(inv), undefined);
+    assert.equal(await codex.readSessionTokens?.(inv), undefined);
     for (const log of ['plain text', completed(undefined), completed({ input_tokens: -1, output_tokens: 2 }), completed({ output_tokens: 2 }), '']) {
       assert.equal(extractCodexTokenUsage(log), undefined, log);
     }
     await rm(inv.logFile);
-    assert.equal(await codex.readTokenUsage?.(inv), undefined);
+    assert.equal(await codex.readSessionTokens?.(inv), undefined);
   });
 });
