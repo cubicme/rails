@@ -456,6 +456,21 @@ test('failed and cancelled attempts, reports outside the range and runners witho
   });
 });
 
+test('a report sent again replaces the first: it counts once, and a success turned failure or cancel counts no more', async () => {
+  const { broker, attempt } = costSetup();
+  const first = await attempt({ model: 'opus' }, { tokens: OPUS_RUN });
+  const second = await attempt({ model: 'opus' }, { tokens: OPUS_RUN });
+  await broker.report(first.assignmentId, { status: 'succeeded', tokens: OPUS_RUN, finishedAt: '2026-11-02T09:31:00.000Z' });
+  assert.deepEqual(rounded((await broker.costs(DAY)).models), [
+    { id: 'opus', label: 'Opus', attempts: 2, tokens: { input: 1_000_000, output: 100_000, cached: 800_000 }, usd: 2.96 },
+  ]);
+
+  await broker.report(first.assignmentId, { status: 'failed', tokens: OPUS_RUN, finishedAt: '2026-11-02T09:40:00.000Z' });
+  await broker.report(second.assignmentId, { status: 'cancelled', tokens: OPUS_RUN, finishedAt: '2026-11-02T09:40:00.000Z' });
+
+  assert.deepEqual(await broker.costs(DAY), { ...DAY, accounts: [], models: [] });
+});
+
 test('a line with a model that has no price keeps its tokens and has no usd', async () => {
   const { broker, attempt } = costSetup();
   const luna: TokenUsage = { input: 30_000, output: 2_000, cached: 10_000, cacheWrite: 0 };
