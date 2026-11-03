@@ -1,0 +1,169 @@
+// Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/hooks/availabilityStore.test.ts
+// The store's rules (PLAN.md, "Round 8: the usage sidebar"). The clock and the timers are fakes the
+// test moves by hand, and the broker answers only when the test says, so nothing here waits.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { AccountAvailability } from '../../../shared/broker';
+import type { BrokerPort } from '../ports/broker';
+import { availabilityStore, createAvailabilityStore, type AvailabilityStore } from './availabilityStore';
+
+const INTERVAL = 120_000;
+const SECOND = 1000;
+
+const usage = (accountId: string, percent: number): AccountAvailability => ({
+  accountId,
+  fetchedAt: '2026-11-03T00:00:00.000Z',
+  windows: [{ kind: 'session', label: 'Session', percent, severity: 'normal', exhausted: false }],
+  unavailableModels: [],
+});
+const WORK = [usage('claude-work', 40)];
+const LATER = [usage('claude-work', 55)];
+
+/** A clock and timers the test moves by hand. */
+function fakeTime(start = Date.parse('2026-11-03T09:00:00.000Z')) {
+  let time = start;
+  let next = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  return {
+    now: () => time,
+    setTimeout: (fn: () => void, ms: number): unknown => {
+      const id = next++;
+      timers.set(id, { due: time + ms, fn });
+      return id;
+    },
+    clearTimeout: (handle: unknown) => {
+      timers.delete(handle as number);
+    },
+    /** How many timers wait to run. */
+    pending: () => timers.size,
+    /** Moves the clock by `ms`, running each timer that falls due on the way, in order. */
+    async advance(ms: number) {
+      const end = time + ms;
+      for (;;) {
+        const due = [...timers].filter(([, t]) => t.due <= end).sort((a, b) => a[1].due - b[1].due)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        time = due[1].due;
+        due[1].fn();
+        await settle();
+      }
+      time = end;
+      await settle();
+    },
+  };
+}
+
+/** Lets the promise callbacks that are ready run. No time passes. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+interface Ask {
+  refresh: boolean;
+  answer(value: AccountAvailability[]): Promise<void>;
+  fail(error: unknown): Promise<void>;
+}
+
+/** A broker whose availability answers only when the test says. `asks` lists every call, oldest first. */
+function slowBroker() {
+  const asks: Ask[] = [];
+  const port: BrokerPort = {
+    catalog: () => Promise.reject(new Error('the store does not read the catalog')),
+    assignments: () => Promise.reject(new Error('the store does not read assignments')),
+    availability: (refresh?: boolean) =>
+      new Promise<AccountAvailability[]>((resolve, reject) => {
+        asks.push({
+          refresh: refresh === true,
+          answer: async (value) => {
+            resolve(value);
+            await settle();
+          },
+          fail: async (error) => {
+            reject(error);
+            await settle();
+          },
+        });
+      }),
+  };
+  /** The last call, which the test answers. */
+  const last = (): Ask => {
+    const ask = asks.at(-1);
+    assert.ok(ask, 'the broker was asked');
+    return ask;
+  };
+  return { port, asks, last };
+}
+
+function setup() {
+  const time = fakeTime();
+  const broker = slowBroker();
+  const store = createAvailabilityStore(broker.port, {
+    intervalMs: INTERVAL,
+    now: time.now,
+    setTimeout: time.setTimeout,
+    clearTimeout: time.clearTimeout,
+  });
+  return { time, broker, store };
+}
+
+/** A listener that counts its calls. */
+function listen(store: AvailabilityStore) {
+  let calls = 0;
+  const leave = store.subscribe(() => {
+    calls += 1;
+  });
+  return { leave, calls: () => calls };
+}
+
+test('the first listener starts a read; a second listener joining during it starts none and gets the same answer', async () => {
+  const { time, broker, store } = setup();
+  assert.equal(broker.asks.length, 0, 'no read before anyone listens');
+  assert.equal(store.snapshot().reading, false);
+
+  const first = listen(store);
+  assert.equal(broker.asks.length, 1);
+  assert.equal(broker.last().refresh, false, 'a plain read uses the broker cache');
+  assert.equal(store.snapshot().reading, true);
+
+  const second = listen(store);
+  assert.equal(broker.asks.length, 1, 'the second listener shares the read in flight');
+
+  await time.advance(2 * SECOND);
+  await broker.last().answer(WORK);
+  assert.ok(first.calls() > 0 && second.calls() > 0, 'both listeners hear the answer');
+  assert.deepEqual(store.snapshot(), { availability: WORK, error: undefined, reading: false, answeredAt: time.now() });
+  first.leave();
+  second.leave();
+});
+
+test('while someone listens the store reads again one interval after each answer; after the last listener leaves, no read happens', async () => {
+  const { time, broker, store } = setup();
+  const first = listen(store);
+  // The answer takes 5 s: the interval counts from the answer, not from the ask.
+  await time.advance(5 * SECOND);
+  await broker.last().answer(WORK);
+
+  await time.advance(INTERVAL - 1);
+  assert.equal(broker.asks.length, 1);
+  await time.advance(1);
+  assert.equal(broker.asks.length, 2);
+  assert.equal(broker.last().refresh, false);
+  await broker.last().answer(LATER);
+  assert.equal(store.snapshot().availability, LATER);
+
+  const second = listen(store);
+  first.leave();
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 3, 'one listener left is enough to keep reading');
+  await broker.last().answer(WORK);
+
+  second.leave();
+  assert.equal(time.pending(), 0, 'no timer is left behind');
+  await time.advance(10 * INTERVAL);
+  assert.equal(broker.asks.length, 3, 'nothing reads when nobody looks');
+});
+
+test('two ports have two stores; the same port has one', () => {
+  const one = slowBroker().port;
+  const two = slowBroker().port;
+  assert.equal(availabilityStore(one), availabilityStore(one));
+  assert.notEqual(availabilityStore(one), availabilityStore(two));
+});

@@ -47,12 +47,78 @@ export interface StoreOptions {
   clearTimeout?: (handle: unknown) => void;
 }
 
-/** A store that reads `broker.availability`. Implemented in wave 8.1. */
-export function createAvailabilityStore(_broker: BrokerPort, _options: StoreOptions): AvailabilityStore {
-  throw new Error('not implemented: wave 8.1');
+/**
+ * How often the web asks for the usage while someone looks. The user's rule: "at least 120 s
+ * cache; nothing reads when nobody looks". broker.json sets usageTtlMs to the same 120 s.
+ */
+export const USAGE_INTERVAL_MS = 120_000;
+
+/** A store that reads `broker.availability`. */
+export function createAvailabilityStore(broker: BrokerPort, options: StoreOptions): AvailabilityStore {
+  const { intervalMs } = options;
+  // The window timers are looked up when used, not here, so a store can be made where there is no window.
+  const schedule = options.setTimeout ?? ((fn: () => void, ms: number) => window.setTimeout(fn, ms));
+  const cancel = options.clearTimeout ?? ((handle: unknown) => window.clearTimeout(handle as number));
+  const now = options.now ?? Date.now;
+
+  const listeners = new Set<() => void>();
+  let current: AvailabilitySnapshot = { availability: undefined, error: undefined, reading: false, answeredAt: undefined };
+  let timer: unknown;
+
+  /** A new snapshot object for each change, then every listener hears of it. */
+  function change(patch: Partial<AvailabilitySnapshot>) {
+    current = { ...current, ...patch };
+    // A copy, so a listener that leaves while we call them does not upset the loop.
+    for (const listener of [...listeners]) listener();
+  }
+
+  function stopTimer() {
+    if (timer !== undefined) cancel(timer);
+    timer = undefined;
+  }
+
+  function startTimer(ms: number) {
+    stopTimer();
+    timer = schedule(() => {
+      timer = undefined;
+      read();
+    }, ms);
+  }
+
+  function read() {
+    if (current.reading) return;
+    stopTimer();
+    broker.availability(false).then((availability) => {
+      // Plan the next read before telling the listeners: one of them may leave and must find the timer to stop.
+      if (listeners.size > 0) startTimer(intervalMs);
+      change({ availability, reading: false, answeredAt: now() });
+    });
+    change({ reading: true });
+  }
+
+  return {
+    snapshot: () => current,
+    subscribe(listener) {
+      listeners.add(listener);
+      if (listeners.size === 1) read();
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) stopTimer();
+      };
+    },
+    refresh() {},
+  };
 }
 
+/** One store per port. A WeakMap, so a test's port and its store go away together. */
+const stores = new WeakMap<BrokerPort, AvailabilityStore>();
+
 /** The store of a port: one per port, made on first use (main.tsx makes one port, tests make theirs). */
-export function availabilityStore(_broker: BrokerPort): AvailabilityStore {
-  throw new Error('not implemented: wave 8.1');
+export function availabilityStore(broker: BrokerPort): AvailabilityStore {
+  let store = stores.get(broker);
+  if (!store) {
+    store = createAvailabilityStore(broker, { intervalMs: USAGE_INTERVAL_MS });
+    stores.set(broker, store);
+  }
+  return store;
 }
