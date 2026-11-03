@@ -552,6 +552,56 @@ describe('engine and the broker', () => {
     ]);
   });
 
+  test('a resumed attempt records only what it added to its session; the first attempt of a session records the whole total', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.session = 'sess-1';
+    h.claude.tokens = { input: 1000, output: 100, cached: 800 };
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+
+    // The continuation resumes sess-1. Per count, never below 0; a count the earlier total lacks is 0.
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'Yes.' });
+    await h.engine.tick();
+    h.claude.tokens = { input: 1500, output: 90, cached: 1200, cacheWrite: 40 };
+    await h.finishCurrent(run.id, 0, 'Done.');
+    await h.engine.tick();
+
+    // The next step runs a session of its own: the totals of sess-1 are not its business.
+    h.claude.session = 'sess-2';
+    h.claude.tokens = { input: 300, output: 30 };
+    await h.finishCurrent(run.id, 0, 'Done.');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.equal(r.history[1].continues?.resumed, true);
+    assert.deepEqual(r.history.map((x) => [x.session, x.sessionTokens, x.tokens]), [
+      ['sess-1', { input: 1000, output: 100, cached: 800 }, { input: 1000, output: 100, cached: 800 }],
+      ['sess-1', { input: 1500, output: 90, cached: 1200, cacheWrite: 40 }, { input: 500, output: 0, cached: 400, cacheWrite: 40 }],
+      ['sess-2', { input: 300, output: 30 }, { input: 300, output: 30 }],
+    ]);
+  });
+
+  test('a cancelled continuation reads its session, so it records only what it added', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.session = 'sess-1';
+    h.claude.tokens = { input: 1000, output: 100 };
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'Yes.' });
+    await h.engine.tick();
+    h.claude.tokens = { input: 1200, output: 130 };
+    const cancelled = await h.engine.cancel(run.id);
+    const rec = cancelled.history[1];
+    assert.deepEqual([rec.status, rec.session, rec.sessionTokens, rec.tokens], ['failed', 'sess-1', { input: 1200, output: 130 }, { input: 200, output: 30 }]);
+    assert.deepEqual(h.broker.reports[1].report, { status: 'cancelled', tokens: { input: 200, output: 30 }, finishedAt: rec.finishedAt });
+  });
+
   test('a migrated attempt is never reported to the broker', async () => {
     for (const assignmentId of ['legacy', '']) {
       for (const end of ['finish', 'cancel'] as const) {
@@ -1320,6 +1370,32 @@ describe('engine capacity retries', () => {
       assert.equal(r.history[0].failure, undefined, scenario);
       assert.equal(r.status, scenario === 'success' ? 'done' : 'failed', scenario);
     }
+  });
+
+  test('a failed attempt keeps its counts and its session total, and the retry of its thread subtracts it', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([codexStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.codex.session = 'thread-1';
+    h.codex.tokens = { input: 3000, output: 50, cached: 2000, cacheWrite: 0 };
+    await failCapacity(h, run.id);
+    h.advance(30_000);
+    await h.engine.tick();
+    h.codex.tokens = { input: 4000, output: 80, cached: 2900, cacheWrite: 0 };
+    await h.finishCurrent(run.id, 0, 'Reviewed.');
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.deepEqual(r.history.map((x) => [x.status, x.retry?.resumed, x.sessionTokens, x.tokens]), [
+      ['failed', undefined, { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }, { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }],
+      ['succeeded', true, { input: 4000, output: 80, cached: 2900, cacheWrite: 0 }, { input: 1000, output: 30, cached: 900, cacheWrite: 0 }],
+    ]);
+    assert.deepEqual(h.broker.reports.map((x) => [x.report.status, x.report.tokens]), [
+      ['failed', { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }],
+      ['succeeded', { input: 1000, output: 30, cached: 900, cacheWrite: 0 }],
+    ]);
   });
 });
 
