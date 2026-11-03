@@ -261,6 +261,39 @@ test('refresh() during a read does not overlap: it waits for the answer and then
   page.leave();
 });
 
+test('a refresh queued during a read is dropped when the last listener leaves before the answer', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  store.refresh();
+  page.leave();
+
+  await broker.last().answer(WORK);
+  assert.equal(broker.asks.length, 1, 'nobody looks, so the refresh does not run');
+  assert.equal(store.snapshot().availability, WORK, 'the answer of the read already out is kept');
+  assert.equal(store.snapshot().reading, false);
+  assert.equal(time.pending(), 0, 'and nothing is planned');
+  await time.advance(10 * INTERVAL);
+  assert.equal(broker.asks.length, 1);
+});
+
+test('refresh with no listeners reads nothing', async () => {
+  const { time, broker, store } = setup();
+  const idle = store.snapshot();
+  store.refresh();
+  assert.equal(broker.asks.length, 0, 'before anyone listened');
+  assert.equal(store.snapshot(), idle, 'and nothing changed');
+
+  const page = listen(store);
+  assert.equal(broker.last().refresh, false, 'the first listener reads the broker cache as usual');
+  await broker.last().answer(WORK);
+  page.leave();
+  store.refresh();
+  assert.equal(broker.asks.length, 1, 'after everyone left');
+  assert.equal(time.pending(), 0);
+  await time.advance(10 * INTERVAL);
+  assert.equal(broker.asks.length, 1);
+});
+
 test('a failed read keeps the last answer and sets the error; the next good read clears it; a failure before any answer leaves availability undefined', async () => {
   const { time, broker, store } = setup();
   const page = listen(store);

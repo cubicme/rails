@@ -13,6 +13,9 @@
 //     and starts no read: moving between pages never asks the broker.
 //   - `refresh()` asks the broker to read the providers again (`availability(true)`) and restarts the
 //     interval. Reads never overlap: a refresh during a read waits for it and then reads fresh.
+//   - Nothing reads when nobody looks, and that wins over a refresh: `refresh()` with no listener
+//     reads nothing, and a refresh waiting on a read is dropped when the last listener leaves. A read
+//     already out still keeps its answer, but nothing more is read or planned after it.
 //   - A failed read keeps the last answer and records the error; the next good read clears it.
 //   - `snapshot()` returns the same object until something changed (useSyncExternalStore needs that).
 
@@ -35,7 +38,10 @@ export interface AvailabilityStore {
   snapshot(): AvailabilitySnapshot;
   /** Starts the reads with the first listener and stops them after the last leaves. Returns the unsubscribe. */
   subscribe(listener: () => void): () => void;
-  /** Reads now, asking the broker to read the providers instead of its cache; the interval restarts after. */
+  /**
+   * Reads now, asking the broker to read the providers instead of its cache; the interval restarts
+   * after. Does nothing when nobody listens.
+   */
   refresh(): void;
 }
 
@@ -99,6 +105,8 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
 
   /** Asks the broker; `refresh` makes it read the providers instead of its cache. */
   function read(refresh: boolean) {
+    // The user's rule wins over a refresh someone asked for: nothing reads when nobody looks.
+    if (listeners.size === 0) return;
     if (current.reading) {
       // Reads never overlap. A refresh must not get the answer of a read that began before it, so it waits.
       if (refresh) refreshWaits = true;
@@ -118,11 +126,14 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
     change({ reading: true });
   }
 
-  /** The end of a read. A failure keeps the last answer: `patch` then holds only the error. */
+  /**
+   * The end of a read. A failure keeps the last answer: `patch` then holds only the error. The answer
+   * is kept even when everyone left during the read, but then nothing more is read or planned.
+   */
   function finish(patch: Partial<AvailabilitySnapshot>) {
     endedAt = now();
     current = { ...current, ...patch, reading: false };
-    if (refreshWaits) {
+    if (refreshWaits && listeners.size > 0) {
       refreshWaits = false;
       // The waiting refresh starts now; its change tells the listeners about this answer as well.
       read(true);
@@ -151,10 +162,13 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
       return () => {
         // A second call finds the entry gone and changes nothing.
         if (!listeners.delete(entry)) return;
-        if (listeners.size === 0) stopTimer();
+        if (listeners.size > 0) return;
+        // The last listener left: stop the clock and forget a refresh that waits on a read.
+        stopTimer();
+        refreshWaits = false;
       };
     },
-    // Runs even when nobody listens: someone asked for it. Only the timer depends on listeners.
+    // Reads only while someone listens (see `read`); with nobody listening it does nothing.
     refresh: () => read(true),
   };
 }
