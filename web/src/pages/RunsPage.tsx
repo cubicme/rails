@@ -4,7 +4,9 @@ import { api } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { RunsTable } from '../components/RunsTable';
 import { StartRunForm } from '../components/StartRunForm';
+import { priceLookup } from '../../../shared/cost';
 import { dispatchedContextId } from '../dispatch';
+import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { PageSidebar } from '../layout/PageSidebar';
 import { rerunOf, rerunPath } from '../rerun';
@@ -15,6 +17,7 @@ export default function RunsPage() {
   const location = useLocation();
   const rerun = rerunOf(search);
   const { data, error } = usePoll(api.listRuns, 3000, []);
+  const { catalog } = useCatalog();
   const runs = useMemo(
     () => [...(data ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [data],
@@ -33,6 +36,7 @@ export default function RunsPage() {
           runs={runs}
           onOpen={(run) => navigate(`/runs/${run.id}`)}
           onRerun={(run) => navigate(rerunPath(run.id))}
+          priceOf={priceLookup(catalog?.models)}
         />
       )}
       <PageSidebar>

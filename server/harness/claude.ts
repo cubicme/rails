@@ -9,6 +9,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TokenUsage } from '../../shared/broker';
+import { sumTokens } from '../../shared/cost';
 import type { AgentInvocation, HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
 import { inStepSubshell, singleQuote } from './shell';
@@ -73,6 +74,12 @@ function assistantText(event: Record<string, unknown>): string | undefined {
   return parts.length > 0 ? parts.join('') : undefined;
 }
 
+/** The last `"type":"result"` event: `claude -p` ends each wake of the main loop with one. */
+function lastResult(events: Record<string, unknown>[]): Record<string, unknown> | undefined {
+  for (let i = events.length - 1; i >= 0; i--) if (events[i].type === 'result') return events[i];
+  return undefined;
+}
+
 /** The JSON object lines of a log. Non-JSON lines and a partially written trailing line are skipped. */
 function jsonEvents(log: string): Record<string, unknown>[] {
   const events: Record<string, unknown>[] = [];
@@ -96,13 +103,8 @@ function jsonEvents(log: string): Record<string, unknown>[] {
  */
 export function extractClaudeResult(log: string): string | undefined {
   const events = jsonEvents(log);
-  for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].type === 'result') {
-      const result = events[i].result;
-      if (typeof result === 'string') return result;
-      break;
-    }
-  }
+  const result = lastResult(events)?.result;
+  if (typeof result === 'string') return result;
   for (let i = events.length - 1; i >= 0; i--) {
     const text = assistantText(events[i]);
     if (text !== undefined) return text;
@@ -130,27 +132,69 @@ function tokenCount(value: unknown): number | undefined {
 }
 
 /**
- * Token counts from a `claude -p` stream-json log: the `usage` of the last `result` event.
- * Claude counts cache reads and cache writes apart from `input_tokens`, so input is the sum of
- * the three; cached is the cache reads. Undefined when the last result event has no usable usage,
- * or there is no result event at all (a killed run, an interactive step's transcript).
+ * Claude's counts as TokenUsage. Claude counts cache reads and cache writes apart from the fresh
+ * input, so `input` is the sum of the three; `cached` is the reads, `cacheWrite` the writes.
+ * Undefined when the fresh input or the output is not a count.
  */
-export function extractClaudeTokenUsage(log: string): TokenUsage | undefined {
-  const events = jsonEvents(log);
-  for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].type !== 'result') continue;
-    const usage = events[i].usage;
-    if (!isRecord(usage)) return undefined;
-    const input = tokenCount(usage.input_tokens);
-    const output = tokenCount(usage.output_tokens);
-    if (input === undefined || output === undefined) return undefined;
-    const cacheRead = tokenCount(usage.cache_read_input_tokens);
-    const cacheCreation = tokenCount(usage.cache_creation_input_tokens) ?? 0;
-    const tokens: TokenUsage = { input: input + (cacheRead ?? 0) + cacheCreation, output };
-    if (cacheRead !== undefined) tokens.cached = cacheRead;
-    return tokens;
+function claudeTokens(fresh: unknown, output: unknown, cacheRead: unknown, cacheWrite: unknown): TokenUsage | undefined {
+  const input = tokenCount(fresh);
+  const out = tokenCount(output);
+  if (input === undefined || out === undefined) return undefined;
+  const cached = tokenCount(cacheRead);
+  const written = tokenCount(cacheWrite);
+  const tokens: TokenUsage = { input: input + (cached ?? 0) + (written ?? 0), output: out };
+  if (cached !== undefined) tokens.cached = cached;
+  if (written !== undefined) tokens.cacheWrite = written;
+  return tokens;
+}
+
+/** A `usage` object of a result event or of a message. */
+function usageTokens(usage: unknown): TokenUsage | undefined {
+  if (!isRecord(usage)) return undefined;
+  return claudeTokens(usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens);
+}
+
+/** A result's `modelUsage`, summed over its models. Undefined when one model's counts are not usable. */
+function modelUsageTokens(modelUsage: unknown): TokenUsage | undefined {
+  if (!isRecord(modelUsage)) return undefined;
+  const models: TokenUsage[] = [];
+  for (const m of Object.values(modelUsage)) {
+    const tokens = isRecord(m) ? claudeTokens(m.inputTokens, m.outputTokens, m.cacheReadInputTokens, m.cacheCreationInputTokens) : undefined;
+    if (tokens === undefined) return undefined;
+    models.push(tokens);
   }
-  return undefined;
+  return sumTokens(models);
+}
+
+/**
+ * The assistant records of a session transcript (they carry `isSidechain`; stream-json events do not,
+ * and their output counts are placeholders), summed once per `message.id`: every content block of a
+ * message is its own record with the message's usage repeated.
+ */
+function transcriptTokens(events: Record<string, unknown>[]): TokenUsage | undefined {
+  const messages = new Map<string, TokenUsage>();
+  for (const event of events) {
+    if (event.type !== 'assistant' || typeof event.isSidechain !== 'boolean' || !isRecord(event.message)) continue;
+    const { id, usage } = event.message;
+    if (typeof id !== 'string' || messages.has(id)) continue;
+    const tokens = usageTokens(usage);
+    if (tokens !== undefined) messages.set(id, tokens);
+  }
+  return messages.size === 0 ? undefined : sumTokens(messages.values());
+}
+
+/**
+ * The session total from a log: the last result's `modelUsage` (subagents and earlier attempts are in
+ * it; its `usage` on an older claude), or with no result, the transcript's messages. Undefined when not
+ * usable, when there is none (a killed `claude -p`) or when it is all zero (a limit or login crash).
+ */
+export function extractClaudeSessionTokens(log: string): TokenUsage | undefined {
+  const events = jsonEvents(log);
+  const result = lastResult(events);
+  let total: TokenUsage | undefined;
+  if (result === undefined) total = transcriptTokens(events);
+  else total = result.modelUsage === undefined ? usageTokens(result.usage) : modelUsageTokens(result.modelUsage);
+  return total === undefined || (total.input === 0 && total.output === 0) ? undefined : total;
 }
 
 /**
@@ -171,9 +215,9 @@ export function createClaudeAdapter(templates: RunnerTemplates): HarnessAdapter 
     async readLastMessage(inv) {
       return (await messageFromStopHook(inv)) ?? (await messageFromLog(inv));
     },
-    async readTokenUsage(inv) {
+    async readSessionTokens(inv) {
       const log = await readIfExists(inv.logFile);
-      return log === undefined ? undefined : extractClaudeTokenUsage(log);
+      return log === undefined ? undefined : extractClaudeSessionTokens(log);
     },
   };
 }

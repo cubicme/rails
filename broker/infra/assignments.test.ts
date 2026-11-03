@@ -204,6 +204,30 @@ function behavesLikeAnAssignmentStore(name: string, make: () => AssignmentStore)
       assert.deepEqual(await store.list(0), []);
       assert.deepEqual(await store.list(-1), []);
     });
+
+    test('reportedBetween finds the reports that finished in [since, until), whatever their status', async () => {
+      const store = make();
+      /** Adds runner run-<n>/0 (id a-<n>) and reports on it. */
+      const reported = async (n: number, report: AttemptReport) => {
+        await store.add(runnerRecord(`run-${n}/0`, `a-${n}`));
+        await store.setReport(`a-${n}`, report);
+      };
+      await reported(1, { ...SUCCEEDED, finishedAt: '2026-11-02T09:00:00.000Z' });
+      await reported(2, { ...FAILED, finishedAt: '2026-11-02T09:59:59.999Z' });
+      await reported(3, { ...SUCCEEDED, finishedAt: '2026-11-02T10:00:00.000Z' });
+      await reported(4, { ...SUCCEEDED, finishedAt: '2026-11-02T08:59:59.999Z' });
+      await store.add(runnerRecord('run-5/0', 'a-5'));
+      await store.add(noneRecord('run-6/0'));
+
+      const found = await store.reportedBetween('2026-11-02T09:00:00.000Z', '2026-11-02T10:00:00.000Z');
+
+      assert.deepEqual(found.map((r) => r.key).sort(), ['run-1/0', 'run-2/0']);
+      assert.deepEqual(found.find((r) => r.key === 'run-2/0'), {
+        ...runnerRecord('run-2/0', 'a-2'),
+        report: { ...FAILED, finishedAt: '2026-11-02T09:59:59.999Z' },
+      });
+      assert.deepEqual(await store.reportedBetween('2026-11-02T10:00:00.000Z', '2026-11-02T10:00:00.000Z'), []);
+    });
   });
 }
 
@@ -258,6 +282,34 @@ describe('sqlite assignment store on a file', () => {
     );
     assert.deepEqual(JSON.parse(String(rows[0].record)), { ...runnerRecord('run-1/0', 'a-1'), report: FAILED });
     assert.deepEqual(JSON.parse(String(rows[1].record)), noneRecord('run-1/1'));
+  });
+});
+
+describe('report times stored before they were kept in UTC', () => {
+  test('are rewritten in UTC when the store opens, so a range finds them where they belong', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'rails-broker-store-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const file = join(root, 'broker.sqlite');
+    // The store keeps what it is given; before wave 9.2 the HTTP layer passed a client's offset through.
+    const old = createAssignmentStore(file);
+    await old.add(runnerRecord('run-1/0', 'a-1'));
+    await old.add(runnerRecord('run-2/0', 'a-2'));
+    await old.add(noneRecord('run-3/0'));
+    await old.setReport('a-1', { ...SUCCEEDED, finishedAt: '2026-11-03T01:00:00+04:00' }); // 21:00 UTC on Nov 2
+    await old.setReport('a-2', SUCCEEDED);
+
+    const store = createAssignmentStore(file);
+
+    assert.deepEqual(await store.byId('a-1'), {
+      ...runnerRecord('run-1/0', 'a-1'),
+      report: { ...SUCCEEDED, finishedAt: '2026-11-02T21:00:00.000Z' },
+    });
+    assert.deepEqual(await store.byId('a-2'), { ...runnerRecord('run-2/0', 'a-2'), report: SUCCEEDED });
+    assert.deepEqual(await store.byKey('run-3/0'), noneRecord('run-3/0'));
+    assert.deepEqual(
+      (await store.reportedBetween('2026-11-02T00:00:00.000Z', '2026-11-03T00:00:00.000Z')).map((r) => r.key).sort(),
+      ['run-1/0', 'run-2/0'],
+    );
   });
 });
 

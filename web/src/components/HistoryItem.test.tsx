@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { ModelPrice } from '../../../shared/broker';
 import type { StepRecord } from '../../../shared/types';
+import { CATALOG } from '../testing/fakeBroker';
 import { HistoryItem } from './HistoryItem';
 
 const at = '2026-11-02T00:00:00.000Z';
@@ -20,8 +22,8 @@ const attempt: StepRecord = {
   artifactsOut: [],
 };
 
-function render(record: StepRecord): string {
-  return renderToStaticMarkup(<HistoryItem runId="r1" record={record} requests={[]} onViewArtifact={() => {}} />);
+function render(record: StepRecord, price?: ModelPrice): string {
+  return renderToStaticMarkup(<HistoryItem runId="r1" record={record} requests={[]} price={price} onViewArtifact={() => {}} />);
 }
 
 /** The facts of the attempt, as [term, text] pairs. */
@@ -100,4 +102,34 @@ test('an attempt the broker could not serve shows its error', () => {
 test('a script step names no runner', () => {
   const html = render({ ...attempt, kind: 'script' });
   assert.doesNotMatch(html, /<dt>(Runner|Harness)<\/dt>/);
+});
+
+const FABLE = CATALOG.models.find((m) => m.id === 'fable')!.price!;
+const onFable: StepRecord = {
+  ...attempt,
+  runner: { assignmentId: 'as3', harness: 'claude', kind: 'claude', account: 'claude-work', model: 'fable', harnessModel: 'fable', driver: 'batch', reason: '' },
+  // 1M in: 600k read from cache, 100k written to it, 300k fresh.
+  tokens: { input: 1_000_000, output: 10_000, cached: 600_000, cacheWrite: 100_000 },
+};
+
+/** The Tokens fact of the attempt, priced at `price`. */
+const tokensFact = (record: StepRecord, price?: ModelPrice) => new Map(facts(render(record, price))).get('Tokens');
+
+test('an attempt on a priced model shows its tokens and their list price; an unpriced model shows the tokens alone', () => {
+  // 300k fresh at 10, 600k cache reads at 0.25, 100k cache writes at 20, 10k out at 50, per million.
+  assert.equal(tokensFact(onFable, FABLE), '1M in / 10k out · ≈ $5.65');
+  assert.equal(tokensFact(onFable), '1M in / 10k out', 'no price, no money');
+});
+
+test('the hover text of the tokens has the exact counts with the cache writes', () => {
+  assert.match(
+    render(onFable, FABLE),
+    /<dd title="1,000,000 in \/ 10,000 out; 600,000 of the input read from cache; 100,000 written to cache">/,
+  );
+});
+
+test('a failed attempt shows what it spent and says it is not counted', () => {
+  const failed = { ...onFable, status: 'failed' as const, exitCode: 1 };
+  assert.equal(tokensFact(failed, FABLE), '1M in / 10k out · ≈ $5.65 · not counted');
+  assert.equal(tokensFact(failed), '1M in / 10k out · not counted');
 });

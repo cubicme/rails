@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
 import type { Run } from '../../../shared/types';
 import { openRequest } from '../answer';
 import { api, errorMessage } from '../api';
@@ -11,9 +12,11 @@ import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
 import { StatusBadge } from '../components/StatusBadge';
+import { TokensCost } from '../components/TokensCost';
 import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
-import { elapsed, formatDateTime } from '../format';
+import { elapsed, formatDateTime, tokensTitle } from '../format';
+import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { canRerun, rerunPath } from '../rerun';
 
@@ -26,6 +29,8 @@ export default function RunDetailPage() {
   const [attach, setAttach] = useState<{ runId: string; command: string }>();
   const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
   const [viewing, setViewing] = useState<{ runId: string; name: string }>();
+  // The list prices of the models; until it is read the tokens show without money.
+  const { catalog } = useCatalog();
 
   // Ignore data left over from a previously viewed run until the new one loads.
   const run = poll.data?.id === id ? poll.data : undefined;
@@ -80,6 +85,10 @@ export default function RunDetailPage() {
   const current = currentStep(run);
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
+  const priceOf = priceLookup(catalog?.models);
+  const lines = countedByModel(run.history, (r) => r.runner?.model);
+  const counted = lines.length > 0 ? totalOf(lines).tokens : undefined;
+  const countedUsd = pricedUsd(lines, priceOf);
 
   return (
     <div className="page run-page">
@@ -137,6 +146,16 @@ export default function RunDetailPage() {
           <dd>{formatDateTime(run.createdAt)}</dd>
           <dt>Updated</dt>
           <dd>{formatDateTime(run.updatedAt)}</dd>
+          <dt>Tokens</dt>
+          {counted ? (
+            <dd title={tokensTitle(counted)}>
+              <TokensCost tokens={counted} usd={countedUsd} />
+            </dd>
+          ) : (
+            <dd className="muted" title="No attempt of this run succeeded with token counts">
+              -
+            </dd>
+          )}
           <dt>Attach</dt>
           <dd>
             {attachCommand ? (
@@ -200,6 +219,7 @@ export default function RunDetailPage() {
                   runId={run.id}
                   record={record}
                   requests={run.requests}
+                  price={record.runner && priceOf(record.runner.model)}
                   onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
                 />

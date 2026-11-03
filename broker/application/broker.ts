@@ -6,8 +6,10 @@
 
 import { EFFORT_LEVELS } from '../../shared/broker';
 import type { Assignment, Catalog, Runner, RunnerRequest } from '../../shared/broker';
+import { priceLookup } from '../../shared/cost';
 import type { BrokerConfig } from '../config.types';
 import { buildCatalog } from '../domain/catalog';
+import { costLines } from '../domain/costs';
 import type { RunnerDecided } from '../domain/events';
 import { decideRunner } from '../domain/selection';
 import { modelArgs } from './commands';
@@ -23,6 +25,7 @@ export function createBroker(deps: {
 }): BrokerService {
   const { config, usage, assignments, clock, ids } = deps;
   const catalog = buildCatalog(config);
+  const priceOf = priceLookup(catalog.models);
 
   // One queue for every request: each one reads the store, decides and writes before the next starts.
   let queue: Promise<unknown> = Promise.resolve();
@@ -102,6 +105,19 @@ export function createBroker(deps: {
 
     assignments(limit) {
       return assignments.list(limit);
+    },
+
+    async costs(range) {
+      const records = (await assignments.reportedBetween(range.since, range.until)).flatMap((record) => {
+        if (record.assignment.kind !== 'runner' || !record.report) return [];
+        const { account, model } = record.assignment.runner;
+        return [{ account, model, status: record.report.status, tokens: record.report.tokens }];
+      });
+      return {
+        ...range,
+        accounts: costLines(catalog.accounts, records, (r) => r.account, priceOf),
+        models: costLines(catalog.models, records, (r) => r.model, priceOf),
+      };
     },
   };
 }

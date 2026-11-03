@@ -25,6 +25,7 @@ import type {
   WorkflowInput,
 } from '../shared/api';
 import type { Catalog } from '../shared/broker';
+import { countedByModel } from '../shared/cost';
 import type {
   Capability,
   Context,
@@ -465,6 +466,7 @@ function currentStepName(run: Run): string | null {
 
 export function toRunSummary(run: Run): RunSummary {
   const open = run.requests.find((r) => r.status === 'open');
+  const counted = countedByModel(run.history, (r) => r.runner?.model);
   return {
     id: run.id,
     workflowId: run.workflowId,
@@ -475,6 +477,7 @@ export function toRunSummary(run: Run): RunSummary {
     currentStepName: currentStepName(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
     ...(open && { openRequest: { id: open.id, title: open.title } }),
+    ...(counted.length > 0 && { counted }),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
   };

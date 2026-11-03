@@ -1,7 +1,17 @@
 // Run with: node --import tsx --test web/src/format.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compactCount, compactDuration, formatBytes, modelSettingsLabel, sortVars, splitPromptSections } from './format';
+import {
+  compactCount,
+  compactDuration,
+  formatBytes,
+  formatTokens,
+  formatUsd,
+  modelSettingsLabel,
+  sortVars,
+  splitPromptSections,
+  tokensTitle,
+} from './format';
 
 test('compactDuration keeps the largest whole unit, rounded down, and says now when nothing is left', () => {
   const minute = 60_000;
@@ -78,4 +88,27 @@ test('splitPromptSections splits a rendered prompt at the Fsm headings only', ()
   ]);
   assert.deepEqual(splitPromptSections('plain text'), [{ heading: '', body: 'plain text' }]);
   assert.deepEqual(splitPromptSections(''), []);
+});
+
+test('formatUsd shows cents, one digit below a cent, and a bare zero', () => {
+  assert.equal(formatUsd(12.3), '≈ $12.30');
+  assert.equal(formatUsd(0.0041), '≈ $0.004');
+  assert.equal(formatUsd(0), '≈ $0');
+});
+
+test('formatTokens shows the input and output in few characters', () => {
+  assert.equal(formatTokens({ input: 1_234_567, output: 30_000, cached: 1_000_000 }), '1.2M in / 30k out');
+  assert.equal(formatTokens({ input: 0, output: 0 }), '0 in / 0 out');
+});
+
+test('tokensTitle gives the exact counts and the cache reads and writes when known', () => {
+  assert.equal(tokensTitle({ input: 12_345, output: 1_234 }), '12,345 in / 1,234 out');
+  assert.equal(
+    tokensTitle({ input: 12_345, output: 1_234, cached: 9_000 }),
+    '12,345 in / 1,234 out; 9,000 of the input read from cache',
+  );
+  assert.equal(
+    tokensTitle({ input: 12_345, output: 1_234, cached: 9_000, cacheWrite: 2_000 }),
+    '12,345 in / 1,234 out; 9,000 of the input read from cache; 2,000 written to cache',
+  );
 });

@@ -1,5 +1,5 @@
 // The app layout: one right sidebar on every page but the workflow editor, with the page's form on
-// top and the account usage under it.
+// top, the account usage under it, and the costs of the last 7 days under that.
 // Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/App.test.tsx
 import './testing/dom';
 import assert from 'node:assert/strict';
@@ -60,6 +60,7 @@ afterEach(() => {
 
 const sidebar = () => document.querySelector<HTMLElement>('aside.app-sidebar');
 const usageIn = (scope: ParentNode) => scope.querySelector<HTMLElement>('section[aria-label="Account usage"]');
+const costsIn = (scope: ParentNode) => scope.querySelector<HTMLElement>('section[aria-label="Costs"]');
 /** The column beside the sidebar, where the page itself shows. */
 const mainColumn = () => document.querySelector<HTMLElement>('main .main-column');
 const heading = (text: string, scope: ParentNode = document) =>
@@ -81,6 +82,7 @@ test('on Runs the start-run form is in the sidebar, the account usage under it, 
   const usage = await sidebarUsage();
   const form = await waitFor(() => heading('Start a run', sidebar()!)?.closest('form'), 'the start-run form in the sidebar');
   assert.ok(before(form, usage), 'the form is above the usage');
+  assert.ok(before(usage, costsIn(sidebar()!)!), 'the costs are under the usage');
   await waitFor(() => mainColumn()?.textContent?.includes('No runs yet.'), 'the runs in the main column');
   assert.equal(usageIn(mainColumn()!), null, 'the main column has no usage panel');
   assert.equal(heading('Start a run', mainColumn()!), undefined, 'the main column has no start-run form');
@@ -106,12 +108,12 @@ for (const [page, path, title] of [
   ['Inbox', '/inbox', 'Inbox'],
   ['Run detail', '/runs/r1', 'build'],
 ] as const) {
-  test(`on ${page} the sidebar shows the account usage alone`, async () => {
+  test(`on ${page} the sidebar shows the account usage and its costs alone`, async () => {
     app = await mountApp(path);
     await waitFor(() => mainColumn()?.textContent?.includes(title), `the ${page} page`);
     const usage = await sidebarUsage();
     const filled = [...sidebar()!.children].filter((child) => child.hasChildNodes());
-    assert.deepEqual(filled, [usage], 'nothing but the usage in the sidebar');
+    assert.deepEqual(filled, [usage, costsIn(sidebar()!)], 'nothing but the usage and the costs in the sidebar');
     assert.equal(usageIn(mainColumn()!), null);
   });
 }
@@ -145,20 +147,21 @@ function countingBroker() {
 const navLink = (label: string) =>
   [...document.querySelectorAll<HTMLAnchorElement>('.topbar nav a')].find((a) => a.textContent?.trim() === label)!;
 
-test('moving Runs, Workflows, Runs asks the broker for the usage once', async () => {
+test('moving Runs, Workflows, Runs asks the broker for the usage once, and for the costs once', async () => {
   const { broker, reads } = countingBroker();
   app = await mountApp('/runs', { broker });
   await sidebarUsage();
-  await waitFor(() => reads.length > 0, 'the first usage read');
+  await waitFor(() => broker.costReads() > 0, 'the costs of the first usage read');
   await click(navLink('Workflows'));
   await waitFor(() => heading('Workflows', mainColumn()!), 'the Workflows page');
   await click(navLink('Runs'));
   await waitFor(() => heading('Runs', mainColumn()!), 'the Runs page');
   await sidebarUsage();
   assert.deepEqual(reads, [false]);
+  assert.equal(broker.costReads(), 1);
 });
 
-test('moving Runs, the editor (no sidebar), Runs asks the broker for the usage once: the store keeps the answer while the usage is unmounted', async () => {
+test('moving Runs, the editor (no sidebar), Runs asks the broker for the usage and the costs once: the store keeps the answer while the usage is unmounted', async () => {
   const { broker, reads } = countingBroker();
   app = await mountApp('/runs', { broker });
   await sidebarUsage();
@@ -170,15 +173,18 @@ test('moving Runs, the editor (no sidebar), Runs asks the broker for the usage o
   await click(navLink('Runs'));
   await waitFor(() => heading('Runs', mainColumn()!), 'the Runs page');
   await sidebarUsage();
+  await waitFor(() => costsIn(sidebar()!)?.textContent?.includes('No succeeded attempts'), 'the costs again');
   assert.deepEqual(reads, [false], 'the answer is younger than 120 s, so coming back reads nothing');
+  assert.equal(broker.costReads(), 1, 'and asks no costs');
 });
 
-test('Refresh in the sidebar asks the broker to read the providers again', async () => {
+test('Refresh in the sidebar asks the broker to read the providers again, and then the costs', async () => {
   const { broker, reads } = countingBroker();
   app = await mountApp('/inbox', { broker });
   const usage = await sidebarUsage();
   await waitFor(() => reads.length > 0, 'the first usage read');
   await click(button('Refresh', usage)!);
-  await waitFor(() => reads.length > 1, 'the forced read');
+  await waitFor(() => broker.costReads() > 1, 'the costs of the forced read');
   assert.deepEqual(reads, [false, true]);
+  assert.equal(broker.costReads(), 2, 'one ask of the costs per usage read');
 });

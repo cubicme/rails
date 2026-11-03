@@ -4,13 +4,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import type { Assignment, RunnerRequest } from '../shared/broker';
+import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createHarnessAdapters } from './harness/index';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
+import { openRequestOf } from './requests';
 import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 const roots: string[] = [];
@@ -550,6 +551,63 @@ describe('engine and the broker', () => {
     assert.deepEqual(h2.broker.reports, [
       { assignmentId: rec.runner?.assignmentId, report: { status: 'cancelled', tokens: { input: 50, output: 5 }, finishedAt: rec.finishedAt } },
     ]);
+  });
+
+  test('a resumed attempt records only what it added: its total minus the last saved total of its session', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    /** Finishes the running attempt with `message` and a log whose session total is `tokens`, then answers what it asked. */
+    const finish = async (tokens: TokenUsage | undefined, message: string) => {
+      h.claude.tokens = tokens;
+      await h.finishCurrent(run.id, 0, message);
+      await h.engine.tick();
+      const open = openRequestOf(await h.getRun(run.id));
+      if (open) {
+        await h.engine.answer(open.id, { text: 'Yes.' });
+        await h.engine.tick();
+      }
+    };
+    h.claude.session = 'sess-1';
+    await finish({ input: 1000, output: 100, cached: 800 }, 'ASK: Ready?');
+    // Per count, never below 0; a count the earlier total lacks is 0.
+    await finish({ input: 1500, output: 90, cached: 1200, cacheWrite: 40 }, 'ASK: Again?');
+    // An attempt whose log has no total is skipped: the next one subtracts the latest saved total.
+    await finish(undefined, 'ASK: Once more?');
+    await finish({ input: 1800, output: 120, cached: 1400, cacheWrite: 40 }, 'Done.');
+    // The next step runs a session of its own: the totals of sess-1 are not its business.
+    h.claude.session = 'sess-2';
+    await finish({ input: 300, output: 30 }, 'Done.');
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.deepEqual(r.history.map((x) => x.continues?.resumed), [undefined, true, true, true, undefined]);
+    assert.deepEqual(r.history.map((x) => [x.session, x.sessionTokens, x.tokens]), [
+      ['sess-1', { input: 1000, output: 100, cached: 800 }, { input: 1000, output: 100, cached: 800 }],
+      ['sess-1', { input: 1500, output: 90, cached: 1200, cacheWrite: 40 }, { input: 500, output: 0, cached: 400, cacheWrite: 40 }],
+      ['sess-1', undefined, undefined],
+      ['sess-1', { input: 1800, output: 120, cached: 1400, cacheWrite: 40 }, { input: 300, output: 30, cached: 200, cacheWrite: 0 }],
+      ['sess-2', { input: 300, output: 30 }, { input: 300, output: 30 }],
+    ]);
+  });
+
+  test('a cancelled continuation reads its session, so it records only what it added', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.session = 'sess-1';
+    h.claude.tokens = { input: 1000, output: 100 };
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'Yes.' });
+    await h.engine.tick();
+    h.claude.tokens = { input: 1200, output: 130 };
+    const cancelled = await h.engine.cancel(run.id);
+    const rec = cancelled.history[1];
+    assert.deepEqual([rec.status, rec.session, rec.sessionTokens, rec.tokens], ['failed', 'sess-1', { input: 1200, output: 130 }, { input: 200, output: 30 }]);
+    assert.deepEqual(h.broker.reports[1].report, { status: 'cancelled', tokens: { input: 200, output: 30 }, finishedAt: rec.finishedAt });
   });
 
   test('a migrated attempt is never reported to the broker', async () => {
@@ -1320,6 +1378,32 @@ describe('engine capacity retries', () => {
       assert.equal(r.history[0].failure, undefined, scenario);
       assert.equal(r.status, scenario === 'success' ? 'done' : 'failed', scenario);
     }
+  });
+
+  test('a failed attempt keeps its counts and its session total, and the retry of its thread subtracts it', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([codexStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.codex.session = 'thread-1';
+    h.codex.tokens = { input: 3000, output: 50, cached: 2000, cacheWrite: 0 };
+    await failCapacity(h, run.id);
+    h.advance(30_000);
+    await h.engine.tick();
+    h.codex.tokens = { input: 4000, output: 80, cached: 2900, cacheWrite: 0 };
+    await h.finishCurrent(run.id, 0, 'Reviewed.');
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'done');
+    assert.deepEqual(r.history.map((x) => [x.status, x.retry?.resumed, x.sessionTokens, x.tokens]), [
+      ['failed', undefined, { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }, { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }],
+      ['succeeded', true, { input: 4000, output: 80, cached: 2900, cacheWrite: 0 }, { input: 1000, output: 30, cached: 900, cacheWrite: 0 }],
+    ]);
+    assert.deepEqual(h.broker.reports.map((x) => [x.report.status, x.report.tokens]), [
+      ['failed', { input: 3000, output: 50, cached: 2000, cacheWrite: 0 }],
+      ['succeeded', { input: 1000, output: 30, cached: 900, cacheWrite: 0 }],
+    ]);
   });
 });
 

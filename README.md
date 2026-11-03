@@ -298,10 +298,47 @@ broker cannot be reached; script steps keep running.
 
 ### Token usage and the run page
 
-The harness adapter reads the attempt's token counts from its log: claude from the last `result` event of
-`claude -p`, codex from the last `turn.completed` event. The counts (input, output, cached) go on the step
-record as `tokens` and into the report to the broker. Interactive claude steps have no counts yet: their
-transcript has no `result` event. Reports are best effort: a failed report is logged and never fails the run.
+Every agent attempt keeps the tokens it **added** to its session. Rails stores tokens, never money: a cost
+is worked out from the tokens and today's prices each time it is shown. The prices come with the broker's
+catalog, which a page reads once when it opens: after a price change (and the broker restart it needs),
+reload the page to see the new costs on the run page and the runs list; the sidebar follows on its own.
+
+When an attempt ends, rails counts in three moves:
+
+1. The harness adapter reads the **session total** from the step log: all tokens the session has used so far.
+   - claude batch (`claude -p`): the `modelUsage` of the last `result` event, added up over its models. It
+     covers subagents and, in a resumed session, every earlier attempt. An older claude without
+     `modelUsage` gives that event's `usage` (see the gaps below).
+   - interactive claude: the transcript that `claude-step` adds to the log. Rails adds up the `usage` of the
+     assistant messages, once per message id. Each part of a message (thinking, text, a tool call) is its
+     own line with the same usage, so it is counted once.
+   - codex: the `usage` of the last `turn.completed` event. It is already the total of the thread.
+2. The total goes on the step record as `sessionTokens`. It is never shown.
+3. Rails finds the latest earlier attempt in the run with the same session and a saved total, and takes
+   that total away from this one, count by count, never below 0. A count the earlier total lacks is taken
+   as 0. The result goes on the record as `tokens` and into the report to the broker. The first attempt
+   of a session keeps its whole total.
+
+The counts: `input` is all input (fresh, read from cache and written to cache), `output` includes thinking,
+`cached` is the part of input read from cache, and `cacheWrite` the part written to cache (codex says 0).
+
+Only attempts that **succeeded** count toward a run's total (`counted` in the runs list, per model) and the broker's
+sums. A failed or cancelled attempt keeps its counts on its record, so a later resume can take them away,
+but no total includes them.
+
+An attempt has no counts when its log has no total: a `claude -p` that was killed (no `result` event; its
+stream lines carry only partial output counts), a limit or login crash (claude leaves one record with all
+zeros), a missing log, or a codex turn that failed. In that last case the next attempt of the thread counts
+what the failed one used as its own.
+
+Known gaps:
+
+- Interactive claude counts the main conversation only. Its subagents write their own transcripts, which
+  rails does not read.
+- The `usage` of an older claude covers that attempt only, not the session. So a resumed attempt on such a
+  claude counts too little.
+
+Reports are best effort: a failed report is logged and never fails the run.
 
 The run page shows, for each agent attempt, the harness, the account, the model, the effort, the driver,
 the reason and the tokens. An attempt the broker refused shows its runner as none. The sidebar shows

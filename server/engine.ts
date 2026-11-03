@@ -11,7 +11,7 @@ import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/pro
 import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
-import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest } from '../shared/broker';
+import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
 import type { Artifact, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
@@ -111,6 +111,25 @@ export function runnerRecordOf(runner: Runner): RunnerRecord {
  */
 function isReportable(runner: RunnerRecord): boolean {
   return runner.assignmentId !== '' && runner.assignmentId !== 'legacy';
+}
+
+/** `total` minus `earlier`, count by count, never below 0. A count `earlier` lacks is 0. */
+function addedTokens(total: TokenUsage, earlier: TokenUsage | undefined): TokenUsage {
+  const minus = (now: number, before = 0) => Math.max(0, now - before);
+  const added: TokenUsage = { input: minus(total.input, earlier?.input), output: minus(total.output, earlier?.output) };
+  if (total.cached !== undefined) added.cached = minus(total.cached, earlier?.cached);
+  if (total.cacheWrite !== undefined) added.cacheWrite = minus(total.cacheWrite, earlier?.cacheWrite);
+  return added;
+}
+
+/** The session total the latest earlier attempt of `rec`'s session saved; undefined when none did. */
+function earlierSessionTotal(run: Run, rec: StepRecord): TokenUsage | undefined {
+  if (rec.session === undefined) return undefined;
+  for (let i = rec.index - 1; i >= 0; i--) {
+    const earlier = run.history[i];
+    if (earlier.session === rec.session && earlier.sessionTokens !== undefined) return earlier.sessionTokens;
+  }
+  return undefined;
 }
 
 function lastRunning(run: Run): StepRecord | undefined {
@@ -267,17 +286,33 @@ export function createEngine(deps: EngineDeps): RunService {
   }
 
   /**
-   * Closes an agent attempt with the broker: reads its token counts onto the record when the harness
-   * log has them, then reports status, exit code, the classified provider failure, tokens and finish
-   * time. Best effort: the report is not awaited and nothing here throws. Script records and records
-   * without a runner are skipped.
+   * Reads the ended attempt's session and the session's token total onto the record, and what the
+   * attempt added: the total minus the total the latest earlier attempt of the session saved.
+   */
+  async function readSessionAndTokens(run: Run, rec: StepRecord): Promise<void> {
+    const adapter = adapterOf(rec);
+    if (adapter === undefined) return;
+    const inv = invocationOf(run, rec);
+    // A session that cannot be read only means a continuation starts fresh.
+    const session = await adapter.readSession(inv).catch(() => undefined);
+    if (session) rec.session = session;
+    const total = await adapter.readSessionTokens?.(inv);
+    if (total === undefined) return;
+    rec.sessionTokens = total;
+    rec.tokens = addedTokens(total, earlierSessionTotal(run, rec));
+  }
+
+  /**
+   * Closes an agent attempt, whichever way it ended: reads its session and tokens onto the record
+   * (readSessionAndTokens), then reports status, exit code, the classified provider failure, the
+   * tokens the attempt added and the finish time to the broker. Best effort: the report is not
+   * awaited and nothing here throws. Script records and records without a runner are skipped.
    */
   async function reportAttempt(run: Run, rec: StepRecord, status: AttemptReport['status']): Promise<void> {
     const runner = rec.kind === 'agent' ? rec.runner : undefined;
     if (runner === undefined) return;
     try {
-      const tokens = await adapterOf(rec)?.readTokenUsage?.(invocationOf(run, rec));
-      if (tokens !== undefined) rec.tokens = tokens;
+      await readSessionAndTokens(run, rec);
     } catch {
       // Token counts are optional: a log that cannot be read only means none are reported.
     }
@@ -373,20 +408,15 @@ export function createEngine(deps: EngineDeps): RunService {
     known.add(messageName);
     const produced = await newArtifacts(artifactsDir, known, producedBy);
 
-    if (adapter !== undefined) {
-      // A session that cannot be read only means the continuation starts fresh.
-      const session = await adapter.readSession(inv).catch(() => undefined);
-      if (session) rec.session = session;
-      if (exitCode !== 0 && !lostSession) {
-        try {
-          const failure = await adapter.readFailure?.(inv);
-          if (failure) {
-            rec.failure = failure;
-            errors.push(failure.message);
-          }
-        } catch (err) {
-          errors.push(`could not read failure: ${errorText(err)}`);
+    if (adapter !== undefined && exitCode !== 0 && !lostSession) {
+      try {
+        const failure = await adapter.readFailure?.(inv);
+        if (failure) {
+          rec.failure = failure;
+          errors.push(failure.message);
         }
+      } catch (err) {
+        errors.push(`could not read failure: ${errorText(err)}`);
       }
     }
 

@@ -251,7 +251,9 @@ export interface RunService {
    *        and retry count in the run; each attempt keeps its own history record and files.
    *        On exhaustion, take the normal error edge or fail with the provider's message.
    *      every finished agent attempt (success, failure, and cancel through RunService.cancel):
-   *        record.tokens = adapter.readTokenUsage when the log has them; then, best effort and
+   *        record.sessionTokens = adapter.readSessionTokens when the log has them; record.tokens =
+   *        sessionTokens minus the sessionTokens of the latest earlier record with the same session
+   *        (per count, never below 0; the whole total when there is none); then, best effort and
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
    *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
    *      exit 0 and report.ask: fail the run when a request is already open; else push an open
@@ -378,8 +380,12 @@ export interface HarnessAdapter {
   readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
   /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
   readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
-  /** The attempt's token counts from the log, when the log has them. Reported to the broker. */
-  readTokenUsage?(inv: AgentInvocation): Promise<TokenUsage | undefined>;
+  /**
+   * The session's cumulative token total at the end of this attempt, from the log: Claude's `modelUsage`
+   * (or the transcript of an interactive step), Codex's last `turn.completed`. Undefined when the log has
+   * none. The engine subtracts the previous attempt of the session and reports what was added.
+   */
+  readSessionTokens?(inv: AgentInvocation): Promise<TokenUsage | undefined>;
 }
 
 export interface HarnessAdapters {

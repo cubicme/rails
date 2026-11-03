@@ -2,7 +2,7 @@
 // Types only. The loader expands a leading `~/` in every path (env values, configDir, authFile,
 // dataDir) to the home directory, so everything downstream sees absolute paths.
 
-import type { Audience, Capability, Driver, HarnessKind, HarnessModel, ProviderId } from '../shared/broker';
+import type { Audience, Capability, Driver, HarnessKind, HarnessModel, ModelPrice, ProviderId } from '../shared/broker';
 
 /**
  * Bash templates of one driver. Placeholders: {prompt_file} {log_file} {last_message_file} {cwd}
@@ -31,6 +31,8 @@ export interface ModelConfig {
   id: string;
   provider: ProviderId;
   label: string;
+  /** Each rate >= 0. Absent: the model is not priced. */
+  price?: ModelPrice;
 }
 
 /** Where an account's usage is read from. */
