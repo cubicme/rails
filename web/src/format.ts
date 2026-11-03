@@ -119,6 +119,9 @@ export function splitPromptSections(text: string): PromptTextSection[] {
   return sections;
 }
 
+/** The hover text of a shown cost: what the number is, and what it is not. */
+export const LIST_PRICE_NOTE = "List-price equivalent at today's prices; the accounts are subscriptions";
+
 /** A list-price equivalent: "≈ $12.30"; below a cent one significant digit ("≈ $0.004"); zero "≈ $0". */
 export function formatUsd(usd: number): string {
   if (usd === 0) return '≈ $0';

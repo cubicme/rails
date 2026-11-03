@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { RESERVED_VARS, type Request, type StepRecord, type TokenUsage } from '../../../shared/types';
-import { compactCount, elapsed, formatDateTime } from '../format';
+import type { ModelPrice } from '../../../shared/broker';
+import { costUsd } from '../../../shared/cost';
+import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
+import { LIST_PRICE_NOTE, elapsed, formatDateTime, formatTokens, formatUsd, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
@@ -11,6 +13,8 @@ interface Props {
   record: StepRecord;
   /** The run's requests, for the titles of what a step asked or continues. */
   requests: Request[];
+  /** The list price of the attempt's model, from the catalog. Absent: unpriced, or the catalog is not read yet. */
+  price?: ModelPrice;
   /** Opens an artifact of the run, like the step's message, in the run's artifact viewer. */
   onViewArtifact: (name: string) => void;
   onAttachCommand?: (command: string) => void;
@@ -18,14 +22,7 @@ interface Props {
 
 type Panel = 'prompt' | 'log';
 
-/** The exact counts, for the hover text of the short ones. */
-function tokensTitle({ input, output, cached }: TokenUsage): string {
-  const exact = (n: number) => n.toLocaleString('en-US');
-  const counts = `${exact(input)} in / ${exact(output)} out`;
-  return cached === undefined ? counts : `${counts}; ${exact(cached)} of the input read from cache`;
-}
-
-export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachCommand }: Props) {
+export function HistoryItem({ runId, record, requests, price, onViewArtifact, onAttachCommand }: Props) {
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
@@ -105,7 +102,13 @@ export function HistoryItem({ runId, record, requests, onViewArtifact, onAttachC
           <>
             <dt>Tokens</dt>
             <dd title={tokensTitle(tokens)}>
-              {`${compactCount(tokens.input)} in / ${compactCount(tokens.output)} out`}
+              {formatTokens(tokens)}
+              {price && <span title={LIST_PRICE_NOTE}>{` · ${formatUsd(costUsd(tokens, price))}`}</span>}
+              {record.status !== 'succeeded' && (
+                <span className="muted" title="Only succeeded attempts count in the run's total">
+                  {' · not counted'}
+                </span>
+              )}
             </dd>
           </>
         )}
