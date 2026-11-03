@@ -178,9 +178,16 @@ async function app(
 
   /**
    * Makes the running agent step finish with `message`, as the real CLI would leave it, in the
-   * session `session` (a fresh id per step unless given; null: the CLI printed none).
+   * session `session` (a fresh id per step unless given; null: the CLI printed none). `result` adds
+   * fields to the result event of a claude batch log (`modelUsage`, say); the exit code is 0 unless given.
    */
-  async function agentFinishes(runId: string, index: number, message: string, session: string | null = `session-${index}`): Promise<void> {
+  async function agentFinishes(
+    runId: string,
+    index: number,
+    message: string,
+    session: string | null = `session-${index}`,
+    opts: { result?: Record<string, unknown>; exitCode?: number } = {},
+  ): Promise<void> {
     const { command, stepDir } = launch(runId, index);
     const runner = (await getRun(runId)).history[index].runner;
     assert.ok(runner, `step ${index} has a runner`);
@@ -203,6 +210,7 @@ async function app(
           result: message,
           usage: { input_tokens: 10, cache_read_input_tokens: 900, cache_creation_input_tokens: 90, output_tokens: 40 },
           ...(session !== null && { session_id: session }),
+          ...opts.result,
         },
       ];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
@@ -212,7 +220,7 @@ async function app(
       const events = [...thread, { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     }
-    await writeFile(path.join(stepDir, 'exit'), '0\n');
+    await writeFile(path.join(stepDir, 'exit'), `${opts.exitCode ?? 0}\n`);
   }
 
   async function createProject(): Promise<Context> {
@@ -827,6 +835,50 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
     ],
   );
   assert.match(launch(run.id, 2).command, /\ncodex /);
+});
+
+test('journey: a resumed claude session records what each attempt added, a failed attempt is kept but not counted, and the runs list sums the rest', async (t) => {
+  const { call, settle, dispatched, waiting, ended, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
+  const context = await createProject();
+  const run = await startRun(await saveWorkflow(implementThenShip()), context, 'Add a login screen');
+
+  // The totals of a real resumed `claude -p` session: the continuation's modelUsage holds both attempts.
+  const opus = (inputTokens: number, outputTokens: number, cacheReadInputTokens: number, cacheCreationInputTokens: number) => ({
+    modelUsage: { 'claude-opus-5-5': { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens } },
+  });
+  await settle(run.id, dispatched(0), 'the implementer is dispatched');
+  await agentFinishes(run.id, 0, ASK_DEVICE, 'claude-session-1', { result: opus(42, 11524, 2445427, 127571) });
+  const asked = await settle(run.id, waiting, 'the run waits for the answer');
+  assert.equal((await call('POST', `/requests/${asked.requests[0].id}/answer`, { option: 'works', text: 'It works.' })).status, 200);
+  await settle(run.id, dispatched(1), 'the continuation resumes the session');
+  await agentFinishes(run.id, 1, 'Polished.\nOUTCOME: done', 'claude-session-1', { result: opus(60, 15100, 3528900, 163460) });
+  await settle(run.id, dispatched(2), 'the shipper is dispatched');
+  await agentFinishes(run.id, 2, 'Could not push.', 'ship-thread', { exitCode: 1 });
+  const finished = await settle(run.id, ended, 'the run ends');
+  assert.equal(finished.status, 'failed');
+
+  const asking = { input: 42 + 2445427 + 127571, output: 11524, cached: 2445427, cacheWrite: 127571 };
+  const continued = { input: 18 + 1083473 + 35889, output: 3576, cached: 1083473, cacheWrite: 35889 };
+  const shipped = { input: 500, output: 70, cached: 200 };
+  assert.deepEqual(finished.history.map((r) => [r.status, r.session, r.tokens]), [
+    ['succeeded', 'claude-session-1', asking],
+    ['succeeded', 'claude-session-1', continued],
+    ['failed', 'ship-thread', shipped],
+  ]);
+  const sessionTotal = { input: 60 + 3528900 + 163460, output: 15100, cached: 3528900, cacheWrite: 163460 };
+  assert.deepEqual(finished.history.map((r) => r.sessionTokens), [asking, sessionTotal, shipped]);
+
+  // The runs list counts the succeeded attempts: the whole claude session, not the failed shipper.
+  const summaries = (await call<RunSummary[]>('GET', '/runs')).body;
+  assert.deepEqual(summaries.find((s) => s.id === run.id)?.tokens, sessionTotal);
+
+  // The broker hears what each attempt added and how it ended.
+  const records = await reported(3);
+  assert.deepEqual(records.map((r) => [r.report?.status, r.report?.tokens]), [
+    ['succeeded', keptByBroker(asking)],
+    ['succeeded', keptByBroker(continued)],
+    ['failed', shipped],
+  ]);
 });
 
 test('journey: a codex step asks, and without a resume template the continuation starts fresh with the answer', async (t) => {
