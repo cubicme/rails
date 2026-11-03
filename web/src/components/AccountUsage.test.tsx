@@ -152,3 +152,17 @@ test('while new costs load the last ones stay, and a failed ask keeps them under
   assert.equal(usage.costs()?.querySelector('[role="alert"]')?.textContent, 'Could not read costs: broker down');
   assert.deepEqual(usage.values(), ['≈ $12.30', '≈ $12.30'], 'the last answer stays under the error');
 });
+
+test('when the usage cannot be read the costs are asked anyway, and do not wait for it', async () => {
+  const fake = fakeBroker(CATALOG, [], [], { costs: async (range) => week(range, 12.3) });
+  const broker: BrokerPort = {
+    ...fake,
+    availability: async () => {
+      throw new Error('broker down');
+    },
+  };
+  const usage = await mountUsage(broker);
+  await waitFor(() => usage.values().length > 0, 'the costs');
+  assert.deepEqual(usage.values(), ['≈ $12.30', '≈ $12.30']);
+  assert.equal(fake.costReads(), 1);
+});

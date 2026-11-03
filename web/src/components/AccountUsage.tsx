@@ -24,10 +24,10 @@ export function AccountUsage() {
   const { catalog } = useCatalog();
   const now = useNow(TICK_MS);
   const broker = useBroker();
-  const answer = usage.availability;
-  // Asked once per usage answer, none before the first. The last costs show while the next load,
-  // and stay when an ask fails.
-  const costs = useLoad(() => (answer ? askCosts(broker, answer) : Promise.resolve(undefined)), [broker, answer]);
+  // The usage read the costs follow: its answer, or its failure while there is no answer. None
+  // before the first read ends. The last costs show while the next load, and stay when an ask fails.
+  const read = usage.availability ?? usage.error;
+  const costs = useLoad(() => (read ? askCosts(broker, read) : Promise.resolve(undefined)), [broker, read]);
   return (
     <>
       <AvailabilityPanel
@@ -43,20 +43,19 @@ export function AccountUsage() {
 }
 
 /**
- * The ask of the costs made for each usage answer. The usage store answers at most every 120 s
- * while someone looks, and each answer is a new array, so the costs follow its clock: a render, the
- * sidebar coming back after the editor, or StrictMode's second effect finds the ask of the same
- * answer and asks nothing. A WeakMap, so an old answer and its ask go away together.
+ * The last ask of the costs of each port, with the usage read it followed. The usage store reads at
+ * most every 120 s while someone looks, and each answer is a new array, so the costs follow its
+ * clock: a render, the sidebar coming back after the editor, or StrictMode's second effect finds
+ * the ask of the same read and asks nothing. One entry is enough: the reads only move forward.
  */
-const asks = new WeakMap<AccountAvailability[], Promise<CostReport>>();
+const lastAsk = new WeakMap<BrokerPort, { after: AccountAvailability[] | string; ask: Promise<CostReport> }>();
 
-function askCosts(broker: BrokerPort, answer: AccountAvailability[]): Promise<CostReport> {
-  let ask = asks.get(answer);
-  if (!ask) {
-    const until = Date.now();
-    ask = broker.costs({ since: new Date(until - COST_DAYS * DAY).toISOString(), until: new Date(until).toISOString() });
-    asks.set(answer, ask);
-  }
+function askCosts(broker: BrokerPort, after: AccountAvailability[] | string): Promise<CostReport> {
+  const last = lastAsk.get(broker);
+  if (last?.after === after) return last.ask;
+  const until = Date.now();
+  const ask = broker.costs({ since: new Date(until - COST_DAYS * DAY).toISOString(), until: new Date(until).toISOString() });
+  lastAsk.set(broker, { after, ask });
   return ask;
 }
 
