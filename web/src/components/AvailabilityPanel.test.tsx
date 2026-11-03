@@ -79,12 +79,12 @@ test('the panel shows one bar per window per account, in catalog order, with the
     {
       name: 'Claude (work)',
       windows: [
-        ['Session', '▓▓▓▓░░░░░░', '40%', 'resets in 2h'],
-        ['Week', '▓▓▓▓▓▓▓░░░', '72%', 'resets in 4d'],
+        ['Session', '▓▓▓▓░░░░░░', '40%', '~2h'],
+        ['Week', '▓▓▓▓▓▓▓░░░', '72%', '~4d'],
       ],
     },
-    { name: 'Claude (personal)', windows: [['Session', '▓░░░░░░░░░', '5%', 'resets in 45m']] },
-    { name: 'ChatGPT', windows: [['Week', '▓▓▓▓▓▓▓▓▓░', '90%', 'resets in 4d']] },
+    { name: 'Claude (personal)', windows: [['Session', '▓░░░░░░░░░', '5%', '~45m']] },
+    { name: 'ChatGPT', windows: [['Week', '▓▓▓▓▓▓▓▓▓░', '90%', '~4d']] },
     { name: 'spare', windows: [['Session', '░░░░░░░░░░', '0%', undefined]] },
   ]);
 
@@ -116,7 +116,7 @@ test('an exhausted window is marked, and a scoped window keeps its model label',
     ],
   );
   assert.ok(windows[1].classList.contains('severity-warning'), 'the bar takes the severity for its colour');
-  assert.equal(text(windows[2], '.usage-reset'), 'resets now', 'a reset time already passed');
+  assert.equal(text(windows[2], '.usage-reset'), 'now', 'a reset time already passed');
 });
 
 test('a login whose usage could not be read says usage unknown with the reason', () => {

@@ -62,12 +62,12 @@ test('the reset time counts down on its own clock, with no new read of the broke
 
   const reset = () => container.querySelector('.usage-reset')?.textContent;
   await waitFor(() => reset(), 'the reset time');
-  assert.equal(reset(), 'resets in 1m');
+  assert.equal(reset(), '~1m');
 
   // The window resets while nothing else on the page changes.
   clock += 91_000;
   assert.ok(ticks.length > 0, 'the panel keeps a clock');
   act(() => ticks.forEach((tick) => tick()));
-  assert.equal(reset(), 'resets now');
+  assert.equal(reset(), 'now');
   assert.equal(reads, 1, 'the countdown asks the broker nothing');
 });
