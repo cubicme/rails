@@ -1,6 +1,6 @@
 {
   "port": 3002,
-  "usageTtlMs": 300000,
+  "usageTtlMs": 120000,
   "usageTimeoutMs": 5000,
   "models": [
     { "id": "fable", "provider": "anthropic", "label": "Fable" },
