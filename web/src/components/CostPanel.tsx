@@ -6,32 +6,32 @@ import type { CostLine, CostReport } from '../../../shared/broker';
 import { LIST_PRICE_NOTE, formatTokens, formatUsd, tokensTitle } from '../format';
 import { ErrorBanner } from './ErrorBanner';
 
-/** The days the panel covers; AccountUsage asks the broker for the same span. */
-export const COST_DAYS = 7;
-
 interface Props {
+  /** The days up to now the report covers, for the heading. */
+  days: number;
   /** Undefined until the first answer. */
   report: CostReport | undefined;
   /** Why the last ask failed. The answer before it stays. */
   error?: string;
 }
 
-export function CostPanel({ report, error }: Props) {
-  const empty = report && report.accounts.length === 0 && report.models.length === 0;
+export function CostPanel({ days, report, error }: Props) {
+  let body;
+  if (!report) body = !error && <p className="muted">Reading costs...</p>;
+  else if (report.accounts.length === 0 && report.models.length === 0)
+    body = <p className="muted">{`No succeeded attempts in the last ${days} days.`}</p>;
+  else
+    body = (
+      <>
+        <CostLines title="Accounts" lines={report.accounts} />
+        <CostLines title="Models" lines={report.models} />
+      </>
+    );
   return (
     <section className="card cost-panel" aria-label="Costs">
-      <h2 title={LIST_PRICE_NOTE}>{`Last ${COST_DAYS} days, list price`}</h2>
+      <h2 title={LIST_PRICE_NOTE}>{`Last ${days} days, list price`}</h2>
       <ErrorBanner error={error && `Could not read costs: ${error}`} />
-      {!report ? (
-        !error && <p className="muted">Reading costs...</p>
-      ) : empty ? (
-        <p className="muted">{`No succeeded attempts in the last ${COST_DAYS} days.`}</p>
-      ) : (
-        <>
-          <CostLines title="Accounts" lines={report.accounts} />
-          <CostLines title="Models" lines={report.models} />
-        </>
-      )}
+      {body}
     </section>
   );
 }

@@ -41,25 +41,7 @@ test('the reset time counts down on its own clock, with no new read of the broke
     unavailableModels: [],
   };
   const broker = fakeBroker(CATALOG, [session]);
-  let reads = 0;
-  const counted = {
-    ...broker,
-    availability: (refresh?: boolean) => {
-      reads += 1;
-      return broker.availability(refresh);
-    },
-  };
-
-  const container = document.createElement('div');
-  document.body.replaceChildren(container);
-  root = createRoot(container);
-  await act(async () =>
-    root!.render(
-      <BrokerProvider port={counted}>
-        <AccountUsage />
-      </BrokerProvider>,
-    ),
-  );
+  const { container } = await mountUsage(broker);
 
   const reset = () => container.querySelector('.usage-reset')?.textContent;
   await waitFor(() => reset(), 'the reset time');
@@ -70,7 +52,7 @@ test('the reset time counts down on its own clock, with no new read of the broke
   assert.ok(ticks.length > 0, 'the panel keeps a clock');
   act(() => ticks.forEach((tick) => tick()));
   assert.equal(reset(), 'now');
-  assert.equal(reads, 1, 'the countdown asks the broker nothing');
+  assert.equal(broker.availabilityReads().total, 1, 'the countdown asks the broker nothing');
 });
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;

@@ -13,9 +13,10 @@ import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
 import { StatusBadge } from '../components/StatusBadge';
+import { TokensCost } from '../components/TokensCost';
 import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
-import { LIST_PRICE_NOTE, elapsed, formatDateTime, formatTokens, formatUsd, tokensTitle } from '../format';
+import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { canRerun, rerunPath } from '../rerun';
@@ -87,7 +88,7 @@ export default function RunDetailPage() {
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
   const priceOf = (model: string | undefined) => catalog?.models.find((m) => m.id === model)?.price;
   const counted = countedTokens(run.history);
-  const countedUsd = counted && countedCost(run.history, priceOf);
+  const countedUsd = countedCost(run.history, priceOf);
 
   return (
     <div className="page run-page">
@@ -148,14 +149,11 @@ export default function RunDetailPage() {
           <dt>Tokens</dt>
           {counted ? (
             <dd title={tokensTitle(counted)}>
-              {formatTokens(counted)}
-              {countedUsd !== undefined && <span title={LIST_PRICE_NOTE}>{` · ${formatUsd(countedUsd)}`}</span>}
+              <TokensCost tokens={counted} usd={countedUsd} />
             </dd>
           ) : (
-            <dd>
-              <span className="muted" title="No attempt of this run succeeded with token counts">
-                -
-              </span>
+            <dd className="muted" title="No attempt of this run succeeded with token counts">
+              -
             </dd>
           )}
           <dt>Attach</dt>
@@ -270,16 +268,17 @@ function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
 }
 
 /**
- * The list price of the attempts countedTokens counts (succeeded, with counts), each at its own
- * model's price. Undefined when one of them ran on a model with no price.
+ * The list price of the attempts countedTokens counts, each at its own model's price. Undefined when
+ * one of them ran on a model with no price.
  */
 function countedCost(history: StepRecord[], priceOf: (model: string | undefined) => ModelPrice | undefined): number | undefined {
   let usd = 0;
   for (const record of history) {
-    if (record.status !== 'succeeded' || !record.tokens) continue;
+    const tokens = countedTokens([record]);
+    if (!tokens) continue;
     const price = priceOf(record.runner?.model);
     if (!price) return undefined;
-    usd += costUsd(record.tokens, price);
+    usd += costUsd(tokens, price);
   }
   return usd;
 }

@@ -19,7 +19,7 @@ export function formatDuration(ms: number): string {
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
+export const DAY = 24 * HOUR;
 
 /**
  * A short time span in its largest whole unit, rounded down: 45m, 2h, 4d. "now" when nothing is

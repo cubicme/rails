@@ -19,10 +19,10 @@ const report: CostReport = {
   ],
 };
 
-/** The panel as a page would hold it. */
-function render(props: Parameters<typeof CostPanel>[0]): HTMLElement {
+/** The panel as the sidebar holds it, over the last 7 days. */
+function render(props: Omit<Parameters<typeof CostPanel>[0], 'days'>): HTMLElement {
   const container = document.createElement('div');
-  container.innerHTML = renderToStaticMarkup(<CostPanel {...props} />);
+  container.innerHTML = renderToStaticMarkup(<CostPanel days={7} {...props} />);
   return container;
 }
 

@@ -112,10 +112,13 @@ const onFable: StepRecord = {
   tokens: { input: 1_000_000, output: 10_000, cached: 600_000, cacheWrite: 100_000 },
 };
 
+/** The Tokens fact of the attempt, priced at `price`. */
+const tokensFact = (record: StepRecord, price?: ModelPrice) => new Map(facts(render(record, price))).get('Tokens');
+
 test('an attempt on a priced model shows its tokens and their list price; an unpriced model shows the tokens alone', () => {
   // 300k fresh at 10, 600k cache reads at 0.25, 100k cache writes at 20, 10k out at 50, per million.
-  assert.equal(new Map(facts(render(onFable, FABLE))).get('Tokens'), '1M in / 10k out · ≈ $5.65');
-  assert.equal(new Map(facts(render(onFable))).get('Tokens'), '1M in / 10k out', 'no price, no money');
+  assert.equal(tokensFact(onFable, FABLE), '1M in / 10k out · ≈ $5.65');
+  assert.equal(tokensFact(onFable), '1M in / 10k out', 'no price, no money');
 });
 
 test('the hover text of the tokens has the exact counts with the cache writes', () => {
@@ -127,6 +130,6 @@ test('the hover text of the tokens has the exact counts with the cache writes', 
 
 test('a failed attempt shows what it spent and says it is not counted', () => {
   const failed = { ...onFable, status: 'failed' as const, exitCode: 1 };
-  assert.equal(new Map(facts(render(failed, FABLE))).get('Tokens'), '1M in / 10k out · ≈ $5.65 · not counted');
-  assert.equal(new Map(facts(render(failed))).get('Tokens'), '1M in / 10k out · not counted');
+  assert.equal(tokensFact(failed, FABLE), '1M in / 10k out · ≈ $5.65 · not counted');
+  assert.equal(tokensFact(failed), '1M in / 10k out · not counted');
 });

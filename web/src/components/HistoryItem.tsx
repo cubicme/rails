@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import type { ModelPrice } from '../../../shared/broker';
-import { costUsd } from '../../../shared/cost';
+import { costUsd, countedTokens } from '../../../shared/cost';
 import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
-import { LIST_PRICE_NOTE, elapsed, formatDateTime, formatTokens, formatUsd, tokensTitle } from '../format';
+import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
+import { TokensCost } from './TokensCost';
 import { VarsTable } from './VarsTable';
 
 interface Props {
@@ -102,9 +103,8 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
           <>
             <dt>Tokens</dt>
             <dd title={tokensTitle(tokens)}>
-              {formatTokens(tokens)}
-              {price && <span title={LIST_PRICE_NOTE}>{` · ${formatUsd(costUsd(tokens, price))}`}</span>}
-              {record.status !== 'succeeded' && (
+              <TokensCost tokens={tokens} usd={price && costUsd(tokens, price)} />
+              {!countedTokens([record]) && (
                 <span className="muted" title="Only succeeded attempts count in the run's total">
                   {' · not counted'}
                 </span>

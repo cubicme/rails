@@ -3,23 +3,31 @@
 // ask the broker again.
 import { useEffect, useState } from 'react';
 import type { AccountAvailability, CostReport } from '../../../shared/broker';
-import { errorMessage } from '../api';
 import { useBroker } from '../BrokerContext';
+import { DAY } from '../format';
 import { useAvailability } from '../hooks/useAvailability';
 import { useCatalog } from '../hooks/useCatalog';
+import { useLoad } from '../hooks/useLoad';
 import type { BrokerPort } from '../ports/broker';
 import { AvailabilityPanel } from './AvailabilityPanel';
-import { COST_DAYS, CostPanel } from './CostPanel';
+import { CostPanel } from './CostPanel';
 
 /** Often enough for a "~ 1m" reset label to stay right; the labels never show seconds. */
 const TICK_MS = 30_000;
+
+/** The costs cover the days up to now. */
+const COST_DAYS = 7;
 
 export function AccountUsage() {
   const usage = useAvailability();
   // The catalog only names and orders the accounts, so the panel shows without it.
   const { catalog } = useCatalog();
   const now = useNow(TICK_MS);
-  const costs = useCosts(usage.availability);
+  const broker = useBroker();
+  const answer = usage.availability;
+  // Asked once per usage answer, none before the first. The last costs show while the next load,
+  // and stay when an ask fails.
+  const costs = useLoad(() => (answer ? askCosts(broker, answer) : Promise.resolve(undefined)), [broker, answer]);
   return (
     <>
       <AvailabilityPanel
@@ -29,12 +37,10 @@ export function AccountUsage() {
         onRefresh={usage.refresh}
         now={now}
       />
-      <CostPanel report={costs.report} error={costs.error} />
+      <CostPanel days={COST_DAYS} report={costs.data} error={costs.error} />
     </>
   );
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * The ask of the costs made for each usage answer. The usage store answers at most every 120 s
@@ -48,36 +54,10 @@ function askCosts(broker: BrokerPort, answer: AccountAvailability[]): Promise<Co
   let ask = asks.get(answer);
   if (!ask) {
     const until = Date.now();
-    ask = broker.costs({ since: new Date(until - COST_DAYS * DAY_MS).toISOString(), until: new Date(until).toISOString() });
+    ask = broker.costs({ since: new Date(until - COST_DAYS * DAY).toISOString(), until: new Date(until).toISOString() });
     asks.set(answer, ask);
   }
   return ask;
-}
-
-interface CostState {
-  report?: CostReport;
-  error?: string;
-}
-
-/**
- * The costs of the last COST_DAYS days, asked once per usage answer (none before the first). The
- * last answer shows while the next loads, and stays when an ask fails.
- */
-function useCosts(answer: AccountAvailability[] | undefined): CostState {
-  const broker = useBroker();
-  const [state, setState] = useState<CostState>({});
-  useEffect(() => {
-    if (!answer) return;
-    let current = true;
-    askCosts(broker, answer).then(
-      (report) => current && setState({ report }),
-      (err: unknown) => current && setState((last) => ({ report: last.report, error: errorMessage(err) })),
-    );
-    return () => {
-      current = false;
-    };
-  }, [broker, answer]);
-  return state;
 }
 
 /**
