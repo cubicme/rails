@@ -1224,3 +1224,91 @@ export function createBrokerHttp(base?: string): BrokerPort   // default '/broke
 2. Migration defaults for old steps without a model: claude → `opus`, codex → `gpt-6-astra`.
 3. The pi harness is not in `broker.json` in this round (its adapter comes in Phase 4).
 4. Broker port 3002; data in sqlite (`node:sqlite`, built into Node 22) at `data/broker/broker.sqlite`.
+
+## Round 8: the usage sidebar
+
+**Goal (repeat it at every wave):** every page except the workflow editor has one right sidebar, owned by
+the app layout. A page that has a form (start a run, new context) puts it at the top of the sidebar; under
+it, always, the usage of every account (the Account usage panel of round 7). The web keeps **one** copy of
+the usage for the whole session and asks the broker on a slow clock, never because a page rendered. The
+broker reads the providers only when asked and its answer is older than `usageTtlMs`; nothing in this
+round changes the broker.
+
+Decisions taken with the user on 2026-11-03:
+
+- **App-level sidebar, editor excluded.** `Layout` in `web/src/App.tsx` renders the sidebar; the workflow
+  editor keeps its own step/edge/variables panel and shows no usage.
+- The Runs page's usage panel moves from the main column into the sidebar, under the start-run form. The
+  Contexts form moves into the sidebar; the usage sits under it. Workflows, Inbox and Run detail show the
+  usage alone.
+- **One app-wide store** (`web/src/hooks/availabilityStore.ts`), one per broker port. It reads when the first
+  listener arrives, then every **120 s** while someone listens, and stops when nobody does ("it should not read
+  if no one is reading it"; "at least 120s cache for now", the user). A listener that comes back while the last
+  answer is younger than the interval gets it with no read: moving between pages never asks the broker. The
+  broker's `usageTtlMs` stays **300000** (5 minutes; "your existing 5m ttl was better", the user): the broker
+  answers most of the web's asks from its cache and never reads the providers on a schedule, only when asked and
+  stale, so they are read at most every 5 minutes while the app is open. Only the Refresh button forces a read
+  (`availability(true)`).
+- Reset times ("resets in 2h") keep counting down locally between reads.
+- Work happens in a treehouse worktree (`~/.treehouse/rails-862350/2/rails`), never in the main checkout.
+  Integration branch `feat/usage-sidebar`; wave branches `feat/usage-sidebar-8-1` and `-8-2`; draft MRs target
+  the integration branch; codex review per MR; final MR `feat/usage-sidebar` → `main`.
+
+### Contracts
+
+Written by the coordinator before the waves; the agents fill the bodies and keep the signatures.
+
+- `web/src/hooks/availabilityStore.ts`: `AvailabilitySnapshot`, `AvailabilityStore`, `StoreOptions`,
+  `createAvailabilityStore(broker, options)`, `availabilityStore(broker)` (one per port). Clock and timers are
+  injected (`now`, `setTimeout`, `clearTimeout`) so the tests never wait.
+- `web/src/hooks/useAvailability.ts` keeps its return shape (`AvailabilityState`: `availability`, `error`,
+  `refresh`) and gains `reading: boolean`; it is a thin `useSyncExternalStore` over the store of the current port.
+- `web/src/layout/PageSidebar.tsx`: `SidebarSlotContext` (undefined: no layout above; null: slot not mounted
+  yet; element: the slot) and `<PageSidebar>` (portal into the slot; in place when there is no layout).
+- `web/src/components/AccountUsage.tsx`: the container that reads `useAvailability` and `useCatalog` and
+  renders `AvailabilityPanel` (unchanged presenter). The layout renders it; pages never do.
+- `web/src/testing/fakeBroker.ts` gains `availabilityReads(): { total: number; refreshes: number }`.
+
+### Business tests
+
+Store (wave 8.1, `availabilityStore.test.ts`):
+- the first listener starts a read; a second listener joining during it starts none and gets the same answer
+- a listener that leaves and comes back within the interval gets the last answer and starts no read
+- a listener that comes back after the interval gets a read at once
+- while someone listens the store reads again one interval after each answer; after the last listener leaves, no read happens
+- `refresh()` asks with `refresh = true` and the next scheduled read is one interval after its answer
+- `refresh()` during a read does not overlap: it waits for the answer and then reads fresh
+- a failed read keeps the last answer and sets the error; the next good read clears it; a failure before any answer leaves `availability` undefined
+- the snapshot object is the same between changes and new after each change
+- two ports have two stores; the same port has one
+
+Layout (wave 8.2, `App.test.tsx`, `PageSidebar.test.tsx`, page tests):
+- on Runs the start-run form is in the sidebar and the account usage is under it; the main column has no usage panel any more
+- on Contexts the form is in the sidebar above the usage
+- Workflows, Inbox and Run detail show the usage alone in the sidebar
+- the workflow editor shows no app sidebar
+- a page rendered without the layout shows its sidebar content in place
+- moving Runs → Workflows → Runs asks the broker for availability once (fake broker counts)
+- Refresh in the sidebar asks the broker with `refresh = true`
+
+### Waves
+
+Two agents, disjoint files, in parallel: wave 8.2 builds against the unchanged `useAvailability` shape and gets
+the store for free at integration. Each wave: branch, draft MR to `feat/usage-sidebar`, commit per step, push,
+codex review, fix blockers, mark ready. `npm run typecheck` and `npm test` green at the end.
+
+Wave 8.1, the store (~5 files, agent "store"): `web/src/hooks/availabilityStore.ts` (+ test),
+`web/src/hooks/useAvailability.ts`, `web/src/testing/fakeBroker.ts` (reads counter), `broker/README.md` (the TTL
+sentence; `usageTtlMs` was lowered to 120000 in the wave and put back to 300000 at integration).
+Done when: the store tests above pass with injected timers; `useAvailability` keeps its shape and the Runs page
+still shows usage.
+
+Wave 8.2, the layout (~12 files, agent "layout"): `web/src/layout/PageSidebar.tsx` (+ test), `web/src/App.tsx`
+(Layout with the sidebar; the editor route without it) + `App.test.tsx`, `web/src/components/AccountUsage.tsx`,
+`web/src/pages/RunsPage.tsx`, `web/src/pages/ContextsPage.tsx`, `web/src/styles.css` (`.main` becomes a grid:
+`minmax(0, 1fr) 320px`; the sidebar scrolls on its own; stacked under 900px; `.two-col` and `.runs-layout` go
+when nothing uses them), `README.md` (the layout, one paragraph).
+Done when: the layout tests above pass; the dev app shows the sidebar on every page but the editor.
+
+Integration (coordinator): merge both into `feat/usage-sidebar`, run the suite, check in the dev app that
+opening five pages in a row makes one availability request, open the final MR to `main`.

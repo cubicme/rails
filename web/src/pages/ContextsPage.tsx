@@ -6,6 +6,7 @@ import { api, errorMessage } from '../api';
 import { ContextsTable } from '../components/ContextsTable';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { dispatchPath } from '../dispatch';
+import { PageSidebar } from '../layout/PageSidebar';
 
 const EMPTY: ContextInput = { name: '', cwd: '', text: '' };
 
@@ -74,23 +75,21 @@ export default function ContextsPage() {
     <div className="page">
       <h1>Contexts</h1>
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
-      <div className="two-col">
-        <section>
-          {!contexts ? (
-            <p className="muted">Loading...</p>
-          ) : contexts.length === 0 ? (
-            <p className="muted">No contexts yet. Create one with the form.</p>
-          ) : (
-            <ContextsTable
-              contexts={contexts}
-              editingId={editingId}
-              onEdit={startEdit}
-              onDelete={remove}
-              onDispatch={(ctx) => navigate(dispatchPath(ctx.id))}
-            />
-          )}
-        </section>
+      {!contexts ? (
+        <p className="muted">Loading...</p>
+      ) : contexts.length === 0 ? (
+        <p className="muted">No contexts yet. Create one with the form.</p>
+      ) : (
+        <ContextsTable
+          contexts={contexts}
+          editingId={editingId}
+          onEdit={startEdit}
+          onDelete={remove}
+          onDispatch={(ctx) => navigate(dispatchPath(ctx.id))}
+        />
+      )}
 
+      <PageSidebar>
         <form className="card form" onSubmit={submit}>
           <h3>{editingId ? 'Edit context' : 'New context'}</h3>
           <label className="field">
@@ -127,7 +126,7 @@ export default function ContextsPage() {
             )}
           </div>
         </form>
-      </div>
+      </PageSidebar>
     </div>
   );
 }

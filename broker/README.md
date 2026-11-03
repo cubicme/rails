@@ -162,6 +162,8 @@ What each part means:
 
 - `port`: where the broker listens. Default 3002.
 - `usageTtlMs`: how long a usage read is reused before the broker asks the provider again. Default 300000 (5 minutes).
+  The web asks for the usage every 120 s while a page shows it, so most of its asks are served from this cache.
+  The broker never reads the providers on a schedule, only when asked and its answer is older than this.
 - `usageTimeoutMs`: the longest one usage read may take, keychain included. Default 5000.
 - `dataDir`: where the database lives. Default `data/broker` next to `broker.json`. A relative path is taken from
   the folder of `broker.json`.

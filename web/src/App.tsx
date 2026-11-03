@@ -7,11 +7,14 @@ import {
   Outlet,
   RouterProvider,
   useLocation,
+  useMatches,
   useRouteError,
   type RouteObject,
 } from 'react-router-dom';
 import { api } from './api';
+import { AccountUsage } from './components/AccountUsage';
 import { usePoll } from './hooks/usePoll';
+import { SidebarSlotContext } from './layout/PageSidebar';
 import ContextsPage from './pages/ContextsPage';
 import InboxPage from './pages/InboxPage';
 import RunDetailPage from './pages/RunDetailPage';
@@ -19,11 +22,26 @@ import RunsPage from './pages/RunsPage';
 import WorkflowEditorPage from './pages/WorkflowEditorPage';
 import WorkflowsPage from './pages/WorkflowsPage';
 
+/** What a route can say about the layout, through its `handle`. */
+interface LayoutHandle {
+  /** False: the page has no app sidebar (the workflow editor has its own panels). */
+  sidebar?: boolean;
+}
+
+/** False when a matched route turns the app sidebar off. */
+function useSidebarShown(): boolean {
+  return !useMatches().some((match) => (match.handle as LayoutHandle | undefined)?.sidebar === false);
+}
+
 function Layout() {
   const { pathname } = useLocation();
   const workflowsActive = pathname === '/' || pathname.startsWith('/workflows');
   // Informational only: a failed poll shows no count.
   const openRequests = usePoll(() => api.listRequests('open'), 5000, []).data?.length ?? 0;
+  const sidebar = useSidebarShown();
+  // The slot element, known after it mounts. State, not a ref, so the pages render again and their
+  // PageSidebar finds it.
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
   return (
     <div className="app">
       <header className="topbar">
@@ -46,9 +64,23 @@ function Layout() {
           </NavLink>
         </nav>
       </header>
-      <main className="main">
-        <Outlet />
-      </main>
+      {sidebar ? (
+        <SidebarSlotContext.Provider value={slot}>
+          <main className="main with-sidebar">
+            <div className="main-column">
+              <Outlet />
+            </div>
+            <aside className="app-sidebar" aria-label="Sidebar">
+              <div className="sidebar-slot" ref={setSlot} />
+              <AccountUsage />
+            </aside>
+          </main>
+        </SidebarSlotContext.Provider>
+      ) : (
+        <main className="main">
+          <Outlet />
+        </main>
+      )}
     </div>
   );
 }
@@ -86,7 +118,8 @@ export const routes: RouteObject[] = [
     errorElement: <RouteError />,
     children: [
       { index: true, element: <WorkflowsPage /> },
-      { path: 'workflows/:id', element: <WorkflowEditorPage /> },
+      // The editor fills the whole area beside its own panels: no app sidebar there.
+      { path: 'workflows/:id', element: <WorkflowEditorPage />, handle: { sidebar: false } satisfies LayoutHandle },
       { path: 'contexts', element: <ContextsPage /> },
       { path: 'runs', element: <RunsPage /> },
       { path: 'runs/:id', element: <RunDetailPage /> },
