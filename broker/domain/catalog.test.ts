@@ -74,6 +74,18 @@ test('a harness in the catalog names its drivers, capabilities and models, and a
   });
 });
 
+test('a model priced in broker.json carries its price in the catalog; a model without one carries none', () => {
+  const config = testConfig();
+  config.models[1].price = { input: 4, cached: 0.2, cacheWrite: 8, output: 20 };
+  // Only the four rates reach a client, whatever else the config object holds.
+  Object.assign(config.models[1].price, { note: 'not a rate' });
+
+  const catalog = buildCatalog(config);
+
+  assert.deepEqual(catalog.models[1].price, { input: 4, cached: 0.2, cacheWrite: 8, output: 20 });
+  assert.equal('price' in catalog.models[0], false);
+});
+
 test('a harness fits a step when it runs the model, accepts the effort and has every need', () => {
   const catalog = buildCatalog(testConfig());
 

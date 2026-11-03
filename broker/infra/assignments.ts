@@ -25,6 +25,17 @@ CREATE TABLE IF NOT EXISTS assignments (
   record        TEXT NOT NULL
 )`;
 
+const FINISHED_AT = "json_extract(record, '$.report.finishedAt')";
+const FINISHED_AT_UTC = `strftime('%Y-%m-%dT%H:%M:%fZ', ${FINISHED_AT})`;
+
+/**
+ * Before wave 9.2 a report kept its finishedAt as the client sent it, offset and all. On open, every
+ * stored time is rewritten in toISOString form, the form the HTTP layer keeps now, so text order is
+ * time order. A record without a report, or with a time sqlite cannot read, gives NULL and stays as it is.
+ */
+const TIMES_IN_UTC = `UPDATE assignments SET record = json_set(record, '$.report.finishedAt', ${FINISHED_AT_UTC})
+  WHERE ${FINISHED_AT_UTC} != ${FINISHED_AT}`;
+
 /** sqlite's extended result code for a broken UNIQUE constraint. */
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
 
@@ -36,6 +47,7 @@ export function createAssignmentStore(file: string): AssignmentStore {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec(SCHEMA);
+  db.exec(TIMES_IN_UTC);
 
   const insert = db.prepare(
     'INSERT INTO assignments (key, assignment_id, requested_at, record) VALUES (?, ?, ?, ?)',
@@ -44,9 +56,12 @@ export function createAssignmentStore(file: string): AssignmentStore {
   const selectById = db.prepare('SELECT record FROM assignments WHERE assignment_id = ?');
   const updateRecord = db.prepare('UPDATE assignments SET record = ? WHERE assignment_id = ?');
   const selectNewest = db.prepare('SELECT record FROM assignments ORDER BY rowid DESC LIMIT ?');
-  // json_extract is NULL without a report, and NULL passes neither comparison.
+  // Every time is in toISOString form, so text order is time order: the HTTP layer keeps new reports so,
+  // and TIMES_IN_UTC rewrote the older ones. FINISHED_AT is NULL without a report, and NULL passes
+  // neither comparison. No index: a full scan of 50,000 records takes about 50 ms, and the broker
+  // keeps a few dozen a day.
   const selectReportedBetween = db.prepare(
-    "SELECT record FROM assignments WHERE json_extract(record, '$.report.finishedAt') >= ? AND json_extract(record, '$.report.finishedAt') < ?",
+    `SELECT record FROM assignments WHERE ${FINISHED_AT} >= ? AND ${FINISHED_AT} < ?`,
   );
 
   return {

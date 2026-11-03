@@ -21,6 +21,7 @@ import {
   type Driver,
   type Effort,
   type HarnessModel,
+  type ModelPrice,
   type ProviderId,
 } from '../shared/broker';
 import type {
@@ -53,7 +54,8 @@ const SESSION = '{session}';
 const AUDIENCES: Audience[] = ['work', 'personal'];
 
 const TOP_KEYS = ['port', 'usageTtlMs', 'usageTimeoutMs', 'dataDir', 'models', 'harnesses', 'accounts'];
-const MODEL_KEYS = ['id', 'provider', 'label'];
+const MODEL_KEYS = ['id', 'provider', 'label', 'price'];
+const PRICE_KEYS = ['input', 'cached', 'cacheWrite', 'output'] as const;
 const HARNESS_KEYS = ['kind', 'label', 'drivers', 'defaultDriver', 'capabilities', 'models'];
 const DRIVER_KEYS = ['command', 'resume'];
 const HARNESS_MODEL_KEYS = ['id', 'efforts'];
@@ -198,10 +200,32 @@ function parseModels(raw: unknown, problems: string[]): { models: ModelConfig[];
     else goodId = id;
     const provider = requiredOneOf(entry, 'provider', PROVIDER_IDS, at, problems);
     const label = requiredString(entry, 'label', at, problems);
+    const price = parsePrice(entry.price, at, problems);
     if (goodId !== undefined) index.set(goodId, provider);
-    models.push({ id: id as string, provider: provider as ProviderId, label: label as string });
+    models.push({ id: id as string, provider: provider as ProviderId, label: label as string, ...(price ? { price } : {}) });
   });
   return { models, index };
+}
+
+/** Optional. Four rates in USD per million tokens, each a number >= 0 (0 is a price: free). */
+function parsePrice(raw: unknown, at: string, problems: string[]): ModelPrice | undefined {
+  if (raw === undefined) return undefined;
+  const where = `${at}.price`;
+  if (!isObject(raw)) {
+    problems.push(`${where} must be an object { ${PRICE_KEYS.join(', ')} } in USD per million tokens (got ${show(raw)})`);
+    return undefined;
+  }
+  checkKeys(raw, PRICE_KEYS, where, problems);
+  const price = {} as ModelPrice;
+  for (const key of PRICE_KEYS) {
+    const value = raw[key];
+    if (value === undefined) problems.push(`${where}.${key} is missing`);
+    else if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      problems.push(`${where}.${key} must be a number >= 0 (got ${show(value)})`);
+    }
+    price[key] = value as number;
+  }
+  return price;
 }
 
 // ---------------------------------------------------------------------------

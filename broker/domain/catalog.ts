@@ -16,7 +16,12 @@ export function buildCatalog(config: BrokerConfig): Catalog {
     for (const [, harness] of harnessConfigs) {
       if (Object.hasOwn(harness.models, m.id)) for (const effort of harness.models[m.id].efforts) accepted.add(effort);
     }
-    return { id: m.id, provider: m.provider, label: m.label, efforts: inOrder(accepted) };
+    const model: Model = { id: m.id, provider: m.provider, label: m.label, efforts: inOrder(accepted) };
+    if (m.price) {
+      const { input, cached, cacheWrite, output } = m.price;
+      model.price = { input, cached, cacheWrite, output };
+    }
+    return model;
   });
 
   const harnesses: Harness[] = harnessConfigs.map(([id, h]) => ({

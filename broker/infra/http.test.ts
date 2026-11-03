@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import express from 'express';
-import type { AccountAvailability, Assignment, AssignmentRecord, AttemptReport, Runner } from '../../shared/broker';
+import type { AccountAvailability, Assignment, AssignmentRecord, AttemptReport, CostReport, Runner } from '../../shared/broker';
 import { createBroker } from '../application/broker';
 import type { BrokerService } from '../application/ports';
 import { buildCatalog } from '../domain/catalog';
@@ -37,11 +37,17 @@ async function setup(t: TestContext, overrides: Partial<BrokerService> = {}) {
   const broker = createBroker({ config, usage, assignments: store, clock: new FixedClock(), ids: new SequenceIds() });
   /** The limit of every /assignments call, as the service got it. */
   const limits: number[] = [];
+  /** The range of every /costs call, as the service got it. */
+  const ranges: { since: string; until: string }[] = [];
   const service: BrokerService = {
     ...broker,
     assignments: (limit) => {
       limits.push(limit);
       return broker.assignments(limit);
+    },
+    costs: (range) => {
+      ranges.push(range);
+      return broker.costs(range);
     },
     ...overrides,
   };
@@ -70,7 +76,7 @@ async function setup(t: TestContext, overrides: Partial<BrokerService> = {}) {
     return { status: res.status, body: parsed, text, type };
   }
 
-  return { config, usage, store, limits, call };
+  return { config, usage, store, limits, ranges, call };
 }
 
 function assertError(reply: Reply, status: number, pattern?: RegExp): void {
@@ -129,7 +135,7 @@ const SESSION_OUT = exhaustedWindow({ resetsAt: '2026-11-02T14:00:00.000Z' });
 const REPORT: AttemptReport = {
   status: 'succeeded',
   exitCode: 0,
-  tokens: { input: 1200, output: 340, cached: 800 },
+  tokens: { input: 1200, output: 340, cached: 800, cacheWrite: 300 },
   finishedAt: '2026-11-02T09:30:00.000Z',
 };
 
@@ -329,7 +335,7 @@ test('a none answer comes back as { kind: none, reason, retryAt }, and GET /runn
 // POST /runners/:assignmentId/report
 // ---------------------------------------------------------------------------
 
-test('POST /runners/:assignmentId/report keeps the report (204); a repeat replaces it', async (t) => {
+test('POST /runners/:assignmentId/report keeps the report (204), its time in UTC; a repeat replaces it', async (t) => {
   const { call } = await setup(t);
   await call('POST', '/runners', { key: 'run-1/0', model: 'opus' });
 
@@ -342,10 +348,14 @@ test('POST /runners/:assignmentId/report keeps the report (204); a repeat replac
     status: 'failed',
     exitCode: 1,
     failure: { kind: 'capacity', message: 'usage limit reached' },
-    finishedAt: '2026-11-02T09:45:00.000Z',
+    finishedAt: '2026-11-02T13:45:00+04:00',
   };
   assert.equal((await call('POST', '/runners/a-1/report', failed)).status, 204);
-  assert.deepEqual((await call<AssignmentRecord[]>('GET', '/assignments')).body[0].report, failed);
+  // The same instant in toISOString form, so the store can compare times as text.
+  assert.deepEqual((await call<AssignmentRecord[]>('GET', '/assignments')).body[0].report, {
+    ...failed,
+    finishedAt: '2026-11-02T09:45:00.000Z',
+  });
 });
 
 test('POST /runners/:assignmentId/report keeps only the contract fields of a report', async (t) => {
@@ -388,14 +398,16 @@ test('POST /runners/:assignmentId/report with a malformed report is 400 with the
     ['failure not an object', { ...REPORT, failure: 'boom' }, /failure must be \{ kind, message \}/],
     ['unknown failure kind', { ...REPORT, failure: { kind: 'quota', message: 'x' } }, /failure.kind must be one of capacity, auth, other/],
     ['failure without message', { ...REPORT, failure: { kind: 'auth' } }, /failure.message must be a string/],
-    ['tokens not an object', { ...REPORT, tokens: 12 }, /tokens must be \{ input, output, cached\? \}/],
+    ['tokens not an object', { ...REPORT, tokens: 12 }, /tokens must be \{ input, output, cached\?, cacheWrite\? \}/],
     ['negative input tokens', { ...REPORT, tokens: { input: -1, output: 0 } }, /tokens.input must be a number >= 0/],
     ['missing output tokens', { ...REPORT, tokens: { input: 1 } }, /tokens.output must be a number >= 0/],
     ['cached tokens as text', { ...REPORT, tokens: { input: 1, output: 1, cached: '1' } }, /tokens.cached must be a number >= 0/],
+    ['negative cache writes', { ...REPORT, tokens: { input: 1, output: 1, cacheWrite: -1 } }, /tokens.cacheWrite must be a number >= 0/],
     ['no finishedAt', { status: 'succeeded' }, /finishedAt must be an ISO date and time/],
     ['finishedAt not a date', { ...REPORT, finishedAt: 'yesterday' }, /finishedAt must be an ISO date and time/],
     ['finishedAt without a time', { ...REPORT, finishedAt: '2026-11-02' }, /finishedAt must be an ISO date and time/],
     ['finishedAt out of range', { ...REPORT, finishedAt: '2026-13-45T25:00:00Z' }, /finishedAt must be an ISO date and time/],
+    ['finishedAt on a day the month lacks', { ...REPORT, finishedAt: '2026-02-30T09:00:00Z' }, /finishedAt must be an ISO date and time/],
   ];
   for (const [label, body, pattern] of cases) {
     const problems = assertProblems(await call('POST', '/runners/a-1/report', body), label);
@@ -451,6 +463,77 @@ test('GET /assignments with a limit outside 1..500 or not an integer is 400', as
     assertError(await call('GET', `/assignments?limit=${limit}`), 400, /limit must be an integer from 1 to 500/);
   }
   assert.deepEqual(limits, []);
+});
+
+// ---------------------------------------------------------------------------
+// GET /costs
+// ---------------------------------------------------------------------------
+
+const DAY = { since: '2026-11-02T00:00:00.000Z', until: '2026-11-03T00:00:00.000Z' };
+
+test('GET /costs sums the succeeded reports in [since, until) per account and per model', async (t) => {
+  const { call, ranges } = await setup(t);
+  const tokens = REPORT.tokens;
+  await call('POST', '/runners', { key: 'run-1/0', model: 'opus' });
+  await call('POST', '/runners/a-1/report', REPORT);
+  await call('POST', '/runners', { key: 'run-1/1', model: 'opus' });
+  await call('POST', '/runners/a-2/report', { ...REPORT, status: 'failed' });
+
+  const reply = await call<CostReport>('GET', `/costs?since=${DAY.since}&until=${DAY.until}`);
+
+  assert.equal(reply.status, 200, reply.text);
+  // testConfig prices no model, so no line has usd.
+  assert.deepEqual(reply.body, {
+    ...DAY,
+    accounts: [{ id: 'claude-work', label: 'Claude (work)', attempts: 1, tokens }],
+    models: [{ id: 'opus', label: 'Opus', attempts: 1, tokens }],
+  });
+  assert.deepEqual(ranges, [DAY]);
+});
+
+test('GET /costs without until runs to now; a time with an offset is read as the same instant', async (t) => {
+  const { call, ranges } = await setup(t);
+  const before = Date.now();
+
+  const reply = await call<CostReport>('GET', `/costs?since=${encodeURIComponent('2026-11-02T04:00:00+04:00')}`);
+
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.since, DAY.since);
+  const until = Date.parse(reply.body.until);
+  assert.ok(until >= before && until <= Date.now(), reply.body.until);
+  assert.equal(reply.body.until, new Date(until).toISOString());
+  assert.deepEqual(ranges, [{ since: DAY.since, until: reply.body.until }]);
+});
+
+test('GET /costs with a bad range is 400 with the problems, and the service is not asked', async (t) => {
+  const { call, ranges } = await setup(t);
+  const cases: [string, string, RegExp][] = [
+    ['no since', `/costs?until=${DAY.until}`, /since is missing/],
+    ['since not a time', '/costs?since=yesterday', /since must be an ISO date and time, such as 2026-11-02T09:30:00.000Z/],
+    ['since without a time', '/costs?since=2026-11-02', /since must be an ISO date and time/],
+    ['since twice', `/costs?since=${DAY.since}&since=${DAY.since}`, /since must be an ISO date and time/],
+    ['until not a time', `/costs?since=${DAY.since}&until=2026-13-45T25:00:00Z`, /until must be an ISO date and time/],
+    ['since on a day the month lacks', '/costs?since=2026-02-30T00:00:00Z', /since must be an ISO date and time/],
+    ['until on a day the month lacks', `/costs?since=${DAY.since}&until=2026-11-31T00:00:00Z`, /until must be an ISO date and time/],
+    ['since equal to until', `/costs?since=${DAY.since}&until=${DAY.since}`, /since must be before until/],
+    ['since after until', `/costs?since=${DAY.until}&until=${DAY.since}`, /since must be before until/],
+    ['since in the future, until now', '/costs?since=2999-01-01T00:00:00.000Z', /since must be before until/],
+  ];
+  for (const [label, path, pattern] of cases) {
+    const reply = await call('GET', path);
+    const problems = assertProblems(reply, label);
+    assert.ok(problems.some((p) => pattern.test(p)), `${label}: ${problems.join('; ')}`);
+    assert.match(reply.body.error, /^Invalid cost range: /, label);
+  }
+
+  const both = assertProblems(await call('GET', '/costs?since=x&until=y'));
+  assert.equal(both.length, 2, both.join('\n'));
+  assert.deepEqual(ranges, []);
+});
+
+test('GET /costs takes a leap day: it is a real day', async (t) => {
+  const { call } = await setup(t);
+  assert.equal((await call('GET', '/costs?since=2028-02-29T00:00:00Z&until=2028-03-01T00:00:00Z')).status, 200);
 });
 
 // ---------------------------------------------------------------------------
