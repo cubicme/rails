@@ -67,12 +67,18 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   let timer: unknown;
   /** When the last read ended, with an answer or a failure: the next one is due an interval later. */
   let endedAt = 0;
+  /** refresh() was called during a read; it runs when that read ends. */
+  let refreshWaits = false;
+
+  function notify() {
+    // A copy, so a listener that leaves while we call them does not upset the loop.
+    for (const listener of [...listeners]) listener();
+  }
 
   /** A new snapshot object for each change, then every listener hears of it. */
   function change(patch: Partial<AvailabilitySnapshot>) {
     current = { ...current, ...patch };
-    // A copy, so a listener that leaves while we call them does not upset the loop.
-    for (const listener of [...listeners]) listener();
+    notify();
   }
 
   function stopTimer() {
@@ -84,16 +90,21 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
     stopTimer();
     timer = schedule(() => {
       timer = undefined;
-      read();
+      read(false);
     }, ms);
   }
 
-  function read() {
-    if (current.reading) return;
+  /** Asks the broker; `refresh` makes it read the providers instead of its cache. */
+  function read(refresh: boolean) {
+    if (current.reading) {
+      // Reads never overlap. A refresh must not get the answer of a read that began before it, so it waits.
+      if (refresh) refreshWaits = true;
+      return;
+    }
     stopTimer();
     let asked: Promise<AccountAvailability[]>;
     try {
-      asked = broker.availability(false);
+      asked = broker.availability(refresh);
     } catch (err) {
       asked = Promise.reject(err);
     }
@@ -107,9 +118,16 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   /** The end of a read. A failure keeps the last answer: `patch` then holds only the error. */
   function finish(patch: Partial<AvailabilitySnapshot>) {
     endedAt = now();
+    current = { ...current, ...patch, reading: false };
+    if (refreshWaits) {
+      refreshWaits = false;
+      // The waiting refresh starts now; its change tells the listeners about this answer as well.
+      read(true);
+      return;
+    }
     // Plan the next read before telling the listeners: one of them may leave and must find the timer to stop.
     if (listeners.size > 0) startTimer(intervalMs);
-    change({ ...patch, reading: false });
+    notify();
   }
 
   /** The last answer is younger than the interval, so a new listener can have it without a read. */
@@ -124,14 +142,15 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
       if (listeners.size === 1 && !current.reading) {
         // The first listener after a quiet time: keep the rhythm of one read an interval after the last.
         if (fresh()) startTimer(Math.max(0, endedAt + intervalMs - now()));
-        else read();
+        else read(false);
       }
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) stopTimer();
       };
     },
-    refresh() {},
+    // Runs even when nobody listens: someone asked for it. Only the timer depends on listeners.
+    refresh: () => read(true),
   };
 }
 

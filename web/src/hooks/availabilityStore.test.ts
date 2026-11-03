@@ -212,6 +212,55 @@ test('a listener that comes back after the interval, or before any answer, gets 
   again.leave();
 });
 
+test('refresh() asks with refresh = true and the next scheduled read is one interval after its answer', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  await broker.last().answer(WORK);
+
+  await time.advance(30 * SECOND);
+  store.refresh();
+  assert.equal(broker.asks.length, 2);
+  assert.equal(broker.last().refresh, true, 'the broker reads the providers, not its cache');
+  assert.equal(store.snapshot().reading, true);
+  await time.advance(2 * SECOND);
+  await broker.last().answer(LATER);
+  assert.equal(store.snapshot().availability, LATER);
+  assert.equal(store.snapshot().answeredAt, time.now());
+
+  // The read that was due an interval after the first answer moved to an interval after the refresh.
+  await time.advance(INTERVAL - 1);
+  assert.equal(broker.asks.length, 2);
+  await time.advance(1);
+  assert.equal(broker.asks.length, 3);
+  assert.equal(broker.last().refresh, false);
+  await broker.last().answer(WORK);
+  page.leave();
+});
+
+test('refresh() during a read does not overlap: it waits for the answer and then reads fresh', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  store.refresh();
+  store.refresh();
+  assert.equal(broker.asks.length, 1, 'one read at a time');
+
+  await broker.last().answer(WORK);
+  assert.equal(broker.asks.length, 2, 'the refresh starts when the read ends, once for both clicks');
+  assert.equal(broker.last().refresh, true);
+  assert.equal(store.snapshot().availability, WORK);
+  assert.equal(store.snapshot().reading, true);
+
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 2, 'no timer runs while the refresh is out');
+  await broker.last().answer(LATER);
+  assert.equal(store.snapshot().availability, LATER);
+  assert.equal(store.snapshot().reading, false);
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 3);
+  await broker.last().answer(WORK);
+  page.leave();
+});
+
 test('two ports have two stores; the same port has one', () => {
   const one = slowBroker().port;
   const two = slowBroker().port;
