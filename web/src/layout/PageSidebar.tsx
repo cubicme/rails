@@ -6,7 +6,8 @@
 // usage, through a portal. A page rendered without the layout (a journey test, a page on its own)
 // has no slot: PageSidebar then renders its children in place, so the page still works.
 
-import { createContext, type ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 /**
  * The slot element of the sidebar. `undefined`: no layout above (render in place). `null`: the
@@ -15,6 +16,11 @@ import { createContext, type ReactNode } from 'react';
 export const SidebarSlotContext = createContext<HTMLElement | null | undefined>(undefined);
 
 /** Puts `children` into the app sidebar above the account usage, or in place when there is no sidebar. */
-export function PageSidebar(_props: { children: ReactNode }): ReactNode {
-  throw new Error('not implemented: wave 8.2');
+export function PageSidebar({ children }: { children: ReactNode }): ReactNode {
+  const slot = useContext(SidebarSlotContext);
+  if (slot === undefined) return children;
+  // The layout learns its slot element only after its first commit. Showing the children in place
+  // for that one pass would mount them twice (once here, once in the slot), so wait for the slot.
+  if (slot === null) return null;
+  return createPortal(children, slot);
 }

@@ -1,5 +1,6 @@
 // What is left on each account: one bar per usage window, with the time it resets. A dumb
-// presenter: the Runs page reads the broker (useAvailability, useCatalog) and hands the answers in.
+// presenter: the layout's AccountUsage reads the broker (useAvailability, useCatalog) and hands the
+// answers in, with the clock the reset times count down by.
 import type { AccountAvailability, Catalog, UsageWindow } from '../../../shared/broker';
 import { compactDuration, formatDateTime } from '../format';
 import { ErrorBanner } from './ErrorBanner';
@@ -13,10 +14,11 @@ interface Props {
   error?: string;
   /** Asks the broker to read the providers again. */
   onRefresh(): void;
+  /** The time the reset labels count from. Defaults to the time of this render. */
+  now?: number;
 }
 
-export function AvailabilityPanel({ availability, catalog, error, onRefresh }: Props) {
-  const now = Date.now();
+export function AvailabilityPanel({ availability, catalog, error, onRefresh, now = Date.now() }: Props) {
   return (
     <section className="card usage-panel" aria-label="Account usage">
       <div className="usage-head">
