@@ -48,6 +48,8 @@ export const CATALOG: Catalog = {
 export interface FakeBroker extends BrokerPort {
   /** How many times the catalog was read. */
   catalogReads(): number;
+  /** How many times the availability was asked for, and how many of those asked the broker to read the providers. */
+  availabilityReads(): { total: number; refreshes: number };
 }
 
 /** A broker that answers `catalog`, `availability` and `assignments` as given. */
@@ -57,13 +59,19 @@ export function fakeBroker(
   assignments: AssignmentRecord[] = [],
 ): FakeBroker {
   let reads = 0;
+  const usage = { total: 0, refreshes: 0 };
   return {
     catalog: async () => {
       reads += 1;
       return catalog;
     },
-    availability: async () => availability,
+    availability: async (refresh) => {
+      usage.total += 1;
+      if (refresh === true) usage.refreshes += 1;
+      return availability;
+    },
     assignments: async (limit) => assignments.slice(0, limit),
     catalogReads: () => reads,
+    availabilityReads: () => ({ ...usage }),
   };
 }
