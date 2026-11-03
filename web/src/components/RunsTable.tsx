@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import type { RunSummary } from '../../../shared/api';
-import { formatDateTime } from '../format';
+import { formatDateTime, formatTokens, tokensTitle } from '../format';
 import { canRerun } from '../rerun';
 import { OpenableRow } from './OpenableRow';
 import { StatusBadge } from './StatusBadge';
@@ -23,6 +23,8 @@ export function RunsTable({ runs, onOpen, onRerun }: Props) {
           <th>Context</th>
           <th>Current step</th>
           <th>Steps done</th>
+          {/* A summary has one token sum and not the models that spent it, so the money is on the run page. */}
+          <th title="Succeeded attempts only; the run page shows their cost">Tokens</th>
           <th>Started</th>
           <th>Updated</th>
           <th />
@@ -47,6 +49,9 @@ export function RunsTable({ runs, onOpen, onRerun }: Props) {
               )}
             </td>
             <td>{run.stepsCompleted}</td>
+            <td className="nowrap" title={run.tokens && tokensTitle(run.tokens)}>
+              {run.tokens && formatTokens(run.tokens)}
+            </td>
             <td className="nowrap">{formatDateTime(run.createdAt)}</td>
             <td className="nowrap">{formatDateTime(run.updatedAt)}</td>
             <td className="actions">

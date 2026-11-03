@@ -1,4 +1,4 @@
-import { RESERVED_VARS, type Effort, type Vars } from '../../shared/types';
+import { RESERVED_VARS, type Effort, type TokenUsage, type Vars } from '../../shared/types';
 
 export function formatDateTime(iso: string | undefined): string {
   if (!iso) return '';
@@ -19,7 +19,7 @@ export function formatDuration(ms: number): string {
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
+export const DAY = 24 * HOUR;
 
 /**
  * A short time span in its largest whole unit, rounded down: 45m, 2h, 4d. "now" when nothing is
@@ -119,8 +119,25 @@ export function splitPromptSections(text: string): PromptTextSection[] {
   return sections;
 }
 
+/** The hover text of a shown cost: what the number is, and what it is not. */
+export const LIST_PRICE_NOTE = "List-price equivalent at today's prices; the accounts are subscriptions";
+
 /** A list-price equivalent: "≈ $12.30"; below a cent one significant digit ("≈ $0.004"); zero "≈ $0". */
 export function formatUsd(usd: number): string {
   if (usd === 0) return '≈ $0';
   return `≈ $${usd < 0.01 ? usd.toPrecision(1) : usd.toFixed(2)}`;
+}
+
+/** The input and output of some tokens in few characters: "1.2M in / 30k out". */
+export function formatTokens({ input, output }: TokenUsage): string {
+  return `${compactCount(input)} in / ${compactCount(output)} out`;
+}
+
+/** The exact counts, for the hover text of the short ones, with the cache reads and writes when known. */
+export function tokensTitle({ input, output, cached, cacheWrite }: TokenUsage): string {
+  const exact = (n: number) => n.toLocaleString('en-US');
+  const parts = [`${exact(input)} in / ${exact(output)} out`];
+  if (cached !== undefined) parts.push(`${exact(cached)} of the input read from cache`);
+  if (cacheWrite !== undefined) parts.push(`${exact(cacheWrite)} written to cache`);
+  return parts.join('; ');
 }
