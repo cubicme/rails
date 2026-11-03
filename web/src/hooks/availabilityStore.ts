@@ -6,9 +6,9 @@
 //   - One store per broker port (see `availabilityStore`), so every component shares one answer.
 //   - The first subscriber starts the reads; the store reads again `intervalMs` after each answer
 //     while someone is subscribed, and stops when the last subscriber leaves: nothing reads when
-//     nobody looks. `intervalMs` is 120 s and matches the broker's usageTtlMs: the providers are read
-//     at most every 120 s while the app is open, and the broker never reads them on a schedule, only
-//     when asked and stale.
+//     nobody looks. `intervalMs` is 120 s; the broker keeps its own 5 minute cache (usageTtlMs) and
+//     never reads the providers on a schedule, only when asked and stale, so they are read at most
+//     every 5 minutes while the app is open.
 //   - A subscriber that arrives while the last answer is younger than `intervalMs` gets that answer
 //     and starts no read: moving between pages never asks the broker.
 //   - `refresh()` asks the broker to read the providers again (`availability(true)`) and restarts the
@@ -56,7 +56,7 @@ export interface StoreOptions {
 
 /**
  * How often the web asks for the usage while someone looks. The user's rule: "at least 120 s
- * cache; nothing reads when nobody looks". broker.json sets usageTtlMs to the same 120 s.
+ * cache; nothing reads when nobody looks". The broker answers from its own 5 minute cache.
  */
 export const USAGE_INTERVAL_MS = 120_000;
 

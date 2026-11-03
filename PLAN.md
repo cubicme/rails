@@ -1245,9 +1245,10 @@ Decisions taken with the user on 2026-11-03:
   listener arrives, then every **120 s** while someone listens, and stops when nobody does ("it should not read
   if no one is reading it"; "at least 120s cache for now", the user). A listener that comes back while the last
   answer is younger than the interval gets it with no read: moving between pages never asks the broker. The
-  broker's `usageTtlMs` in `broker.json` goes from 300000 to **120000** to match, so an answer past 120 s is
-  fresh; the broker never reads the providers on a schedule, only when asked and stale, so they are read at
-  most every 120 s while the app is open. Only the Refresh button forces a read (`availability(true)`).
+  broker's `usageTtlMs` stays **300000** (5 minutes; "your existing 5m ttl was better", the user): the broker
+  answers most of the web's asks from its cache and never reads the providers on a schedule, only when asked and
+  stale, so they are read at most every 5 minutes while the app is open. Only the Refresh button forces a read
+  (`availability(true)`).
 - Reset times ("resets in 2h") keep counting down locally between reads.
 - Work happens in a treehouse worktree (`~/.treehouse/rails-862350/2/rails`), never in the main checkout.
   Integration branch `feat/usage-sidebar`; wave branches `feat/usage-sidebar-8-1` and `-8-2`; draft MRs target
@@ -1297,8 +1298,8 @@ the store for free at integration. Each wave: branch, draft MR to `feat/usage-si
 codex review, fix blockers, mark ready. `npm run typecheck` and `npm test` green at the end.
 
 Wave 8.1, the store (~5 files, agent "store"): `web/src/hooks/availabilityStore.ts` (+ test),
-`web/src/hooks/useAvailability.ts`, `web/src/testing/fakeBroker.ts` (reads counter), `broker.json` (`usageTtlMs`
-120000), `broker/README.md` (the TTL sentence).
+`web/src/hooks/useAvailability.ts`, `web/src/testing/fakeBroker.ts` (reads counter), `broker/README.md` (the TTL
+sentence; `usageTtlMs` was lowered to 120000 in the wave and put back to 300000 at integration).
 Done when: the store tests above pass with injected timers; `useAvailability` keeps its shape and the Runs page
 still shows usage.
 

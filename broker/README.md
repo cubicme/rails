@@ -74,7 +74,7 @@ This is the real file:
 ```json
 {
   "port": 3002,
-  "usageTtlMs": 120000,
+  "usageTtlMs": 300000,
   "usageTimeoutMs": 5000,
   "models": [
     { "id": "fable", "provider": "anthropic", "label": "Fable" },
@@ -162,7 +162,7 @@ What each part means:
 
 - `port`: where the broker listens. Default 3002.
 - `usageTtlMs`: how long a usage read is reused before the broker asks the provider again. Default 300000 (5 minutes).
-  `broker.json` sets 120000 (2 minutes) to match the web, which asks for the usage every 120 s while a page shows it.
+  The web asks for the usage every 120 s while a page shows it, so most of its asks are served from this cache.
   The broker never reads the providers on a schedule, only when asked and its answer is older than this.
 - `usageTimeoutMs`: the longest one usage read may take, keychain included. Default 5000.
 - `dataDir`: where the database lives. Default `data/broker` next to `broker.json`. A relative path is taken from
