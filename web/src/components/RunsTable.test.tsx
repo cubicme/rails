@@ -43,3 +43,20 @@ test('Re-run hands that run on and does not open it', () => {
   assert.deepEqual(rerun, ['r3']);
   assert.deepEqual(opened, []);
 });
+
+/** The text of every cell, row by row, the header first. */
+function cells(html: string): string[][] {
+  return [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].map((tr) =>
+    [...tr[1].matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/g)].map((cell) => cell[1].replace(/<[^>]+>/g, '')),
+  );
+}
+
+test("the Tokens column shows a run's counted tokens, with the exact counts on hover, and is blank without counts", () => {
+  const counted: RunSummary = { ...run, tokens: { input: 1_234_567, output: 30_000, cached: 1_000_000 } };
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[counted, waiting]} onOpen={noop} onRerun={noop} /></MemoryRouter>);
+  const [header, ...rows] = cells(html);
+  const column = header.indexOf('Tokens');
+  assert.ok(column >= 0, `a Tokens column in ${JSON.stringify(header)}`);
+  assert.deepEqual(rows.map((r) => r[column]), ['1.2M in / 30k out', '']);
+  assert.match(html, /<td[^>]*title="1,234,567 in \/ 30,000 out; 1,000,000 of the input read from cache"[^>]*>1.2M in \/ 30k out<\/td>/);
+});
