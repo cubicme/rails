@@ -4,13 +4,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import type { Assignment, RunnerRequest } from '../shared/broker';
+import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createHarnessAdapters } from './harness/index';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
+import { openRequestOf } from './requests';
 import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 const roots: string[] = [];
@@ -552,34 +553,41 @@ describe('engine and the broker', () => {
     ]);
   });
 
-  test('a resumed attempt records only what it added to its session; the first attempt of a session records the whole total', async () => {
+  test('a resumed attempt records only what it added: its total minus the last saved total of its session', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
     const run = await h.start(wf);
     await h.engine.tick();
+    /** Finishes the running attempt with `message` and a log whose session total is `tokens`, then answers what it asked. */
+    const finish = async (tokens: TokenUsage | undefined, message: string) => {
+      h.claude.tokens = tokens;
+      await h.finishCurrent(run.id, 0, message);
+      await h.engine.tick();
+      const open = openRequestOf(await h.getRun(run.id));
+      if (open) {
+        await h.engine.answer(open.id, { text: 'Yes.' });
+        await h.engine.tick();
+      }
+    };
     h.claude.session = 'sess-1';
-    h.claude.tokens = { input: 1000, output: 100, cached: 800 };
-    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
-    await h.engine.tick();
-
-    // The continuation resumes sess-1. Per count, never below 0; a count the earlier total lacks is 0.
-    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'Yes.' });
-    await h.engine.tick();
-    h.claude.tokens = { input: 1500, output: 90, cached: 1200, cacheWrite: 40 };
-    await h.finishCurrent(run.id, 0, 'Done.');
-    await h.engine.tick();
-
+    await finish({ input: 1000, output: 100, cached: 800 }, 'ASK: Ready?');
+    // Per count, never below 0; a count the earlier total lacks is 0.
+    await finish({ input: 1500, output: 90, cached: 1200, cacheWrite: 40 }, 'ASK: Again?');
+    // An attempt whose log has no total is skipped: the next one subtracts the latest saved total.
+    await finish(undefined, 'ASK: Once more?');
+    await finish({ input: 1800, output: 120, cached: 1400, cacheWrite: 40 }, 'Done.');
     // The next step runs a session of its own: the totals of sess-1 are not its business.
     h.claude.session = 'sess-2';
-    h.claude.tokens = { input: 300, output: 30 };
-    await h.finishCurrent(run.id, 0, 'Done.');
-    await h.engine.tick();
+    await finish({ input: 300, output: 30 }, 'Done.');
+
     const r = await h.getRun(run.id);
     assert.equal(r.status, 'done');
-    assert.equal(r.history[1].continues?.resumed, true);
+    assert.deepEqual(r.history.map((x) => x.continues?.resumed), [undefined, true, true, true, undefined]);
     assert.deepEqual(r.history.map((x) => [x.session, x.sessionTokens, x.tokens]), [
       ['sess-1', { input: 1000, output: 100, cached: 800 }, { input: 1000, output: 100, cached: 800 }],
       ['sess-1', { input: 1500, output: 90, cached: 1200, cacheWrite: 40 }, { input: 500, output: 0, cached: 400, cacheWrite: 40 }],
+      ['sess-1', undefined, undefined],
+      ['sess-1', { input: 1800, output: 120, cached: 1400, cacheWrite: 40 }, { input: 300, output: 30, cached: 200, cacheWrite: 0 }],
       ['sess-2', { input: 300, output: 30 }, { input: 300, output: 30 }],
     ]);
   });

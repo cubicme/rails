@@ -81,7 +81,8 @@ function tokenCount(value: unknown): number | undefined {
  * the last `turn.completed` event, which covers every earlier turn of a resumed thread. Codex's
  * `input_tokens` already include the cache reads (`cached_input_tokens`) and writes
  * (`cache_write_input_tokens`). Undefined when no turn completed (a failed or killed turn) or its
- * usage is not usable.
+ * usage is not usable. A turn that fails after an earlier one completed leaves that earlier total:
+ * it is a true total of the thread, so the failed attempt keeps it and the next resume takes it away.
  */
 export function extractCodexSessionTokens(log: string): TokenUsage | undefined {
   let usage: unknown;

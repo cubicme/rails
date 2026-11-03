@@ -364,6 +364,9 @@ describe('claude session tokens', () => {
       cached: 7111372 + 29697970,
       cacheWrite: 349192 + 719354,
     });
+    // The session grows from one result to the next: the last one has it all.
+    const growing = lines({ type: 'result', modelUsage: { opus: { inputTokens: 1, outputTokens: 2 } } }, { type: 'result', modelUsage: { opus: { inputTokens: 5, outputTokens: 7 } } });
+    assert.deepEqual(extractClaudeSessionTokens(growing), { input: 5, output: 7 });
   });
 
   it('a batch log without modelUsage falls back to the last result.usage', () => {

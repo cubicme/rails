@@ -214,7 +214,7 @@ describe('codex session tokens', () => {
     assert.deepEqual(extractCodexSessionTokens(lines(completed({ input_tokens: 10, output_tokens: 3 }), completed({ input_tokens: 7, output_tokens: 2 }))), { input: 7, output: 2 });
   });
 
-  it('a log that ends in turn.failed, a turn without usable counts and a missing log have no counts', async () => {
+  it('a log that ends in turn.failed before any turn.completed, a turn without usable counts and a missing log have no counts', async () => {
     // Cut from a real capacity failure: the turn fails before any turn.completed.
     const failed = lines(
       { type: 'thread.started', thread_id: '01a19b07-309c-7393-8528-fc1eba6a03c1' },
@@ -229,5 +229,11 @@ describe('codex session tokens', () => {
     }
     await rm(inv.logFile);
     assert.equal(await codex.readSessionTokens?.(inv), undefined);
+  });
+
+  it('a turn that fails after an earlier one completed keeps that total, so the failed attempt keeps it and the next resume takes it away', () => {
+    // One `codex exec` runs one turn, so no real log has this shape; the rule is that a true total is never dropped.
+    const completedThenFailed = lines({ type: 'turn.started' }, completed({ input_tokens: 10, output_tokens: 3 }), { type: 'turn.started' }, { type: 'turn.failed' });
+    assert.deepEqual(extractCodexSessionTokens(completedThenFailed), { input: 10, output: 3 });
   });
 });
