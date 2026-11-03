@@ -35,6 +35,10 @@ so point it at `http://127.0.0.1:3192/broker`. To share the first checkout's bro
 3. **Runs**: choose workflow + context, write the request, start.
 4. **Inbox**: answer the steps that asked for something. See [Inbox and requests](#inbox-and-requests).
 
+Every page but the workflow editor has a sidebar on the right. A page with a form puts it on top (start a
+run on Runs, the context form on Contexts); under it is always the account usage. The editor keeps its own
+panels and full height.
+
 Inspect a live run with the attach command shown on the run page:
 
 ```
@@ -300,7 +304,7 @@ record as `tokens` and into the report to the broker. Interactive claude steps h
 transcript has no `result` event. Reports are best effort: a failed report is logged and never fails the run.
 
 The run page shows, for each agent attempt, the harness, the account, the model, the effort, the driver,
-the reason and the tokens. An attempt the broker refused shows its runner as none. The Runs page shows
+the reason and the tokens. An attempt the broker refused shows its runner as none. The sidebar shows
 what is left on every account: one bar per usage window (session, week, the Fable week), the percent used,
 when it resets, and "exhausted" when the provider refuses it; a login whose usage could not be read says
 "usage unknown" with the reason. Refresh reads the providers again. The broker also lists this at
