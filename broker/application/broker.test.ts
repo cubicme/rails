@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Assignment, AttemptReport, Runner, RunnerRequest } from '../../shared/broker';
+import type { Assignment, AttemptReport, CostLine, CostReport, ModelPrice, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
 import {
   FakeUsageReader,
   FixedClock,
@@ -10,8 +10,10 @@ import {
   exhaustedWindow,
   testConfig,
 } from '../testing/fakes';
+import type { BrokerConfig } from '../config.types';
 import { createBroker } from './broker';
 import { InvalidRequest } from './ports';
+import type { AssignmentStore } from './ports';
 
 function setup() {
   const config = testConfig();
@@ -350,4 +352,167 @@ test('the catalog from the service never contains command templates, env values,
   assert.ok(!text.includes(String(config.harnesses.claude.drivers.batch?.command)));
   assert.ok(!text.includes('/Users/test/.claude-personal'));
   assert.deepEqual(broker.catalog().accounts.map((a) => a.id), ['claude-work', 'claude-personal', 'chatgpt']);
+});
+
+// ---------------------------------------------------------------------------
+// Costs: succeeded reports in a range, per account and per model, at today's prices
+// ---------------------------------------------------------------------------
+
+const FABLE_PRICE: ModelPrice = { input: 10, cached: 0.25, cacheWrite: 20, output: 50 };
+const OPUS_PRICE: ModelPrice = { input: 4, cached: 0.2, cacheWrite: 8, output: 20 };
+const ASTRA_PRICE: ModelPrice = { input: 10, cached: 1, cacheWrite: 0, output: 50 };
+
+/** testConfig with fable, opus and gpt-6-astra priced; gpt-6-luna has no price. */
+function pricedConfig(): BrokerConfig {
+  const config = testConfig();
+  const prices: Record<string, ModelPrice> = { fable: FABLE_PRICE, opus: OPUS_PRICE, 'gpt-6-astra': ASTRA_PRICE };
+  for (const model of config.models) if (prices[model.id]) model.price = prices[model.id];
+  return config;
+}
+
+function costSetup(config = pricedConfig(), store: AssignmentStore = new MemoryAssignmentStore()) {
+  const broker = createBroker({ config, usage: new FakeUsageReader(), assignments: store, clock: new FixedClock(), ids: new SequenceIds() });
+  let keys = 0;
+  /** Asks for a runner and reports on it. */
+  async function attempt(request: Omit<RunnerRequest, 'key'>, report: Partial<AttemptReport> = {}): Promise<Runner> {
+    const runner = runnerOf(await broker.requestRunner({ key: `run-${++keys}/0`, ...request }));
+    await broker.report(runner.assignmentId, { status: 'succeeded', finishedAt: '2026-11-02T09:30:00.000Z', ...report });
+    return runner;
+  }
+  return { broker, store, attempt };
+}
+
+const DAY = { since: '2026-11-02T00:00:00.000Z', until: '2026-11-03T00:00:00.000Z' };
+
+/** The lines with usd rounded to a millionth of a dollar, so float sums compare. */
+function rounded(lines: CostLine[]): CostLine[] {
+  return lines.map((l) => (l.usd === undefined ? l : { ...l, usd: Math.round(l.usd * 1e6) / 1e6 }));
+}
+
+// $2.00 fresh input + $0.15 cache reads + $4.00 cache writes + $5.00 output at the Fable price.
+const FABLE_RUN: TokenUsage = { input: 1_000_000, output: 100_000, cached: 600_000, cacheWrite: 200_000 };
+// $1.00 fresh input + $0.50 output at the Fable price.
+const FABLE_SMALL: TokenUsage = { input: 100_000, output: 10_000 };
+// $0.40 fresh input + $0.08 cache reads + $1.00 output at the Opus price.
+const OPUS_RUN: TokenUsage = { input: 500_000, output: 50_000, cached: 400_000 };
+// $5.00 fresh input + $1.50 cache reads + $0.50 output at the Astra price; Codex reports no cache writes.
+const ASTRA_RUN: TokenUsage = { input: 2_000_000, output: 10_000, cached: 1_500_000, cacheWrite: 0 };
+
+test('costs sums the succeeded reports that finished in the range, per account and per model, at the list price', async () => {
+  const { broker, attempt } = costSetup();
+  await attempt({ model: 'fable' }, { tokens: FABLE_RUN, finishedAt: '2026-11-02T00:00:00.000Z' });
+  await attempt({ model: 'fable', personal: true }, { tokens: FABLE_SMALL });
+  await attempt({ model: 'opus', personal: true }, { tokens: OPUS_RUN });
+  await attempt({ model: 'gpt-6-astra' }, { tokens: ASTRA_RUN, finishedAt: '2026-11-02T23:59:59.999Z' });
+
+  const report = await broker.costs(DAY);
+
+  assert.equal(report.since, DAY.since);
+  assert.equal(report.until, DAY.until);
+  assert.deepEqual(rounded(report.accounts), [
+    { id: 'claude-work', label: 'Claude (work)', attempts: 1, tokens: FABLE_RUN, usd: 11.15 },
+    {
+      id: 'claude-personal',
+      label: 'Claude (personal)',
+      attempts: 2,
+      tokens: { input: 600_000, output: 60_000, cached: 400_000 },
+      usd: 2.98,
+    },
+    { id: 'chatgpt', label: 'ChatGPT', attempts: 1, tokens: ASTRA_RUN, usd: 7 },
+  ]);
+  assert.deepEqual(rounded(report.models), [
+    {
+      id: 'fable',
+      label: 'Fable',
+      attempts: 2,
+      tokens: { input: 1_100_000, output: 110_000, cached: 600_000, cacheWrite: 200_000 },
+      usd: 12.65,
+    },
+    { id: 'opus', label: 'Opus', attempts: 1, tokens: OPUS_RUN, usd: 1.48 },
+    { id: 'gpt-6-astra', label: 'GPT-6 Astra', attempts: 1, tokens: ASTRA_RUN, usd: 7 },
+  ]);
+});
+
+test('failed and cancelled attempts, reports outside the range and runners without a report never count', async () => {
+  const { broker, attempt } = costSetup();
+  await attempt({ model: 'opus' }, { tokens: OPUS_RUN });
+  await attempt({ model: 'opus' }, { status: 'failed', tokens: FABLE_RUN, failure: { kind: 'capacity', message: 'limit' } });
+  await attempt({ model: 'opus' }, { status: 'cancelled', tokens: FABLE_RUN });
+  await attempt({ model: 'opus' }, { tokens: FABLE_RUN, finishedAt: '2026-11-01T23:59:59.999Z' });
+  await attempt({ model: 'opus' }, { tokens: FABLE_RUN, finishedAt: DAY.until });
+  // A succeeded attempt whose tokens could not be read adds nothing: there is nothing to price.
+  await attempt({ model: 'opus' });
+  runnerOf(await broker.requestRunner({ key: 'no-report/0', model: 'opus' }));
+
+  const report = await broker.costs(DAY);
+
+  assert.deepEqual(rounded(report.accounts), [{ id: 'claude-work', label: 'Claude (work)', attempts: 1, tokens: OPUS_RUN, usd: 1.48 }]);
+  assert.deepEqual(rounded(report.models), [{ id: 'opus', label: 'Opus', attempts: 1, tokens: OPUS_RUN, usd: 1.48 }]);
+  // The report that finished at `until` belongs to the next range; a range with no report has no lines.
+  const next = await broker.costs({ since: DAY.until, until: '2026-11-04T00:00:00.000Z' });
+  assert.deepEqual(rounded(next.models), [{ id: 'opus', label: 'Opus', attempts: 1, tokens: FABLE_RUN, usd: 4.52 }]);
+  assert.deepEqual(await broker.costs({ since: '2026-11-05T00:00:00.000Z', until: '2026-11-06T00:00:00.000Z' }), {
+    since: '2026-11-05T00:00:00.000Z',
+    until: '2026-11-06T00:00:00.000Z',
+    accounts: [],
+    models: [],
+  });
+});
+
+test('a line with a model that has no price keeps its tokens and has no usd', async () => {
+  const { broker, attempt } = costSetup();
+  const luna: TokenUsage = { input: 30_000, output: 2_000, cached: 10_000, cacheWrite: 0 };
+  await attempt({ model: 'gpt-6-astra' }, { tokens: ASTRA_RUN });
+  await attempt({ model: 'gpt-6-luna' }, { tokens: luna });
+
+  const report = await broker.costs(DAY);
+
+  assert.deepEqual(report.accounts, [
+    { id: 'chatgpt', label: 'ChatGPT', attempts: 2, tokens: { input: 2_030_000, output: 12_000, cached: 1_510_000, cacheWrite: 0 } },
+  ]);
+  assert.deepEqual(rounded(report.models), [
+    { id: 'gpt-6-astra', label: 'GPT-6 Astra', attempts: 1, tokens: ASTRA_RUN, usd: 7 },
+    { id: 'gpt-6-luna', label: 'GPT-6 Luna', attempts: 1, tokens: luna },
+  ]);
+});
+
+test("changing a price in broker.json and restarting changes the usd of reports made before", async () => {
+  const store = new MemoryAssignmentStore();
+  await costSetup(pricedConfig(), store).attempt({ model: 'fable' }, { tokens: FABLE_SMALL });
+
+  const doubled = pricedConfig();
+  doubled.models[0].price = { input: 20, cached: 0.5, cacheWrite: 40, output: 100 };
+  const unpriced = pricedConfig();
+  delete unpriced.models[0].price;
+
+  const usdOf = async (config: BrokerConfig) => (await costSetup(config, store).broker.costs(DAY)).models[0].usd;
+  assert.equal(await usdOf(pricedConfig()), 1.5);
+  assert.equal(await usdOf(doubled), 3);
+  assert.equal(await usdOf(unpriced), undefined);
+});
+
+test('a report on a model or an account that left broker.json still counts, under its id and without a price', async () => {
+  const store = new MemoryAssignmentStore();
+  const before = costSetup(pricedConfig(), store);
+  await before.attempt({ model: 'fable' }, { tokens: FABLE_SMALL });
+  await before.attempt({ model: 'opus' }, { tokens: OPUS_RUN });
+  await before.attempt({ model: 'gpt-6-astra' }, { tokens: ASTRA_RUN });
+
+  const changed = pricedConfig();
+  changed.models = changed.models.filter((m) => m.id === 'opus');
+  delete changed.harnesses.claude.models.fable;
+  delete changed.harnesses.codex;
+  changed.accounts = changed.accounts.filter((a) => a.id !== 'chatgpt');
+
+  const report: CostReport = await costSetup(changed, store).broker.costs(DAY);
+
+  assert.deepEqual(rounded(report.accounts), [
+    { id: 'claude-work', label: 'Claude (work)', attempts: 2, tokens: { input: 600_000, output: 60_000, cached: 400_000 } },
+    { id: 'chatgpt', label: 'chatgpt', attempts: 1, tokens: ASTRA_RUN },
+  ]);
+  assert.deepEqual(rounded(report.models), [
+    { id: 'opus', label: 'Opus', attempts: 1, tokens: OPUS_RUN, usd: 1.48 },
+    { id: 'fable', label: 'fable', attempts: 1, tokens: FABLE_SMALL },
+    { id: 'gpt-6-astra', label: 'gpt-6-astra', attempts: 1, tokens: ASTRA_RUN },
+  ]);
 });
