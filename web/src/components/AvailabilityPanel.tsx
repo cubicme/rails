@@ -72,7 +72,7 @@ function WindowBar({ usage, now }: { usage: UsageWindow; now: number }) {
     <li className={`usage-window severity-${usage.severity}${usage.exhausted ? ' exhausted' : ''}`}>
       <span className="usage-label">{usage.label}</span>
       <span className="usage-bar" aria-hidden="true">
-        {usageBar(usage.percent)}
+        <span className="usage-fill" style={{ width: `${clampPercent(usage.percent)}%` }} />
       </span>
       <span className="usage-percent">{percent}</span>
       {usage.exhausted && <span className="usage-exhausted">exhausted</span>}
@@ -83,14 +83,6 @@ function WindowBar({ usage, now }: { usage: UsageWindow; now: number }) {
       )}
     </li>
   );
-}
-
-const BLOCKS = 10;
-
-/** Ten blocks: ▓ for the used share, ░ for the free one. */
-function usageBar(percent: number): string {
-  const used = Math.round((clampPercent(percent) / 100) * BLOCKS);
-  return '▓'.repeat(used) + '░'.repeat(BLOCKS - used);
 }
 
 /** 0..100; a value that is not a number counts as 0. */

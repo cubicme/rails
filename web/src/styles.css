@@ -871,10 +871,15 @@ tr.row-link.row-active > th {
 /* Each part stays on one line; a part that does not fit (the reset time) wraps under the bar. */
 .usage-window {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 6px;
+  align-items: center;
+  gap: 8px;
   white-space: nowrap;
+}
+
+/* The labels share one width, so every bar starts in the same column. */
+.usage-window .usage-label {
+  flex: none;
+  min-width: 11ch;
 }
 
 .usage-label,
@@ -883,25 +888,43 @@ tr.row-link.row-active > th {
   font-size: 12px;
 }
 
+/* The bar takes the room the texts leave; the fill is the used share. */
 .usage-bar {
-  font-family: var(--mono);
-  color: var(--ok);
+  flex: 1 1 60px;
+  min-width: 60px;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
 }
 
-.usage-window.severity-warning .usage-bar {
-  color: var(--warn);
+.usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--ok);
 }
 
-.usage-window.severity-critical .usage-bar,
-.usage-window.exhausted .usage-bar {
-  color: var(--danger);
+.usage-window.severity-warning .usage-fill {
+  background: var(--warn);
+}
+
+.usage-window.severity-critical .usage-fill,
+.usage-window.exhausted .usage-fill {
+  background: var(--danger);
 }
 
 .usage-percent {
+  flex: none;
   font-family: var(--mono);
   font-size: 12px;
   min-width: 4ch;
   text-align: right;
+}
+
+.usage-window .usage-reset,
+.usage-window .usage-exhausted {
+  flex: none;
 }
 
 .usage-exhausted {
