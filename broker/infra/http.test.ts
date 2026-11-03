@@ -529,8 +529,10 @@ test('GET /costs with a bad range is 400 with the problems, and the service is n
   const both = assertProblems(await call('GET', '/costs?since=x&until=y'));
   assert.equal(both.length, 2, both.join('\n'));
   assert.deepEqual(ranges, []);
+});
 
-  // A leap day is a real day.
+test('GET /costs takes a leap day: it is a real day', async (t) => {
+  const { call } = await setup(t);
   assert.equal((await call('GET', '/costs?since=2028-02-29T00:00:00Z&until=2028-03-01T00:00:00Z')).status, 200);
 });
 

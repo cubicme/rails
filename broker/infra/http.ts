@@ -126,15 +126,16 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-function isIsoTime(value: unknown): value is string {
-  return typeof value === 'string' && ISO_TIME.test(value) && isCalendarDay(value) && !Number.isNaN(Date.parse(value));
+/** An ISO time in `toISOString()` form, the one form the broker keeps; undefined when it is not one. */
+function isoTimeOf(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !ISO_TIME.test(value) || !isCalendarDay(value)) return undefined;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? undefined : new Date(time).toISOString();
 }
 
-/** The day exists in its month. Date.parse rolls 2026-02-30 over to March 2 instead of refusing it. */
+/** The day exists in its month. Date rolls 2026-02-30 over to March 2, so the day no longer matches. */
 function isCalendarDay(value: string): boolean {
-  const [year, month, day] = value.slice(0, 10).split('-').map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  return new Date(value.slice(0, 10)).getUTCDate() === Number(value.slice(8, 10));
 }
 
 function requireObjectBody(body: unknown): Json {
@@ -162,15 +163,16 @@ function parseLimit(value: unknown): number {
  * `?since=<iso>&until=<iso>`, every problem at once. `until` defaults to now. Both come back in
  * `toISOString()` form, so a time with an offset names the same instant in the answer.
  */
-function parseRange(since: unknown, until: unknown): { since: string; until: string } {
+function parseRange(sinceParam: unknown, untilParam: unknown): { since: string; until: string } {
   const problems: string[] = [];
-  if (since === undefined) problems.push(`since is missing (${ISO_HINT})`);
-  else if (!isIsoTime(since)) problems.push(`since must be ${ISO_HINT}`);
-  if (until !== undefined && !isIsoTime(until)) problems.push(`until must be ${ISO_HINT}`);
-  if (problems.length === 0) {
-    const from = new Date(since as string);
-    const to = until === undefined ? new Date() : new Date(until as string);
-    if (from < to) return { since: from.toISOString(), until: to.toISOString() };
+  const since = isoTimeOf(sinceParam);
+  const until = untilParam === undefined ? new Date().toISOString() : isoTimeOf(untilParam);
+  if (sinceParam === undefined) problems.push(`since is missing (${ISO_HINT})`);
+  else if (since === undefined) problems.push(`since must be ${ISO_HINT}`);
+  if (until === undefined) problems.push(`until must be ${ISO_HINT}`);
+  if (since !== undefined && until !== undefined) {
+    // toISOString form: text order is time order.
+    if (since < until) return { since, until };
     problems.push('since must be before until');
   }
   throw new HttpError(400, `Invalid cost range: ${problems.join('; ')}`, problems);
@@ -208,7 +210,8 @@ function parseReport(body: unknown): AttemptReport {
     }
   }
 
-  if (!isIsoTime(finishedAt)) problems.push(`finishedAt must be ${ISO_HINT}`);
+  const finishedAtUtc = isoTimeOf(finishedAt);
+  if (finishedAtUtc === undefined) problems.push(`finishedAt must be ${ISO_HINT}`);
 
   if (problems.length > 0) throw new HttpError(400, `Invalid attempt report: ${problems.join('; ')}`, problems);
 
@@ -219,7 +222,7 @@ function parseReport(body: unknown): AttemptReport {
       ? { failure: { kind: failure.kind as FailureKind, message: failure.message as string } }
       : {}),
     ...(isObject(tokens) ? { tokens: tokenCounts(tokens) } : {}),
-    finishedAt: new Date(finishedAt as string).toISOString(),
+    finishedAt: finishedAtUtc as string,
   };
 }
 

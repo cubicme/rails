@@ -56,9 +56,10 @@ export function createAssignmentStore(file: string): AssignmentStore {
   const selectById = db.prepare('SELECT record FROM assignments WHERE assignment_id = ?');
   const updateRecord = db.prepare('UPDATE assignments SET record = ? WHERE assignment_id = ?');
   const selectNewest = db.prepare('SELECT record FROM assignments ORDER BY rowid DESC LIMIT ?');
-  // Every time is in toISOString form (TIMES_IN_UTC), so text order is time order. FINISHED_AT is NULL
-  // without a report, and NULL passes neither comparison. No index: a full scan of 50,000 records
-  // takes about 50 ms, and the broker keeps a few dozen a day.
+  // Every time is in toISOString form, so text order is time order: the HTTP layer keeps new reports so,
+  // and TIMES_IN_UTC rewrote the older ones. FINISHED_AT is NULL without a report, and NULL passes
+  // neither comparison. No index: a full scan of 50,000 records takes about 50 ms, and the broker
+  // keeps a few dozen a day.
   const selectReportedBetween = db.prepare(
     `SELECT record FROM assignments WHERE ${FINISHED_AT} >= ? AND ${FINISHED_AT} < ?`,
   );
