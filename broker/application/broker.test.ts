@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Assignment, AttemptReport, CostLine, CostReport, ModelPrice, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
+import type { Assignment, AttemptReport, CostLine, ModelPrice, Runner, RunnerRequest, TokenUsage } from '../../shared/broker';
 import {
   FakeUsageReader,
   FixedClock,
@@ -13,12 +13,9 @@ import {
 import type { BrokerConfig } from '../config.types';
 import { createBroker } from './broker';
 import { InvalidRequest } from './ports';
-import type { AssignmentStore } from './ports';
 
-function setup() {
-  const config = testConfig();
+function setup(config = testConfig(), store = new MemoryAssignmentStore()) {
   const usage = new FakeUsageReader();
-  const store = new MemoryAssignmentStore();
   const clock = new FixedClock();
   const broker = createBroker({ config, usage, assignments: store, clock, ids: new SequenceIds() });
   return { config, usage, store, clock, broker };
@@ -370,16 +367,16 @@ function pricedConfig(): BrokerConfig {
   return config;
 }
 
-function costSetup(config = pricedConfig(), store: AssignmentStore = new MemoryAssignmentStore()) {
-  const broker = createBroker({ config, usage: new FakeUsageReader(), assignments: store, clock: new FixedClock(), ids: new SequenceIds() });
+/** A broker on `config` and `store`, and `attempt`, which asks for a runner and reports on it. */
+function costSetup(config = pricedConfig(), store = new MemoryAssignmentStore()) {
+  const { broker } = setup(config, store);
   let keys = 0;
-  /** Asks for a runner and reports on it. */
   async function attempt(request: Omit<RunnerRequest, 'key'>, report: Partial<AttemptReport> = {}): Promise<Runner> {
     const runner = runnerOf(await broker.requestRunner({ key: `run-${++keys}/0`, ...request }));
     await broker.report(runner.assignmentId, { status: 'succeeded', finishedAt: '2026-11-02T09:30:00.000Z', ...report });
     return runner;
   }
-  return { broker, store, attempt };
+  return { broker, attempt };
 }
 
 const DAY = { since: '2026-11-02T00:00:00.000Z', until: '2026-11-03T00:00:00.000Z' };
@@ -504,7 +501,7 @@ test('a report on a model or an account that left broker.json still counts, unde
   delete changed.harnesses.codex;
   changed.accounts = changed.accounts.filter((a) => a.id !== 'chatgpt');
 
-  const report: CostReport = await costSetup(changed, store).broker.costs(DAY);
+  const report = await costSetup(changed, store).broker.costs(DAY);
 
   assert.deepEqual(rounded(report.accounts), [
     { id: 'claude-work', label: 'Claude (work)', attempts: 2, tokens: { input: 600_000, output: 60_000, cached: 400_000 } },

@@ -24,6 +24,7 @@ export function createBroker(deps: {
 }): BrokerService {
   const { config, usage, assignments, clock, ids } = deps;
   const catalog = buildCatalog(config);
+  const prices = new Map(catalog.models.map((m) => [m.id, m.price]));
 
   // One queue for every request: each one reads the store, decides and writes before the next starts.
   let queue: Promise<unknown> = Promise.resolve();
@@ -106,7 +107,6 @@ export function createBroker(deps: {
     },
 
     async costs(range) {
-      const prices = new Map(catalog.models.map((m) => [m.id, m.price]));
       const accounts = talliesOf(catalog.accounts);
       const models = talliesOf(catalog.models);
       for (const record of await assignments.reportedBetween(range.since, range.until)) {
@@ -133,18 +133,19 @@ interface Tally {
   usd: number | undefined;
 }
 
+function emptyTally(label: string): Tally {
+  return { label, tokens: [], usd: 0 };
+}
+
 /** An empty tally per catalog entry, so the lines come out in catalog order. */
 function talliesOf(entries: { id: string; label: string }[]): Map<string, Tally> {
-  return new Map(entries.map((e) => [e.id, { label: e.label, tokens: [], usd: 0 }]));
+  return new Map(entries.map((e) => [e.id, emptyTally(e.label)]));
 }
 
 /** An id that left broker.json still counts: its tally comes after the catalog's, labelled by the id. */
 function tally(tallies: Map<string, Tally>, id: string, tokens: TokenUsage, usd: number | undefined): void {
   let line = tallies.get(id);
-  if (!line) {
-    line = { label: id, tokens: [], usd: 0 };
-    tallies.set(id, line);
-  }
+  if (!line) tallies.set(id, (line = emptyTally(id)));
   line.tokens.push(tokens);
   line.usd = line.usd === undefined || usd === undefined ? undefined : line.usd + usd;
 }

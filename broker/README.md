@@ -311,7 +311,7 @@ rule for the broker and for rails). A runner without a report does not count eit
 
 **The route.** `GET /broker/costs?since=<iso>&until=<iso>` sums the attempts whose report's `finishedAt` is in
 `[since, until)`: `since` is in, `until` is out. `until` defaults to now. Times may carry an offset; the answer
-gives both in UTC. A missing or broken `since`, a broken `until`, or a `since` that is not before `until` is a
+gives both in UTC, and a report's `finishedAt` is kept in UTC too. A missing or broken `since`, a broken `until`, or a `since` that is not before `until` is a
 400 with the problems.
 
 ```
@@ -324,8 +324,9 @@ of `broker.json`. A line has its `id`, `label`, `attempts` (how many attempts co
 
 - `usd` is **absent** when any attempt in the line is on a model without a price. The tokens are still there.
 - An attempt on a model or an account that is no longer in `broker.json` still counts. Its line comes after the
-  others, is labelled with the id, and has no price.
-- The search reads every assignment (no index). That took about 60 ms for 50,000 assignments; the broker keeps
+  others and is labelled with the id. A model that left has no price, so every line with one of its attempts
+  has no `usd`.
+- The search reads every assignment (no index). That took about 50 ms for 50,000 assignments; the broker keeps
   a few dozen a day.
 
 ## Where things live

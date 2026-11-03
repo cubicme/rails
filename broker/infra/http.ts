@@ -8,7 +8,9 @@
 // Responses carry only the contract's fields. The service builds runners, records and the catalog
 // field by field; availability comes from the usage sources, which read provider responses, so it
 // is copied field by field here before it leaves the broker. A report is stored as the contract's
-// fields only, so a later /assignments never returns what a client added to it.
+// fields only, so a later /assignments never returns what a client added to it. Every time the broker
+// keeps or compares (a report's finishedAt, a cost range) is in `toISOString()` form, UTC with
+// milliseconds, so the store can compare times as text.
 
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } from 'express';
@@ -210,7 +212,7 @@ function parseReport(body: unknown): AttemptReport {
       ? { failure: { kind: failure.kind as FailureKind, message: failure.message as string } }
       : {}),
     ...(isObject(tokens) ? { tokens: tokenCounts(tokens) } : {}),
-    finishedAt: finishedAt as string,
+    finishedAt: new Date(finishedAt as string).toISOString(),
   };
 }
 

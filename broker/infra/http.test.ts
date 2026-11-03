@@ -135,7 +135,7 @@ const SESSION_OUT = exhaustedWindow({ resetsAt: '2026-11-02T14:00:00.000Z' });
 const REPORT: AttemptReport = {
   status: 'succeeded',
   exitCode: 0,
-  tokens: { input: 1200, output: 340, cached: 800 },
+  tokens: { input: 1200, output: 340, cached: 800, cacheWrite: 300 },
   finishedAt: '2026-11-02T09:30:00.000Z',
 };
 
@@ -335,7 +335,7 @@ test('a none answer comes back as { kind: none, reason, retryAt }, and GET /runn
 // POST /runners/:assignmentId/report
 // ---------------------------------------------------------------------------
 
-test('POST /runners/:assignmentId/report keeps the report (204); a repeat replaces it', async (t) => {
+test('POST /runners/:assignmentId/report keeps the report (204), its time in UTC; a repeat replaces it', async (t) => {
   const { call } = await setup(t);
   await call('POST', '/runners', { key: 'run-1/0', model: 'opus' });
 
@@ -348,19 +348,14 @@ test('POST /runners/:assignmentId/report keeps the report (204); a repeat replac
     status: 'failed',
     exitCode: 1,
     failure: { kind: 'capacity', message: 'usage limit reached' },
-    finishedAt: '2026-11-02T09:45:00.000Z',
+    finishedAt: '2026-11-02T13:45:00+04:00',
   };
   assert.equal((await call('POST', '/runners/a-1/report', failed)).status, 204);
-  assert.deepEqual((await call<AssignmentRecord[]>('GET', '/assignments')).body[0].report, failed);
-});
-
-test('POST /runners/:assignmentId/report keeps the cache writes of a report', async (t) => {
-  const { call } = await setup(t);
-  await call('POST', '/runners', { key: 'run-1/0', model: 'opus' });
-  const report: AttemptReport = { ...REPORT, tokens: { input: 1200, output: 340, cached: 800, cacheWrite: 300 } };
-
-  assert.equal((await call('POST', '/runners/a-1/report', report)).status, 204);
-  assert.deepEqual((await call<AssignmentRecord[]>('GET', '/assignments')).body[0].report, report);
+  // The same instant in toISOString form, so the store can compare times as text.
+  assert.deepEqual((await call<AssignmentRecord[]>('GET', '/assignments')).body[0].report, {
+    ...failed,
+    finishedAt: '2026-11-02T09:45:00.000Z',
+  });
 });
 
 test('POST /runners/:assignmentId/report keeps only the contract fields of a report', async (t) => {
@@ -477,11 +472,11 @@ const DAY = { since: '2026-11-02T00:00:00.000Z', until: '2026-11-03T00:00:00.000
 
 test('GET /costs sums the succeeded reports in [since, until) per account and per model', async (t) => {
   const { call, ranges } = await setup(t);
-  const tokens = { input: 1200, output: 340, cached: 800, cacheWrite: 300 };
+  const tokens = REPORT.tokens;
   await call('POST', '/runners', { key: 'run-1/0', model: 'opus' });
-  await call('POST', '/runners/a-1/report', { ...REPORT, tokens });
+  await call('POST', '/runners/a-1/report', REPORT);
   await call('POST', '/runners', { key: 'run-1/1', model: 'opus' });
-  await call('POST', '/runners/a-2/report', { ...REPORT, status: 'failed', tokens });
+  await call('POST', '/runners/a-2/report', { ...REPORT, status: 'failed' });
 
   const reply = await call<CostReport>('GET', `/costs?since=${DAY.since}&until=${DAY.until}`);
 

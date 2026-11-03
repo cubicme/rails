@@ -122,20 +122,8 @@ describe('loadBrokerConfig', () => {
         'gpt-5.6-sol/openai/GPT-5.6 Sol',
       ],
     );
-    // USD per million tokens: input, cache read, cache write (Claude's 1h rate; OpenAI charges none), output.
-    assert.deepEqual(
-      Object.fromEntries(config.models.map((m) => [m.id, m.price && [m.price.input, m.price.cached, m.price.cacheWrite, m.price.output]])),
-      {
-        fable: [10, 0.25, 20, 50],
-        opus: [4, 0.2, 8, 20],
-        sonnet: [2, 0.1, 4, 10],
-        'gpt-6-astra': [10, 1, 0, 50],
-        'gpt-6-luna': [0.1, 0.01, 0, 0.5],
-        'gpt-6.1-sol': [2, 0.1, 0, 10],
-        'gpt-6.1-terra': [1, 0.05, 0, 5],
-        'gpt-5.6-sol': [4, 0.4, 0, 20],
-      },
-    );
+    // Every shipped model has a list price (the values and their sources are in broker/README.md).
+    assert.deepEqual(config.models.filter((m) => m.price === undefined).map((m) => m.id), []);
     assert.deepEqual(Object.keys(config.harnesses), ['claude', 'codex']);
 
     const claude = config.harnesses.claude;

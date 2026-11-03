@@ -44,14 +44,11 @@ export function createAssignmentStore(file: string): AssignmentStore {
   const selectById = db.prepare('SELECT record FROM assignments WHERE assignment_id = ?');
   const updateRecord = db.prepare('UPDATE assignments SET record = ? WHERE assignment_id = ?');
   const selectNewest = db.prepare('SELECT record FROM assignments ORDER BY rowid DESC LIMIT ?');
-  // Times are compared as instants: strftime writes each one the way toISOString does (UTC, with
-  // milliseconds), so a time with an offset or without milliseconds still sorts where it belongs.
-  // A record without a report gives NULL, and NULL passes neither comparison. No index: a full scan
-  // of 50,000 records takes about 60 ms, and the broker keeps a few dozen a day.
-  const finishedAt = `strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(record, '$.report.finishedAt'))`;
-  const param = `strftime('%Y-%m-%dT%H:%M:%fZ', ?)`;
+  // Every time is in toISOString form (the HTTP layer writes them so), so text order is time order.
+  // json_extract is NULL without a report, and NULL passes neither comparison. No index: a full scan
+  // of 50,000 records takes about 50 ms, and the broker keeps a few dozen a day.
   const selectReportedBetween = db.prepare(
-    `SELECT record FROM assignments WHERE ${finishedAt} >= ${param} AND ${finishedAt} < ${param}`,
+    "SELECT record FROM assignments WHERE json_extract(record, '$.report.finishedAt') >= ? AND json_extract(record, '$.report.finishedAt') < ?",
   );
 
   return {
