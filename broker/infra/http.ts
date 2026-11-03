@@ -127,7 +127,14 @@ function isCount(value: unknown): value is number {
 }
 
 function isIsoTime(value: unknown): value is string {
-  return typeof value === 'string' && ISO_TIME.test(value) && !Number.isNaN(Date.parse(value));
+  return typeof value === 'string' && ISO_TIME.test(value) && isCalendarDay(value) && !Number.isNaN(Date.parse(value));
+}
+
+/** The day exists in its month. Date.parse rolls 2026-02-30 over to March 2 instead of refusing it. */
+function isCalendarDay(value: string): boolean {
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 function requireObjectBody(body: unknown): Json {

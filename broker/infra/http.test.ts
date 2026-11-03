@@ -407,6 +407,7 @@ test('POST /runners/:assignmentId/report with a malformed report is 400 with the
     ['finishedAt not a date', { ...REPORT, finishedAt: 'yesterday' }, /finishedAt must be an ISO date and time/],
     ['finishedAt without a time', { ...REPORT, finishedAt: '2026-11-02' }, /finishedAt must be an ISO date and time/],
     ['finishedAt out of range', { ...REPORT, finishedAt: '2026-13-45T25:00:00Z' }, /finishedAt must be an ISO date and time/],
+    ['finishedAt on a day the month lacks', { ...REPORT, finishedAt: '2026-02-30T09:00:00Z' }, /finishedAt must be an ISO date and time/],
   ];
   for (const [label, body, pattern] of cases) {
     const problems = assertProblems(await call('POST', '/runners/a-1/report', body), label);
@@ -512,6 +513,8 @@ test('GET /costs with a bad range is 400 with the problems, and the service is n
     ['since without a time', '/costs?since=2026-11-02', /since must be an ISO date and time/],
     ['since twice', `/costs?since=${DAY.since}&since=${DAY.since}`, /since must be an ISO date and time/],
     ['until not a time', `/costs?since=${DAY.since}&until=2026-13-45T25:00:00Z`, /until must be an ISO date and time/],
+    ['since on a day the month lacks', '/costs?since=2026-02-30T00:00:00Z', /since must be an ISO date and time/],
+    ['until on a day the month lacks', `/costs?since=${DAY.since}&until=2026-11-31T00:00:00Z`, /until must be an ISO date and time/],
     ['since equal to until', `/costs?since=${DAY.since}&until=${DAY.since}`, /since must be before until/],
     ['since after until', `/costs?since=${DAY.until}&until=${DAY.since}`, /since must be before until/],
     ['since in the future, until now', '/costs?since=2999-01-01T00:00:00.000Z', /since must be before until/],
@@ -526,6 +529,9 @@ test('GET /costs with a bad range is 400 with the problems, and the service is n
   const both = assertProblems(await call('GET', '/costs?since=x&until=y'));
   assert.equal(both.length, 2, both.join('\n'));
   assert.deepEqual(ranges, []);
+
+  // A leap day is a real day.
+  assert.equal((await call('GET', '/costs?since=2028-02-29T00:00:00Z&until=2028-03-01T00:00:00Z')).status, 200);
 });
 
 // ---------------------------------------------------------------------------

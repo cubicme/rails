@@ -311,7 +311,8 @@ rule for the broker and for rails). A runner without a report does not count eit
 
 **The route.** `GET /broker/costs?since=<iso>&until=<iso>` sums the attempts whose report's `finishedAt` is in
 `[since, until)`: `since` is in, `until` is out. `until` defaults to now. Times may carry an offset; the answer
-gives both in UTC, and a report's `finishedAt` is kept in UTC too. A missing or broken `since`, a broken `until`, or a `since` that is not before `until` is a
+gives both in UTC, and a report's `finishedAt` is kept in UTC too (older reports are rewritten in UTC when the
+broker starts). A missing or broken `since`, a broken `until`, or a `since` that is not before `until` is a
 400 with the problems.
 
 ```
