@@ -1,7 +1,6 @@
 // What is left on each account: one bar per usage window, with the time it resets. A dumb
 // presenter: the layout's AccountUsage reads the broker (useAvailability, useCatalog) and hands the
 // answers in, with the clock the reset times count down by.
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { AccountAvailability, Catalog, UsageWindow } from '../../../shared/broker';
 import { compactDuration, formatDateTime } from '../format';
 import { ErrorBanner } from './ErrorBanner';
@@ -69,13 +68,15 @@ export function AvailabilityPanel({ availability, catalog, error, onRefresh, now
 function WindowBar({ usage, now }: { usage: UsageWindow; now: number }) {
   const percent = `${Math.round(clampPercent(usage.percent))}%`;
   const reset = resetLabel(usage.resetsAt, now);
-  const bar = useRef<HTMLSpanElement>(null);
-  const blocks = useBlockCount(bar);
   return (
     <li className={`usage-window severity-${usage.severity}${usage.exhausted ? ' exhausted' : ''}`}>
       <span className="usage-label">{usage.label}</span>
-      <span className="usage-bar" aria-hidden="true" ref={bar}>
-        {usageBar(usage.percent, blocks)}
+      {/* Two long block strings, clipped by the bar's width: the track, and the used share over it. */}
+      <span className="usage-bar" aria-hidden="true">
+        <span className="usage-track">{TRACK}</span>
+        <span className="usage-fill" style={{ width: `${clampPercent(usage.percent)}%` }}>
+          {FILL}
+        </span>
       </span>
       <span className="usage-percent">{percent}</span>
       {usage.exhausted && <span className="usage-exhausted">exhausted</span>}
@@ -88,42 +89,10 @@ function WindowBar({ usage, now }: { usage: UsageWindow; now: number }) {
   );
 }
 
-/** The blocks of a bar where nothing can be measured (tests, no layout yet). */
-const BLOCKS = 10;
-
-/** `blocks` blocks: ▓ for the used share, ░ for the free one. */
-function usageBar(percent: number, blocks: number): string {
-  const used = Math.round((clampPercent(percent) / 100) * blocks);
-  return '▓'.repeat(used) + '░'.repeat(blocks - used);
-}
-
-/**
- * How many blocks fill the bar: its width over the width of one block glyph, measured in its own
- * font, and measured again when the bar's width changes. At least BLOCKS, and BLOCKS where nothing
- * can be measured.
- */
-function useBlockCount(bar: RefObject<HTMLSpanElement>): number {
-  const [blocks, setBlocks] = useState(BLOCKS);
-  useLayoutEffect(() => {
-    const el = bar.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const measure = () => {
-      const probe = document.createElement('span');
-      probe.textContent = '▓'.repeat(BLOCKS);
-      probe.style.position = 'absolute';
-      probe.style.visibility = 'hidden';
-      el.appendChild(probe);
-      const glyph = probe.offsetWidth / BLOCKS;
-      probe.remove();
-      setBlocks(glyph > 0 ? Math.max(BLOCKS, Math.floor(el.clientWidth / glyph)) : BLOCKS);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [bar]);
-  return blocks;
-}
+/** More blocks than any bar is wide; the bar clips what does not fit. */
+const GLYPHS = 200;
+const TRACK = '░'.repeat(GLYPHS);
+const FILL = '▓'.repeat(GLYPHS);
 
 /** 0..100; a value that is not a number counts as 0. */
 function clampPercent(percent: number): number {

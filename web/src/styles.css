@@ -1,5 +1,7 @@
 /* Light, compact, no UI library. */
 :root {
+  /* A page beside a narrower right column: the two-column pages and the app sidebar. */
+  --two-col-columns: minmax(0, 2fr) minmax(280px, 1fr);
   --bg: #f6f7f9;
   --panel: #ffffff;
   --border: #d9dde3;
@@ -135,12 +137,12 @@ pre {
   overflow: auto;
 }
 
-/* The page on the left, the app sidebar on the right: one third of the width, as the old two-column
-   pages had it. Each scrolls on its own, so a long page does not push the usage out of sight. The
-   editor has no sidebar and keeps .main as above. */
+/* The page on the left, the app sidebar on the right, split like a two-column page. Each scrolls on
+   its own, so a long page does not push the usage out of sight. The editor has no sidebar and keeps
+   .main as above. */
 .main.with-sidebar {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  grid-template-columns: var(--two-col-columns);
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
@@ -206,7 +208,7 @@ pre {
 
 .two-col {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  grid-template-columns: var(--two-col-columns);
   gap: 16px;
   align-items: start;
 }
@@ -868,17 +870,20 @@ tr.row-link.row-active > th {
   gap: 2px;
 }
 
-/* Each part stays on one line; a part that does not fit (the reset time) wraps under the bar. */
+/* Each part stays on one line and keeps its size; the bar takes the room the texts leave. */
 .usage-window {
   display: flex;
   align-items: baseline;
-  gap: 0 4px;
+  gap: 4px;
   white-space: nowrap;
 }
 
-/* The labels share one width, so every bar starts in the same column. */
-.usage-window .usage-label {
+.usage-window > :not(.usage-bar) {
   flex: none;
+}
+
+/* The labels share one width, so every bar starts in the same column. */
+.usage-label {
   min-width: 8ch;
 }
 
@@ -888,13 +893,26 @@ tr.row-link.row-active > th {
   font-size: 12px;
 }
 
-/* The bar takes the room the texts leave and shows as many blocks as fit in it. */
+/* The bar clips two long block strings to its width: the track, and the used share laid over it
+   from the left. Same font and start, so the blocks of both line up. */
 .usage-bar {
-  flex: 1 1 10ch;
+  position: relative;
+  flex: 1;
   min-width: 10ch;
   overflow: hidden;
   font-family: var(--mono);
   color: var(--ok);
+}
+
+.usage-track,
+.usage-fill {
+  display: block;
+}
+
+.usage-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  overflow: hidden;
 }
 
 .usage-window.severity-warning .usage-bar {
@@ -907,16 +925,10 @@ tr.row-link.row-active > th {
 }
 
 .usage-percent {
-  flex: none;
   font-family: var(--mono);
   font-size: 12px;
   min-width: 3ch;
   text-align: right;
-}
-
-.usage-window .usage-reset,
-.usage-window .usage-exhausted {
-  flex: none;
 }
 
 .usage-exhausted {

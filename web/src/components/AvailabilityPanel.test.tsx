@@ -54,13 +54,16 @@ function show(props: Partial<ComponentProps<typeof AvailabilityPanel>>): HTMLEle
 
 const text = (scope: ParentNode, selector: string) => scope.querySelector(selector)?.textContent ?? undefined;
 
-/** Each account by its shown name, with its windows as [label, bar, percent, reset]. */
+/** The used share of a window's bar: the width of the block string laid over the track. */
+const fill = (w: Element) => w.querySelector<HTMLElement>('.usage-fill')?.style.width;
+
+/** Each account by its shown name, with its windows as [label, fill width, percent, reset]. */
 function accounts(panel: HTMLElement) {
   return [...panel.querySelectorAll('.usage-account')].map((account) => ({
     name: text(account, '.usage-account-name'),
     windows: [...account.querySelectorAll('.usage-window')].map((w) => [
       text(w, '.usage-label'),
-      text(w, '.usage-bar'),
+      fill(w),
       text(w, '.usage-percent'),
       text(w, '.usage-reset'),
     ]),
@@ -79,13 +82,13 @@ test('the panel shows one bar per window per account, in catalog order, with the
     {
       name: 'Claude (work)',
       windows: [
-        ['Session', '▓▓▓▓░░░░░░', '40%', '~ 2h'],
-        ['Week', '▓▓▓▓▓▓▓░░░', '72%', '~ 4d'],
+        ['Session', '40%', '40%', '~ 2h'],
+        ['Week', '72.4%', '72%', '~ 4d'],
       ],
     },
-    { name: 'Claude (personal)', windows: [['Session', '▓░░░░░░░░░', '5%', '~ 45m']] },
-    { name: 'ChatGPT', windows: [['Week', '▓▓▓▓▓▓▓▓▓░', '90%', '~ 4d']] },
-    { name: 'spare', windows: [['Session', '░░░░░░░░░░', '0%', undefined]] },
+    { name: 'Claude (personal)', windows: [['Session', '5%', '5%', '~ 45m']] },
+    { name: 'ChatGPT', windows: [['Week', '90%', '90%', '~ 4d']] },
+    { name: 'spare', windows: [['Session', '0%', '0%', undefined]] },
   ]);
 
   // Before the catalog loads, the ids stand in, in the broker's order.
