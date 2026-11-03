@@ -62,7 +62,9 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   const cancel = options.clearTimeout ?? ((handle: unknown) => window.clearTimeout(handle as number));
   const now = options.now ?? Date.now;
 
-  const listeners = new Set<() => void>();
+  // One entry per subscription, not per function: two components may hand in the same callback,
+  // and each must leave on its own.
+  const listeners = new Set<{ listener: () => void }>();
   let current: AvailabilitySnapshot = { availability: undefined, error: undefined, reading: false, answeredAt: undefined };
   let timer: unknown;
   /** When the last read ended, with an answer or a failure: the next one is due an interval later. */
@@ -71,8 +73,9 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   let refreshWaits = false;
 
   function notify() {
-    // A copy, so a listener that leaves while we call them does not upset the loop.
-    for (const listener of [...listeners]) listener();
+    // A copy, so a listener that leaves while we call them does not upset the loop;
+    // one that another listener removed on the way is not called.
+    for (const entry of [...listeners]) if (listeners.has(entry)) entry.listener();
   }
 
   /** A new snapshot object for each change, then every listener hears of it. */
@@ -138,14 +141,16 @@ export function createAvailabilityStore(broker: BrokerPort, options: StoreOption
   return {
     snapshot: () => current,
     subscribe(listener) {
-      listeners.add(listener);
+      const entry = { listener };
+      listeners.add(entry);
       if (listeners.size === 1 && !current.reading) {
         // The first listener after a quiet time: keep the rhythm of one read an interval after the last.
         if (fresh()) startTimer(Math.max(0, endedAt + intervalMs - now()));
         else read(false);
       }
       return () => {
-        listeners.delete(listener);
+        // A second call finds the entry gone and changes nothing.
+        if (!listeners.delete(entry)) return;
         if (listeners.size === 0) stopTimer();
       };
     },

@@ -261,6 +261,89 @@ test('refresh() during a read does not overlap: it waits for the answer and then
   page.leave();
 });
 
+test('a failed read keeps the last answer and sets the error; the next good read clears it; a failure before any answer leaves availability undefined', async () => {
+  const { time, broker, store } = setup();
+  const page = listen(store);
+  await broker.last().fail(new Error('broker unreachable'));
+  assert.deepEqual(store.snapshot(), {
+    availability: undefined,
+    error: 'broker unreachable',
+    reading: false,
+    answeredAt: undefined,
+  });
+
+  // A failure does not stop the clock: the store tries again an interval later.
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 2);
+  await broker.last().answer(WORK);
+  const answeredAt = time.now();
+  assert.deepEqual(store.snapshot(), { availability: WORK, error: undefined, reading: false, answeredAt });
+
+  await time.advance(INTERVAL);
+  await broker.last().fail(new Error('usage read timed out'));
+  assert.deepEqual(store.snapshot(), { availability: WORK, error: 'usage read timed out', reading: false, answeredAt });
+
+  await time.advance(INTERVAL);
+  await broker.last().answer(LATER);
+  assert.equal(store.snapshot().error, undefined);
+  assert.equal(store.snapshot().availability, LATER);
+  page.leave();
+});
+
+test('the snapshot object is the same between changes and new after each change', async () => {
+  const { time, broker, store } = setup();
+  const idle = store.snapshot();
+  assert.equal(store.snapshot(), idle);
+
+  const page = listen(store);
+  const asking = store.snapshot();
+  assert.notEqual(asking, idle, 'a read started');
+  assert.equal(page.calls(), 1, 'the listener hears of each change');
+  assert.equal(idle.reading, false, 'an old snapshot never changes');
+
+  const other = listen(store);
+  await time.advance(SECOND);
+  assert.equal(store.snapshot(), asking, 'a new listener and the passing time change nothing');
+  assert.equal(page.calls(), 1);
+
+  await broker.last().answer(WORK);
+  const answered = store.snapshot();
+  assert.notEqual(answered, asking);
+  assert.equal(answered, store.snapshot());
+  assert.equal(page.calls(), 2);
+  assert.equal(other.calls(), 1);
+
+  other.leave();
+  await time.advance(INTERVAL);
+  const again = store.snapshot();
+  assert.notEqual(again, answered);
+  assert.equal(page.calls(), 3);
+  assert.equal(other.calls(), 1, 'a listener that left hears nothing');
+
+  await broker.last().fail(new Error('broker unreachable'));
+  assert.notEqual(store.snapshot(), again);
+  assert.equal(page.calls(), 4);
+  page.leave();
+});
+
+test('leaving twice does not stop the reads for the listeners that stay', async () => {
+  const { time, broker, store } = setup();
+  // Two subscriptions with one callback count as two, as two components would.
+  const hear = () => {};
+  const leaveFirst = store.subscribe(hear);
+  store.subscribe(hear);
+  const other = listen(store);
+  await broker.last().answer(WORK);
+
+  leaveFirst();
+  leaveFirst();
+  other.leave();
+  other.leave();
+  await time.advance(INTERVAL);
+  assert.equal(broker.asks.length, 2, 'the second subscription still listens');
+  await broker.last().answer(LATER);
+});
+
 test('two ports have two stores; the same port has one', () => {
   const one = slowBroker().port;
   const two = slowBroker().port;
