@@ -135,6 +135,59 @@ pre {
   overflow: auto;
 }
 
+/* The page on the left, the app sidebar on the right. Each scrolls on its own, so a long page
+   does not push the usage out of sight. The editor has no sidebar and keeps .main as above. */
+.main.with-sidebar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.main-column {
+  min-height: 0;
+  overflow: auto;
+}
+
+.app-sidebar {
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sidebar-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* A page with no form: the usage goes to the top, with no gap above it. */
+.sidebar-slot:empty {
+  display: none;
+}
+
+/* Too narrow for two columns: the sidebar goes under the page and the whole area scrolls. */
+@media (max-width: 900px) {
+  .main.with-sidebar {
+    display: block;
+    overflow: auto;
+  }
+
+  .main-column,
+  .app-sidebar {
+    overflow: visible;
+  }
+
+  .app-sidebar {
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+}
+
 .page {
   padding: 16px;
 }
@@ -773,11 +826,7 @@ tr.row-link.row-active > th {
   fill: var(--danger);
 }
 
-/* Account usage (Runs page) ---------------------------------------------- */
-
-.usage-panel {
-  margin-bottom: 12px;
-}
+/* Account usage (app sidebar) -------------------------------------------- */
 
 .usage-head {
   display: flex;
@@ -789,22 +838,20 @@ tr.row-link.row-active > th {
   margin: 0;
 }
 
-/* One grid for every account, so the bars start in one column. */
+/* The sidebar is narrow: each account's name on a line of its own, its windows one per line under it. */
 .usage-accounts {
   list-style: none;
   margin: 8px 0 0;
   padding: 0;
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 6px 16px;
-  align-items: baseline;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .usage-account {
-  display: grid;
-  grid-column: 1 / -1;
-  grid-template-columns: subgrid;
-  align-items: baseline;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .usage-account-name {
@@ -816,14 +863,16 @@ tr.row-link.row-active > th {
   margin: 0;
   padding: 0;
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 20px;
+  flex-direction: column;
+  gap: 2px;
 }
 
+/* Each part stays on one line; a part that does not fit (the reset time) wraps under the bar. */
 .usage-window {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 0 6px;
   white-space: nowrap;
 }
 
@@ -867,11 +916,6 @@ tr.row-link.row-active > th {
 .usage-unavailable {
   color: var(--warn);
   font-size: 12px;
-}
-
-/* Under the account's bars, on a row of its own. */
-.usage-unavailable {
-  grid-column: 2;
 }
 
 /* Run detail ------------------------------------------------------------- */
