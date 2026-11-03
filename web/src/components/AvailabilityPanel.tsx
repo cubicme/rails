@@ -130,12 +130,12 @@ function clampPercent(percent: number): number {
   return Number.isNaN(percent) ? 0 : Math.min(100, Math.max(0, percent));
 }
 
-/** "~2h" (the window resets in about 2 hours), "now"; undefined when the provider gave no readable time. */
+/** "~ 2h" (the window resets in about 2 hours), "now"; undefined when the provider gave no readable time. */
 function resetLabel(resetsAt: string | undefined, now: number): string | undefined {
   if (!resetsAt) return undefined;
   const left = compactDuration(Date.parse(resetsAt) - now);
   if (!left) return undefined;
-  return left === 'now' ? 'now' : `~${left}`;
+  return left === 'now' ? 'now' : `~ ${left}`;
 }
 
 /** The catalog's order; accounts the catalog does not know come last, in the order given. */

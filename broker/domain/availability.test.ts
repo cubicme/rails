@@ -26,9 +26,9 @@ test('an exhausted window without a model scope exhausts the account for every m
 });
 
 test('an exhausted scoped window exhausts only the model with that label, whatever the case', () => {
-  const account = availabilityOf('claude-work', { windows: [exhaustedWindow({ label: 'Week (Fable)', scopeModel: 'FABLE' })] });
+  const account = availabilityOf('claude-work', { windows: [exhaustedWindow({ label: 'Fable', scopeModel: 'FABLE' })] });
 
-  assert.equal(exhaustedFor(account, fable), 'Week (Fable) is exhausted');
+  assert.equal(exhaustedFor(account, fable), 'Fable is exhausted');
   assert.equal(exhaustedFor(account, opus), undefined);
 });
 
@@ -39,7 +39,7 @@ test('every exhausted window that applies is named in the reason', () => {
 
   assert.equal(
     exhaustedFor(account, fable),
-    'Session is exhausted, Week (Fable) is exhausted until 2026-11-05T00:00:00.000Z, Week is exhausted',
+    'Session is exhausted, Fable is exhausted until 2026-11-05T00:00:00.000Z, Week is exhausted',
   );
 });
 

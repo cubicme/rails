@@ -5,7 +5,7 @@ import { useAvailability } from '../hooks/useAvailability';
 import { useCatalog } from '../hooks/useCatalog';
 import { AvailabilityPanel } from './AvailabilityPanel';
 
-/** Often enough for a "~1m" reset label to stay right; the labels never show seconds. */
+/** Often enough for a "~ 1m" reset label to stay right; the labels never show seconds. */
 const TICK_MS = 30_000;
 
 export function AccountUsage() {

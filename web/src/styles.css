@@ -872,7 +872,7 @@ tr.row-link.row-active > th {
 .usage-window {
   display: flex;
   align-items: baseline;
-  gap: 0 6px;
+  gap: 0 4px;
   white-space: nowrap;
 }
 
@@ -910,7 +910,7 @@ tr.row-link.row-active > th {
   flex: none;
   font-family: var(--mono);
   font-size: 12px;
-  min-width: 4ch;
+  min-width: 3ch;
   text-align: right;
 }
 

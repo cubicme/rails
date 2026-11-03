@@ -103,7 +103,7 @@ test('a fable step gets none when only the Fable week is exhausted, while an opu
 
   const fable = decide({ model: 'fable' }, fableOut);
   assert.equal(picked(fable), 'none');
-  assert.match(reasonOf(fable), /claude-work: Week \(Fable\) is exhausted/);
+  assert.match(reasonOf(fable), /claude-work: Fable is exhausted/);
 
   assert.equal(picked(decide({ model: 'opus' }, fableOut)), 'claude on claude-work');
 });

@@ -79,12 +79,12 @@ test('the panel shows one bar per window per account, in catalog order, with the
     {
       name: 'Claude (work)',
       windows: [
-        ['Session', '▓▓▓▓░░░░░░', '40%', '~2h'],
-        ['Week', '▓▓▓▓▓▓▓░░░', '72%', '~4d'],
+        ['Session', '▓▓▓▓░░░░░░', '40%', '~ 2h'],
+        ['Week', '▓▓▓▓▓▓▓░░░', '72%', '~ 4d'],
       ],
     },
-    { name: 'Claude (personal)', windows: [['Session', '▓░░░░░░░░░', '5%', '~45m']] },
-    { name: 'ChatGPT', windows: [['Week', '▓▓▓▓▓▓▓▓▓░', '90%', '~4d']] },
+    { name: 'Claude (personal)', windows: [['Session', '▓░░░░░░░░░', '5%', '~ 45m']] },
+    { name: 'ChatGPT', windows: [['Week', '▓▓▓▓▓▓▓▓▓░', '90%', '~ 4d']] },
     { name: 'spare', windows: [['Session', '░░░░░░░░░░', '0%', undefined]] },
   ]);
 
@@ -98,7 +98,7 @@ test('the panel shows one bar per window per account, in catalog order, with the
 test('an exhausted window is marked, and a scoped window keeps its model label', () => {
   const fable: UsageWindow = {
     kind: 'weekly_scoped',
-    label: 'Week (Fable)',
+    label: 'Fable',
     percent: 100,
     severity: 'critical',
     exhausted: true,
@@ -112,7 +112,7 @@ test('an exhausted window is marked, and a scoped window keeps its model label',
     [
       ['Session', false, undefined],
       ['Week', false, undefined],
-      ['Week (Fable)', true, 'exhausted'],
+      ['Fable', true, 'exhausted'],
     ],
   );
   assert.ok(windows[1].classList.contains('severity-warning'), 'the bar takes the severity for its colour');

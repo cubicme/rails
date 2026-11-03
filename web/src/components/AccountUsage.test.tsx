@@ -62,7 +62,7 @@ test('the reset time counts down on its own clock, with no new read of the broke
 
   const reset = () => container.querySelector('.usage-reset')?.textContent;
   await waitFor(() => reset(), 'the reset time');
-  assert.equal(reset(), '~1m');
+  assert.equal(reset(), '~ 1m');
 
   // The window resets while nothing else on the page changes.
   clock += 91_000;
