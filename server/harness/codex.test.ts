@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
-import { CODEX_ACCOUNT_VARIABLES, extractCodexFailure, extractCodexTokenUsage } from './codex';
+import { CODEX_ACCOUNT_VARIABLES, extractCodexFailure, extractCodexSessionTokens } from './codex';
 import { createHarnessAdapters } from './index';
 
 let tmp: string;
@@ -192,35 +192,40 @@ describe('codex capacity failures', () => {
   });
 });
 
-describe('codex token usage', () => {
-  it('the codex token usage is read from the last turn.completed; a failed turn reads as unknown', async () => {
-    const completed = (usage: unknown) => JSON.stringify({ type: 'turn.completed', usage });
+describe('codex session tokens', () => {
+  const lines = (...events: unknown[]) => events.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n');
+  const completed = (usage: unknown) => ({ type: 'turn.completed', usage });
+
+  it('a codex log counts the last turn.completed: the thread total, input with the cached part in it', async () => {
+    // Cut from a real `codex exec --json` log (codex-cli 0.166.0) that reports all five usage keys.
     await writeFile(
       inv.logFile,
-      [
+      lines(
         'Reading prompt from stdin...',
-        JSON.stringify({ type: 'thread.started', thread_id: '01a15ea2-7c3e-4b5d' }),
-        JSON.stringify({ type: 'turn.started' }),
-        completed({ input_tokens: 10, cached_input_tokens: 0, output_tokens: 3 }),
-        JSON.stringify({ type: 'turn.started' }),
-        JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', aggregated_output: completed({ input_tokens: 1, output_tokens: 1 }) } }),
-        completed({ input_tokens: 24763, cached_input_tokens: 24448, output_tokens: 122 }),
+        { type: 'thread.started', thread_id: '01a19ed1-63f3-7be3-91c7-f34687888fa2' },
+        { type: 'turn.started' },
+        { type: 'item.completed', item: { id: 'item_0', type: 'command_execution', aggregated_output: JSON.stringify(completed({ input_tokens: 1, output_tokens: 1 })) } },
+        completed({ input_tokens: 3292654, cached_input_tokens: 3178880, cache_write_input_tokens: 0, output_tokens: 10847, reasoning_output_tokens: 1528 }),
         '{"type":"turn.compl',
-      ].join('\n'),
+      ),
     );
-    // input_tokens already include the cached ones.
-    assert.deepEqual(await codex.readSessionTokens?.(inv), { input: 24763, output: 122, cached: 24448 });
-    assert.deepEqual(extractCodexTokenUsage(completed({ input_tokens: 7, output_tokens: 2 })), { input: 7, output: 2 });
+    assert.deepEqual(await codex.readSessionTokens?.(inv), { input: 3292654, output: 10847, cached: 3178880, cacheWrite: 0 });
+    // Older codex: no cache keys; several turns in one log: the last one is the thread total.
+    assert.deepEqual(extractCodexSessionTokens(lines(completed({ input_tokens: 10, output_tokens: 3 }), completed({ input_tokens: 7, output_tokens: 2 }))), { input: 7, output: 2 });
+  });
 
-    const failedTurn = [
-      JSON.stringify({ type: 'thread.started', thread_id: 't' }),
-      JSON.stringify({ type: 'turn.started' }),
-      JSON.stringify({ type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } }),
-    ].join('\n');
-    await writeFile(inv.logFile, failedTurn);
+  it('a log that ends in turn.failed, a turn without usable counts and a missing log have no counts', async () => {
+    // Cut from a real capacity failure: the turn fails before any turn.completed.
+    const failed = lines(
+      { type: 'thread.started', thread_id: '01a19b07-309c-7393-8528-fc1eba6a03c1' },
+      { type: 'turn.started' },
+      { type: 'error', message: 'Selected model is at capacity. Please try a different model.' },
+      { type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } },
+    );
+    await writeFile(inv.logFile, failed);
     assert.equal(await codex.readSessionTokens?.(inv), undefined);
-    for (const log of ['plain text', completed(undefined), completed({ input_tokens: -1, output_tokens: 2 }), completed({ output_tokens: 2 }), '']) {
-      assert.equal(extractCodexTokenUsage(log), undefined, log);
+    for (const log of ['plain text', lines(completed(undefined)), lines(completed({ input_tokens: -1, output_tokens: 2 })), lines(completed({ output_tokens: 2 })), '']) {
+      assert.equal(extractCodexSessionTokens(log), undefined, log);
     }
     await rm(inv.logFile);
     assert.equal(await codex.readSessionTokens?.(inv), undefined);

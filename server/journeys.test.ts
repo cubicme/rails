@@ -22,7 +22,7 @@ import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
-import type { AssignmentRecord } from '../shared/broker';
+import type { AssignmentRecord, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { createBrokerClient } from './brokerClient';
@@ -268,6 +268,14 @@ function always(id: string, from: string, to: string) {
   return { id, from, to, rule: { kind: 'always' } };
 }
 
+/**
+ * What the broker keeps of an attempt's counts: its report validation (broker/infra/http.ts) drops
+ * `cacheWrite`. Remove this once the broker keeps it (wave 9.2), and compare the full counts.
+ */
+function keptByBroker({ cacheWrite: _dropped, ...kept }: TokenUsage): TokenUsage {
+  return kept;
+}
+
 test('journey: a capacity retry persists its deadline, respects Pause, and resumes the Codex session on the same login', async (t) => {
   let time = Date.now();
   const h = await app(t, { now: () => time });
@@ -363,13 +371,13 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
       ['implement', 'codex', 'chatgpt', 'gpt-6-astra', 'high', 'succeeded'],
     ],
   );
-  assert.deepEqual(finished.history.map((r) => r.tokens), [{ input: 1000, output: 40, cached: 900 }, { input: 500, output: 70, cached: 200 }]);
+  assert.deepEqual(finished.history.map((r) => r.tokens), [{ input: 1000, output: 40, cached: 900, cacheWrite: 90 }, { input: 500, output: 70, cached: 200 }]);
 
   const records = await reported(2);
   assert.deepEqual(
     records.map((r) => [r.key, r.assignment.kind === 'runner' ? r.assignment.runner.assignmentId : '', r.report?.status, r.report?.exitCode, r.report?.tokens]),
     [
-      [`${run.id}/0`, finished.history[0].runner?.assignmentId, 'succeeded', 0, { input: 1000, output: 40, cached: 900 }],
+      [`${run.id}/0`, finished.history[0].runner?.assignmentId, 'succeeded', 0, keptByBroker({ input: 1000, output: 40, cached: 900, cacheWrite: 90 })],
       [`${run.id}/1`, finished.history[1].runner?.assignmentId, 'succeeded', 0, { input: 500, output: 70, cached: 200 }],
     ],
   );
