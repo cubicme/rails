@@ -2,7 +2,7 @@
 // Mounted at /broker by broker/index.ts, which installs express.json() and `brokerErrorHandler`.
 //
 // What it checks itself: the shape of the HTTP input (a JSON object body, `refresh`, `limit`, the
-// AttemptReport). The runner request is checked by the service, whose InvalidRequest becomes
+// AttemptReport, the cost range). The runner request is checked by the service, whose InvalidRequest becomes
 // 400 { error, problems }. Errors are always { error, problems? }.
 //
 // Responses carry only the contract's fields. The service builds runners, records and the catalog
@@ -110,6 +110,7 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 /** An ISO 8601 date and time with a zone, as `Date.toISOString()` writes it. */
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_HINT = 'an ISO date and time, such as 2026-11-02T09:30:00.000Z';
 
 function isObject(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -121,6 +122,10 @@ function oneOf<T extends string>(list: readonly T[], value: unknown): value is T
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isIsoTime(value: unknown): value is string {
+  return typeof value === 'string' && ISO_TIME.test(value) && !Number.isNaN(Date.parse(value));
 }
 
 function requireObjectBody(body: unknown): Json {
@@ -145,6 +150,24 @@ function parseLimit(value: unknown): number {
 }
 
 /**
+ * `?since=<iso>&until=<iso>`, every problem at once. `until` defaults to now. Both come back in
+ * `toISOString()` form, so a time with an offset names the same instant in the answer.
+ */
+function parseRange(since: unknown, until: unknown): { since: string; until: string } {
+  const problems: string[] = [];
+  if (since === undefined) problems.push(`since is missing (${ISO_HINT})`);
+  else if (!isIsoTime(since)) problems.push(`since must be ${ISO_HINT}`);
+  if (until !== undefined && !isIsoTime(until)) problems.push(`until must be ${ISO_HINT}`);
+  if (problems.length === 0) {
+    const from = new Date(since as string);
+    const to = until === undefined ? new Date() : new Date(until as string);
+    if (from < to) return { since: from.toISOString(), until: to.toISOString() };
+    problems.push('since must be before until');
+  }
+  throw new HttpError(400, `Invalid cost range: ${problems.join('; ')}`, problems);
+}
+
+/**
  * The report's shape, every problem at once. Returns only the contract's fields: anything else a
  * client sends is dropped, the way the service drops unknown fields of a runner request.
  */
@@ -166,17 +189,17 @@ function parseReport(body: unknown): AttemptReport {
   }
 
   if (tokens !== undefined) {
-    if (!isObject(tokens)) problems.push('tokens must be { input, output, cached? } when given');
+    if (!isObject(tokens)) problems.push('tokens must be { input, output, cached?, cacheWrite? } when given');
     else {
       if (!isCount(tokens.input)) problems.push('tokens.input must be a number >= 0');
       if (!isCount(tokens.output)) problems.push('tokens.output must be a number >= 0');
-      if (tokens.cached !== undefined && !isCount(tokens.cached)) problems.push('tokens.cached must be a number >= 0 when given');
+      for (const part of ['cached', 'cacheWrite'] as const) {
+        if (tokens[part] !== undefined && !isCount(tokens[part])) problems.push(`tokens.${part} must be a number >= 0 when given`);
+      }
     }
   }
 
-  if (typeof finishedAt !== 'string' || !ISO_TIME.test(finishedAt) || Number.isNaN(Date.parse(finishedAt))) {
-    problems.push('finishedAt must be an ISO date and time, such as 2026-11-02T09:30:00.000Z');
-  }
+  if (!isIsoTime(finishedAt)) problems.push(`finishedAt must be ${ISO_HINT}`);
 
   if (problems.length > 0) throw new HttpError(400, `Invalid attempt report: ${problems.join('; ')}`, problems);
 
@@ -195,6 +218,7 @@ function parseReport(body: unknown): AttemptReport {
 function tokenCounts(tokens: Json): TokenUsage {
   const counts: TokenUsage = { input: tokens.input as number, output: tokens.output as number };
   if (tokens.cached !== undefined) counts.cached = tokens.cached as number;
+  if (tokens.cacheWrite !== undefined) counts.cacheWrite = tokens.cacheWrite as number;
   return counts;
 }
 
@@ -270,6 +294,10 @@ export function createBrokerRouter(service: BrokerService): Router {
 
   router.get('/assignments', wrap(async (req, res) => {
     res.json(await service.assignments(parseLimit(req.query.limit)));
+  }));
+
+  router.get('/costs', wrap(async (req, res) => {
+    res.json(await service.costs(parseRange(req.query.since, req.query.until)));
   }));
 
   router.use((req, res) => {
