@@ -278,9 +278,15 @@ export class MemoryAssignmentStore implements AssignmentStore {
     return structuredClone([...this.records].reverse().slice(0, Math.max(0, limit)));
   }
 
+  /** Compares instants, like the sqlite store: an offset or missing milliseconds do not matter. */
   async reportedBetween(since: string, until: string): Promise<AssignmentRecord[]> {
+    const from = Date.parse(since);
+    const to = Date.parse(until);
     return structuredClone(
-      this.records.filter((r) => r.report !== undefined && r.report.finishedAt >= since && r.report.finishedAt < until),
+      this.records.filter((r) => {
+        const at = r.report ? Date.parse(r.report.finishedAt) : NaN;
+        return at >= from && at < to;
+      }),
     );
   }
 }

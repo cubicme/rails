@@ -204,6 +204,42 @@ function behavesLikeAnAssignmentStore(name: string, make: () => AssignmentStore)
       assert.deepEqual(await store.list(0), []);
       assert.deepEqual(await store.list(-1), []);
     });
+
+    test('reportedBetween finds the reports that finished in [since, until), whatever their status', async () => {
+      const store = make();
+      const at = (key: string, id: string, report: AttemptReport) => store.add(runnerRecord(key, id)).then(() => store.setReport(id, report));
+      await at('run-1/0', 'a-1', { ...SUCCEEDED, finishedAt: '2026-11-02T09:00:00.000Z' });
+      await at('run-2/0', 'a-2', { ...FAILED, finishedAt: '2026-11-02T09:59:59.999Z' });
+      await at('run-3/0', 'a-3', { ...SUCCEEDED, finishedAt: '2026-11-02T10:00:00.000Z' });
+      await at('run-4/0', 'a-4', { ...SUCCEEDED, finishedAt: '2026-11-02T08:59:59.999Z' });
+      await store.add(runnerRecord('run-5/0', 'a-5'));
+      await store.add(noneRecord('run-6/0'));
+
+      const found = await store.reportedBetween('2026-11-02T09:00:00.000Z', '2026-11-02T10:00:00.000Z');
+
+      assert.deepEqual(found.map((r) => r.key).sort(), ['run-1/0', 'run-2/0']);
+      assert.deepEqual(found.find((r) => r.key === 'run-2/0'), {
+        ...runnerRecord('run-2/0', 'a-2'),
+        report: { ...FAILED, finishedAt: '2026-11-02T09:59:59.999Z' },
+      });
+      assert.deepEqual(await store.reportedBetween('2026-11-02T10:00:00.000Z', '2026-11-02T10:00:00.000Z'), []);
+    });
+
+    test('reportedBetween compares instants, not text: an offset or a time without milliseconds lands where it belongs', async () => {
+      const store = make();
+      const at = (key: string, id: string, finishedAt: string) =>
+        store.add(runnerRecord(key, id)).then(() => store.setReport(id, { ...SUCCEEDED, finishedAt }));
+      await at('run-1/0', 'a-1', '2026-11-02T13:30:00+04:00'); // 09:30Z: in
+      await at('run-2/0', 'a-2', '2026-11-02T09:00:00Z'); // since itself: in
+      await at('run-3/0', 'a-3', '2026-11-02T06:30:00-03:00'); // 09:30Z: in
+      await at('run-4/0', 'a-4', '2026-11-02T10:00Z'); // until itself: out
+      await at('run-5/0', 'a-5', '2026-11-02T10:30:00.000+04:00'); // 06:30Z: out, though its text sorts in
+
+      const keys = async (since: string, until: string) => (await store.reportedBetween(since, until)).map((r) => r.key).sort();
+
+      assert.deepEqual(await keys('2026-11-02T09:00:00.000Z', '2026-11-02T10:00:00.000Z'), ['run-1/0', 'run-2/0', 'run-3/0']);
+      assert.deepEqual(await keys('2026-11-02T13:00:00+04:00', '2026-11-02T14:00+04:00'), ['run-1/0', 'run-2/0', 'run-3/0']);
+    });
   });
 }
 
