@@ -38,6 +38,15 @@ export function isGateway(kind: StepKind): kind is GatewayKind {
   return kind === 'split' || kind === 'join';
 }
 
+/**
+ * The gateway as saved: it runs nothing, so it carries a blank model, dispatch and script and no
+ * effort, personal or needs, whatever the input held. Bindings are not added here; validation
+ * reports a gateway that binds.
+ */
+export function gatewayStep({ id, name, kind, position }: Pick<Step, 'id' | 'name' | 'kind' | 'position'>): Step {
+  return { id, name, kind, model: '', dispatch: '', script: '', position };
+}
+
 /** Fields a step of this kind reads: agent steps everything but script; script steps only script; gateways none. */
 export function bindableFields(kind: StepKind): BindableStepField[] {
   if (isGateway(kind)) return [];

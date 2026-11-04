@@ -3,7 +3,7 @@
 import type { Connection, Edge as FlowEdge, Node as FlowNode, XYPosition } from '@xyflow/react';
 import type { WorkflowInput } from '../../../shared/api';
 import type { Catalog } from '../../../shared/broker';
-import { isGateway } from '../../../shared/variables';
+import { gatewayStep, isGateway } from '../../../shared/variables';
 import type {
   Capability,
   Edge,
@@ -136,7 +136,7 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 export function nodeToStep(node: StepNode): Step {
   if (isGateway(node.data.kind)) {
     const { name, kind } = node.data;
-    return { id: node.id, name, kind, model: '', dispatch: '', script: '', position: roundedPosition(node) };
+    return gatewayStep({ id: node.id, name, kind, position: roundedPosition(node) });
   }
   const { effort, personal, ask, needs } = node.data;
   const bindings = boundFields(node.data.bindings);

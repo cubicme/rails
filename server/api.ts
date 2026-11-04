@@ -42,6 +42,7 @@ import type {
   Workflow,
 } from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
+import { gatewayStep, isGateway } from '../shared/variables';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 
@@ -290,13 +291,18 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     problems.push(`${at}.position must be an object with numeric x and y`);
   }
   if (problems.length > before) return undefined;
-  const pos = position as { x: number; y: number };
+  const pos = { x: (position as { x: number }).x, y: (position as { y: number }).y };
+  const kind = raw.kind as StepKind;
+  const name = (raw.name as string).trim();
+  if (isGateway(kind)) {
+    return { ...gatewayStep({ id: raw.id as string, name, kind, position: pos }), ...(bindings && { bindings }) };
+  }
   // kind, model, effort and needs are only known to be strings here; validateWorkflow rejects unknown ones.
   // The model of a script step is ignored, so it may be blank; Step always carries the key.
   return {
     id: raw.id as string,
-    name: (raw.name as string).trim(),
-    kind: raw.kind as StepKind,
+    name,
+    kind,
     model: model ?? '',
     ...(effort !== undefined && { effort: effort as Effort }),
     ...(personal !== undefined && { personal }),
@@ -305,7 +311,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     dispatch: raw.dispatch as string,
     script: raw.script as string,
     ...(bindings && { bindings }),
-    position: { x: pos.x, y: pos.y },
+    position: pos,
   };
 }
 

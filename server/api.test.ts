@@ -707,6 +707,36 @@ test('workflows: a workflow with a split and a join saves and reads back with it
   assert.ok(refused.body.problems.includes('"Split" is a split; every edge from it must be "always".'), refused.text);
 });
 
+test('workflows: POST and PUT store a gateway without execution fields, whatever the input held; a gateway that binds is refused', async (t) => {
+  const { call } = await setup(t);
+  const gatewayExtras = { model: 'ghost', effort: 'bogus', personal: true, needs: ['bogus'], dispatch: 'execute this', script: 'exit 9' };
+  const step = (id: string, name: string, kind: string, extra: object = {}) => ({
+    id, name, kind, model: '', dispatch: '', script: '', position: { x: 1, y: 2 }, ...extra,
+  });
+  const agent = (id: string) => step(id, id.toUpperCase(), 'agent', { model: 'opus', dispatch: `Do ${id}.` });
+  const edge = (from: string, to: string) => ({ id: `${from}-${to}`, from, to, rule: { kind: 'always' } });
+  const input = {
+    name: 'Gateways',
+    initialStepId: 'plan',
+    steps: [agent('plan'), step('split', 'Split', 'split', gatewayExtras), agent('a'), agent('b'), step('join', 'Join', 'join', gatewayExtras), agent('solve')],
+    edges: [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+  };
+  const created = await call<Workflow>('POST', '/workflows', input);
+  assert.equal(created.status, 201, created.text);
+  const stored = (await call<Workflow>('GET', `/workflows/${created.body.id}`)).body;
+  assert.deepEqual([stored.steps[1], stored.steps[4]], [step('split', 'Split', 'split'), step('join', 'Join', 'join')]);
+
+  const updated = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...input, id: created.body.id });
+  assert.equal(updated.status, 200, updated.text);
+  const restored = (await call<Workflow>('GET', `/workflows/${created.body.id}`)).body;
+  assert.deepEqual([restored.steps[1], restored.steps[4]], [step('split', 'Split', 'split'), step('join', 'Join', 'join')]);
+
+  const binding = { ...input, steps: input.steps.map((s) => (s.id === 'split' ? { ...s, bindings: { model: 'm' } } : s)) };
+  const refused = await call('POST', '/workflows', binding);
+  assert.equal(refused.status, 400);
+  assert.ok(refused.body.problems.includes('"Split" is a split and binds nothing; remove its bindings.'), refused.text);
+});
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
