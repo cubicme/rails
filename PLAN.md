@@ -1707,7 +1707,8 @@ target. `protocolFor`, `composePrompt`, `renderPrompt`, `parseReport`, `applyRep
 3. **Dispatch** pending entries in order while `!pauseRequested`, the run has not ended, and fewer than
    `maxParallel` records are running. An entry whose `retry.notBefore` is in the future is skipped and does
    not block the others. The entry leaves `run.pending` when its dispatch starts. `maxStepsPerRun` is
-   checked per dispatch: over the limit, `failRun(run, 'step limit reached')`.
+   checked per dispatch: over the limit, `failRun(run, 'step limit reached')`. A `none` record takes no
+   running slot, so one tick's attempts are bounded by the remaining `maxStepsPerRun`, not by `maxParallel`.
    - **agent or script entry:** today's `dispatch`, reading `answer` and `retry` from the entry. The record
      gets `from: entry.from`. The prompt's previous step is `previousOf(run, entry)`. A `none` answer
      pushes the failed record (with `from`) and goes through step 2 like any finished record (the error
@@ -1796,7 +1797,7 @@ record before `retry ? (failed.retry?.of ?? failed.index) : history.length`.
 | Prompt "Previous step" | `previousOf`: last finished record (engine.ts:346) | `previousOf(run, entry)`: the record at `from`, through splits (C2) | engine dispatch -> fsm.composePrompt -> `<stepDir>/prompt.md` |
 | Join message | — | branch records' message files in `<runDir>/artifacts` (disk), written to `<index>-<slug>.md` there | engine gateway dispatch |
 | `maxParallel` | — | config.json via `loadConfig` at server start | engine |
-| Runner requests | POST to the broker, one per dispatch, key `<runId>/<index>` | unchanged route and key; up to `maxParallel` per run per tick, one after another | brokerClient |
+| Runner requests | POST to the broker, one per dispatch, key `<runId>/<index>` | unchanged route and key; one per agent dispatch, one after another; per tick up to the remaining `maxStepsPerRun` (see the tick budget) | brokerClient |
 | tmux windows | `executor.runStep`, one per dispatch | unchanged; several per tick in the run's one session | executor |
 | `onRequest` hook | once for the open request after a changed tick | once per request raised in the tick | engine `announce` |
 | Stored run shape | `data/runs/<id>/run.json`, migrated at read (store.ts:125-139) | + the round-10 migration; written back once per old run | store, migrations.ts |
@@ -1830,7 +1831,7 @@ Every value has a source; nothing needs a new route.
 
 | Function, route or hook (changed) | Callers | How it fires |
 |---|---|---|
-| `advance` / `tickRun` / `tickAll` / `tick` (engine.ts:605-719) | server/index.ts:43 (`setInterval(tick, tickMs)`, plus one tick at listen); tests | **timer, every 2000 ms** (`tickMs`, config.json:3); an overlapping call joins the pass in flight |
+| `advance` / `tickRun` / `tickAll` / `tick` (engine.ts:605-719) | server/index.ts:43 (`setInterval(tick, tickMs)`, plus one tick at listen); tests | **timer, every 2000 ms** (`tickMs`, config.json:3); an overlapping engine call joins the pass in flight; server/index.ts skips a timer tick while a pass runs |
 | `finishStep`, `dispatch`, `noRunner`, `endRun`, `previousOf`, `lastRunning`, `announce`, `failFromError` | inside the tick (above); `endRun` also from `decline` | timer; decline: user action |
 | `start` (POST /runs, api.ts:622-633) | StartRunForm, Re-run | user action |
 | `pause` / `resume` / `cancel` (POST /runs/:id/pause\|resume\|cancel, api.ts:635-648) | RunDetailPage buttons (`act`, RunDetailPage.tsx:66-77) | user action |
@@ -1852,15 +1853,20 @@ Every value has a source; nothing needs a new route.
 **Hottest path and its budget: the tick.** It fires every 2000 ms, lists and migrates every run file, and
 runs under each run's lock. Today it does, per active run, one exit-file read and at most one
 `tmux has-session` per pass, plus at most one dispatch. After: per active run, one exit-file read per running
-record (at most `maxParallel` = 4), still at most one `has-session`, and up to `maxParallel` dispatches. Each
+record (at most `maxParallel` = 4), still at most one `has-session`, and dispatches until `maxParallel`
+records run; attempts are bounded by the remaining `maxStepsPerRun` (tick step 3). Each
 dispatch costs what it costs today: a cached catalog, one runner request (10 s timeout,
 brokerClient.ts:14), file writes, one `tmux new-window`. A gateway costs a record and, for a join, one small
 file read per branch and one write. The extra work comes from the brief's own tick rules ("within one
 tick"); the alternative is at most one dispatch per run per tick, which starts B one tick (2 s) after A and
 breaks the first acceptance scenario. The 10 s timeout is per request, and a run's dispatches in one pass
 are awaited one after the other: a broker that answers each request just inside the timeout holds a run for
-up to `maxParallel` x 10 s (about 40 s at the default) in one pass, and the next runs in the pass wait. A
-broker timeout fails the run at the first timeout. The migration predicate is a few key checks per run.
+up to (remaining step budget) x 10 s in one pass. From an empty history at the defaults (`maxStepsPerRun` 30)
+that is about 300 s in the worst case (estimated, not measured). It needs an error-edge loop of agent steps the
+broker answers `none`; without `none` answers the bound is `maxParallel` x 10 s (about 40 s). Other runs in
+the pass and user actions under the run lock wait; timer ticks during the pass are skipped. A broker timeout
+fails the run at the first timeout. Before this round the same loop asked once per tick and reached the same
+step limit over 30 ticks; the Parallel scenario "an error-edge loop A <-> B" pins the one-tick bound. The migration predicate is a few key checks per run.
 An old run is written back once, on the first read after deploy (61 writes, once). The web polls read the same
 routes with the same cost: `currentStepNames` walks the history like `currentStepName` did.
 
@@ -1877,7 +1883,7 @@ routes with the same cost: `currentStepNames` walks the history like `currentSte
 
 | Read or write | When it fails | When it is slow | Log record | Next attempt |
 |---|---|---|---|---|
-| Several runner requests to the broker in one tick (network, loopback) | a refusal: run failed `broker refused step "X": ...`; unreachable: run failed with the client's error. Siblings stop (`run failed: <reason>`), the session is killed (C1); the run page shows the error banner | the run's lock is held up to the 10 s timeout; the run's other dispatches and the next runs in the pass wait; the UI shows the run as running | `[engine] run <id>: run failed: <reason>; marked <n> running step(s) failed` (C11); the client's own timeout text in `run.error` | none automatic; Re-run from the Runs tab |
+| Several runner requests to the broker in one tick (network, loopback) | a refusal: run failed `broker refused step "X": ...`; unreachable: run failed with the client's error. Siblings stop (`run failed: <reason>`), the session is killed (C1); the run page shows the error banner | the run's lock is held up to 10 s per request, up to the remaining `maxStepsPerRun` requests (tick budget); the run's other dispatches and the next runs in the pass wait; the UI shows the run as running | `[engine] run <id>: run failed: <reason>; marked <n> running step(s) failed` (C11); the client's own timeout text in `run.error` | none automatic; Re-run from the Runs tab |
 | Broker attempt reports for stopped siblings (`cancelled`) | nothing visible; best effort as today | not awaited | `[engine] run <id>: report for step <i> failed:` (engine.ts:332) | none (as today) |
 | tmux `new-window` for each parallel dispatch | run failed `could not start step: <tmux error>`; siblings stopped, session killed | each call has the executor's timeout; holds the run lock | the C11 line | Re-run |
 | tmux `kill-session` on a branch failure | records still marked failed; `run.error` gets `could not kill the run's session: ...` as cancel does; windows may keep running | holds the lock for the kill | the C11 line | kill by hand: `tmux kill-session -t wf-<id>` (shown by the attach command); the tick ignores failed runs |
@@ -2125,6 +2131,8 @@ open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pul
 - Given a branch ends on a step with no outgoing edges and no join waits, then the run is done once the other
   branch ends.
 - Given `maxParallel` is 1, then B is dispatched only after A finishes.
+- Given an error-edge loop A <-> B whose broker answer is always `none`, `maxParallel` 2 and `maxStepsPerRun` 7,
+  when one tick runs, then 7 runner requests and 7 failed records are made and the run fails `step limit reached`.
 - Given `maxParallel` is 1 and A sets `VARS: {"cwd": "<dir>"}`, then B runs in `<dir>` (decision 9).
 - Given A and B both set `x`, B finishing first, then `x` holds A's value (last writer wins).
 - Given A and B running and pause requested, then nothing new is dispatched; the run stays running until both

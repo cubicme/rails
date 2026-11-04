@@ -491,6 +491,24 @@ describe('engine and the broker', () => {
     assert.equal(r.history.length, 1);
   });
 
+  test('an error-edge loop of steps without a runner asks the broker up to the step budget in one tick', async () => {
+    // A step without a runner takes no running slot, so maxParallel does not bound the attempts of
+    // one tick; the remaining step budget does.
+    const h = await harness({ maxStepsPerRun: 7, maxParallel: 2 });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b', onError), edge('b', 'a', onError)]);
+    const run = await h.start(wf);
+    const reason = 'no room';
+    h.broker.decide = () => ({ kind: 'none', reason });
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(h.broker.requests.length, 7);
+    assert.equal(r.history.length, 7);
+    assert.ok(r.history.every((x) => x.status === 'failed' && x.error === `no runner: ${reason}`));
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'step limit reached');
+    assert.equal(h.executor.steps.length, 0);
+  });
+
   test("a step the broker refuses fails the run with the broker's message", async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a')], []);
