@@ -107,12 +107,14 @@ ASK: <question>           # instead of OUTCOME: wait for an answer, then continu
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary. Cancel kills the tmux session and cancels an open request.
-- A failed run has a Re-run button, on its row and on its page. It opens the Runs tab with
-  Start a run filled from that run: workflow, context, request and start variables. Nothing starts
-  until you press Start. Start uses the workflow as stored now; the form shows its current version.
+- Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
+  one on its page. It opens the Runs tab with Start a run filled from that run: workflow, context,
+  request and start variables. The start variables are the values the run started with, not values
+  its steps changed later. Nothing starts until you press Start; then a new run starts.
+  Start uses the workflow as stored now; the form shows its current version.
   Start variables the workflow no longer declares are left out, and new ones take their default.
   When the run's workflow or context was deleted, the form says so and picks the first one.
-  The failed run is not changed.
+  The source run is not changed, even when it is still running or waiting.
 - `maxStepsPerRun` in config.json stops runaway loops.
 
 ### Model capacity retries
