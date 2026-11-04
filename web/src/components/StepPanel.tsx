@@ -1,7 +1,8 @@
 import type { Catalog } from '../../../shared/broker';
+import { STEP_KINDS } from '../../../shared/types';
 import type { BindableStepField, StepKind, VariableDef } from '../../../shared/types';
 import { fittingHarnesses } from '../../../shared/validate';
-import { BINDING_TYPES, providerLabel } from '../../../shared/variables';
+import { BINDING_TYPES, isGateway, providerLabel } from '../../../shared/variables';
 import {
   bindableVariables,
   bindingValue,
@@ -13,6 +14,16 @@ import {
 } from '../flow/bindings';
 import { withNeed, type StepNode, type StepNodeData } from '../flow/convert';
 import { EMPTY_CATALOG } from '../hooks/useCatalog';
+
+/** What a gateway does, shown in place of the fields it does not have. */
+const GATEWAY_HELP = {
+  split: 'A split starts every outgoing step at once. Every edge from it is "always".',
+  join: 'A join waits until every incoming step has arrived, then writes one message with all of theirs.',
+} as const;
+
+/** Decision 9 of round 10: what parallel steps do to variables and the cwd. */
+const PARALLEL_HELP =
+  'Variables from parallel steps merge in the order they finish; the last one wins. A cwd a step sets applies to every later step, its parallel siblings too.';
 
 interface Props {
   node: StepNode;
@@ -76,12 +87,17 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
       <label className="field">
         <span>Kind</span>
         <select value={data.kind} onChange={(e) => onChange({ kind: e.target.value as StepKind })}>
-          <option value="agent">agent</option>
-          <option value="script">script</option>
+          {STEP_KINDS.map((kind) => (
+            <option key={kind} value={kind}>
+              {kind}
+            </option>
+          ))}
         </select>
       </label>
 
-      {data.kind === 'agent' ? (
+      {isGateway(data.kind) ? (
+        <p className="help gateway-help">{GATEWAY_HELP[data.kind]}</p>
+      ) : data.kind === 'agent' ? (
         <>
           <label className="field">
             {head('Model', 'model')}
@@ -212,6 +228,8 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
           </small>
         </label>
       )}
+
+      {!isGateway(data.kind) && <p className="help">{PARALLEL_HELP}</p>}
 
       <div className="panel-actions">
         <button type="button" onClick={onSetInitial} disabled={isInitial}>

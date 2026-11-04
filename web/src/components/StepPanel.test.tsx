@@ -107,6 +107,25 @@ test('a bound field has no extract button; a script step offers only its script'
   assert.deepEqual(extracted(render(opusWith({ kind: 'script' }))), ['a_script']);
 });
 
+test('a split or a join shows no model, effort, flag, dispatch or script field, only what it does', () => {
+  for (const [kind, help] of [['split', /starts every outgoing step at once/], ['join', /waits until every incoming step has arrived/]] as const) {
+    const html = render(opusWith({ kind }));
+    assert.match(html, help);
+    for (const field of ['Model', 'Effort', 'Personal', 'Interactive', 'Dispatch', 'Script']) {
+      assert.doesNotMatch(html, new RegExp(`>${field}`), `${kind} has no ${field}`);
+    }
+    assert.deepEqual(extracted(html), [], `${kind} binds nothing`);
+    assert.doesNotMatch(html, /parallel steps merge/);
+  }
+  assert.deepEqual(values(/<span>Kind<\/span><select[^>]*>(.*?)<\/select>/.exec(render(opus))?.[1] ?? ''), ['agent', 'script', 'split', 'join']);
+});
+
+test('an agent or script step says how variables and cwd behave with parallel steps', () => {
+  for (const node of [opus, opusWith({ kind: 'script' })]) {
+    assert.match(render(node), /Variables from parallel steps merge in the order they finish; the last one wins/);
+  }
+});
+
 /** The panel mounted with its node kept up to date, as the editor does; `step()` is the node as saved. */
 async function mount(
   start: StepNode,

@@ -12,6 +12,7 @@ import {
   makeRule,
   newStepNode,
   nextStepName,
+  nodeToStep,
   removeSteps,
   RULE_KINDS,
   ruleClass,
@@ -19,6 +20,7 @@ import {
   ruleOutcome,
   runStepStates,
   setEdgeRule,
+  stepToNode,
   updateNodeData,
   withNeed,
   workflowToFlow,
@@ -122,6 +124,25 @@ test('a new connection is always for the first edge of a step, then an outcome w
   // An error edge does not count: c only has one, so its next edge is always.
   assert.deepEqual(connectionToEdge(connect('c', 'b'), 'n3', edges)?.data?.rule, { kind: 'always' });
   assert.equal(connectionToEdge({ ...connect('a', 'b'), target: '' }, 'n4'), null);
+});
+
+test('every new edge of a split is always; an agent source still gets an outcome edge for its second one', () => {
+  const connect = (source: string, target: string) => ({ source, target, sourceHandle: null, targetHandle: null });
+  const { edges } = workflowToFlow(workflow);
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n1', edges, 'split')?.data?.rule, { kind: 'always' });
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n2', edges, 'agent')?.data?.rule, { kind: 'outcome', label: '' });
+});
+
+test('a gateway node is saved with a blank model, dispatch and script and no bindings, whatever it kept while edited', () => {
+  const node = stepToNode({
+    id: 'g', name: 'Split', kind: 'agent', model: 'opus', effort: 'max', personal: true, needs: ['interactive'],
+    dispatch: 'Do it.', script: 'echo', bindings: { model: 'm' }, position: { x: 1.4, y: 2.6 },
+  });
+  for (const kind of ['split', 'join'] as const) {
+    assert.deepEqual(nodeToStep({ ...node, data: { ...node.data, kind } }), {
+      id: 'g', name: 'Split', kind, model: '', dispatch: '', script: '', position: { x: 1, y: 3 },
+    });
+  }
 });
 
 test('a step names a model; a blank effort is the harness default and is not saved', () => {

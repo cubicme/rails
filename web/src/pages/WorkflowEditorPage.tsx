@@ -162,15 +162,16 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   const onConnect = useCallback(
     (connection: Connection) => {
       // Select the new transition so its rule can be set right away.
+      const sourceKind = nodes.find((n) => n.id === connection.source)?.data.kind;
       setEdges((es) => {
-        const edge = connectionToEdge(connection, newId(), es);
+        const edge = connectionToEdge(connection, newId(), es, sourceKind);
         if (!edge) return es;
         return [...es.map((e) => (e.selected ? { ...e, selected: false } : e)), { ...edge, selected: true }];
       });
       setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
       markDirty();
     },
-    [setEdges, setNodes, markDirty],
+    [nodes, setEdges, setNodes, markDirty],
   );
 
   // --- Toolbar and panel actions ------------------------------------------

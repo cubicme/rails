@@ -3,6 +3,7 @@
 import type { Connection, Edge as FlowEdge, Node as FlowNode, XYPosition } from '@xyflow/react';
 import type { WorkflowInput } from '../../../shared/api';
 import type { Catalog } from '../../../shared/broker';
+import { isGateway } from '../../../shared/variables';
 import type {
   Capability,
   Edge,
@@ -126,8 +127,17 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // React Flow -> Workflow
 // ---------------------------------------------------------------------------
 
-/** The saved step: a blank effort, a work step, a step that may ask and no needs are left out. */
+/**
+ * The saved step: a blank effort, a work step, a step that may ask and no needs are left out.
+ * A gateway (split, join)
+ * runs nothing, so it is saved with a blank model, dispatch and script and no bindings, whatever the
+ * node kept while it was edited as another kind.
+ */
 export function nodeToStep(node: StepNode): Step {
+  if (isGateway(node.data.kind)) {
+    const { name, kind } = node.data;
+    return { id: node.id, name, kind, model: '', dispatch: '', script: '', position: roundedPosition(node) };
+  }
   const { effort, personal, ask, needs } = node.data;
   const bindings = boundFields(node.data.bindings);
   return {
@@ -142,8 +152,12 @@ export function nodeToStep(node: StepNode): Step {
     dispatch: node.data.dispatch,
     script: node.data.script,
     ...(Object.keys(bindings).length > 0 && { bindings }),
-    position: { x: Math.round(node.position.x), y: Math.round(node.position.y) },
+    position: roundedPosition(node),
   };
+}
+
+function roundedPosition(node: StepNode): Step['position'] {
+  return { x: Math.round(node.position.x), y: Math.round(node.position.y) };
 }
 
 /** Bindings with a non-blank variable name, trimmed. */
@@ -240,18 +254,20 @@ export function withNeed(needs: Capability[], need: Capability, on: boolean): Ca
 
 /**
  * A new edge for a completed connection. A step's first non-error edge is `always`; a further
- * one starts as an outcome edge waiting for its label. Null for incomplete connections.
+ * one starts as an outcome edge waiting for its label. Every edge of a split is `always`.
+ * Null for incomplete connections.
  */
 export function connectionToEdge(
   connection: Connection,
   id: string,
   existing: TransitionEdge[] = [],
+  sourceKind?: StepKind,
 ): TransitionEdge | null {
   if (!connection.source || !connection.target) return null;
   const siblings = existing.filter(
     (e) => e.source === connection.source && e.data?.rule.kind !== 'error',
   );
-  const rule = siblings.length === 0 ? makeRule('always') : makeRule('outcome');
+  const rule = sourceKind === 'split' || siblings.length === 0 ? makeRule('always') : makeRule('outcome');
   return edgeToFlow({ id, from: connection.source, to: connection.target, rule });
 }
 
