@@ -270,11 +270,11 @@ describe('migrateRun', () => {
       variables: {},
       current: { vars, artifacts: [art0, art1] },
       status: 'running',
-      pendingStepId: null,
+      pending: [],
+      joins: {},
       pauseRequested: false,
       history,
       requests: [],
-      pendingAnswer: null,
       createdAt: T(0),
       updatedAt: T(6),
     };
@@ -361,34 +361,57 @@ describe('migrateRun', () => {
     assert.deepEqual(Object.keys(run).slice(5, 8), ['request', 'variables', 'current']);
   });
 
-  it('gives a round-4 run no requests and no pending answer, and leaves its records alone', async () => {
-    const round4 = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Record<string, unknown>;
-    delete round4.requests;
-    delete round4.pendingAnswer;
-    const before = structuredClone(round4);
-    const run = await migrateRun(round4, artifactsDir);
-    assert.notEqual(run, round4);
-    assert.deepEqual(round4, before, 'input not mutated');
-    assert.deepEqual(run.requests, []);
-    assert.equal(run.pendingAnswer, null);
-    assert.equal(run.history, round4.history, 'records are not touched');
-    assert.ok(run.history.every((rec) => !('driver' in rec)), 'driver stays absent when unknown');
+  /** A run as round 9 saved it: the single pending pointer instead of the pending list. */
+  async function round9Run(pointer: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const run = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Record<string, unknown>;
+    const { pending: _pending, joins: _joins, ...rest } = run;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rest)) {
+      out[k] = v;
+      if (k === 'status') Object.assign(out, { pendingStepId: null, pendingAnswer: null }, pointer);
+    }
+    return out;
+  }
+
+  it('turns a round-9 pending step with an answer into one pending entry, and leaves its records alone', async () => {
+    const old = await round9Run({ pendingStepId: 'review', pendingAnswer: 'q1' });
+    const before = structuredClone(old);
+    const run = await migrateRun(old, artifactsDir);
+    assert.notEqual(run, old);
+    assert.deepEqual(old, before, 'input not mutated');
+    assert.deepEqual(run.pending, [{ stepId: 'review', answer: 'q1' }]);
+    assert.deepEqual(run.joins, {});
+    for (const key of ['pendingStepId', 'pendingAnswer', 'pendingRetry']) assert.equal(key in run, false, key);
+    assert.equal(run.history, old.history, 'records are not touched');
     const keys = Object.keys(run);
-    assert.deepEqual(keys.slice(keys.indexOf('history'), keys.indexOf('history') + 3), ['history', 'requests', 'pendingAnswer']);
-
-    // Either field missing on its own is migrated too; the other one is kept.
-    const asked = { ...run, requests: [{ id: 'q1' }] } as Record<string, unknown>;
-    delete asked.pendingAnswer;
-    const migrated = await migrateRun(asked, artifactsDir);
-    assert.deepEqual(migrated.requests, [{ id: 'q1' }]);
-    assert.equal(migrated.pendingAnswer, null);
-    const pending = { ...run, pendingAnswer: 'q1', requests: 'bad' };
-    const fixed = await migrateRun(pending, artifactsDir);
-    assert.deepEqual(fixed.requests, []);
-    assert.equal(fixed.pendingAnswer, 'q1');
-
+    assert.deepEqual(keys.slice(keys.indexOf('status'), keys.indexOf('status') + 3), ['status', 'pending', 'joins']);
     // Already migrated: the same object.
     assert.equal(await migrateRun(run, artifactsDir), run);
+  });
+
+  it('turns a round-9 capacity retry into a pending entry that carries it', async () => {
+    const retry = { stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: T(9) };
+    const run = await migrateRun(await round9Run({ pendingStepId: 'plan', pendingRetry: retry }), artifactsDir);
+    assert.deepEqual(run.pending, [{ stepId: 'plan', retry }]);
+  });
+
+  it('gives an ended round-9 run (no pending step) an empty pending list', async () => {
+    const run = await migrateRun(await round9Run({ status: 'done' }), artifactsDir);
+    assert.deepEqual(run.pending, []);
+    assert.deepEqual(run.joins, {});
+  });
+
+  it('gives a round-4 run no requests and the new pending shape, with no pendingAnswer key', async () => {
+    const round4 = await round9Run({ pendingStepId: 'plan' });
+    delete round4.requests;
+    delete round4.pendingAnswer;
+    const run = await migrateRun(round4, artifactsDir);
+    assert.deepEqual(run.requests, []);
+    assert.deepEqual(run.pending, [{ stepId: 'plan' }]);
+    assert.equal('pendingAnswer' in run, false);
+    assert.ok(run.history.every((rec) => !('driver' in rec)), 'driver stays absent when unknown');
+    const keys = Object.keys(run);
+    assert.deepEqual(keys.slice(keys.indexOf('history'), keys.indexOf('history') + 2), ['history', 'requests']);
   });
 
   it('rejects non-objects', async () => {

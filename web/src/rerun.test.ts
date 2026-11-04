@@ -32,11 +32,11 @@ const failed: Run = {
   current: { vars: { ticket: 'T-2', cwd: '/work/rails/wt' }, artifacts: [] },
   status: 'failed',
   error: 'step failed',
-  pendingStepId: null,
+  pending: [],
+  joins: {},
   pauseRequested: false,
   history: [],
   requests: [],
-  pendingAnswer: null,
   createdAt: at,
   updatedAt: at,
 };

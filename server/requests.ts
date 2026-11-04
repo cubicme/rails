@@ -4,12 +4,12 @@
 //                              └──decline / cancel──> cancelled
 //
 // A run holds at most one open request, and only while its status is `waiting`. Answering puts
-// the run back to `running` with the asking step pending and `pendingAnswer` set, so the next
-// dispatch is a continuation of that step (see continuationOf). The engine owns everything else:
+// the run back to `running` with a pending entry for the asking step that carries the answer, so
+// its dispatch is a continuation of that step (see continuationOf). The engine owns everything else:
 // failing the run on decline, persisting, and announcing a new request.
 
 import type { AnswerInput } from '../shared/api';
-import type { Answer, Ask, Request, Run, StepRecord } from '../shared/types';
+import type { Answer, Ask, PendingStep, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 
 /** The run's open request, if any. */
@@ -39,7 +39,6 @@ export function raiseRequest(run: Run, rec: StepRecord, ask: Ask, opts: { id: st
   run.requests.push(request);
   rec.asked = request.id;
   run.status = 'waiting';
-  run.pendingStepId = null;
   return request;
 }
 
@@ -75,7 +74,8 @@ function answerFor(request: Request, input: AnswerInput, at: string): Answer {
 
 /**
  * Answers the open request `requestId` of the waiting `run`: the request is answered, and the run
- * runs again with the asking step pending and pendingAnswer = requestId. Throws 400/404/409.
+ * runs again with a pending entry { asking step, from: the asking record, answer: requestId }.
+ * Throws 400/404/409.
  */
 export function answerRequest(run: Run, requestId: string, input: AnswerInput, at: string): Request {
   const request = openRequest(run, requestId);
@@ -85,8 +85,7 @@ export function answerRequest(run: Run, requestId: string, input: AnswerInput, a
   request.answer = answer;
   request.status = 'answered';
   run.status = 'running';
-  run.pendingStepId = asking.stepId;
-  run.pendingAnswer = request.id;
+  run.pending.push({ stepId: asking.stepId, from: asking.index, answer: request.id });
   return request;
 }
 
@@ -94,15 +93,13 @@ export function answerRequest(run: Run, requestId: string, input: AnswerInput, a
 export function declineRequest(run: Run, requestId: string): Request {
   const request = openRequest(run, requestId);
   request.status = 'cancelled';
-  run.pendingAnswer = null;
   return request;
 }
 
-/** Cancels the run's open request, if any, and drops a pending continuation. */
+/** Cancels the run's open request, if any. */
 export function cancelOpenRequest(run: Run): void {
   const open = openRequestOf(run);
   if (open) open.status = 'cancelled';
-  run.pendingAnswer = null;
 }
 
 /** What the next dispatch continues: the answered request, its answer and the record that asked. */
@@ -112,13 +109,13 @@ export interface Continuation {
   asking: StepRecord;
 }
 
-/** The continuation run.pendingAnswer names, or undefined when the next dispatch is an ordinary step. */
-export function continuationOf(run: Run): Continuation | undefined {
-  if (!run.pendingAnswer) return undefined;
-  const request = run.requests.find((r) => r.id === run.pendingAnswer);
+/** The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. */
+export function continuationOf(run: Run, entry: PendingStep): Continuation | undefined {
+  if (!entry.answer) return undefined;
+  const request = run.requests.find((r) => r.id === entry.answer);
   const asking = request && run.history[request.stepIndex];
   if (!request || request.status !== 'answered' || !request.answer || !asking) {
-    throw new Error(`pending answer ${run.pendingAnswer} is not an answered request of this run`);
+    throw new Error(`pending answer ${entry.answer} is not an answered request of this run`);
   }
   return { request, answer: request.answer, asking };
 }

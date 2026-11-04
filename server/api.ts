@@ -469,15 +469,11 @@ function byName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name);
 }
 
-function currentStepName(run: Run): string | null {
-  for (let i = run.history.length - 1; i >= 0; i--) {
-    const record = run.history[i];
-    if (record.status === 'running') return record.stepName;
-  }
-  if (run.pendingStepId !== null) {
-    return run.workflow.steps.find((s) => s.id === run.pendingStepId)?.name ?? null;
-  }
-  return null;
+/** The running steps in history order, then the pending ones; an unknown pending step id shows as the id. */
+function currentStepNames(run: Run): string[] {
+  const running = run.history.filter((r) => r.status === 'running').map((r) => r.stepName);
+  const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
+  return [...running, ...pending];
 }
 
 export function toRunSummary(run: Run): RunSummary {
@@ -490,7 +486,7 @@ export function toRunSummary(run: Run): RunSummary {
     workflowVersion: run.workflow.version,
     contextName: run.context.name,
     status: run.status,
-    currentStepName: currentStepName(run),
+    currentStepNames: currentStepNames(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
     ...(open && { openRequest: { id: open.id, title: open.title } }),
     ...(counted.length > 0 && { counted }),

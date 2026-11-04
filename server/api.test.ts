@@ -78,7 +78,7 @@ class FakeRuns implements RunService {
       context,
       request: opts.request,
       current: { vars: { cwd: context.cwd }, artifacts: [] },
-      pendingStepId: workflow.initialStepId,
+      pending: workflow.initialStepId ? [{ stepId: workflow.initialStepId }] : [],
     });
     await this.store.runs.put(run);
     return run;
@@ -102,7 +102,7 @@ class FakeRuns implements RunService {
   async answer(requestId: string, input: AnswerInput): Promise<Run> {
     this.calls.push({ method: 'answer', args: [requestId, input] });
     this.takeFailure('answer');
-    return makeRun({ pendingAnswer: requestId });
+    return makeRun({ pending: [{ stepId: 'implement', from: 0, answer: requestId }] });
   }
   async decline(requestId: string): Promise<Run> {
     this.calls.push({ method: 'decline', args: [requestId] });
@@ -204,11 +204,11 @@ function makeRun(over: Partial<Run> = {}): Run {
     variables: {},
     current: makeCurrent(),
     status: 'running',
-    pendingStepId: null,
+    pending: [],
+    joins: {},
     pauseRequested: false,
     history: [],
     requests: [],
-    pendingAnswer: null,
     createdAt: T0,
     updatedAt: T0,
     ...over,
@@ -710,7 +710,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
     makeRun({
       id: 'middle-pending',
       status: 'paused',
-      pendingStepId: 'review',
+      pending: [{ stepId: 'review', from: 0 }],
       pauseRequested: true,
       createdAt: '2026-10-02T00:00:00.000Z',
       updatedAt: '2026-10-02T00:00:00.000Z',
@@ -728,7 +728,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'running',
-      currentStepName: 'Review (as run)',
+      currentStepNames: ['Review (as run)'],
       stepsCompleted: 1,
       createdAt: '2026-10-03T00:00:00.000Z',
       updatedAt: '2026-10-03T00:05:00.000Z',
@@ -740,7 +740,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'paused',
-      currentStepName: 'Review',
+      currentStepNames: ['Review'],
       stepsCompleted: 1,
       createdAt: '2026-10-02T00:00:00.000Z',
       updatedAt: '2026-10-02T00:00:00.000Z',
@@ -752,7 +752,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'done',
-      currentStepName: null,
+      currentStepNames: [],
       stepsCompleted: 2,
       createdAt: '2026-10-01T00:00:00.000Z',
       updatedAt: '2026-10-01T01:00:00.000Z',
@@ -788,10 +788,10 @@ test('runs: GET /runs names the open request of a waiting run', async (t) => {
   const reply = await call<RunSummary[]>('GET', '/runs');
   assert.equal(reply.status, 200);
   assert.deepEqual(
-    reply.body.map((r) => [r.id, r.status, r.openRequest, r.currentStepName]),
+    reply.body.map((r) => [r.id, r.status, r.openRequest, r.currentStepNames]),
     [
-      ['waiting', 'waiting', { id: 'req-2', title: 'Does it work on the device?' }, null],
-      ['answered', 'running', undefined, null],
+      ['waiting', 'waiting', { id: 'req-2', title: 'Does it work on the device?' }, []],
+      ['answered', 'running', undefined, []],
     ],
   );
   assert.ok(!('openRequest' in reply.body[1]), 'no key when the run waits on nothing');
@@ -846,7 +846,7 @@ test('runs: POST /runs checks the body and the stored workflow, then calls runs.
   const started = await call<Run>('POST', '/runs', { workflowId: 'wf-1', contextId: 'ctx-1', request: 'Fix #12' });
   assert.equal(started.status, 201);
   assert.equal(started.body.id, 'run-started');
-  assert.equal(started.body.pendingStepId, 'implement');
+  assert.deepEqual(started.body.pending, [{ stepId: 'implement' }]);
   assert.equal(started.body.request, 'Fix #12');
   assert.deepEqual(runs.calls, [{ method: 'start', args: [{ workflowId: 'wf-1', contextId: 'ctx-1', request: 'Fix #12' }] }]);
 
@@ -1037,7 +1037,7 @@ test('requests: POST /requests/:id/answer checks the body shape, then delegates'
 
   const answered = await call<Run>('POST', '/requests/req-1/answer', { option: 'broken', text: 'The button is grey.', extra: 1 });
   assert.equal(answered.status, 200, answered.text);
-  assert.equal(answered.body.pendingAnswer, 'req-1');
+  assert.equal(answered.body.pending[0]?.answer, 'req-1');
   await call('POST', '/requests/req-2/answer', { text: '  free text  ' });
   assert.deepEqual(runs.calls, [
     { method: 'answer', args: ['req-1', { option: 'broken', text: 'The button is grey.' }] },

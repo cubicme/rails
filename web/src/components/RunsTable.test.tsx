@@ -9,10 +9,10 @@ import { buttonsLabelled, openableRows, rowClasses } from './testing/rows';
 
 const run: RunSummary = {
   id: 'r1', workflowId: 'w1', workflowName: 'Ship it', workflowVersion: 3, contextName: 'rails', status: 'running',
-  currentStepName: 'Implement', stepsCompleted: 2, createdAt: '2026-10-22T00:00:00.000Z', updatedAt: '2026-10-22T01:00:00.000Z',
+  currentStepNames: ['Implement'], stepsCompleted: 2, createdAt: '2026-10-22T00:00:00.000Z', updatedAt: '2026-10-22T01:00:00.000Z',
 };
-const waiting: RunSummary = { ...run, id: 'r2', status: 'waiting', openRequest: { id: 'q1', title: 'Does login work?' } };
-const failed: RunSummary = { ...run, id: 'r3', status: 'failed', currentStepName: undefined };
+const waiting: RunSummary = { ...run, id: 'r2', status: 'waiting', currentStepNames: [], openRequest: { id: 'q1', title: 'Does login work?' } };
+const failed: RunSummary = { ...run, id: 'r3', status: 'failed', currentStepNames: [] };
 const noop = () => {};
 
 test('every run row opens with a click; no Details column is left', () => {
@@ -83,4 +83,14 @@ test('the Tokens column shows tokens without money when a model has no price or 
   );
   const noCatalog = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[counted]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
   for (const html of [unpriced, noCatalog]) assert.deepEqual(cells(html)[1].filter((c) => c.includes(' in / ')), ['1.2M in / 30k out']);
+});
+
+test('the Current step column lists every running and pending step, and the waiting link next to them', () => {
+  const parallel: RunSummary = { ...run, currentStepNames: ['Ideate A', 'Ideate B'] };
+  const asking: RunSummary = { ...run, id: 'r4', currentStepNames: ['Ideate B'], openRequest: { id: 'q2', title: 'Which idea?' } };
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[parallel, asking, failed]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  const [header, ...rows] = cells(html);
+  const column = header.indexOf('Current step');
+  assert.deepEqual(rows.map((r) => r[column]), ['Ideate A, Ideate B', 'Waiting: Which idea? · Ideate B', '-']);
+  assert.match(html, /<a href="\/runs\/r4">Waiting: Which idea\?<\/a>/);
 });

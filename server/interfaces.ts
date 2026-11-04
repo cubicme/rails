@@ -216,7 +216,7 @@ export interface RunService {
    * catalog = broker.catalog(); 503 `broker unavailable: ...` when it cannot be read.
    * Snapshots workflow + context, run.request = request, run.variables = vars,
    * current = { vars: { cwd: context.cwd, ...vars }, artifacts: [] },
-   * pendingStepId = initialStepId, status running. Does not dispatch.
+   * pending = [{ stepId: initialStepId }], joins = {}, status running. Does not dispatch.
    */
   start(opts: StartRunOptions): Promise<Run>;
   /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running ("answer the open request" when waiting). */
@@ -229,8 +229,9 @@ export interface RunService {
    * Answers an open request of a waiting run. 404 unknown id; 409 request not open or run not waiting;
    * 400 when the request has options and `option` is not one of them (trimmed, case-insensitive; the
    * canonical spelling is stored), or has none and `option` is given or `text` is blank.
-   * Sets answer { by: 'user', at }, status answered; run running, pendingStepId = the asking step,
-   * pendingAnswer = requestId. The next tick dispatches the continuation.
+   * Sets answer { by: 'user', at }, status answered; run running; pushes the pending entry
+   * { stepId: the asking step, from: the asking record, answer: requestId }. The next tick dispatches
+   * the continuation.
    */
   answer(requestId: string, input: AnswerInput): Promise<Run>;
   /** Same 404/409 as answer. Request cancelled; the run fails with "request declined: <title>". */
@@ -262,16 +263,18 @@ export interface RunService {
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
    *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
    *      exit 0 and report.ask: fail the run when a request is already open; else push an open
-   *        Request, record.asked, status waiting, pendingStepId null, no transition; after the
+   *        Request, record.asked, status waiting, no pending entry, no transition; after the
    *        save, run config.onRequest detached (WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
    *        WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is logged, never fails the run;
-   *      otherwise transition -> pendingStepId / done / failed; record status, exitCode, report.
+   *      otherwise transition -> a pending entry { stepId, from: record.index } / done / failed;
+   *        record status, exitCode, report. A capacity retry pushes { stepId, from: record.from,
+   *        retry, answer: the record's continued request, if any }.
    *
-   *  - pendingStepId set and status running and !pauseRequested:
-   *      if pendingRetry exists, wait for its deadline; the retry is pinned to the failed
+   *  - a pending entry and status running and !pauseRequested, the head entry first:
+   *      if the entry has a retry, wait for its deadline; the retry is pinned to the failed
    *        attempt (see "continuation and retry" below), resumes its session when possible,
-   *        retains any user answer and the full prompt, then clears pendingRetry at dispatch.
-   *        Retries count toward maxStepsPerRun.
+   *        retains any user answer and the full prompt. The entry leaves `pending` when its
+   *        dispatch starts. Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
    *      step = resolveStep(snapshot step, current.vars), with a continuation's or retry's pinned
    *        model and effort; fail the run when validateStep(step, catalog) reports problems
@@ -302,7 +305,7 @@ export interface RunService {
    *      script step: scriptRunner.command; no runner;
    *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
    *
-   *  - continuation (pendingAnswer set) and retry (pendingRetry set) are pinned to the earlier
+   *  - continuation (entry.answer set) and retry (entry.retry set) are pinned to the earlier
    *      attempt (the asking record, or the failed one): the request takes model and effort from its
    *      record.runner and pin = { harness, account } of it, while personal and needs stay the
    *      resolved step's; the broker hands out a fresh runner with current templates and still
@@ -312,12 +315,17 @@ export interface RunService {
    *      else a fresh command.
    *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
-   *      pendingAnswer = null. Script continuations re-run the script with the extra env.
+   *      Script continuations re-run the script with the extra env.
    *      Continuations count toward maxStepsPerRun.
    *    Retry: the prompt is the full prompt with the retry note (resumed or not); record.retry =
    *      { of, attempt, resumed }.
    *
-   *  - pendingStepId set and pauseRequested -> status paused.
+   *  - previous step of the prompt: the record at entry.from, the record whose transition led
+   *      here (a continuation: the asking record; a retry: the failed attempt's from). An entry
+   *      without `from` (the initial step, an entry saved before round 10): the last finished record.
+   *      Every record keeps the entry's `from`.
+   *
+   *  - a pending entry and pauseRequested -> status paused.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text.

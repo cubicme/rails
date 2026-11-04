@@ -295,20 +295,20 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
     { type: 'turn.failed', error: { message } },
   ].map((event) => JSON.stringify(event)).join('\n'));
   await writeFile(path.join(first.stepDir, 'exit'), '1\n');
-  const scheduled = await h.settle(run.id, (r) => !!r.pendingRetry, 'the retry is scheduled');
+  const scheduled = await h.settle(run.id, (r) => !!r.pending[0]?.retry, 'the retry is scheduled');
   assert.equal(scheduled.status, 'running');
   assert.equal(scheduled.history[0].error, message);
   const persisted = JSON.parse(await readFile(path.resolve(first.stepDir, '../../run.json'), 'utf8')) as Run;
-  assert.deepEqual(persisted.pendingRetry, {
+  assert.deepEqual(persisted.pending[0]?.retry, {
     stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: new Date(time + 30_000).toISOString(),
   });
   assert.equal((await h.call('POST', `/runs/${run.id}/pause`)).status, 200);
   const paused = await h.settle(run.id, (r) => r.status === 'paused', 'the scheduled retry pauses');
-  assert.deepEqual(paused.pendingRetry, persisted.pendingRetry);
+  assert.deepEqual(paused.pending[0]?.retry, persisted.pending[0]?.retry);
   time += 30_000;
   assert.equal((await h.call('POST', `/runs/${run.id}/resume`)).status, 200);
   const retried = await h.settle(run.id, h.dispatched(1), 'the retry starts');
-  assert.equal(retried.pendingRetry, undefined);
+  assert.equal(retried.pending[0]?.retry, undefined);
   assert.deepEqual(retried.history[1].retry, { of: 0, attempt: 1, resumed: true });
   assert.deepEqual(
     [retried.history[1].runner?.harness, retried.history[1].runner?.account],
@@ -422,7 +422,7 @@ test('journey: a fable step whose logins are out of their Fable week takes its e
   assert.equal(think.exitCode, 1);
   assert.equal(think.runner, undefined);
   assert.match(think.error ?? '', /^no runner: .*claude-work.*Fable/);
-  assert.equal(moved.pendingRetry, undefined, 'no runner is not a capacity failure');
+  assert.equal(moved.pending[0]?.retry, undefined, 'no runner is not a capacity failure');
   assert.ok(!wasLaunched(launch, run.id, 0), 'nothing ran for the step without a runner');
   assert.deepEqual([fallback.stepId, fallback.runner?.account, fallback.runner?.model], ['fallback', 'claude-work', 'opus']);
 
@@ -759,7 +759,7 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
   assert.equal(launch(run.id, 0).env?.CLAUDE_CONFIG_DIR, undefined);
   await agentFinishes(run.id, 0, ASK_DEVICE, 'claude-session-1');
   const asked = await settle(run.id, waiting, 'the run waits for the answer');
-  assert.equal(asked.pendingStepId, null);
+  assert.deepEqual(asked.pending, []);
   assert.equal(asked.history[0].status, 'succeeded');
   assert.equal(asked.history[0].runner?.driver, 'batch');
   assert.equal(asked.history[0].session, 'claude-session-1');

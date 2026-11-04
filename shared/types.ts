@@ -255,6 +255,22 @@ export interface PendingRetry {
 }
 
 /**
+ * A step waiting for a tick to dispatch it. The entry carries what used to live on the run:
+ * the answered request a continuation follows, the capacity retry a failed attempt waits on.
+ */
+export interface PendingStep {
+  stepId: string;
+  /** Index of the record whose transition led here: the prompt's previous step. Absent for the initial step and for entries migrated from before round 10. */
+  from?: number;
+  /** Id of the answered request this dispatch continues; the asking record is run.history[request.stepIndex]. */
+  answer?: string;
+  /** Present while a capacity retry waits for its deadline. */
+  retry?: PendingRetry;
+  /** Join steps only: the records that arrived, one per incoming edge, in the join's incoming-edge order. */
+  joined?: number[];
+}
+
+/**
  * What ran an agent step's attempt, as the broker assigned it. The identity only: the runner's env
  * and command templates are never stored; a continuation or a retry asks the broker again with a pin.
  */
@@ -284,6 +300,10 @@ export interface StepRecord {
   continues?: { request: string; resumed: boolean };
   /** `of` is the original attempt's index; attempt counts retries, starting at 1. */
   retry?: { of: number; attempt: number; resumed: boolean };
+  /** The record whose transition dispatched this one. Absent for the initial step and for records from before round 10. */
+  from?: number;
+  /** Join records only: the branch records whose messages the join combined, in incoming-edge order. */
+  joined?: number[];
   failure?: AgentFailure;
   /** The run context this step was dispatched with. */
   context: RunContext;
@@ -318,20 +338,15 @@ export interface Run {
   /** The live run context: vars (cwd seeded from context.cwd) and artifacts. */
   current: RunContext;
   status: RunStatus;
-  /**
-   * Step waiting to be dispatched by the next engine tick.
-   * null while a step is running or when the run has ended.
-   */
-  pendingStepId: string | null;
+  /** Steps waiting to be dispatched, in arrival order. Empty when nothing waits or the run has ended. */
+  pending: PendingStep[];
+  /** Arrivals at joins that have not fired: join step id -> incoming edge id -> index of the record that arrived. */
+  joins: Record<string, Record<string, number>>;
   /** When true the engine stops at the next step boundary and sets status 'paused'. */
   pauseRequested: boolean;
   history: StepRecord[];
   /** Every request raised in this run, oldest first. At most one is open, and only while status is waiting. */
   requests: Request[];
-  /** Id of the answered request the next dispatch continues; null otherwise. */
-  pendingAnswer: string | null;
-  /** Present only while a capacity retry is pending. Older runs have no retry state. */
-  pendingRetry?: PendingRetry;
   error?: string;
   createdAt: string;
   updatedAt: string;

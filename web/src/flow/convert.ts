@@ -290,7 +290,7 @@ export interface StepRunState {
 
 export function runStepStates(run: {
   history: Pick<StepRecord, 'stepId' | 'status'>[];
-  pendingStepId: Run['pendingStepId'];
+  pending: Pick<Run['pending'][number], 'stepId'>[];
 }): Record<string, StepRunState> {
   const states: Record<string, StepRunState> = {};
   const get = (id: string) =>
@@ -301,6 +301,6 @@ export function runStepStates(run: {
     state.running = record.status === 'running';
     state.failed = record.status === 'failed';
   }
-  if (run.pendingStepId) get(run.pendingStepId).pending = true;
+  for (const entry of run.pending) get(entry.stepId).pending = true;
   return states;
 }

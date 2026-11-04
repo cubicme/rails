@@ -13,7 +13,7 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, PendingStep, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
@@ -333,28 +333,46 @@ export function createEngine(deps: EngineDeps): RunService {
     });
   }
 
-  function endRun(run: Run, status: 'done' | 'failed', error?: string): void {
+  function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
     run.status = status;
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
+    run.pending = [];
+    run.joins = {};
     run.pauseRequested = false;
     if (error !== undefined) run.error = error;
   }
 
-  /** The finished step that led to the next dispatch, as the prompt names it. */
-  function previousOf(run: Run, before = run.history.length): PromptInput['previous'] {
-    for (let i = before - 1; i >= 0; i--) {
-      const rec = run.history[i];
-      if (rec.status === 'running') continue;
-      if (!rec.messageArtifact) return undefined;
-      return {
-        stepName: rec.stepName,
-        ...(rec.report?.outcome !== undefined ? { outcome: rec.report.outcome } : {}),
-        messageArtifact: rec.messageArtifact,
-      };
-    }
-    return undefined;
+  /** The record as the prompt's previous step names it; undefined when it has no message. */
+  function previousSection(rec: StepRecord | undefined): PromptInput['previous'] {
+    if (!rec?.messageArtifact) return undefined;
+    return {
+      stepName: rec.stepName,
+      ...(rec.report?.outcome !== undefined ? { outcome: rec.report.outcome } : {}),
+      messageArtifact: rec.messageArtifact,
+    };
+  }
+
+  /**
+   * The step that led to `entry`, as the prompt names it: the record at `entry.from`. An entry without
+   * `from` (the initial step, its retries, an entry saved before round 10) falls back to the last
+   * finished record before the dispatch, or before a retry's original attempt.
+   */
+  function previousOf(run: Run, entry: PendingStep, failed: StepRecord | undefined): PromptInput['previous'] {
+    if (entry.from !== undefined) return previousSection(run.history[entry.from]);
+    const before = failed ? failed.retry?.of ?? failed.index : run.history.length;
+    let i = before - 1;
+    while (i >= 0 && run.history[i].status === 'running') i--;
+    return previousSection(run.history[i]);
+  }
+
+  /** Queues `entry` for dispatch; an undefined `from` (no record led here) is left out. */
+  function pushPending(run: Run, { from, ...entry }: PendingStep): void {
+    run.pending.push({ ...entry, ...(from !== undefined ? { from } : {}) });
+  }
+
+  /** Removes `entry` from the pending list: its dispatch has started. */
+  function takePending(run: Run, entry: PendingStep): void {
+    const i = run.pending.indexOf(entry);
+    if (i >= 0) run.pending.splice(i, 1);
   }
 
   // ---- artifacts -------------------------------------------------------------
@@ -437,9 +455,8 @@ export function createEngine(deps: EngineDeps): RunService {
 
     const retry = nextCapacityRetry(rec, now());
     if (retry && run.history.length < config.maxStepsPerRun) {
-      run.pendingStepId = rec.stepId;
-      run.pendingRetry = retry;
-      run.pendingAnswer = rec.continues?.request ?? null;
+      // A retried continuation keeps its answer.
+      pushPending(run, { stepId: rec.stepId, from: rec.from, retry, ...(rec.continues ? { answer: rec.continues.request } : {}) });
       return;
     }
     if (rec.failure) {
@@ -453,21 +470,21 @@ export function createEngine(deps: EngineDeps): RunService {
     }
 
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
-    if (t.kind === 'next') run.pendingStepId = t.stepId;
+    if (t.kind === 'next') pushPending(run, { stepId: t.stepId, from: rec.index });
     else if (t.kind === 'done') endRun(run, 'done');
     else endRun(run, 'failed', rec.failure ? `${t.reason}: ${rec.error}` : t.reason);
   }
 
   // ---- step dispatch ---------------------------------------------------------
 
-  async function dispatch(run: Run, stepId: string): Promise<void> {
+  async function dispatch(run: Run, entry: PendingStep): Promise<void> {
     if (run.history.length >= config.maxStepsPerRun) {
       endRun(run, 'failed', 'step limit reached');
       return;
     }
+    const { stepId, retry } = entry;
     // An answered request makes this dispatch a continuation of the step that asked.
-    const continuation = continuationOf(run);
-    const retry = run.pendingRetry;
+    const continuation = continuationOf(run, entry);
     const failed = retry ? run.history[retry.stepIndex] : undefined;
     if (retry && (!failed || failed.stepId !== stepId || failed.status !== 'failed' || failed.failure?.kind !== 'capacity')) {
       throw new Error('pending retry does not name a failed capacity attempt');
@@ -495,15 +512,17 @@ export function createEngine(deps: EngineDeps): RunService {
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
-    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry'> => ({
+    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from'> => ({
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
       ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
+      ...(entry.from !== undefined ? { from: entry.from } : {}),
     });
 
     let runner: Runner | undefined;
     if (step.kind === 'agent') {
       const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, pinned));
       if (assignment.kind === 'none') {
+        takePending(run, entry);
         noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
         return;
       }
@@ -527,7 +546,7 @@ export function createEngine(deps: EngineDeps): RunService {
           request: run.request,
           context,
           protocol,
-          previous: previousOf(run, failed ? failed.retry?.of ?? failed.index : undefined),
+          previous: previousOf(run, entry, failed),
           // Retry prompts retain full context and any user answer, even when resuming a session.
           ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
         });
@@ -555,9 +574,7 @@ export function createEngine(deps: EngineDeps): RunService {
       artifactsOut: [],
     };
     run.history.push(rec);
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
+    takePending(run, entry);
     // Persist before launching: after a crash a recorded-but-unstarted step is recoverable
     // (cancel), whereas an unrecorded-but-started one would be dispatched twice.
     await save(run);
@@ -581,7 +598,7 @@ export function createEngine(deps: EngineDeps): RunService {
    */
   function noRunner(
     run: Run,
-    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'context' | 'protocol'>,
+    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'from' | 'context' | 'protocol'>,
     reason: string,
   ): void {
     const at = nowIso();
@@ -595,11 +612,8 @@ export function createEngine(deps: EngineDeps): RunService {
       error: `no runner: ${reason}`,
     };
     run.history.push(rec);
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } });
-    if (t.kind === 'next') run.pendingStepId = t.stepId;
+    if (t.kind === 'next') pushPending(run, { stepId: t.stepId, from: rec.index });
     else if (t.kind === 'done') endRun(run, 'done');
     else endRun(run, 'failed', rec.error);
   }
@@ -630,10 +644,11 @@ export function createEngine(deps: EngineDeps): RunService {
 
     if (run.status !== 'running') return changed;
 
-    if (run.pendingStepId) {
+    const next = run.pending[0];
+    if (next) {
       if (run.pauseRequested) run.status = 'paused';
-      else if (run.pendingRetry && now() < Date.parse(run.pendingRetry.notBefore)) return changed;
-      else await dispatch(run, run.pendingStepId);
+      else if (next.retry && now() < Date.parse(next.retry.notBefore)) return changed;
+      else await dispatch(run, next);
       return true;
     }
 
@@ -772,11 +787,11 @@ export function createEngine(deps: EngineDeps): RunService {
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
-      pendingStepId: initial,
+      pending: [{ stepId: initial }],
+      joins: {},
       pauseRequested: false,
       history: [],
       requests: [],
-      pendingAnswer: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -828,11 +843,7 @@ export function createEngine(deps: EngineDeps): RunService {
         await reportAttempt(run, rec, 'cancelled');
       }
       cancelOpenRequest(run);
-      run.status = 'cancelled';
-      run.pendingStepId = null;
-      run.pauseRequested = false;
-      delete run.pendingRetry;
-      if (killError) run.error = killError;
+      endRun(run, 'cancelled', killError);
       await save(run);
       return run;
     });

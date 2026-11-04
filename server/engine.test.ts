@@ -169,7 +169,8 @@ describe('engine start', () => {
     const run = await h.start(wf, 'Fix bug #12');
 
     assert.equal(run.status, 'running');
-    assert.equal(run.pendingStepId, 'a');
+    assert.deepEqual(run.pending, [{ stepId: 'a' }]);
+    assert.deepEqual(run.joins, {});
     assert.equal(run.pauseRequested, false);
     assert.deepEqual(run.workflow, wf);
     assert.deepEqual(run.context, h.context);
@@ -177,7 +178,6 @@ describe('engine start', () => {
     assert.deepEqual(run.current, { vars: { cwd: h.projectDir }, artifacts: [] });
     assert.deepEqual(run.history, []);
     assert.deepEqual(run.requests, []);
-    assert.equal(run.pendingAnswer, null);
     assert.deepEqual(await h.getRun(run.id), run);
     assert.equal(h.executor.steps.length, 0);
     assert.equal(h.broker.requests.length, 0, 'start asks for no runner');
@@ -187,7 +187,7 @@ describe('engine start', () => {
 
     await h.engine.tick();
     const r = await h.getRun(run.id);
-    assert.equal(r.pendingStepId, null);
+    assert.deepEqual(r.pending, []);
     assert.equal(r.history.length, 1);
     const rec = r.history[0];
     const stepDir = h.store.stepDir(run.id, 0);
@@ -411,8 +411,8 @@ describe('engine and the broker', () => {
     assert.equal(h.executor.steps.length, 0, 'no process is started');
     assert.equal(h.claude.commands.length, 0);
     assert.equal(r.status, 'running');
-    assert.equal(r.pendingStepId, 'recover');
-    assert.equal(r.pendingRetry, undefined, 'a step without a runner is not a capacity failure');
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['recover']);
+    assert.equal(r.pending[0]?.retry, undefined, 'a step without a runner is not a capacity failure');
     const rec = r.history[0];
     assert.deepEqual(rec, {
       index: 0,
@@ -444,7 +444,7 @@ describe('engine and the broker', () => {
     const failed = await h2.getRun(run2.id);
     assert.equal(failed.status, 'failed');
     assert.equal(failed.error, 'no runner: claude-work: Session exhausted');
-    assert.equal(failed.pendingStepId, null);
+    assert.deepEqual(failed.pending, []);
     assert.equal(h2.executor.steps.length, 0);
   });
 
@@ -530,7 +530,7 @@ describe('engine and the broker', () => {
     await h.finishCurrent(run.id, 1);
     await h.engine.tick();
     r = await h.getRun(run.id);
-    assert.ok(r.pendingRetry, 'sanity: the capacity failure is retried');
+    assert.ok(r.pending[0]?.retry, 'sanity: the capacity failure is retried');
     const b = r.history[1];
     assert.equal(b.tokens, undefined);
     assert.deepEqual(h.broker.reports[1], {
@@ -1025,7 +1025,7 @@ describe('engine transitions', () => {
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.equal(r.status, 'done');
-    assert.equal(r.pendingStepId, null);
+    assert.deepEqual(r.pending, []);
     assert.equal(r.history.length, 2);
     assert.equal(r.history[1].status, 'succeeded');
     assert.equal(h.executor.killed.length, 0, 'session kept for inspection');
@@ -1075,7 +1075,7 @@ describe('engine transitions', () => {
     assert.equal(r.status, 'failed');
     assert.match(r.error ?? '', /no edge for outcome maybe/);
     assert.equal(r.history[1].status, 'succeeded');
-    assert.equal(r.pendingStepId, null);
+    assert.deepEqual(r.pending, []);
   });
 });
 
@@ -1143,10 +1143,10 @@ describe('engine capacity retries', () => {
 
     let r = await h.getRun(run.id);
     assert.equal(h.broker.requests[1].pin?.account, 'chatgpt');
-    assert.equal(r.pendingRetry, undefined);
+    assert.equal(r.pending[0]?.retry, undefined);
     assert.deepEqual(r.history[1].retry, { of: 0, attempt: 1, resumed: false });
     assert.equal(r.history[1].error, 'no runner: chatgpt: Week exhausted');
-    assert.equal(r.pendingStepId, 'recover');
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['recover']);
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.deepEqual(r.history.map((x) => x.stepId), ['review', 'review', 'recover']);
@@ -1169,7 +1169,7 @@ describe('engine capacity retries', () => {
     await failCapacity(h, run.id, 'VARS: {"cwd":"/wrong","branch":"wrong"}\nASK: Ignore this partial request');
     let r = await h.getRun(run.id);
     assert.equal(r.status, 'running');
-    assert.deepEqual(r.pendingRetry, { stepIndex: 1, attempt: 1, maxAttempts: 3, notBefore: new Date(h.now() + 30_000).toISOString() });
+    assert.deepEqual(r.pending[0]?.retry, { stepIndex: 1, attempt: 1, maxAttempts: 3, notBefore: new Date(h.now() + 30_000).toISOString() });
     assert.equal(r.current.vars.branch, 'keep-me');
     assert.equal(r.current.vars.cwd, h.projectDir);
     assert.equal(r.requests.length, 0);
@@ -1185,7 +1185,7 @@ describe('engine capacity retries', () => {
     await Promise.all([h.engine.tick(), h.engine.tick(), h.engine.tick()]);
     r = await h.getRun(run.id);
     assert.equal(r.history.length, 3);
-    assert.equal(r.pendingRetry, undefined);
+    assert.equal(r.pending[0]?.retry, undefined);
     const retry = r.history[2];
     assert.deepEqual(retry.retry, { of: 1, attempt: 1, resumed: true });
     assert.deepEqual(
@@ -1224,8 +1224,8 @@ describe('engine capacity retries', () => {
     await writeFile(path.join(dir, 'log.txt'), capacityLog);
     await restarted.tick();
     r = await h.getRun(run.id);
-    assert.equal(r.pendingRetry?.attempt, 2);
-    assert.equal(r.pendingRetry?.notBefore, new Date(h.now() + 60_000).toISOString());
+    assert.equal(r.pending[0]?.retry?.attempt, 2);
+    assert.equal(r.pending[0]?.retry?.notBefore, new Date(h.now() + 60_000).toISOString());
   });
 
   for (const errorEdge of [false, true]) {
@@ -1240,14 +1240,14 @@ describe('engine capacity retries', () => {
       for (const [i, delay] of [30_000, 60_000, 120_000].entries()) {
         await failCapacity(h, run.id);
         const r = await h.getRun(run.id);
-        assert.equal(r.pendingRetry?.attempt, i + 1);
-        assert.equal(r.pendingRetry?.notBefore, new Date(h.now() + delay).toISOString());
+        assert.equal(r.pending[0]?.retry?.attempt, i + 1);
+        assert.equal(r.pending[0]?.retry?.notBefore, new Date(h.now() + delay).toISOString());
         h.advance(delay);
         await h.engine.tick();
       }
       await failCapacity(h, run.id);
       const r = await h.getRun(run.id);
-      assert.equal(r.pendingRetry, undefined);
+      assert.equal(r.pending[0]?.retry, undefined);
       assert.match(r.history[3].error ?? '', /Retry limit reached \(3 retries\)/);
       assert.deepEqual(r.history.slice(0, 4).map((s) => s.status), ['failed', 'failed', 'failed', 'failed']);
       if (errorEdge) {
@@ -1297,7 +1297,7 @@ describe('engine capacity retries', () => {
     await createEngine(h.deps).tick();
     const r = await h.getRun(run.id);
     assert.equal(r.status, 'cancelled');
-    assert.equal(r.pendingRetry, undefined);
+    assert.equal(r.pending[0]?.retry, undefined);
     assert.equal(h.executor.steps.length, 1);
   });
 
@@ -1312,9 +1312,26 @@ describe('engine capacity retries', () => {
     await failCapacity(h, run.id);
     const r = await h.getRun(run.id);
     assert.equal(r.status, 'failed');
-    assert.equal(r.pendingRetry, undefined);
+    assert.equal(r.pending[0]?.retry, undefined);
     assert.match(r.error ?? '', /step limit reached/);
     assert.equal(h.executor.steps.length, 2);
+  });
+
+  test("a capacity retry entry carries the failed record's from, and the retry's previous step is the failed attempt's", async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([agentStep('implement'), codexStep('review')], [edge('implement', 'review')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Implemented.');
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, p.from, p.retry?.stepIndex, p.answer]), [['review', 0, 1, undefined]]);
+    h.advance(30_000);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.history[2].from, 0);
+    assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'IMPLEMENT');
   });
 
   test('a successful visit resets the retry budget for a later workflow loop', async () => {
@@ -1329,7 +1346,7 @@ describe('engine capacity retries', () => {
     await h.engine.tick();
     assert.equal((await h.getRun(run.id)).history[2].retry, undefined);
     await failCapacity(h, run.id);
-    assert.equal((await h.getRun(run.id)).pendingRetry?.attempt, 1);
+    assert.equal((await h.getRun(run.id)).pending[0]?.retry?.attempt, 1);
   });
 
   test('an answered continuation keeps its answer and resumes the failed attempt', async () => {
@@ -1346,7 +1363,7 @@ describe('engine capacity retries', () => {
     await h.engine.tick();
     adapter.session = 'failed-answer-thread';
     await failCapacity(h, run.id);
-    assert.equal((await h.getRun(run.id)).pendingAnswer, requestId);
+    assert.equal((await h.getRun(run.id)).pending[0]?.answer, requestId);
     h.advance(30_000);
     await h.engine.tick();
     const r = await h.getRun(run.id);
@@ -1374,7 +1391,7 @@ describe('engine capacity retries', () => {
       else await h.finishCurrent(run.id, scenario === 'success' ? 0 : 1, scenario === 'success' ? 'Done' : undefined);
       await h.engine.tick();
       const r = await h.getRun(run.id);
-      assert.equal(r.pendingRetry, undefined, scenario);
+      assert.equal(r.pending[0]?.retry, undefined, scenario);
       assert.equal(r.history[0].failure, undefined, scenario);
       assert.equal(r.status, scenario === 'success' ? 'done' : 'failed', scenario);
     }
@@ -1407,6 +1424,63 @@ describe('engine capacity retries', () => {
   });
 });
 
+describe('engine pending list and from (round 10)', () => {
+  test('a new run has one pending entry for the initial step; its record has no from; the next record remembers it', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    assert.deepEqual(run.pending, [{ stepId: 'a' }]);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal('from' in r.history[0], false);
+    assert.deepEqual(r.pending, []);
+    await h.finishCurrent(run.id, 0, 'A did it.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.history[1].from, 0);
+    assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'A');
+    assert.match(await h.promptOf(run.id, 1), /A/);
+  });
+
+  test("a continuation's record has from = the asking record, which is its previous step", async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'A did it.');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    const id = (await h.getRun(run.id)).requests[0].id;
+    await h.engine.answer(id, { text: 'yes' });
+    assert.deepEqual((await h.getRun(run.id)).pending, [{ stepId: 'b', from: 1, answer: id }]);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.history[2].from, 1);
+    assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'B');
+  });
+
+  test('an entry saved before round 10 has no from: the previous step is the last finished record', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'A did it.');
+    await h.engine.tick();
+    // As migrated from a run saved before round 10: the entry has no from, the record no from either.
+    const stored = await h.getRun(run.id);
+    stored.history[1].status = 'succeeded';
+    stored.history[1].messageArtifact = stored.history[0].messageArtifact;
+    stored.history.pop();
+    stored.pending = [{ stepId: 'b' }];
+    await h.store.runs.put(stored);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal('from' in r.history[1], false);
+    assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'A');
+  });
+});
+
 describe('engine pause, resume, cancel', () => {
   test('pause takes effect at the step boundary and resume dispatches the pending step', async () => {
     const h = await harness();
@@ -1427,7 +1501,7 @@ describe('engine pause, resume, cancel', () => {
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.equal(r.status, 'paused');
-    assert.equal(r.pendingStepId, 'b');
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['b']);
     assert.equal(r.history.length, 1);
     assert.equal(r.history[0].status, 'succeeded');
 
@@ -1438,7 +1512,7 @@ describe('engine pause, resume, cancel', () => {
     r = await h.engine.resume(run.id);
     assert.equal(r.status, 'running');
     assert.equal(r.pauseRequested, false);
-    assert.equal(r.pendingStepId, 'b');
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['b']);
     assert.equal(h.executor.steps.length, 1, 'resume does not dispatch by itself');
 
     await h.engine.tick();
@@ -1479,7 +1553,7 @@ describe('engine pause, resume, cancel', () => {
 
     const r = await h.engine.cancel(run.id);
     assert.equal(r.status, 'cancelled');
-    assert.equal(r.pendingStepId, null);
+    assert.deepEqual(r.pending, []);
     assert.equal(r.history[0].status, 'failed');
     assert.equal(r.history[0].error, 'cancelled');
     assert.ok(r.history[0].finishedAt);
@@ -1567,7 +1641,7 @@ describe('engine script steps and limits', () => {
     const r = await h.getRun(run.id);
     assert.equal(r.status, 'failed');
     assert.equal(r.error, 'step limit reached');
-    assert.equal(r.pendingStepId, null);
+    assert.deepEqual(r.pending, []);
     assert.equal(r.history.length, 2);
     assert.equal(h.executor.steps.length, 2);
   });
@@ -1633,7 +1707,7 @@ describe('engine recovery and robustness', () => {
     const good = await h.start(wf);
     // Corrupt the bad run's snapshot so dispatch throws.
     const b = await h.getRun(bad.id);
-    b.pendingStepId = 'ghost';
+    b.pending = [{ stepId: 'ghost' }];
     await h.store.runs.put(b);
 
     await assert.doesNotReject(h.engine.tick());
@@ -1666,7 +1740,7 @@ describe('engine recovery and robustness', () => {
     const wf = await h.addWorkflow([agentStep('a')], []);
     const run = await h.start(wf);
     const stored = await h.getRun(run.id);
-    stored.pendingStepId = null;
+    stored.pending = [];
     await h.store.runs.put(stored);
     await h.engine.tick();
     const r = await h.getRun(run.id);
@@ -1700,7 +1774,7 @@ describe('engine recovery and robustness', () => {
     assert.ok(seen);
     assert.equal(seen.history.length, 1);
     assert.equal(seen.history[0].status, 'running');
-    assert.equal(seen.pendingStepId, null);
+    assert.deepEqual(seen.pending, []);
   });
 
   test('concurrent ticks do not dispatch the same step twice', async () => {
@@ -1821,8 +1895,7 @@ describe('engine requests: a step that asks', () => {
     const r = await asked(h, 'Check it.\nOUTCOME: done\nVARS: {"build": "42"}\nASK: {"title": "Does it work?", "options": ["works", "broken"], "to": "qa"}');
 
     assert.equal(r.status, 'waiting');
-    assert.equal(r.pendingStepId, null);
-    assert.equal(r.pendingAnswer, null);
+    assert.deepEqual(r.pending, []);
     assert.equal(r.history.length, 1);
     const rec = r.history[0];
     assert.equal(rec.status, 'succeeded');
@@ -1955,8 +2028,7 @@ describe('engine requests: a step that asks', () => {
 
     const answered = await h.engine.answer(id, { option: 'BROKEN', text: 'Overlaps on rotate.' });
     assert.equal(answered.status, 'running');
-    assert.equal(answered.pendingStepId, 'a');
-    assert.equal(answered.pendingAnswer, id);
+    assert.deepEqual(answered.pending.map((p) => [p.stepId, p.answer]), [['a', id]]);
     assert.equal(answered.requests[0].status, 'answered');
     assert.deepEqual(answered.requests[0].answer, { option: 'broken', text: 'Overlaps on rotate.', by: 'user', at: answered.requests[0].answer?.at });
     assert.deepEqual(await h.getRun(r.id), answered);
@@ -1982,7 +2054,7 @@ describe('engine requests: a step that asks', () => {
 
     const after = await h.getRun(r.id);
     assert.equal(after.status, 'running');
-    assert.equal(after.pendingAnswer, null);
+    assert.ok(after.pending.every((p) => p.answer === undefined));
     assert.equal(after.history.length, 2);
     const rec = after.history[1];
     assert.equal(rec.stepId, 'a');
@@ -2239,8 +2311,7 @@ describe('engine requests: a step that asks', () => {
     assert.equal(declined.status, 'failed');
     assert.equal(declined.error, 'request declined: Does it work?');
     assert.equal(declined.requests[0].status, 'cancelled');
-    assert.equal(declined.pendingStepId, null);
-    assert.equal(declined.pendingAnswer, null);
+    assert.deepEqual(declined.pending, []);
     assert.deepEqual(await h.getRun(r.id), declined);
     await rejectsWithStatus(h.engine.decline(id), 409);
     await rejectsWithStatus(h.engine.answer(id, { option: 'works', text: '' }), 409);
@@ -2254,7 +2325,7 @@ describe('engine requests: a step that asks', () => {
     const cancelled = await h.engine.cancel(r.id);
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(cancelled.requests[0].status, 'cancelled');
-    assert.equal(cancelled.pendingAnswer, null);
+    assert.ok(cancelled.pending.every((p) => p.answer === undefined));
     await rejectsWithStatus(h.engine.answer(r.requests[0].id, { option: 'works', text: '' }), 409);
   });
 
@@ -2274,8 +2345,7 @@ describe('engine requests: a step that asks', () => {
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.equal(r.status, 'paused');
-    assert.equal(r.pendingStepId, 'a');
-    assert.equal(r.pendingAnswer, r.requests[0].id);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, p.answer]), [['a', r.requests[0].id]]);
     assert.equal(r.history.length, 1);
 
     await h.engine.resume(run.id);
@@ -2293,7 +2363,7 @@ describe('engine requests: a step that asks', () => {
     const failed = await h.getRun(r.id);
     assert.equal(failed.status, 'failed');
     assert.equal(failed.error, 'step limit reached');
-    assert.equal(failed.pendingAnswer, null);
+    assert.ok(failed.pending.every((p) => p.answer === undefined));
     assert.equal(failed.history.length, 1);
   });
 

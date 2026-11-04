@@ -211,7 +211,7 @@ test('editing helpers', () => {
 
 test('runStepStates marks visited, running and pending steps', () => {
   const states = runStepStates({
-    pendingStepId: null,
+    pending: [],
     history: [
       { stepId: 'a', status: 'succeeded' },
       { stepId: 'b', status: 'succeeded' },
@@ -221,7 +221,14 @@ test('runStepStates marks visited, running and pending steps', () => {
   assert.deepEqual(states.a, { visits: 2, running: true, pending: false, failed: false });
   assert.deepEqual(states.b, { visits: 1, running: false, pending: false, failed: false });
   assert.equal(states.c, undefined);
-  assert.equal(runStepStates({ history: [], pendingStepId: 'c' }).c.pending, true);
+  assert.equal(runStepStates({ history: [], pending: [{ stepId: 'c' }] }).c.pending, true);
+});
+
+test('runStepStates marks every pending entry, so two parallel branches are both pending', () => {
+  const states = runStepStates({ history: [{ stepId: 's', status: 'succeeded' }], pending: [{ stepId: 'a' }, { stepId: 'b' }] });
+  assert.equal(states.a.pending, true);
+  assert.equal(states.b.pending, true);
+  assert.equal(states.s.pending, false);
 });
 
 test('back edges route below the nodes', async () => {
