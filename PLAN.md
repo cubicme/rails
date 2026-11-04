@@ -1448,3 +1448,712 @@ Done when: the web tests above pass against the fake broker and the dev app show
 
 Integration (coordinator): merge the three into `feat/token-cost`, run the suite, check in the dev app that a
 resumed run shows a delta and that a price change in `broker.json` moves every shown cost, open the final MR.
+
+## Round 10: parallel steps (split and join gateways)
+
+**Goal (repeat it at every wave):** a run may have several steps in flight. Two new step kinds express it:
+a **split** takes every one of its outgoing edges at once, and a **join** fires once every one of its
+incoming edges has arrived, writing one message that holds the branch messages. Everything else stays:
+the state machine, the four edge rules, loops, the prompt sections, the `OUTCOME:` / `VARS:` / `ASK:`
+protocol, tmux (one window per step), the broker, the harness adapters. The reference workflow is
+GVS5H team-solve: Plan -> split -> Ideate A and Ideate B in parallel -> join -> Solve -> Test.
+
+Work rules: branch `feat/parallel-steps` from `main` (leased worktree `~/.treehouse/rails-862350/2/rails`).
+GitLab: a "PR" is a draft merge request made with `glab`. Small PRs: one wave branch
+`feat/parallel-steps-10-<n>` per wave, a draft MR to `feat/parallel-steps`, the final MR
+`feat/parallel-steps` -> `main`. Run the `simplify` skill on a change before committing it. Gate every
+commit on the real exit code: `npm test; echo $?` must print 0, and `npm run typecheck` must exit 0.
+Never grep the test output to decide. Baseline on `main` (2026-11-04): 878 tests pass, typecheck exits 0.
+
+### Decisions taken (2026-11-04)
+
+1. Gateways are steps. `StepKind` gains `split` and `join`. A gateway has no model, no dispatch, no script,
+   no process and no tmux window. It never asks the broker.
+2. A gateway leaves a step record in the history like any step: succeeded, exit 0, started = finished,
+   no runner, no prompt. It counts toward `maxStepsPerRun`. The run page and the flow show it.
+3. The run holds a **list** of pending dispatches, `run.pending`, in place of `pendingStepId`,
+   `pendingAnswer` and `pendingRetry`. A pending entry carries what those three held, per entry.
+4. A step record and a pending entry remember `from`: the index of the record whose transition led here.
+   The prompt's "Previous step" section comes from `from`, never from history order. For a continuation,
+   `from` is the asking record. For a retry, `from` is the failed attempt's `from`.
+5. The join's message is one markdown file, `<index>-<slug(join name)>.md`, in the artifacts directory:
+   for each incoming edge in edge order, a heading `## <branch step name> (#<index>, outcome <label or none>)`
+   followed by that record's message text. The step after the join sees the join as its previous step and
+   reads that file; the branch files are still in the artifacts list.
+6. A branch that **fails** (non-zero exit with no error edge, no runner with no error edge, an invalid
+   step at dispatch) fails the run at once: the session is killed, every running record is marked failed
+   with error `run failed: <reason>`, the pending list is cleared. Same as cancel, with another reason.
+7. A branch that **asks** keeps the siblings running. Any number of requests may be open. The run is
+   `waiting` only while nothing runs and nothing is pending and at least one request is open. Answering
+   pushes a continuation entry for the asking step and the run runs again; declining fails the run.
+8. A branch that ends (a step with no outgoing edges) ends only that branch. The run is `done` when
+   nothing runs, nothing is pending, no request is open and no join is waiting. When nothing runs,
+   nothing is pending, no request is open and a join still waits, the run fails:
+   `stuck: join "<name>" waits for <the steps of the edges that never arrived>`.
+9. Variables from parallel steps merge in finish order; the last writer wins. A `cwd` set by a step
+   applies to every later dispatch, siblings included, as today. Document it in the step panel help.
+10. Artifact ownership stays as today: a step claims every file it does not know when it finishes.
+    With two steps writing at once, a file may be labelled with the sibling as producer. Accepted and
+    noted in the `Artifact.producedBy` comment. No per-branch folders.
+11. `maxParallel` in config.json caps the running steps of one run; default 4. Pending entries wait
+    their turn in order.
+12. Pause: dispatch nothing while `pauseRequested`; the run becomes `paused` once nothing runs (pending
+    entries stay). Resume dispatches them. Cancel is unchanged apart from cancelling every open request.
+
+#### Choices this plan makes where the brief is silent or inconsistent
+
+Each choice is marked **[decided]** when the owner settled it on 2026-11-04 (C1, C2: they diverged from the
+brief's text or from its reference), or **[gap]** when the brief is silent and the choice keeps today's
+behaviour.
+
+- **C1 [decided 2026-11-04] Every run failure kills the session, as cancel does.** This holds for a serial
+  run too, so a failed run no longer keeps its tmux windows for scrollback. The output stays in each step's
+  `log.txt` (the Log button). A **done** run still keeps its session (engine.test.ts:1031 stays). The owner
+  chose this over killing only while another step runs.
+- **C2 [decided 2026-11-04, as planned] After a split, the prompt's previous step is the record before the
+  split.** Decision 4 sets `from` = the split record. The brief's `previousOf` contract ("the record at `from`
+  when it has a message artifact, else undefined") would give Ideate A and B **no** previous section, because
+  a split writes no message. So `from` stays the split (decision 4 holds) and `previousOf` walks through split
+  records to their own `from`: Ideate A and B see Plan, and the step after the join sees the join.
+- **C3 [gap] A capacity retry of a continuation keeps the answer.** The brief's retry entry is
+  `{ stepId, from: rec.from, retry }`. Today `finishStep` also keeps `pendingAnswer = rec.continues?.request`
+  for it (engine.ts:442), so the retried continuation still gets the answer. The entry carries
+  `answer: rec.continues.request` when the failed record was a continuation.
+- **C4 [gap] Status order when nothing runs.** pending not empty: `paused` if `pauseRequested`, else
+  `running`. Pending empty and a request open: `waiting`, even with `pauseRequested` (today's rule: a
+  requested pause is kept and takes effect after the answer, requests.ts:21-23). Otherwise done or stuck.
+- **C5 [gap] Finish first, then act.** A tick first finishes every finished record (message, artifacts,
+  report, status, broker report), then applies each one's consequence in history order. So when A fails
+  and B finished in the same tick, B keeps its real result; only records still running get
+  `run failed: <reason>`.
+- **C6 [gap] Siblings stopped by a run failure are reported to the broker as `cancelled`**, as cancel does
+  (engine.ts:823). The record status is `failed` with `run failed: <reason>`.
+- **C7 [gap] Decline while a sibling runs** fails the run through the decision 6 path (sibling killed and
+  marked `run failed: request declined: <title>`). Today decline only happens on a waiting run.
+- **C8 [gap] `RunSummary.openRequest` keeps its shape** and becomes the oldest open request. The runs table
+  shows the "Waiting: <title>" link and the current step names next to each other.
+- **C9 [gap] `announce` runs once per request raised in the tick.** Today it fires for the open request
+  after any changed tick, which is once only because a waiting run is not ticked. With siblings running,
+  it would fire on every tick.
+- **C10 [gap] The join reads each branch message file.** A record without a message (a `none` record that
+  took an error edge into the join) or a missing file gives an empty body under its heading. Any other read
+  or write error fails the run with `join "<name>": could not write its message: <error>`.
+- **Owner note (2026-11-04): branches share work through files.** The planner writes a ledger file into the
+  artifacts directory, the parallel steps append to it, and later steps find it in the artifacts list. That is
+  workflow authoring, not engine work; the join's combined message is on top of it. The engine registers a
+  file name once, so the list keeps the ledger's first producer, size and time; steps read the file itself.
+  The README says so next to decision 10.
+- **C11 [gap] Every run failure writes one log line**, `[engine] run <id>: run failed: <reason>`, with
+  `; stopped <n> running step(s)` added when it stopped siblings. Today a failed run leaves only `run.error`.
+
+### Gaps found in the code
+
+1. One pointer, one runner. `Run.pendingStepId`, `pendingAnswer`, `pendingRetry` (shared/types.ts:313-322);
+   `lastRunning` (engine.ts:135) and `advance` (engine.ts:605-640) finish at most one step and dispatch at
+   most one; `noRunner` (577) and `endRun` (336) write the pointer; `currentStepName` (api.ts:456);
+   `runStepStates` (web/src/flow/convert.ts:286-301); `currentStep` (RunDetailPage.tsx:270-280, looks only
+   at the **last** record) and the retry banner (RunDetailPage.tsx:175-182); requests.ts sets
+   `pendingStepId` in `raiseRequest` (42) and `answerRequest` (88).
+2. `previousOf` (engine.ts:346-358) takes the last finished record of the history.
+3. The `done` transition ends the run (engine.ts:457, 598).
+4. A failing step ends the run while siblings still run (`endRun` at 458, 465, 566, 599, 859). `cancel`
+   (808-834) has the loop that kills the session and marks running records. `failFromError` (642-657)
+   marks running records but never kills the session.
+5. Requests assume one at a time: `raiseRequest` throws 409 on a second open request (requests.ts:26-27);
+   `openRequest` (48-54) requires status `waiting`; `pause` / `resume` throw 409 on `waiting`
+   (engine.ts:785, 799); `announce` fires for one open request (675-689); `cancelOpenRequest` cancels one
+   (requests.ts:102-106). Web: `openRequest` in web/src/answer.ts:35-38 is keyed on status `waiting`; the run
+   page shows one waiting banner (RunDetailPage.tsx:183-195). The inbox (InboxPage.tsx:14-23) and the nav
+   badge (App.tsx:40, 59-63) already list every open request.
+6. `Fsm.transition` returns one target (interfaces.ts:142-145, fsm.ts:401-436). Only two callers read it
+   (engine.ts:455, 596), and neither reads `edgeId`.
+7. The kind is closed to agent|script in `stepProblems` (validate.ts:181-198, message at 195, asserted in
+   validate.test.ts:164-169), `bindableFields` (variables.ts:37-39: any non-script kind gets the agent
+   fields), `isStepKind` (migrations.ts:99-101), the web step panel (StepPanel.tsx:76-84: a two-way ternary,
+   so a gateway would get the script textarea). `SINGLE_RULE_KINDS` (validate.ts:25) and the "always must
+   be the only edge" rule (validate.ts:336-340) forbid a split. There is no rule over incoming edges.
+8. Read-time migration: `isLegacyRun` (migrations.ts:392-401) is true when `!('pendingAnswer' in run)`,
+   and the rebuild re-inserts `pendingAnswer` (migrations.ts:631). A new-shape run would count as legacy on
+   every read, be rebuilt and written back on every tick, and get a stray `pendingAnswer: null`.
+   `isStepKind` false relabels a gateway record as `agent` (`kindFor`, 446-452) and writes it back.
+9. engine.test.ts `finishCurrent` (79-87) asserts the **last** record is running. `FakeFsm.transition`
+   (fakes.ts:330-345) is a separate copy with the old shape, and it differs from the real one: it does not
+   drop `error` edges before rules 2 and 3.
+10. Web edit points: StepPanel kind select and field visibility; StepNodeView badges; `connectionToEdge`
+    (convert.ts:240-251: a second edge becomes `outcome` with label `''`); EdgePanel `RULE_HELP.always`
+    (EdgePanel.tsx:14-19: "Only valid as the step's single non-error edge."); RunDetailPage banners and
+    current step; HistoryItem buttons (HistoryItem.tsx:53-69: Log shows when `!isAgent || runner`, so a
+    gateway would get a Log button); RunsTable `currentStepName` (RunsTable.tsx:47-53); styles.css has
+    only `.badge.kind-agent` (527) and `.badge.kind-script` (532).
+11. `newArtifacts` claims every unknown file at finish (engine.ts:373-381, 407-409) (decision 10).
+12. `stepPrompt` 404s only for `kind === 'script'`, both in the route (api.ts:668) and in the engine
+    (engine.ts:901). `stepLog` returns '' for a missing log (engine.ts:160), which is right for a gateway.
+13. The executor, the script runner, the harness adapters and the broker need no change. Two interactive
+    claude windows work on their own; each Stop hook targets its own `$TMUX_PANE`. Two runner requests in
+    one tick are sequential under the run lock. Lost-session detection stays per session
+    (`isSessionAlive(runId)`); windows stay after exit (remain-on-exit, executor.ts:154-171), so the session
+    dies only when it is killed. That is the same as today.
+14. **Web test files are not type-checked.** web/tsconfig.json excludes `src/**/*.test.ts(x)`, and the root
+    tsconfig includes only `server/**` and `broker/**`. Stale `Run` fixtures in web tests do not fail
+    `npm run typecheck`; find them with grep (list in wave 10.1). Server test files are type-checked.
+15. **Live runs on disk.** `/Users/cubicme/work/rails/data/runs` holds 61 runs, all in the current shape
+    (they all have `pendingStepId` and `pendingAnswer`): done 30, failed 16, cancelled 12, running 2
+    (`63d564e6`, this run; `ec3c783c`), paused 1 (`bafe0777`, `pendingStepId` = "Reviewer"). None waits,
+    none has `pendingRetry` or a non-null `pendingAnswer`. On-disk key order: `... current, status,
+    pendingStepId, pauseRequested, history, requests, pendingAnswer, createdAt, updatedAt`. The 5 stored
+    workflows have kinds agent 34 / script 12, rules always 33 / outcome 16, and no gateways.
+16. **Rollback is not free.** The store writes back a migrated run (store.ts:125-139). Once the new server
+    has read a run, the old server reads it as legacy (no `pendingAnswer`) and sees no `pendingStepId`.
+    A paused run, or a run waiting on a retry, then fails with "run has no pending or running step".
+    Before pulling the final merge into `/Users/cubicme/work/rails` (its `tsx watch` restarts the live
+    server, which drives this run), copy `data/runs` aside.
+
+### Contracts: before and after
+
+| Area | Before | After |
+|---|---|---|
+| `StepKind` | `'agent' \| 'script'` | `'agent' \| 'script' \| 'split' \| 'join'` |
+| `Step` | — | unchanged fields; a gateway carries `model: ''`, `dispatch: ''`, `script: ''` and no effort, personal, needs or bindings (the editor writes it so; validation refuses bindings on a gateway) |
+| `Run` | `pendingStepId`, `pendingAnswer`, `pendingRetry` | `pending: PendingStep[]`, `joins: Record<joinStepId, Record<edgeId, recordIndex>>` |
+| `StepRecord` | — | `from?: number`, `joined?: number[]` (join records) |
+| `RunStatus` doc | `waiting`: a step asked; no process alive | `waiting`: nothing runs or is pending and a request is open |
+| Requests | at most one open | any number open; each answered on its own |
+| `Transition` | `{ kind: 'next'; stepId; edgeId }` | `{ kind: 'next'; targets: { stepId; edgeId }[] }` |
+| `RunSummary` | `currentStepName: string \| null` | `currentStepNames: string[]` (running steps in history order, then pending ones); `openRequest` = the oldest open request (C8) |
+| `AppConfig` | — | `maxParallel: number` (config.json, default 4, integer >= 1) |
+| Validation | kinds agent, script | + split: 2+ outgoing edges, all `always`; join: incoming edges from 2+ distinct steps, exactly one outgoing edge and it is `always`; the initial step is never a join; a gateway binds nothing |
+| Migration | — | `pendingStepId` null -> `pending: []`, else one entry `{ stepId, answer?, retry? }` from `pendingAnswer` / `pendingRetry`; the three keys dropped; `joins: {}` added; records untouched |
+
+#### Types (shared/types.ts)
+
+```ts
+export type StepKind = 'agent' | 'script' | 'split' | 'join';
+
+/**
+ * A step waiting for a tick to dispatch it. The entry carries what used to live on the run:
+ * the answered request a continuation follows, the capacity retry a failed attempt waits on.
+ */
+export interface PendingStep {
+  stepId: string;
+  /** Index of the record whose transition led here: the prompt's previous step. Absent for the initial step and for entries migrated from before round 10. */
+  from?: number;
+  /** Id of the answered request this dispatch continues; the asking record is run.history[request.stepIndex]. */
+  answer?: string;
+  /** Present while a capacity retry waits for its deadline. */
+  retry?: PendingRetry;
+  /** Join steps only: the records that arrived, one per incoming edge, in the join's incoming-edge order. */
+  joined?: number[];
+}
+
+export interface StepRecord {
+  // ...as today, plus:
+  /** The record whose transition dispatched this one. Absent for the initial step and for records from before round 10. */
+  from?: number;
+  /** Join records only: the branch records whose messages the join combined, in incoming-edge order. */
+  joined?: number[];
+}
+
+export interface Run {
+  // ...as today, minus pendingStepId, pendingAnswer, pendingRetry, plus (placed where pendingStepId was):
+  /** Steps waiting to be dispatched, in arrival order. Empty when nothing waits or the run has ended. */
+  pending: PendingStep[];
+  /** Arrivals at joins that have not fired: join step id -> incoming edge id -> index of the record that arrived. */
+  joins: Record<string, Record<string, number>>;
+}
+```
+
+`PendingRetry`, `Request` and `Answer` keep their shape. Doc of `Run.requests`: every request raised in this
+run, oldest first; any number may be open. Doc of `Artifact.producedBy`: decision 10.
+
+#### Interfaces (server/interfaces.ts)
+
+```ts
+export type Transition =
+  /** One target for an agent, script or join step; every `always` edge for a split, in edge order. */
+  | { kind: 'next'; targets: { stepId: string; edgeId: string }[] }
+  /** The branch ends: the step has no outgoing edge apart from `error`. */
+  | { kind: 'done' }
+  | { kind: 'fail'; reason: string };
+
+export interface AppConfig {
+  // ...as today, plus:
+  /** Steps of one run that may run at the same time. Pending entries wait their turn. Default 4. */
+  maxParallel: number;
+}
+```
+
+`Fsm.transition`: a split step answers `next` with every outgoing edge in edge order (they are all `always`;
+a gateway's exit code is 0). Every other step follows the six rules as today, with `next` carrying one
+target. `protocolFor`, `composePrompt`, `renderPrompt`, `parseReport`, `applyReport` are unchanged.
+
+#### The tick (RunService doc, replaces the pendingStepId paragraphs)
+
+1. **Finish.** Every running record whose exit file exists, or whose session is dead (exit 137), in history
+   order. Check `isSessionAlive` at most once per run per tick, and only when a record has no exit file.
+   Finishing = today's `finishStep` up to the broker report: message artifact, new artifacts, report,
+   `applyReport` (variables merge in finish order), status, exit code.
+2. **Act**, per finished record in history order, while the run has not ended:
+   - a capacity failure with retries left and `history.length < maxStepsPerRun`: push
+     `{ stepId, from: rec.from, retry, answer: rec.continues?.request }` (C3);
+   - exit 0 and an `ask`: raise a request (`rec.asked`; no entry; the siblings go on);
+   - otherwise `transition`:
+     - `next`: `arrive(run, rec, targets)`. For each target: when the target step is a **join**,
+       `joins[join][edgeId] = rec.index`; when every incoming edge of the join now has an arrival, push
+       `{ stepId: join, from: rec.index, joined: [arrivals in incoming-edge order] }` and delete
+       `joins[join]`. Any other target: push `{ stepId, from: rec.index }`.
+     - `done`: nothing; the branch ended.
+     - `fail`: `failRun(run, reason)` (decision 6, C1, C6, C11). The reason is as today
+       (`${t.reason}: ${rec.error}` for a provider failure).
+3. **Dispatch** pending entries in order while `!pauseRequested`, the run has not ended, and fewer than
+   `maxParallel` records are running. An entry whose `retry.notBefore` is in the future is skipped and does
+   not block the others. The entry leaves `run.pending` when its dispatch starts. `maxStepsPerRun` is
+   checked per dispatch: over the limit, `failRun(run, 'step limit reached')`.
+   - **agent or script entry:** today's `dispatch`, reading `answer` and `retry` from the entry. The record
+     gets `from: entry.from`. The prompt's previous step is `previousOf(run, entry)`. A `none` answer
+     pushes the failed record (with `from`) and goes through step 2 like any finished record (the error
+     edge, else `failRun`). A start failure (`could not start step: ...`) goes to `failRun`.
+   - **gateway entry:** the record is made at once (decision 2): `{ index, stepId, stepName, kind, from,
+     context: clone(current), protocol: protocolFor(...), startedAt = finishedAt = now, exitCode: 0,
+     status: 'succeeded', report: { vars: {} }, artifactsOut: [] }`. A join first writes and registers its
+     message (decision 5, C10): `joined`, `messageArtifact`, and an artifact with `producedBy` = the join
+     record. Then step 2 runs for it (a split fans out; a join takes its one edge). No step directory, no
+     broker, no tmux. A gateway never counts as running. Gateways that chain into gateways are bounded by
+     `maxStepsPerRun`.
+4. **Settle** when the run has not ended (C4): anything running: `running`. Else pending not empty:
+   `paused` if `pauseRequested`, else `running` (a retry waiting for its deadline counts). Else a request
+   is open: `waiting`. Else `joins` empty: `done`. Else
+   `failRun(run, 'stuck: join "<name>" waits for "<step>", "<step>"')`: one clause per waiting join, in
+   workflow step order, joined by `; `. The steps are the `from` steps of the incoming edges with no arrival.
+5. Save when anything changed. After the save, `announce` once per request raised in this tick (C9).
+
+`failRun(run, reason)`: kill the session, always, as cancel does (C1; a kill error goes to `run.error` as
+in cancel); mark every running record `failed`, `finishedAt`, error `run failed: <reason>`, and report it to the
+broker as `cancelled`; cancel every open request; `endRun(run, 'failed', reason)`; log one line (C11).
+`failFromError` (the tick's catch) calls it. `endRun` clears `pending` and `joins` and `pauseRequested`.
+
+`previousOf(run, entry)`: `entry.from` defined: the record at `from`; while it is a split with a `from`,
+step to its `from` (C2); return it when it has a message artifact, else undefined. `entry.from` undefined
+(the initial step, its retries, and entries migrated from before round 10): today's rule, the last finished
+record before `retry ? (failed.retry?.of ?? failed.index) : history.length`.
+
+**Requests and controls:**
+
+- `raiseRequest` never throws for an open sibling request and does not change the status (step 4 does).
+- `answer`: the request must be open and the run not terminal (running, waiting or paused); 409 otherwise.
+  It pushes `{ stepId: asking.stepId, from: asking.index, answer: request.id }`; a waiting run becomes
+  running; a paused run stays paused; a running run stays running.
+- `decline`: same 404/409 as answer; `failRun(run, 'request declined: <title>')` (C7).
+- `pause`: refused only while waiting (409 as today) or when not running. `resume`: as today.
+- `cancel`: as today, plus every open request cancelled, `pending = []`, `joins = {}`.
+- `withRequestRun` takes an async function (decline now awaits `failRun`).
+
+### Edit points
+
+| File | Change | Wave |
+|---|---|---|
+| shared/types.ts | PendingStep, StepRecord.from/joined, Run.pending/joins, docs (Run.requests, RunStatus, Artifact.producedBy); StepKind | 10.1; kinds 10.2; docs 10.4 |
+| shared/api.ts | RunSummary.currentStepNames, openRequest doc | 10.1 |
+| shared/validate.ts | gateway rules (outgoing for split, incoming for join, initial not a join), kind message, bindings on a gateway | 10.2 |
+| shared/variables.ts | `bindableFields` split/join -> [] | 10.2 |
+| server/interfaces.ts | RunService docs (start, answer, pending); Transition and Fsm.transition doc; tick doc, AppConfig.maxParallel | 10.1, 10.2, 10.4 |
+| server/config.ts, config.json | `maxParallel`, `intField(raw, 'maxParallel', 1, Infinity)`, default 4 | 10.4 |
+| server/fsm.ts | transition for split; targets array | 10.2 |
+| server/engine.ts | pending list, `from`, previousOf by from (10.1); gateway dispatch, arrivals, join message, previousOf through splits, stepPrompt 404 (10.2); running list, dispatch loop, settle, failRun, announce per request, answer/pause rules (10.4) | 10.1, 10.2, 10.4 |
+| server/requests.ts | pending list (10.1); several open requests, raise/answer/decline/cancel (10.4) | 10.1, 10.4 |
+| server/continuation.ts | unchanged API; `Continuation` built from the entry (`continuationOf(run, entry)` stays in requests.ts) | 10.1 (comment only) |
+| server/retries.ts | unchanged | — |
+| server/migrations.ts | run migration (decision 3), `isLegacyRun`, the round-5 `pendingAnswer` step retired; `isStepKind` (10.2) | 10.1, 10.2 |
+| server/api.ts | `currentStepNames` (10.1); prompt route 404 for `kind !== 'agent'` (10.2) | 10.1, 10.2 |
+| server/names.ts | unchanged (the join message uses `messageArtifactName`) | — |
+| server/testing/fakes.ts | `FakeFsm.transition` new shape, split rule, error edges dropped like the real one | 10.2 |
+| web/src/flow/convert.ts | `runStepStates` over `run.pending` (10.1); `connectionToEdge` for a split source, `nodeToStep` clears gateway fields (10.3) | 10.1, 10.3 |
+| web/src/flow/StepNodeView.tsx | gateway node style and badge | 10.3 |
+| web/src/components/StepPanel.tsx | kinds split/join, gateway fields hidden, help (gateways; decision 9) | 10.3 |
+| web/src/components/EdgePanel.tsx | `RULE_HELP.always` mentions splits | 10.3 |
+| web/src/pages/WorkflowEditorPage.tsx | `onConnect` passes the source kind to `connectionToEdge` | 10.3 |
+| web/src/pages/RunDetailPage.tsx | current steps list, one retry banner per retry entry, one waiting banner per open request, comment at 80 | 10.1 |
+| web/src/components/HistoryItem.tsx | no Prompt or Log for a gateway; Message for a join (already by `messageArtifact`) | 10.3 |
+| web/src/components/RunsTable.tsx | `currentStepNames`, waiting link next to names | 10.1 |
+| web/src/answer.ts | `openRequests(run): Request[]`, keyed on request status only | 10.1 |
+| web/src/styles.css | `.badge.kind-split`, `.badge.kind-join`, `.step-node.gateway` | 10.3 |
+| README.md | the two kinds, the join message, the parallel rules (decisions 6 to 12), `maxParallel`, the requests paragraph ("at most one open request" goes), a failed run's session is killed (C1), shared ledger files | 10.4 |
+| PLAN.md | this section | 10.0 |
+
+### Source map
+
+| Value shown or sent | Comes from today | After | Read by |
+|---|---|---|---|
+| Run page "Current" fact | last record if running, else `pendingStepId`, else the open request; GET /api/runs/:id, polled every 2 s (`usePoll`, RunDetailPage.tsx:26) | every running record, then every `run.pending` entry "(pending)", then each open request "(waiting for an answer)"; same route | RunDetailPage.tsx `currentStep` |
+| Retry banner(s) | `run.pendingRetry`; GET /api/runs/:id | one banner per `run.pending` entry with `retry` (attempt, maxAttempts, notBefore, step name) | RunDetailPage.tsx |
+| Waiting banner(s) and answer form | first open request (`openRequest`, answer.ts:35, only when status `waiting`); asking message via GET /api/runs/:id/artifacts/:name | one banner per open request whatever the run status; POST /api/requests/:id/answer, /decline (AnswerForm.tsx:36-40) | RunDetailPage.tsx, answer.ts |
+| Flow node states (running / pending / visits / failed) | `run.history` + `pendingStepId` | `run.history` + every `run.pending[].stepId` | convert.ts `runStepStates` <- RunFlow.tsx:15 (useMemo, every poll) |
+| Runs table "Current step" | `RunSummary.currentStepName`, server-made (api.ts:456-465); GET /api/runs, polled every 3 s (RunsPage.tsx:19) | `RunSummary.currentStepNames` (running records in history order, then pending entries' step names; an unknown step id shows as the id) | RunsTable.tsx |
+| Runs table "Waiting: <title>" | `RunSummary.openRequest` (first open) | the oldest open request (C8), shown with the names | RunsTable.tsx |
+| Inbox and nav badge | GET /api/requests?status=all (3 s), ?status=open (5 s) | unchanged; the list already handles several open requests per run | InboxPage.tsx, App.tsx |
+| History item of a gateway | — | `record.kind`, `record.messageArtifact` (join) from GET /api/runs/:id; Message -> GET /api/runs/:id/artifacts/<index>-<slug>.md | HistoryItem.tsx |
+| Editor kind, fields, edge rule | local editor state; saved by POST/PUT /api/workflows (validated, 400 with problems) | + split/join; a second edge from a split is `always` | StepPanel.tsx, convert.ts, WorkflowEditorPage.tsx |
+| Editor warnings | shared `validateWorkflow`, local, after the catalog loads (WorkflowEditorPage.tsx:287-291) | + gateway rules, no web change | WorkflowEditorPage.tsx |
+| Prompt "Previous step" | `previousOf`: last finished record (engine.ts:346) | `previousOf(run, entry)`: the record at `from`, through splits (C2) | engine dispatch -> fsm.composePrompt -> `<stepDir>/prompt.md` |
+| Join message | — | branch records' message files in `<runDir>/artifacts` (disk), written to `<index>-<slug>.md` there | engine gateway dispatch |
+| `maxParallel` | — | config.json via `loadConfig` at server start | engine |
+| Runner requests | POST to the broker, one per dispatch, key `<runId>/<index>` | unchanged route and key; up to `maxParallel` per run per tick, one after another | brokerClient |
+| tmux windows | `executor.runStep`, one per dispatch | unchanged; several per tick in the run's one session | executor |
+| `onRequest` hook | once for the open request after a changed tick | once per request raised in the tick | engine `announce` |
+| Stored run shape | `data/runs/<id>/run.json`, migrated at read (store.ts:125-139) | + the round-10 migration; written back once per old run | store, migrations.ts |
+
+Every value has a source; nothing needs a new route.
+
+### References
+
+1. **"Same as cancel, with another reason"** (decision 6, gap 4): `cancel` (engine.ts:808-834) kills the
+   session (a kill failure is saved as `run.error = "could not kill the run's session: ..."`), marks each
+   running record failed with error `cancelled`, reports each to the broker as `cancelled`, cancels the
+   open request, sets status `cancelled`, clears `pendingStepId`, `pauseRequested` and `pendingRetry`.
+   `failRun` divergences: status `failed`, record error `run failed: <reason>`, run error `<reason>`; cancels
+   **every** open request; clears `pending` and `joins`. It kills the session always, like cancel (C1, decided).
+2. **"`stepPrompt` must answer 404 for a gateway record like it does for a script"**: the route (api.ts:668)
+   and the engine (engine.ts:901) both 404 for `kind === 'script'` with "is a script step and has no
+   prompt". After: both 404 for any kind but `agent`, "is a <kind> step and has no prompt". No divergence.
+3. **"the join message uses messageArtifactName"**: names.ts `messageArtifactName(index, stepName)` =
+   `<index>-<slug(stepName)>.md`, `slug` lower-cases and collapses non `[a-z0-9]` to `-`, 'step' when
+   empty. No divergence.
+4. **"as today" for dispatch, continuation and retry pinning**: continuation.ts `pinStep`, `runnerRequest`,
+   `commandForSession`, `promptAnswer`, `continuationEnv` keep their behaviour; they take the asking or
+   failed record found from the entry. Divergence: none, apart from C3 (kept answer, which is today's).
+5. **The reference workflow GVS5H team-solve**: not found on this machine. No stored workflow
+   (`data/workflows/*.json`: "Fix an issue", "Orbit task", "Task", "[DEPRECATED] Simple task", "Mobile
+   task") and no file under `~/work`, `~/.claude`, `~/.local/share`, `~/aljazeera` names it. The plan uses
+   the shape the brief gives (Plan script -> split -> Ideate A, Ideate B agents on different models ->
+   join -> Solve agent -> Test script); the journey test builds it. Unverified against the original.
+
+### Callers
+
+| Function, route or hook (changed) | Callers | How it fires |
+|---|---|---|
+| `advance` / `tickRun` / `tickAll` / `tick` (engine.ts:605-719) | server/index.ts:43 (`setInterval(tick, tickMs)`, plus one tick at listen); tests | **timer, every 2000 ms** (`tickMs`, config.json:3); an overlapping call joins the pass in flight |
+| `finishStep`, `dispatch`, `noRunner`, `endRun`, `previousOf`, `lastRunning`, `announce`, `failFromError` | inside the tick (above); `endRun` also from `decline` | timer; decline: user action |
+| `start` (POST /runs, api.ts:622-633) | StartRunForm, Re-run | user action |
+| `pause` / `resume` / `cancel` (POST /runs/:id/pause\|resume\|cancel, api.ts:635-648) | RunDetailPage buttons (`act`, RunDetailPage.tsx:66-77) | user action |
+| `answer` / `decline` (POST /requests/:id/answer\|decline, api.ts:694-700) | AnswerForm on the run page and the inbox; any external responder | user action |
+| `raiseRequest`, `answerRequest`, `declineRequest`, `cancelOpenRequest`, `openRequestOf`, `continuationOf` (requests.ts) | engine finishStep / answer / decline / cancel / announce / dispatch | timer or user action |
+| `fsm.transition` | engine.ts:455 (finishStep), 596 (noRunner); fsm.test.ts | timer |
+| `validateWorkflow` | api.ts `workflowInput` (POST/PUT /workflows, 516-569), POST /runs (627), engine `start` (749), `startVariables` (736); web WorkflowEditorPage.tsx:287-291 | user action (save, start); web: render after each edit |
+| `validateStep`, `resolveStep`, `bindableFields` | engine `stepToDispatch` (257-260); `bindingProblems` (validate.ts:145); web flow/bindings.ts | timer (per dispatch); user action |
+| `migrateRun`, `isLegacyRun`, `isStepKind` | store `load` <- every `runs.get` / `runs.list` | **timer** (the tick lists all 61 runs every 2 s and gets each active one again) and **web polls**: GET /runs (3 s), GET /runs/:id (2 s), GET /requests (3 s and 5 s), the log route (2 s while open), pause/resume/cancel/answer |
+| `toRunSummary` / `currentStepName` (api.ts:456-484) | GET /runs (api.ts:610-616) | web poll every 3 s (RunsPage) |
+| `stepPrompt` (engine.ts:899) and its route | PromptView (`useLoad`, once per open) | user action |
+| `loadConfig` | server/index.ts:17 | server start |
+| web `runStepStates` | RunFlow.tsx:15 (useMemo on `run`) | every 2 s poll and every action's `setData` |
+| web `connectionToEdge` | WorkflowEditorPage.tsx:162-174 `onConnect` | user drags a connection |
+| web `nodeToStep` | WorkflowEditorPage.tsx:292 (useMemo on nodes), convert.ts:180 (save body) | every edit; user save |
+| web `openRequest` (answer.ts) and `currentStep` | RunDetailPage.tsx:84, 271, 85 | render on every 2 s poll |
+| web `RunsTable` | RunsPage | render on every 3 s poll |
+
+**Hottest path and its budget: the tick.** It fires every 2000 ms, lists and migrates every run file, and
+runs under each run's lock. Today it does, per active run, one exit-file read and at most one
+`tmux has-session` per pass, plus at most one dispatch. After: per active run, one exit-file read per running
+record (at most `maxParallel` = 4), still at most one `has-session`, and up to `maxParallel` dispatches. Each
+dispatch costs what it costs today: a cached catalog, one runner request (10 s timeout,
+brokerClient.ts:14), file writes, one `tmux new-window`. A gateway costs a record and, for a join, one small
+file read per branch and one write. The extra work comes from the brief's own tick rules ("within one
+tick"); the alternative is at most one dispatch per run per tick, which starts B one tick (2 s) after A and
+breaks the first acceptance scenario. A broker timeout still fails the run at the first timeout, so a slow
+broker holds a run for at most 10 s per tick, as today. The migration predicate is a few key checks per run.
+An old run is written back once, on the first read after deploy (61 writes, once). The web polls read the same
+routes with the same cost: `currentStepNames` walks the history like `currentStepName` did.
+
+### Boundaries
+
+- Touched: **server** (engine, requests, fsm, migrations, config, api, interfaces, fakes), **shared**
+  (types, api, validate, variables), **web** (React app), **config.json**, **README.md**, **PLAN.md**, and
+  the stored run shape under `data/runs` (migrated at read, as every earlier round did). All are named in the
+  brief.
+- Not touched: **broker** (same requests, more of them at once, keys stay unique per record), **bin/**,
+  **harness adapters**, **executor**, **script runner**. No new route, no auth plane, no new process.
+
+### New reads and writes across a boundary
+
+| Read or write | When it fails | When it is slow | Log record | Next attempt |
+|---|---|---|---|---|
+| Several runner requests to the broker in one tick (network, loopback) | a refusal: run failed `broker refused step "X": ...`; unreachable: run failed with the client's error. Siblings stop (`run failed: <reason>`), the session is killed (C1); the run page shows the error banner | the run's lock is held up to the 10 s timeout; the run's other dispatches and the next runs in the pass wait; the UI shows the run as running | `[engine] run <id>: run failed: <reason>; stopped <n> running step(s)` (C11); the client's own timeout text in `run.error` | none automatic; Re-run from the Runs tab |
+| Broker attempt reports for stopped siblings (`cancelled`) | nothing visible; best effort as today | not awaited | `[engine] run <id>: report for step <i> failed:` (engine.ts:332) | none (as today) |
+| tmux `new-window` for each parallel dispatch | run failed `could not start step: <tmux error>`; siblings stopped, session killed | each call has the executor's timeout; holds the run lock | the C11 line | Re-run |
+| tmux `kill-session` on a branch failure | records still marked failed; `run.error` gets `could not kill the run's session: ...` as cancel does; windows may keep running | holds the lock for the kill | the C11 line | kill by hand: `tmux kill-session -t wf-<id>` (shown by the attach command); the tick ignores failed runs |
+| Join: read each branch message file, write `<index>-<join>.md` (disk) | missing file or no message: empty body under its heading (C10); other errors: run failed `join "<name>": could not write its message: <error>` | negligible, small files, under the lock | the C11 line | Re-run |
+| `run.json` migration write-back (disk) | the run is still served; the next read migrates again | once per old run | `[store] could not write back migrated run <id>: <message>` (store.ts:134, existing) | the next read retries |
+| `config.json` `maxParallel` | server refuses to start: `Invalid config file ...: maxParallel must be an integer >= 1 (got X)` | — | the thrown startup error | fix config.json and restart |
+| `onRequest` hook per raised request | logged, never fails the run | detached | `[engine] run <id>: onRequest hook failed:` (existing) | none; the inbox lists the request |
+| Web polls of GET /runs and GET /runs/:id (new fields) | the page shows its poll error as today | as today | — | the next poll |
+
+### Waves
+
+Sequential where a wave changes a shared type, parallel when the files are disjoint. Each wave: branch from
+`feat/parallel-steps`, commits each green (`npm test; echo $?` prints 0; `npm run typecheck` exits 0;
+`simplify` before each commit), push, draft MR to `feat/parallel-steps` with `glab mr create --draft
+--target-branch feat/parallel-steps`, merge when reviewed. Never start or restart the server in
+`/Users/cubicme/work/rails` (it drives this run); tests use temp dirs.
+
+```
+10.0 PLAN.md -> 10.1 run shape -> 10.2 gateways (server) -> 10.3 gateways (web)   } in parallel
+                                                         -> 10.4 parallel engine   }
+                                                         -> integration, final MR to main
+```
+
+#### Wave 10.0, the plan (coordinator, 1 file)
+
+PLAN.md: this section at the end. Commit `docs: plan round 10, parallel steps` on `feat/parallel-steps`.
+
+#### Wave 10.1, the run shape (no behaviour change; ~26 files)
+
+The run keeps one step in flight; only the shape changes. The engine dispatches the head entry when nothing
+runs, as `pendingStepId` did; `from` is recorded and the previous step comes from it.
+
+- shared/types.ts: `PendingStep`; `StepRecord.from`, `joined`; `Run.pending`, `Run.joins` (both always
+  present); the three old fields removed.
+- shared/api.ts: `currentStepNames: string[]`; `openRequest` doc (C8).
+- server/migrations.ts: `isLegacyRun` true when `!Array.isArray(run.pending)` or any of `pendingStepId`,
+  `pendingAnswer`, `pendingRetry` is a key, or `joins` is not an object; drop the `'pendingAnswer' in run`
+  test (398) and the re-insert (631). The round-10 step runs last: `pending` from the three keys (null ->
+  `[]`; else `[{ stepId, answer?: pendingAnswer, retry?: pendingRetry }]`), `joins: {}`, both placed after
+  `status` with `withKeyAfter`; the three keys deleted. A new-shape run returns the same reference.
+- server/engine.ts: `start` writes `pending: [{ stepId: initial }]`, `joins: {}`; `finishStep` / `noRunner` /
+  `endRun` / `dispatch` / `advance` / `cancel` over `run.pending` (head entry); records get `from`;
+  `previousOf(run, entry)` with the fallback; retry entry keeps `answer` (C3).
+- server/requests.ts: `answerRequest` pushes `{ stepId, from: asking.index, answer }`; `declineRequest`,
+  `cancelOpenRequest` drop the entry's answer; `continuationOf(run, entry)`; one-open rules kept for now.
+- server/continuation.ts: header comment only.
+- server/interfaces.ts: docs of `start`, `answer`, the tick's pending paragraphs.
+- server/api.ts: `currentStepNames(run)`.
+- web/src/pages/RunDetailPage.tsx, web/src/answer.ts (`openRequests`), web/src/flow/convert.ts
+  (`runStepStates`), web/src/components/RunsTable.tsx.
+- Tests: server/migrations.test.ts (335, 364-392, 920-938 and the new cases), server/engine.test.ts (27
+  tests touch the old fields), server/requests.test.ts, server/api.test.ts (81, 105, 207, 211, 663, 799,
+  996), server/store.test.ts (55, 59, 221, 368; 382 "reading new-shape items never writes" must stay
+  green), server/journeys.test.ts (280, 407, 751); web/src/flow/convert.test.ts (197-210),
+  web/src/components/RunsTable.test.tsx, web/src/answer.test.ts, web/src/pages/RunDetailPage.test.tsx
+  (55, 59), web/src/App.test.tsx (35, 39), web/src/rerun.test.ts (35, 39), web/src/rerun.journey.test.tsx
+  (47, 51, `summary()` 55-65), web/src/artifacts.journey.test.tsx (45, 49). Web fixtures are not
+  type-checked (gap 14): grep `pendingStepId|pendingAnswer|pendingRetry|currentStepName` until it is empty.
+
+Done when: the suite is green with the same number of tests or more; the migration cases below pass; a copy
+of the paused run `bafe0777` read through `migrateRun` has `pending: [{ stepId: <Reviewer> }]`.
+
+#### Wave 10.2, gateways in the server (serial; ~14 files)
+
+Splits and joins work, one step at a time: a split pushes every target, the head entry runs, the join waits
+for every arrival.
+
+- shared/types.ts: `StepKind` + `split`, `join`.
+- shared/validate.ts: `stepProblems` accepts gateways (no model, dispatch or script checks) and the kind
+  message becomes `it must be agent, script, split or join`; split: `"X" is a split and needs at least two
+  outgoing edges.` and `"X" is a split; every edge from it must be "always".`; the single-`always` and
+  "always must be the only edge" rules skip splits; join (new incoming check): `"X" is a join and needs
+  incoming edges from at least two steps.` and `"X" is a join and needs exactly one outgoing edge, and it
+  must be "always".`; initial: `"X" is a join and cannot be the initial step.`; bindings:
+  `"X" is a <kind> and binds nothing; remove its bindings.`
+- shared/variables.ts: `bindableFields('split' | 'join')` -> `[]`.
+- server/migrations.ts: `isStepKind` accepts the four kinds.
+- server/interfaces.ts: `Transition`, `Fsm.transition` doc.
+- server/fsm.ts: `next` returns `targets: [one]`; a split returns every outgoing edge in edge order.
+- server/testing/fakes.ts: `FakeFsm.transition` with the new shape and the split rule; drop `error` edges
+  before rules 2 and 3 like the real one (gap 9).
+- server/engine.ts: `arrive` (joins), gateway dispatch, the join message (decision 5, C10), `previousOf`
+  through splits (C2), `stepPrompt` 404 for gateways. Decision 8 lands here too, because a split makes a
+  branch end while its sibling is pending: `done` ends only the branch; when nothing runs, nothing is pending
+  and no request is open, the run is done (`joins` empty) or failed `stuck: ...`. The old fallback "run has
+  no pending or running step" goes.
+- server/api.ts: prompt route 404 for `kind !== 'agent'`.
+- Tests: shared/validate.test.ts (164-169 message and one test per rule; a valid split/join workflow ->
+  []), shared/variables.test.ts, server/fsm.test.ts (the 8 `to(...)` assertions become `targets`),
+  server/engine.test.ts, server/api.test.ts, server/migrations.test.ts (a gateway record is not legacy).
+
+Done when: the serial gateway tests below pass.
+
+#### Wave 10.3, gateways in the web (parallel with 10.4; ~12 files, web only)
+
+- web/src/components/StepPanel.tsx: kind select `agent`, `script`, `split`, `join`; a gateway shows no
+  model, effort, personal, interactive, dispatch or script field and no bindings; help lines: "A split
+  starts every outgoing step at once." / "A join waits until every incoming step has arrived, then writes
+  one message with all of theirs." For agent and script steps, decision 9: "Variables from parallel steps
+  merge in the order they finish; the last one wins. A `cwd` a step sets applies to every later step, its
+  parallel siblings too."
+- web/src/flow/convert.ts: `connectionToEdge(connection, id, existing, sourceKind)`: a split source always
+  gets `always`; `nodeToStep` writes `model: ''`, `dispatch: ''`, `script: ''` and no effort, personal, needs
+  or bindings for a gateway (the node keeps its data while editing).
+- web/src/pages/WorkflowEditorPage.tsx: `onConnect` passes the source node's kind.
+- web/src/flow/StepNodeView.tsx: `.step-node.gateway` class; kind badge only.
+- web/src/components/EdgePanel.tsx: `always` help: "The step's only edge apart from error. Every edge of a
+  split is always."
+- web/src/components/HistoryItem.tsx: Prompt and Log only for agent (with a runner) and script records; a
+  join record shows Message (by `messageArtifact`).
+- web/src/styles.css: `.badge.kind-split`, `.badge.kind-join`, `.step-node.gateway`.
+- Tests: web/src/flow/convert.test.ts, web/src/components/StepPanel.test.tsx (105-108 keeps the script case),
+  web/src/components/HistoryItem.test.tsx.
+
+Done when: the web gateway tests below pass.
+
+#### Wave 10.4, the parallel engine (parallel with 10.3; ~12 files, server, shared docs, README)
+
+- server/engine.ts: `running(run)`; the tick of the contract (finish, act, dispatch, settle, announce);
+  `failRun`; `answer`, `decline`, `pause` rules; `withRequestRun` async.
+- server/requests.ts: several open requests; `raiseRequest` keeps the status; `openRequest` checks
+  "not terminal" instead of "waiting"; `cancelOpenRequests` cancels every one; `openRequestsOf`.
+- server/config.ts, config.json: `maxParallel` (default 4).
+- server/interfaces.ts: the tick doc, `AppConfig.maxParallel`, the requests doc.
+- shared/types.ts: docs of `RunStatus`, `Run.requests`, `Artifact.producedBy`.
+- server/engine.test.ts: `finishAt(runId, index, code, output?)` beside `finishCurrent`; the `AppConfig`
+  literal (33-39) gains `maxParallel`.
+- server/requests.test.ts, server/config.test.ts (36, 123 compare the whole config), server/api.test.ts
+  (currentStepNames with two running), server/journeys.test.ts (team-solve).
+- README.md: the two kinds, the join message, decisions 6 to 12, `maxParallel` in the settings list (235),
+  a failed run's session is killed like a cancelled one (line 109; C1), shared ledger files (owner note),
+  the requests paragraph (189, 207: "at most one open request" goes; a waiting run is one with nothing left
+  to run).
+
+Done when: the parallel tests and the journey below pass.
+
+#### Integration (coordinator)
+
+Merge 10.3 and 10.4 into `feat/parallel-steps`; `npm test; echo $?` prints 0; `npm run typecheck` exits 0;
+open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pulled into
+`/Users/cubicme/work/rails`, copy its `data/runs` aside (gap 16).
+
+### Acceptance scenarios (the tests cover each one)
+
+#### Validation (shared/validate.test.ts; api.test.ts)
+
+- Given a split with one outgoing edge, when validated, then the problem says it needs at least two.
+- Given a split with an `outcome`, `fallback` or `error` edge, then the problem says every edge must be `always`.
+- Given a split with two `always` edges, then no "at most one always" and no "only edge" problem.
+- Given a join with incoming edges from one step (one or two edges), then the problem says it needs two steps.
+- Given a join with zero, two, or one non-`always` outgoing edge, then the problem says exactly one `always`.
+- Given a join as the initial step, then the problem says it cannot be the initial step.
+- Given a gateway with a binding, then the problem says it binds nothing.
+- Given a gateway with blank model, dispatch and script, then no model, dispatch or script problem.
+- Given an unknown kind, then the message lists agent, script, split or join.
+- Given Plan -> split -> A, B -> join -> Solve -> Test, then `validateWorkflow` returns [].
+- Given that workflow, when POST /api/workflows, then 201 and it reads back with the kinds; given a split
+  with an outcome edge, then 400 with the split problem.
+
+#### Fsm (server/fsm.test.ts)
+
+- Given a split with edges e1, e2, e3, when it transitions, then `next` with three targets in edge order.
+- Given an agent step and each of the six rules, then `next` carries exactly one target (today's cases).
+- Given a join with one `always` edge, then `next` with that one target.
+
+#### Migration (server/migrations.test.ts, store.test.ts)
+
+- Given an old run with `pendingStepId` and `pendingAnswer`, when read, then `pending: [{ stepId, answer }]`,
+  `joins: {}`, the three keys gone, records untouched, and `pending` and `joins` follow `status`.
+- Given an old run with `pendingStepId` and `pendingRetry`, then `pending: [{ stepId, retry }]`.
+- Given an ended old run (`pendingStepId: null`), then `pending: []`.
+- Given a pre-round-5 run (no `pendingAnswer`), then the same new shape and no `pendingAnswer` key.
+- Given a new-shape run, then the same reference, and the store writes nothing.
+- Given a record of kind `split` or `join`, then it is not legacy and keeps its kind.
+- Given a run saved before this round with `pendingStepId` set (status paused), when it is read and
+  resumed, then it has one pending entry and `joins: {}`, and the next tick dispatches that step.
+
+#### Run shape, serial (server/engine.test.ts, 10.1)
+
+- Given a new run, then `pending` is `[{ stepId: initial }]` and the first record has no `from`.
+- Given A -> B, when A finishes, then B's record has `from` = A's index and its prompt names A as previous.
+- Given a continuation, then its record's `from` is the asking record and its previous step is the asking record.
+- Given a capacity retry, then the entry carries `retry` and the failed record's `from`, and the retry
+  record's previous step is the failed attempt's previous step.
+- Given a capacity failure of a continuation, then the retry entry keeps `answer` and the retry prompt has
+  the answer (C3).
+- Given a run read from before this round with an entry without `from`, then the previous step is the last
+  finished record (today's rule).
+- Given any run, then GET /api/runs gives `currentStepNames` with the running step, or the pending step, or [].
+
+#### Gateways, serial (server/engine.test.ts, 10.2)
+
+- Given Plan -> split -> A, B, when Plan succeeds, then the split's record is succeeded, exit 0, started =
+  finished, no runner, no prompt, `from` = Plan, and A and B are pending in edge order.
+- Given A's and B's prompts, then each names Plan as previous step (C2).
+- Given the split's record, then GET .../prompt answers 404 and GET .../log answers ''.
+- Given A finished and B not yet, then `joins[join]` has one arrival and the join is not pending.
+- Given both arrived, then the join record has `joined` [A, B] in incoming-edge order and `messageArtifact`
+  `<index>-<slug(join)>.md`, whose text is `## A (#i, outcome none)` + A's message, then the same for B;
+  Solve is pending with `from` = the join.
+- Given Solve's prompt, then the previous step is the join, and the artifacts list holds A's, B's and the
+  join's message files.
+- Given a branch that reaches the join with an outcome, then the heading says `outcome <label>`.
+- Given a branch whose `none` record took an error edge into the join, then its heading has an empty body.
+- Given gateways count toward `maxStepsPerRun`, when a gateway would pass the limit, then the run fails
+  `step limit reached`.
+
+#### Parallel (server/engine.test.ts, requests.test.ts, api.test.ts, 10.4)
+
+- Given Plan -> split -> A, B -> join -> Solve, when Plan succeeds, then within one tick A and B are running
+  in two windows of the run's session, with two broker requests (keys `<run>/<i>`), each with Plan as previous.
+- Given A finished and B still runs, when the tick runs, then the join has one arrival, Solve is not pending,
+  the run is running.
+- Given both finished, when the tick runs, then the join record is in the history, its message lists A then B
+  with their outcomes, and Solve is dispatched with the join as previous step.
+- Given A and B finished in the same tick, then both are finished before any consequence (C5), and the join
+  fires in that tick.
+- Given A fails with no error edge while B runs, then the run is failed, B's record is failed with
+  `run failed: step exited 1`, B is reported to the broker as `cancelled`, the session is killed, `pending`
+  and `joins` are empty, and one log line is written (C11).
+- Given a serial step fails with nothing else running, then the session is killed too (C1); its `log.txt`
+  is still served by the log route. Given a run ends done, then the session is kept.
+- Given A's broker answer is `none` and A has an error edge, then the error edge is taken and B keeps running;
+  without an error edge, the run fails and B stops.
+- Given A asks while B runs, then a request is open and the run is running; when B finishes and nothing is
+  pending, the run is waiting; when the request is answered, A continues on its session (`from` = the asking
+  record) and the run is running.
+- Given A and B both ask, then two requests are open and the `onRequest` hook ran once for each; answering
+  one leaves the run running with the other still open; answering both continues both.
+- Given a request is open and B still runs, when the request is answered, then the continuation is pending
+  and dispatches next tick while B runs (answer while running).
+- Given a request is open while B runs, when it is declined, then the run fails `request declined: <title>`,
+  B stops, the session is killed (C7).
+- Given two open requests, when the run is cancelled, then both are cancelled, `pending` and `joins` are empty.
+- Given B ends on a step with no outgoing edges and never reaches the join, when nothing is left, then the run
+  is failed `stuck: join "Join" waits for "B"`.
+- Given a branch ends on a step with no outgoing edges and no join waits, then the run is done once the other
+  branch ends.
+- Given `maxParallel` is 1, then B is dispatched only after A finishes.
+- Given `maxParallel` is 1 and A sets `VARS: {"cwd": "<dir>"}`, then B runs in `<dir>` (decision 9).
+- Given A and B both set `x`, B finishing first, then `x` holds A's value (last writer wins).
+- Given A and B running and pause requested, then nothing new is dispatched; the run stays running until both
+  finish, then is paused with Solve pending; resume dispatches it.
+- Given pause is requested and a request opens with nothing else left, then the run is waiting; pause answers
+  409; the answer makes it running and the next tick makes it paused (C4).
+- Given A waits on a capacity retry with a future deadline and B is pending, then B dispatches and the run is
+  running; after the deadline the retry dispatches.
+- Given A and B running, then GET /api/runs gives `currentStepNames` ["A", "B"]; with B finished and Solve
+  pending, ["A", "Solve"].
+- Given `maxParallel` absent, then the config has 4; given 0 or 1.5, then the server refuses to start with
+  the `maxParallel` problem.
+
+#### Journey (server/journeys.test.ts, 10.4)
+
+- Given the team-solve workflow (Plan script -> split -> Ideate A on one model and Ideate B on another ->
+  join -> Solve agent -> Test script) through the real store, fsm, API and broker, when the run goes to the
+  end, then both ideator prompts name Plan as previous; the join message holds both ideator messages in edge
+  order; Solve's prompt names the join as previous and lists both ideator messages as artifacts; the run
+  ends done.
+
+#### Web (10.1 and 10.3)
+
+- Given a run with two pending entries, then `runStepStates` marks both steps pending.
+- Given a split source with one edge, when a second connection is made, then the new edge is `always`; an
+  agent source still gets `outcome` with label ''.
+- Given a gateway node, when saved, then the step has blank model, dispatch and script and no bindings.
+- Given the step panel on a split or a join, then no model, effort, personal, interactive, dispatch or script
+  field shows, and the gateway help shows; on an agent step the decision 9 help shows.
+- Given a split record in the history, then no Prompt and no Log button; given a join record, then a Message
+  button.
+- Given a run summary with `currentStepNames` ["A", "B"], then the runs table shows both; with an open
+  request too, the "Waiting: <title>" link and the names.
+- Given a running run with two open requests, then `openRequests` returns both and the run page shows two
+  waiting banners with an answer form each.
+- Given two retry entries, then the run page shows two retry banners.
+
+### Out of scope
+
+Nested fan-out is allowed at runtime but not validated. No rework or resume-at-step. No done checks
+(targets). No per-branch artifact folders. No auto layout in the editor. No per-window kill in the executor. No
+re-registration of an artifact a later step appends to (a shared ledger keeps its first entry in the list).
