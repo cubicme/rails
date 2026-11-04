@@ -1728,7 +1728,7 @@ describe('engine parallel steps (round 10)', () => {
     assert.deepEqual(h.broker.reports.filter((x) => x.assignmentId === bAssignment).map((x) => x.report.status), ['cancelled']);
     assert.deepEqual(h.executor.killed, [run.id]);
     assert.deepEqual([r.pending, r.joins], [[], {}]);
-    assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1; stopped 1 running step(s)`]);
+    assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1; marked 1 running step(s) failed`]);
   });
 
   test('a serial step that fails kills the session too; its log is still served', async () => {
@@ -1884,7 +1884,7 @@ describe('engine parallel steps (round 10)', () => {
     assert.equal((await h.getRun(run.id)).current.vars.x, 'from A');
   });
 
-  test('pause with A and B running: nothing new starts; paused with Solve pending once both finish; resume dispatches it', async () => {
+  test('pause with A and B running: nothing new starts, gateways included; paused with Join pending once both finish; resume fires Join and dispatches Solve', async () => {
     const h = await harness();
     const run = await branched(h);
     await h.engine.pause(run.id);
@@ -1946,6 +1946,94 @@ describe('engine parallel steps (round 10)', () => {
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.deepEqual([r.history[5].stepId, r.history[5].retry?.attempt], ['a', 1]);
+  });
+  test('a future retry at the head of the queue does not block a ready sibling behind it', async () => {
+    let time = Date.now();
+    const h = await harness({ now: () => time });
+    h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+    const wf = await h.addWorkflow([codexStep('a'), agentStep('c')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const dir = await h.finishAt(run.id, 0, 1);
+    await writeFile(path.join(dir, 'log.txt'), capacityLog);
+    await h.engine.tick();
+    const stored = await h.getRun(run.id);
+    const [retry] = stored.pending;
+    assert.ok(retry.retry && Date.parse(retry.retry.notBefore) > time, 'the retry waits for a deadline ahead');
+    // The retry heads the queue; C, ready, comes after it.
+    stored.pending = [retry, { stepId: 'c' }];
+    await h.store.runs.put(stored);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(1).map((x) => [x.stepId, x.status]), [['c', 'running']]);
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['a']);
+    time = Date.parse(retry.retry.notBefore) + 1;
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(1).map((x) => [x.stepId, x.status]), [['c', 'running'], ['a', 'running']]);
+    assert.deepEqual(r.pending, []);
+  });
+
+  test('a session that cannot be killed is stored on the run and logged, with the marked steps', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    h.executor.killSession = async () => {
+      throw new Error('tmux gone');
+    };
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    const { logged } = await capture(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.error, "step exited 1 (could not kill the run's session: tmux gone)");
+    assert.deepEqual(logged, [
+      `[engine] run ${run.id}: run failed: step exited 1; marked 1 running step(s) failed; could not kill the run's session: tmux gone, their processes may still run`,
+    ]);
+  });
+
+  test('step and edge ids named like Object properties keep their arrivals in the run, across reloads and runs', async () => {
+    const h = await harness();
+    const special = (from: string, id: string): Edge => ({ id, from, to: 'constructor', rule: { kind: 'always' } });
+    const wf = await h.addWorkflow(
+      [agentStep('plan'), gateway('split', 'split'), agentStep('a'), codexStep('b'), gateway('constructor', 'join', 'Join'), agentStep('solve')],
+      [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), special('a', '__proto__'), special('b', 'toString'), edge('constructor', 'solve')],
+    );
+    const first = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(first.id, 0, 0, 'Plan.');
+    await h.engine.tick();
+    await h.finishAt(first.id, 2, 0, 'A.');
+    await h.engine.tick();
+    let r = await h.getRun(first.id);
+    assert.equal(r.status, 'running');
+    assert.deepEqual(Object.keys(r.joins), ['constructor']);
+    assert.ok(Object.hasOwn(r.joins.constructor, '__proto__'), 'the arrival is an own key of the reloaded run');
+    assert.equal(Object.hasOwn(Object, '__proto__') || Object.hasOwn(Object, 'toString'), false, 'nothing is written on Object');
+    // An independent run sees no arrival of the first one.
+    const second = await h.start(wf);
+    assert.deepEqual((await h.getRun(second.id)).joins, {});
+    await h.finishAt(first.id, 3, 0, 'B.');
+    await h.engine.tick();
+    r = await h.getRun(first.id);
+    assert.deepEqual(r.history.slice(4).map((x) => [x.stepId, x.status, x.joined]), [['constructor', 'succeeded', [2, 3]], ['solve', 'running', undefined]]);
+    assert.deepEqual(r.joins, {});
+  });
+
+  test('a pending join that does not name one finished record per incoming edge fails the run with that reason', async () => {
+    for (const joined of [undefined, [2], [2, 9]]) {
+      const h = await harness({ maxParallel: 1 });
+      const run = await branched(h);
+      await h.finishAt(run.id, 2, 0, 'A.');
+      await h.engine.tick();
+      const stored = await h.getRun(run.id);
+      stored.history[3].status = 'succeeded';
+      stored.joins = {};
+      stored.pending = [{ stepId: 'join', from: 3, ...(joined ? { joined } : {}) }];
+      await h.store.runs.put(stored);
+      await quiet(() => h.engine.tick());
+      const r = await h.getRun(run.id);
+      assert.equal(r.status, 'failed', JSON.stringify(joined));
+      assert.match(r.error ?? '', /^join "Join": its pending entry does not name one finished record per incoming edge/);
+      assert.ok(!r.history.some((x) => x.stepId === 'join'));
+    }
   });
 });
 

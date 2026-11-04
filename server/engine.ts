@@ -377,12 +377,15 @@ export function createEngine(deps: EngineDeps): RunService {
   /**
    * Fails the run at once, as cancel does with another reason: the session is killed, every running
    * record fails with `run failed: <reason>`, every open request is cancelled, pending entries and
-   * join arrivals are dropped. One log line says why and how many steps it stopped.
+   * join arrivals are dropped. One log line says why, how many running records were marked failed
+   * and, when the session could not be killed, that their processes may still run.
    */
   async function failRun(run: Run, reason: string): Promise<void> {
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
-    console.error(`[engine] run ${run.id}: run failed: ${reason}${stopped > 0 ? `; stopped ${stopped} running step(s)` : ''}`);
+    const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
+    const kill = killError ? `; ${killError}, their processes may still run` : '';
+    console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
   }
 
   /** The record as the prompt's previous step names it; undefined when it has no message. */
@@ -549,14 +552,22 @@ export function createEngine(deps: EngineDeps): RunService {
         pushPending(run, { stepId, from: rec.index });
         continue;
       }
-      const arrivals = (run.joins[stepId] ??= {});
-      arrivals[edgeId] = rec.index;
+      // Ids are user text ("__proto__", "constructor"): read own keys only, write with computed keys,
+      // which define own properties instead of calling an inherited setter.
+      const arrivals = { ...arrivalsAt(run, stepId), [edgeId]: rec.index };
       const incoming = run.workflow.edges.filter((e) => e.to === stepId);
       if (incoming.every((e) => Object.hasOwn(arrivals, e.id))) {
         pushPending(run, { stepId, from: rec.index, joined: incoming.map((e) => arrivals[e.id]) });
         delete run.joins[stepId];
+      } else {
+        run.joins = { ...run.joins, [stepId]: arrivals };
       }
     }
+  }
+
+  /** The arrivals recorded at join `joinId`: its own entry in run.joins, never an inherited property. */
+  function arrivalsAt(run: Run, joinId: string): Record<string, number> {
+    return Object.hasOwn(run.joins, joinId) ? run.joins[joinId] : {};
   }
 
   // ---- gateways ----------------------------------------------------------------
@@ -565,12 +576,19 @@ export function createEngine(deps: EngineDeps): RunService {
    * The join's message: per arrived record, in incoming-edge order, a heading with its name, index
    * and outcome, then its message text. A record without a message, or whose file is gone, has an
    * empty body. Written to <index>-<slug(join name)>.md and registered as the join's artifact.
+   * Throws when the entry does not name one finished record per incoming edge, or the file cannot be
+   * written or registered: the run fails with that reason.
    */
-  async function writeJoinMessage(run: Run, rec: StepRecord, joined: number[]): Promise<void> {
+  async function writeJoinMessage(run: Run, rec: StepRecord, joined: number[] | undefined): Promise<void> {
+    const incoming = run.workflow.edges.filter((e) => e.to === rec.stepId).length;
+    const branches = (joined ?? []).map((index) => run.history[index]);
+    if (!joined || joined.length !== incoming || branches.some((b) => b === undefined || b.status === 'running')) {
+      throw new Error(`join "${rec.stepName}": its pending entry does not name one finished record per incoming edge (${JSON.stringify(joined ?? null)})`);
+    }
     const artifactsDir = store.artifactsDir(run.id);
     const name = messageArtifactName(rec.index, rec.stepName);
+    let message: Artifact | undefined;
     try {
-      const branches = joined.map((index) => run.history[index]).filter((branch) => branch !== undefined);
       const parts = await Promise.all(
         branches.map(async (branch) => {
           const body = branch.messageArtifact ? await readOrEmpty(path.join(artifactsDir, branch.messageArtifact)) : '';
@@ -579,12 +597,12 @@ export function createEngine(deps: EngineDeps): RunService {
       );
       await mkdir(artifactsDir, { recursive: true });
       await writeFile(path.join(artifactsDir, name), parts.join('\n'));
+      message = await describeArtifact(artifactsDir, name, { stepIndex: rec.index, stepName: rec.stepName });
+      if (!message) throw new Error('the written file is not a readable file');
     } catch (err) {
       throw new Error(`join "${rec.stepName}": could not write its message: ${errorText(err)}`);
     }
-    const message = await describeArtifact(artifactsDir, name, { stepIndex: rec.index, stepName: rec.stepName });
     rec.joined = [...joined];
-    if (!message) return;
     rec.messageArtifact = name;
     run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
   }
@@ -611,7 +629,7 @@ export function createEngine(deps: EngineDeps): RunService {
       report: { vars: {} },
       artifactsOut: [],
     };
-    if (step.kind === 'join') await writeJoinMessage(run, rec, entry.joined ?? []);
+    if (step.kind === 'join') await writeJoinMessage(run, rec, entry.joined);
     run.history.push(rec);
     takePending(run, entry);
     await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
@@ -843,7 +861,7 @@ export function createEngine(deps: EngineDeps): RunService {
     const clauses = run.workflow.steps
       .filter((step) => Object.hasOwn(run.joins, step.id))
       .map((join) => {
-        const arrivals = run.joins[join.id];
+        const arrivals = arrivalsAt(run, join.id);
         const missing = run.workflow.edges
           .filter((e) => e.to === join.id && !Object.hasOwn(arrivals, e.id))
           .map((e) => `"${run.workflow.steps.find((s) => s.id === e.from)?.name ?? e.from}"`);
