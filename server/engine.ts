@@ -36,7 +36,7 @@ import type {
   Store,
   Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
 import { nextCapacityRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -138,8 +138,6 @@ function running(run: Run): StepRecord[] {
   return run.history.filter((rec) => rec.status === 'running');
 }
 
-/** At most this many records of a run run at once (round 10.4 makes it config.maxParallel). */
-const MAX_RUNNING = 1;
 
 function stepFiles(stepDir: string) {
   return {
@@ -353,6 +351,40 @@ export function createEngine(deps: EngineDeps): RunService {
     if (error !== undefined) run.error = error;
   }
 
+  /**
+   * Stops what still runs: kills the run's session (a failure is returned, not thrown), marks every
+   * running record failed with `error` and reports it to the broker as cancelled, and cancels every
+   * open request. Returns how many records it stopped and the kill error, if any.
+   */
+  async function stopRun(run: Run, error: string): Promise<{ stopped: number; killError?: string }> {
+    let killError: string | undefined;
+    try {
+      await executor.killSession(run.id);
+    } catch (err) {
+      killError = `could not kill the run's session: ${errorText(err)}`;
+    }
+    const live = running(run);
+    for (const rec of live) {
+      rec.status = 'failed';
+      rec.finishedAt = nowIso();
+      rec.error = error;
+    }
+    await Promise.all(live.map((rec) => reportAttempt(run, rec, 'cancelled')));
+    cancelOpenRequests(run);
+    return { stopped: live.length, ...(killError ? { killError } : {}) };
+  }
+
+  /**
+   * Fails the run at once, as cancel does with another reason: the session is killed, every running
+   * record fails with `run failed: <reason>`, every open request is cancelled, pending entries and
+   * join arrivals are dropped. One log line says why and how many steps it stopped.
+   */
+  async function failRun(run: Run, reason: string): Promise<void> {
+    const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
+    endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    console.error(`[engine] run ${run.id}: run failed: ${reason}${stopped > 0 ? `; stopped ${stopped} running step(s)` : ''}`);
+  }
+
   /** The record as the prompt's previous step names it; undefined when it has no message. */
   function previousSection(rec: StepRecord | undefined): PromptInput['previous'] {
     if (!rec?.messageArtifact) return undefined;
@@ -476,7 +508,7 @@ export function createEngine(deps: EngineDeps): RunService {
    * What a finished record leads to: a capacity retry, a request when it asked, else its transition.
    * Runs after every record of the tick has finished, in history order.
    */
-  function afterStep(run: Run, rec: StepRecord): void {
+  async function afterStep(run: Run, rec: StepRecord): Promise<void> {
     const retry = nextCapacityRetry(rec, now());
     if (retry && run.history.length < config.maxStepsPerRun) {
       // A retried continuation keeps its answer.
@@ -489,22 +521,22 @@ export function createEngine(deps: EngineDeps): RunService {
 
     const exitCode = rec.exitCode ?? 1;
     const report = rec.report ?? { vars: {} };
-    // A step that asks ends its turn without an outcome: its branch waits for the answer.
+    // A step that asks ends its turn without an outcome: its branch waits for the answer, its siblings go on.
     if (exitCode === 0 && report.ask) {
       raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
       return;
     }
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
-    follow(run, rec, t, t.kind === 'fail' && rec.failure ? `${t.reason}: ${rec.error}` : undefined);
+    await follow(run, rec, t, t.kind === 'fail' && rec.failure ? `${t.reason}: ${rec.error}` : undefined);
   }
 
   /**
    * Applies `rec`'s transition: next queues its targets (arrive), done ends only the branch, fail
    * fails the run with `failReason`, or the transition's own reason.
    */
-  function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): void {
+  async function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): Promise<void> {
     if (t.kind === 'next') arrive(run, rec, t.targets);
-    else if (t.kind === 'fail') endRun(run, 'failed', failReason ?? t.reason);
+    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason);
   }
 
   /**
@@ -582,14 +614,14 @@ export function createEngine(deps: EngineDeps): RunService {
     if (step.kind === 'join') await writeJoinMessage(run, rec, entry.joined ?? []);
     run.history.push(rec);
     takePending(run, entry);
-    follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
+    await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
   // ---- step dispatch ---------------------------------------------------------
 
   async function dispatch(run: Run, entry: PendingStep): Promise<void> {
     if (run.history.length >= config.maxStepsPerRun) {
-      endRun(run, 'failed', 'step limit reached');
+      await failRun(run, 'step limit reached');
       return;
     }
     const { stepId, retry } = entry;
@@ -635,7 +667,7 @@ export function createEngine(deps: EngineDeps): RunService {
       const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, pinned));
       if (assignment.kind === 'none') {
         takePending(run, entry);
-        noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
+        await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
         return;
       }
       runner = assignment.runner;
@@ -697,8 +729,8 @@ export function createEngine(deps: EngineDeps): RunService {
       rec.status = 'failed';
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
-      endRun(run, 'failed', rec.error);
       await reportAttempt(run, rec, 'failed');
+      await failRun(run, rec.error);
     }
   }
 
@@ -708,11 +740,11 @@ export function createEngine(deps: EngineDeps): RunService {
    * one, else the run fails with the record's error. It is not a provider failure, so it is never
    * retried as one.
    */
-  function noRunner(
+  async function noRunner(
     run: Run,
     base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'from' | 'context' | 'protocol'>,
     reason: string,
-  ): void {
+  ): Promise<void> {
     const at = nowIso();
     const rec: StepRecord = {
       ...base,
@@ -724,7 +756,7 @@ export function createEngine(deps: EngineDeps): RunService {
       error: `no runner: ${reason}`,
     };
     run.history.push(rec);
-    follow(run, rec, fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } }), rec.error);
+    await follow(run, rec, fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } }), rec.error);
   }
 
   // ---- tick ------------------------------------------------------------------
@@ -738,10 +770,10 @@ export function createEngine(deps: EngineDeps): RunService {
     const finished = await finishRunning(run);
     for (const rec of finished) {
       if (TERMINAL.has(run.status)) break;
-      afterStep(run, rec);
+      await afterStep(run, rec);
     }
     const dispatched = await dispatchPending(run);
-    const settled = settle(run);
+    const settled = await settle(run);
     return finished.length > 0 || dispatched || settled;
   }
 
@@ -771,13 +803,13 @@ export function createEngine(deps: EngineDeps): RunService {
 
   /**
    * Dispatches pending entries in order while the run goes on, no pause is requested and fewer than
-   * MAX_RUNNING records run. An entry whose retry deadline is ahead is skipped, not waited on.
+   * config.maxParallel records run. An entry whose retry deadline is ahead is skipped, not waited on.
    * Entries queued meanwhile (a split's branches) are dispatched in the same pass.
    */
   async function dispatchPending(run: Run): Promise<boolean> {
     let changed = false;
     let i = 0;
-    while (i < run.pending.length && !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < MAX_RUNNING) {
+    while (i < run.pending.length && !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < config.maxParallel) {
       const entry = run.pending[i];
       if (entry.retry && now() < Date.parse(entry.retry.notBefore)) {
         i++;
@@ -795,14 +827,14 @@ export function createEngine(deps: EngineDeps): RunService {
    * when a pause is requested and nothing runs), waiting while only requests are open, done when
    * nothing is left, failed when a join still waits for a branch that will never come.
    */
-  function settle(run: Run): boolean {
+  async function settle(run: Run): Promise<boolean> {
     if (TERMINAL.has(run.status)) return false;
     const before = run.status;
     if (running(run).length > 0) run.status = 'running';
     else if (run.pending.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
     else if (openRequestOf(run)) run.status = 'waiting';
     else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
-    else endRun(run, 'failed', stuckReason(run));
+    else await failRun(run, stuckReason(run));
     return run.status !== before;
   }
 
@@ -823,14 +855,7 @@ export function createEngine(deps: EngineDeps): RunService {
   async function failFromError(run: Run, err: unknown): Promise<void> {
     const message = errorText(err);
     try {
-      for (const rec of run.history) {
-        if (rec.status !== 'running') continue;
-        rec.status = 'failed';
-        rec.finishedAt = nowIso();
-        rec.error = message;
-        await reportAttempt(run, rec, 'failed');
-      }
-      endRun(run, 'failed', message);
+      await failRun(run, message);
       await save(run);
     } catch (saveErr) {
       console.error(`[engine] run ${run.id}: could not record failure (${message}):`, saveErr);
@@ -840,6 +865,8 @@ export function createEngine(deps: EngineDeps): RunService {
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
+    // Requests are only appended, so the ones past this count were raised in this tick.
+    const known = run.requests.length;
     try {
       if (!(await advance(run))) return;
       await save(run);
@@ -847,15 +874,13 @@ export function createEngine(deps: EngineDeps): RunService {
       await failFromError(run, err);
       return;
     }
-    // An active run has an open request only when a step just asked. Announce it after the
-    // save, so a hook that reads GET /requests sees the request.
-    announce(run);
+    // Announce after the save, so a hook that reads GET /requests sees the request.
+    for (const request of run.requests.slice(known)) announce(run, request);
   }
 
-  /** Runs config.onRequest for the run's open request, if it has one. Never fails the run. */
-  function announce(run: Run): void {
-    const request = openRequestOf(run);
-    if (!config.onRequest || !request) return;
+  /** Runs config.onRequest for a request a step raised in this tick. Never fails the run. */
+  function announce(run: Run, request: Request): void {
+    if (!config.onRequest) return;
     try {
       notify(config.onRequest, {
         WF_RUN_ID: run.id,
@@ -990,20 +1015,7 @@ export function createEngine(deps: EngineDeps): RunService {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
-      let killError: string | undefined;
-      try {
-        await executor.killSession(run.id);
-      } catch (err) {
-        killError = `could not kill the run's session: ${errorText(err)}`;
-      }
-      for (const rec of run.history) {
-        if (rec.status !== 'running') continue;
-        rec.status = 'failed';
-        rec.finishedAt = nowIso();
-        rec.error = 'cancelled';
-        await reportAttempt(run, rec, 'cancelled');
-      }
-      cancelOpenRequest(run);
+      const { killError } = await stopRun(run, 'cancelled');
       endRun(run, 'cancelled', killError);
       await save(run);
       return run;
@@ -1013,12 +1025,12 @@ export function createEngine(deps: EngineDeps): RunService {
   // ---- requests ----------------------------------------------------------------
 
   /** Runs `fn` on the run that holds request `requestId`, under that run's lock, and saves it. 404 when no run has it. */
-  async function withRequestRun(requestId: string, fn: (run: Run) => void): Promise<Run> {
+  async function withRequestRun(requestId: string, fn: (run: Run) => void | Promise<void>): Promise<Run> {
     const holder = (await store.runs.list()).find((r) => r.requests.some((q) => q.id === requestId));
     if (!holder) throw new EngineError(404, `request ${requestId} not found`);
     return withLock(holder.id, async () => {
       const run = await loadRun(holder.id);
-      fn(run);
+      await fn(run);
       await save(run);
       return run;
     });
@@ -1031,9 +1043,9 @@ export function createEngine(deps: EngineDeps): RunService {
   }
 
   function decline(requestId: string): Promise<Run> {
-    return withRequestRun(requestId, (run) => {
+    return withRequestRun(requestId, async (run) => {
       const request = declineRequest(run, requestId);
-      endRun(run, 'failed', `request declined: ${request.title}`);
+      await failRun(run, `request declined: ${request.title}`);
     });
   }
 

@@ -9,6 +9,7 @@ import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createHarnessAdapters } from './harness/index';
+import { migrateRun } from './migrations';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
 import { openRequestOf } from './requests';
@@ -19,7 +20,7 @@ after(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })));
 });
 
-async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?: () => number } = {}) {
+async function harness(opts: { maxStepsPerRun?: number; maxParallel?: number; onRequest?: string; now?: () => number } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
   roots.push(root);
   const projectDir = path.join(root, 'project');
@@ -35,6 +36,7 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
     tickMs: 1000,
     broker: { url: 'http://127.0.0.1:3002/broker' },
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
+    maxParallel: opts.maxParallel ?? 4,
     ...(opts.onRequest !== undefined ? { onRequest: opts.onRequest } : {}),
   };
   /** onRequest calls, with the run as stored at the moment of the call. */
@@ -137,6 +139,23 @@ async function harness(opts: { maxStepsPerRun?: number; onRequest?: string; now?
 }
 
 type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** Runs `fn` with console.error captured; returns what it logged and what `fn` returned. */
+async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
+  try {
+    return { logged, value: await fn() };
+  } finally {
+    console.error = original;
+  }
+}
+
+/** Runs `fn` with console.error silenced (a failed run logs one line). */
+async function quiet<T>(fn: () => Promise<T>): Promise<T> {
+  return (await capture(fn)).value;
+}
 
 /** An agent step on opus (claude) unless `extra` says otherwise. */
 function agentStep(id: string, extra: Partial<Step> = {}): Step {
@@ -1090,9 +1109,12 @@ describe('engine transitions', () => {
   });
 });
 
+const capacityMessage = 'Selected model is at capacity. Please try a different model.';
+/** A codex log the real reader classifies as a capacity failure. */
+const capacityLog = JSON.stringify({ type: 'turn.failed', error: { message: capacityMessage } });
+
 describe('engine capacity retries', () => {
-  const message = 'Selected model is at capacity. Please try a different model.';
-  const capacityLog = JSON.stringify({ type: 'turn.failed', error: { message } });
+  const message = capacityMessage;
 
   async function capacityHarness(opts: { maxStepsPerRun?: number } = {}) {
     let time = Date.now();
@@ -1470,6 +1492,21 @@ describe('engine pending list and from (round 10)', () => {
     assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'B');
   });
 
+  test('a paused run saved before round 10 with pendingStepId reads as one pending entry and dispatches it on resume', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    const { pending: _pending, joins: _joins, ...rest } = await h.getRun(run.id);
+    const saved = { ...rest, status: 'paused', pauseRequested: true, pendingStepId: 'a', pendingAnswer: null };
+    const migrated = await migrateRun(saved, h.store.artifactsDir(run.id));
+    assert.deepEqual([migrated.pending, migrated.joins], [[{ stepId: 'a' }], {}]);
+    await h.store.runs.put(migrated);
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['a', 'running']]);
+  });
+
   test('an entry saved before round 10 has no from: the previous step is the last finished record', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
@@ -1501,7 +1538,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   }
 
   test('a split leaves a gateway record, queues every branch in edge order, and each branch names the step before the split', async () => {
-    const h = await harness();
+    const h = await harness({ maxParallel: 1 });
     const run = await h.start(await teamSolve(h));
     await h.engine.tick();
     await h.finishAt(run.id, 0, 0, 'The plan.');
@@ -1531,7 +1568,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   });
 
   test('a join fires once every branch arrived: its record, its message in incoming-edge order, and the step after it', async () => {
-    const h = await harness();
+    const h = await harness({ maxParallel: 1 });
     // B's edge comes first among the join's incoming edges, so its message comes first.
     const run = await h.start(await teamSolve(h, [edge('b', 'join'), edge('a', 'join')]));
     await h.engine.tick();
@@ -1557,7 +1594,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   });
 
   test('a branch that reached the join by an error edge without a message has an empty body under its heading', async () => {
-    const h = await harness();
+    const h = await harness({ maxParallel: 1 });
     const run = await h.start(await teamSolve(h, [edge('a', 'join', onError), edge('b', 'join')]));
     await h.engine.tick();
     h.broker.answers.set(`${run.id}/2`, { kind: 'none', reason: 'no room' });
@@ -1573,7 +1610,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   });
 
   test('a branch that ends without reaching the join leaves the run stuck once nothing is left', async () => {
-    const h = await harness();
+    const h = await harness({ maxParallel: 1 });
     const wf = await h.addWorkflow(
       [agentStep('plan'), gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('solve'), agentStep('end')],
       [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join', on('ok')), edge('b', 'end', on('stop')), edge('join', 'solve')],
@@ -1595,7 +1632,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   });
 
   test('a branch that ends on a step with no outgoing edge ends only that branch; the run is done once the other ends', async () => {
-    const h = await harness();
+    const h = await harness({ maxParallel: 1 });
     const wf = await h.addWorkflow(
       [agentStep('plan'), gateway('split', 'split'), agentStep('a'), agentStep('b')],
       [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b')],
@@ -1613,7 +1650,7 @@ describe('engine gateways, one step at a time (round 10)', () => {
   });
 
   test('gateways count toward maxStepsPerRun', async () => {
-    const h = await harness({ maxStepsPerRun: 1 });
+    const h = await harness({ maxStepsPerRun: 1, maxParallel: 1 });
     const run = await h.start(await teamSolve(h));
     await h.engine.tick();
     await h.finishAt(run.id, 0, 0, 'Plan.');
@@ -1622,6 +1659,293 @@ describe('engine gateways, one step at a time (round 10)', () => {
     assert.equal(r.status, 'failed');
     assert.equal(r.error, 'step limit reached');
     assert.equal(r.history.length, 1);
+  });
+});
+
+describe('engine parallel steps (round 10)', () => {
+  /** plan -> split -> a, b -> join -> solve; started, with Plan finished and the branches dispatched. */
+  async function branched(h: Harness, edges: Edge[] = [edge('a', 'join'), edge('b', 'join')], extra: Step[] = []) {
+    const wf = await h.addWorkflow(
+      [agentStep('plan'), gateway('split', 'split'), agentStep('a'), codexStep('b'), gateway('join', 'join'), agentStep('solve'), ...extra],
+      [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), ...edges, edge('join', 'solve')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'The plan.');
+    await quiet(() => h.engine.tick());
+    return run;
+  }
+
+  test('when Plan succeeds, A and B run in two windows of the session within one tick, each with Plan as previous', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['plan', 'succeeded'], ['split', 'succeeded'], ['a', 'running'], ['b', 'running']]);
+    assert.deepEqual([h.executor.launched(run.id, 2)?.stepName, h.executor.launched(run.id, 3)?.stepName], ['A', 'B']);
+    assert.deepEqual(h.broker.requests.map((q) => q.key), [`${run.id}/0`, `${run.id}/2`, `${run.id}/3`]);
+    assert.deepEqual(h.fsm.composed.slice(-2).map((c) => c.previous?.stepName), ['PLAN', 'PLAN']);
+    assert.equal(r.status, 'running');
+  });
+
+  test('A finished while B runs: the join has one arrival, Solve is not pending, the run is running', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'Idea A.');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.joins, { join: { 'a->join:always': 2 } });
+    assert.deepEqual(r.pending, []);
+    assert.equal(r.status, 'running');
+    assert.equal(r.history[3].status, 'running');
+  });
+
+  test('A and B finished in the same tick: both finish first, the join fires, Solve runs with the join as previous', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 3, 0, 'Idea B.\nOUTCOME: wild');
+    await h.finishAt(run.id, 2, 0, 'Idea A.');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]).slice(2), [['a', 'succeeded'], ['b', 'succeeded'], ['join', 'succeeded'], ['solve', 'running']]);
+    assert.deepEqual(r.history[4].joined, [2, 3]);
+    const message = await readFile(path.join(h.store.artifactsDir(run.id), '4-join.md'), 'utf8');
+    assert.equal(message, '## A (#2, outcome none)\n\nIdea A.\n\n## B (#3, outcome wild)\n\nIdea B.\nOUTCOME: wild\n');
+    assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'Join', messageArtifact: '4-join.md' });
+  });
+
+  test('A fails with no error edge while B runs: the run fails, B is stopped and reported cancelled, the session is killed', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    const { logged } = await capture(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'step exited 1');
+    assert.deepEqual([r.history[2].status, r.history[2].error], ['failed', undefined]);
+    assert.deepEqual([r.history[3].status, r.history[3].error], ['failed', 'run failed: step exited 1']);
+    assert.ok(r.history[3].finishedAt);
+    const bAssignment = r.history[3].runner?.assignmentId;
+    assert.deepEqual(h.broker.reports.filter((x) => x.assignmentId === bAssignment).map((x) => x.report.status), ['cancelled']);
+    assert.deepEqual(h.executor.killed, [run.id]);
+    assert.deepEqual([r.pending, r.joins], [[], {}]);
+    assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1; stopped 1 running step(s)`]);
+  });
+
+  test('a serial step that fails kills the session too; its log is still served', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([scriptStep('a', 'exit 1')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 1, 'the log');
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.deepEqual(h.executor.killed, [run.id]);
+    assert.equal(await h.engine.stepLog(run.id, 0), 'the log');
+  });
+
+  test("A's broker answer is none: with an error edge it is taken and B keeps running; without one the run fails and B stops", async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow(
+      [agentStep('plan'), gateway('split', 'split'), agentStep('a'), codexStep('b'), agentStep('rescue')],
+      [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'rescue', onError)],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.broker.answers.set(`${run.id}/2`, { kind: 'none', reason: 'no room' });
+    await h.finishAt(run.id, 0, 0, 'Plan.');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]).slice(2), [['a', 'failed'], ['b', 'running'], ['rescue', 'running']]);
+
+    // Without an error edge: B (dispatched first here) is stopped when A's dispatch fails the run.
+    const h2 = await harness();
+    const wf2 = await h2.addWorkflow(
+      [agentStep('plan'), gateway('split', 'split'), agentStep('a'), codexStep('b')],
+      [edge('plan', 'split'), edge('split', 'b'), edge('split', 'a')],
+    );
+    const second = await h2.start(wf2);
+    await h2.engine.tick();
+    h2.broker.answers.set(`${second.id}/3`, { kind: 'none', reason: 'no room' });
+    await h2.finishAt(second.id, 0, 0, 'Plan.');
+    await quiet(() => h2.engine.tick());
+    r = await h2.getRun(second.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'no runner: no room');
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status, x.error]).slice(2), [
+      ['b', 'failed', 'run failed: no runner: no room'],
+      ['a', 'failed', 'no runner: no room'],
+    ]);
+  });
+
+  test('A asks while B runs: running; when B finishes the run waits; the answer continues A on its session', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'Check it.\nASK: Does it work?');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'running');
+    assert.deepEqual(r.requests.map((q) => [q.stepName, q.status]), [['A', 'open']]);
+    await h.finishAt(run.id, 3, 0, 'Idea B.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    assert.deepEqual(r.joins, { join: { 'b->join:always': 3 } });
+    const answered = await h.engine.answer(r.requests[0].id, { text: 'yes' });
+    assert.equal(answered.status, 'running');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[4].stepId, r.history[4].from, r.history[4].continues?.request], ['a', 2, r.requests[0].id]);
+    assert.equal(r.status, 'running');
+  });
+
+  test('A and B both ask: two open requests and one hook call each; answering one keeps the other open', async () => {
+    const h = await harness({ onRequest: 'notify' });
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'ASK: First?');
+    await h.finishAt(run.id, 3, 0, 'ASK: Second?');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    assert.deepEqual(r.requests.map((q) => q.status), ['open', 'open']);
+    assert.deepEqual(h.notified.map((n) => n.env.WF_REQUEST_TITLE), ['First?', 'Second?']);
+    await h.engine.answer(r.requests[0].id, { text: 'one' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'running');
+    assert.deepEqual(r.requests.map((q) => q.status), ['answered', 'open']);
+    assert.equal(h.notified.length, 2, 'no hook call on a tick that raised nothing');
+    await h.engine.answer(r.requests[1].id, { text: 'two' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.filter((x) => x.status === 'running').map((x) => x.stepId), ['a', 'b']);
+  });
+
+  test('an open request is answered while B still runs: the continuation dispatches next tick beside B', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'ASK: Go?');
+    await h.engine.tick();
+    const id = (await h.getRun(run.id)).requests[0].id;
+    const answered = await h.engine.answer(id, { text: 'go' });
+    assert.equal(answered.status, 'running');
+    assert.deepEqual(answered.pending, [{ stepId: 'a', from: 2, answer: id }]);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.filter((x) => x.status === 'running').map((x) => x.stepId), ['b', 'a']);
+  });
+
+  test('declining a request while B runs fails the run, stops B and kills the session', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'ASK: Go?');
+    await h.engine.tick();
+    const id = (await h.getRun(run.id)).requests[0].id;
+    const declined = await quiet(() => h.engine.decline(id));
+    assert.equal(declined.status, 'failed');
+    assert.equal(declined.error, 'request declined: Go?');
+    assert.equal(declined.history[3].error, 'run failed: request declined: Go?');
+    assert.deepEqual(h.executor.killed, [run.id]);
+  });
+
+  test('cancel cancels every open request and clears pending entries and join arrivals', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 0, 'ASK: First?');
+    await h.finishAt(run.id, 3, 0, 'ASK: Second?');
+    await h.engine.tick();
+    const r = await h.engine.cancel(run.id);
+    assert.equal(r.status, 'cancelled');
+    assert.deepEqual(r.requests.map((q) => q.status), ['cancelled', 'cancelled']);
+    assert.deepEqual([r.pending, r.joins], [[], {}]);
+  });
+
+  test('maxParallel 1: B is dispatched only after A finishes, and runs in the cwd A set', async () => {
+    const h = await harness({ maxParallel: 1 });
+    const moved = path.join(h.projectDir, 'worktree');
+    await mkdir(moved);
+    const run = await branched(h);
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => x.stepId), ['plan', 'split', 'a']);
+    await h.finishAt(run.id, 2, 0, `VARS: {"cwd": "${moved}"}`);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.history[3].stepId, 'b');
+    assert.equal(h.executor.launched(run.id, 3)?.cwd, moved);
+  });
+
+  test('variables from parallel steps merge in finish order: the last writer wins', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 3, 0, 'VARS: {"x": "from B"}');
+    await h.engine.tick();
+    await h.finishAt(run.id, 2, 0, 'VARS: {"x": "from A"}');
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).current.vars.x, 'from A');
+  });
+
+  test('pause with A and B running: nothing new starts; paused with Solve pending once both finish; resume dispatches it', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.engine.pause(run.id);
+    await h.finishAt(run.id, 2, 0, 'A.');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'running');
+    await h.finishAt(run.id, 3, 0, 'B.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'paused');
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['join']);
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(4).map((x) => [x.stepId, x.status]), [['join', 'succeeded'], ['solve', 'running']]);
+  });
+
+  test('a pause requested while a request opens with nothing else left: waiting, pause refused; the answer runs then pauses', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    await rejectsWithStatus(h.engine.pause(run.id), 409);
+    r = await h.engine.answer(r.requests[0].id, { text: 'yes' });
+    assert.equal(r.status, 'running');
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).status, 'paused');
+  });
+
+  test('a capacity retry waiting for its deadline does not hold back a pending sibling', async () => {
+    let time = Date.now();
+    const h = await harness({ now: () => time });
+    h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+    const wf = await h.addWorkflow(
+      [agentStep('plan'), gateway('split', 'split'), codexStep('a'), agentStep('b'), agentStep('c')],
+      [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('split', 'c')],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'Plan.');
+    h.config.maxParallel = 2;
+    await h.engine.tick();
+    // A and B run; C waits for a free slot.
+    const dir = await h.finishAt(run.id, 2, 1);
+    await writeFile(path.join(dir, 'log.txt'), capacityLog);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(2).map((x) => [x.stepId, x.status]), [['a', 'failed'], ['b', 'running'], ['c', 'running']]);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, p.retry?.attempt]), [['a', 1]]);
+    assert.equal(r.status, 'running');
+    await h.finishAt(run.id, 3, 0, 'B.');
+    time += 30_000;
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[5].stepId, r.history[5].retry?.attempt], ['a', 1]);
   });
 });
 
@@ -2427,23 +2751,6 @@ describe('engine requests: a step that asks', () => {
     const third = (await h.getRun(r.id)).history[2];
     assert.match(third.runner?.reason ?? '', /^pinned: claude on claude-work/);
     assert.equal(third.continues?.request, again.requests[1].id);
-  });
-
-  test('a step that asks while another request is open fails the run', async () => {
-    const h = await harness();
-    const r = await asked(h);
-    await h.engine.answer(r.requests[0].id, { option: 'broken', text: '' });
-    await h.engine.tick();
-    // Corrupt state: the first request is open again while its continuation runs.
-    const stored = await h.getRun(r.id);
-    stored.requests[0].status = 'open';
-    await h.store.runs.put(stored);
-    await h.finishCurrent(r.id, 0, 'ASK: Again?');
-    await h.engine.tick();
-    const failed = await h.getRun(r.id);
-    assert.equal(failed.status, 'failed');
-    assert.match(failed.error ?? '', /step "A" asked while request "Does it work\?" is still open/);
-    assert.equal(failed.requests.length, 1);
   });
 
   test('decline cancels the request and fails the run; it needs an open request on a waiting run', async () => {

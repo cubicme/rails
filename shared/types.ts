@@ -151,6 +151,11 @@ export const RESERVED_VARS = { cwd: 'cwd' } as const;
 export interface Artifact {
   /** File name inside the artifacts directory. Unique within a run. */
   name: string;
+  /**
+   * The step that first registered the file: a step claims every file it does not know when it
+   * finishes. With parallel steps a file one step wrote may be claimed by a sibling that finished
+   * first. A file a later step changes keeps its first producer, size and time.
+   */
   producedBy: { stepIndex: number; stepName: string };
   createdAt: string;
   bytes: number;
@@ -240,7 +245,10 @@ export interface Report {
 // Run
 // ---------------------------------------------------------------------------
 
-/** `waiting`: a step asked; no process is alive until its request is answered. */
+/**
+ * `waiting`: nothing runs or waits for dispatch and at least one request is open. `paused`: a pause
+ * was requested and nothing runs; pending entries wait for resume.
+ */
 export type RunStatus = 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
@@ -349,7 +357,7 @@ export interface Run {
   /** When true the engine stops at the next step boundary and sets status 'paused'. */
   pauseRequested: boolean;
   history: StepRecord[];
-  /** Every request raised in this run, oldest first. At most one is open, and only while status is waiting. */
+  /** Every request raised in this run, oldest first. Any number may be open: a step that asks stops only its branch. */
   requests: Request[];
   error?: string;
   createdAt: string;

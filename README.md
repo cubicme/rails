@@ -65,6 +65,8 @@ picks the harness and the account; rails alone uses the ask-for-feedback flag (s
 [Inbox and requests](#inbox-and-requests)). See [Models, harnesses and accounts](#models-harnesses-and-accounts).
 
 - **Context**: the stored seed of a run: a working directory and project text.
+- **Step kinds**: an `agent` step hands its dispatch to a model; a `script` step runs bash. A `split` and
+  a `join` are **gateways**: they run nothing. See [Parallel steps](#parallel-steps-split-and-join).
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
   non-zero. Saving validates the workflow against the broker's catalog: the model exists, the effort
@@ -76,8 +78,9 @@ picks the harness and the account; rails alone uses the ask-for-feedback flag (s
   with, and the live run context: variables and artifacts. Each step record keeps the context it was
   dispatched with, the protocol it was given, the prompt and the runner (agent steps), and the report
   it answered with.
-- **Request**: what a step asked for when it ended with an `ASK:` line. It lives on its run. While it
-  is open the run is `waiting`. The answer goes back to the step that asked.
+- **Request**: what a step asked for when it ended with an `ASK:` line. It lives on its run. The run is
+  `waiting` while nothing else runs or is pending and a request is open. The answer goes back to the
+  step that asked.
 
 ## How steps talk to each other
 
@@ -110,7 +113,10 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
 - **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
-- Pause takes effect at the next step boundary. Cancel kills the tmux session and cancels an open request.
+- Pause takes effect at the next step boundary: nothing more starts, and the run is paused once no step
+  runs. Cancel kills the tmux session and cancels every open request.
+- A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
+  output stays in its log (the Log button). A run that ends done keeps its session.
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
   one on its page. It opens the Runs tab with Start a run filled from that run: workflow, context,
   request and start variables. The start variables are the values the run started with, not values
@@ -120,6 +126,45 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   When the run's workflow or context was deleted, the form says so and picks the first one.
   The source run is not changed, even when it is still running or waiting.
 - `maxStepsPerRun` in config.json stops runaway loops.
+
+### Parallel steps: split and join
+
+A run may have several steps in flight. Two step kinds express it. They have no model, dispatch,
+script or bindings, open no tmux window and never ask the broker; each leaves a record in the history
+(succeeded, no prompt, no log) that counts toward `maxStepsPerRun`.
+
+- A **split** takes every one of its outgoing edges at once. It needs two or more edges, all `always`.
+- A **join** waits until every one of its incoming edges has arrived, then writes one message,
+  `<index>-<join name>.md` in the artifacts directory: per incoming edge, in edge order, a heading
+  `## <step> (#<index>, outcome <label or none>)` and that step's message. It needs incoming edges from
+  two or more steps and exactly one `always` edge out, and it cannot be the initial step.
+
+The steps after a split see the step before the split as their previous step. The step after a join
+sees the join; the branch messages are still in the artifacts list.
+
+The rules while steps run in parallel:
+
+- **A branch that fails fails the run at once** (a non-zero exit with no error edge, no runner with no
+  error edge, a step that cannot be dispatched). The session is killed, every running step is marked
+  failed with `run failed: <reason>`, and pending steps are dropped. It is the same as Cancel, with
+  another reason.
+- **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
+  `waiting` only while nothing runs, nothing is pending and a request is open. Answering continues the
+  asking step, even while others run; declining fails the run.
+- **A branch that ends** (a step with no outgoing edges) ends only that branch. The run is `done` when
+  nothing is left. When nothing is left but a join still waits, the run fails with
+  `stuck: join "<name>" waits for "<step>"`.
+- **Variables merge in finish order; the last writer wins.** A `cwd` a step sets applies to every later
+  dispatch, its parallel siblings too.
+- **Artifacts:** a step claims every file it does not know when it finishes, so with two steps writing
+  at once a file may be listed with the sibling as its producer. To share work across branches, write a
+  file such as a ledger in the artifacts directory and let the branches append to it; later steps find
+  it in the list. The list keeps the file's first producer, size and time, so read the file itself.
+- **`maxParallel`** in config.json (default 4) caps the steps of one run that run at the same time.
+  Pending steps wait their turn in order. A capacity retry waiting for its deadline does not hold back
+  the others.
+- **Pause** starts nothing new; the run is paused once no step runs, and its pending steps start on
+  Resume.
 
 ### Model capacity retries
 
@@ -190,13 +235,14 @@ workflow, press "Extract to variable" next to Planning's effort: that declares `
 A step that cannot finish without you (a test on a device, a decision, a review) ends with `ASK:`
 instead of `OUTCOME:`. Then:
 
-1. The run goes to `waiting`. No process stays alive and no transition is taken.
+1. The step's branch stops: no transition is taken. When nothing else runs or is pending, the run
+   goes to `waiting`; other branches keep running meanwhile.
 2. The **Inbox** page (open count in the nav) lists every open request across runs, newest first:
    workflow, context, step, question, age, and the asking step's message. The run page shows the
    same form in a "Waiting for you" banner.
 3. **Answer** picks an option (when the step offered some) and optionally adds text, or gives the
    free text. The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
-4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels the request.
+4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels every open request.
 
 A continuation runs on the asking attempt's runner. Rails asks the broker again with a **pin**: the
 earlier runner's harness and account, with its model and effort. So the session can resume on the same
@@ -221,7 +267,10 @@ must finish on its own (the workflow stores `ask: false`; a step without the key
 
 Script steps ignore the flag: a script may always print `ASK:`.
 
-A run has at most one open request. Pause and resume answer 409 while a run waits; answer the request.
+A run may have several open requests, one per asking branch, and the run page shows a banner for each.
+A request can be answered while other steps still run, or while the run is paused (it stays paused).
+Pause and resume answer 409 while a run waits; answer a request. A pause requested before a step asked
+takes effect after the answer.
 There are no timeouts.
 
 The message a step writes above its `ASK:` line is read by someone with ADHD. The `How to finish`
@@ -232,7 +281,7 @@ recap or tangent.
 
 **Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
 answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
-`onRequest` in config.json is a bash line that runs detached each time a step asks, with `WF_RUN_ID`,
+`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with `WF_RUN_ID`,
 `WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the run is
 saved, so it can read the request through the API. A failing hook is logged and never fails the run.
 
@@ -249,7 +298,7 @@ pick a runner, and its HTTP routes.
 
 - `broker.json`, at the repo root, holds the models, the harnesses (with their drivers and command
   templates) and the accounts. It holds no secrets: logins stay in the keychain and in each CLI's own files.
-- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `onRequest` and
+- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `maxParallel`, `onRequest` and
   `broker.url` (default `http://127.0.0.1:3002/broker`). The url must point at this machine (`localhost`,
   `127.x.x.x` or `[::1]`): rails sends runner requests only to a local broker. A config.json that still has
   `agents` or `fallback` is refused, with a message that points at broker.json.

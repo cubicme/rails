@@ -223,29 +223,37 @@ export interface RunService {
    * pending = [{ stepId: initialStepId }], joins = {}, status running. Does not dispatch.
    */
   start(opts: StartRunOptions): Promise<Run>;
-  /** Sets pauseRequested. Takes effect at the next step boundary. 409 if not running ("answer the open request" when waiting). */
+  /**
+   * Sets pauseRequested: nothing more is dispatched; the run is paused once nothing runs (pending
+   * entries stay). 409 if not running ("answer the open request" when waiting).
+   */
   pause(runId: string): Promise<Run>;
   /** Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting. */
   resume(runId: string): Promise<Run>;
-  /** Kills the session, marks the running step failed, cancels the open request, status cancelled. 409 if finished. */
+  /**
+   * Kills the session, marks every running record failed ('cancelled'), cancels every open request,
+   * clears pending and joins, status cancelled. 409 if finished.
+   */
   cancel(runId: string): Promise<Run>;
   /**
-   * Answers an open request of a waiting run. 404 unknown id; 409 request not open or run not waiting;
+   * Answers an open request of a run that has not ended (running, waiting or paused). 404 unknown id;
+   * 409 request not open or run ended;
    * 400 when the request has options and `option` is not one of them (trimmed, case-insensitive; the
    * canonical spelling is stored), or has none and `option` is given or `text` is blank.
-   * Sets answer { by: 'user', at }, status answered; run running; pushes the pending entry
-   * { stepId: the asking step, from: the asking record, answer: requestId }. The next tick dispatches
-   * the continuation.
+   * Sets answer { by: 'user', at }, status answered; pushes the pending entry { stepId: the asking
+   * step, from: the asking record, answer: requestId }. A waiting run becomes running; a running or
+   * paused run keeps its status. A tick dispatches the continuation.
    */
   answer(requestId: string, input: AnswerInput): Promise<Run>;
-  /** Same 404/409 as answer. Request cancelled; the run fails with "request declined: <title>". */
+  /** Same 404/409 as answer. Request cancelled; the run fails (failRun) with "request declined: <title>". */
   decline(requestId: string): Promise<Run>;
   /** Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). */
   requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
   /**
-   * One pass over all runs with status running or paused:
+   * One pass over all runs with status running or paused. Per run, in four stages:
    *
-   *  - running step finished (exit file present, or session dead -> exit 137):
+   *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),
+   *     in history order; the session is asked at most once per run per tick. Finishing:
    *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
@@ -266,16 +274,30 @@ export interface RunService {
    *        (per count, never below 0; the whole total when there is none); then, best effort and
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
    *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
-   *      exit 0 and report.ask: fail the run when a request is already open; else push an open
-   *        Request, record.asked, status waiting, no pending entry, no transition; after the
-   *        save, run config.onRequest detached (WF_RUN_ID, WF_REQUEST_ID, WF_REQUEST_TITLE,
-   *        WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is logged, never fails the run;
-   *      otherwise transition -> a pending entry { stepId, from: record.index } / done / failed;
-   *        record status, exitCode, report. A capacity retry pushes { stepId, from: record.from,
-   *        retry, answer: the record's continued request, if any }.
    *
-   *  - a pending entry and status running and !pauseRequested, the head entry first:
-   *      if the entry has a retry, wait for its deadline; the retry is pinned to the failed
+   *  2. Act on each finished record, in history order, while the run has not ended:
+   *      a capacity failure with retries left pushes { stepId, from: record.from, retry, answer:
+   *        the record's continued request, if any };
+   *      exit 0 and report.ask: push an open Request, record.asked; no entry, no transition; the
+   *        siblings go on and any number of requests may be open. After the save, run
+   *        config.onRequest detached once per request raised in this tick (WF_RUN_ID,
+   *        WF_REQUEST_ID, WF_REQUEST_TITLE, WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is
+   *        logged, never fails the run;
+   *      otherwise transition: next -> each target is queued { stepId, from: record.index }; a join
+   *        target records the arrival in joins[join][edgeId] and is queued with `joined` (the
+   *        arrived records in incoming-edge order) once every incoming edge has arrived;
+   *        done -> only this branch ends; fail -> failRun.
+   *
+   *  3. Dispatch pending entries in order while the run goes on, !pauseRequested and fewer than
+   *     config.maxParallel records run; entries queued meanwhile (a split's branches) go in the
+   *     same pass. Per entry:
+   *      a split or join (gateway) fires at once: a succeeded record (exit 0, started = finished, no
+   *        runner, prompt, process or window, from = entry.from); a join first writes its message
+   *        <artifactsDir>/<index>-<slug(name)>.md: per joined record a heading `## <name> (#<index>,
+   *        outcome <label or none>)` and its message text (empty when it has none), registered as
+   *        the join's artifact; any other read or write error fails the run; then its transition is
+   *        applied as in stage 2. Gateways count toward maxStepsPerRun and never count as running;
+   *      if the entry has a retry, skip it until its deadline (the others go on); the retry is pinned to the failed
    *        attempt (see "continuation and retry" below), resumes its session when possible,
    *        retains any user answer and the full prompt. The entry leaves `pending` when its
    *        dispatch starts. Retries count toward maxStepsPerRun.
@@ -329,7 +351,16 @@ export interface RunService {
    *      without `from` (the initial step, an entry saved before round 10): the last finished record.
    *      Every record keeps the entry's `from`.
    *
-   *  - a pending entry and pauseRequested -> status paused.
+   *  4. Settle: running while a record runs or an entry is pending (paused instead when
+   *     pauseRequested and nothing runs); waiting when only open requests are left; done when
+   *     nothing is left; failed 'stuck: join "<name>" waits for "<step>", ...' when a join still
+   *     waits for an incoming edge that never arrived.
+   *
+   *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
+   *     a decline, a stuck join, an error thrown in the tick): kill the session, as cancel does;
+   *     mark every running record failed with 'run failed: <reason>' and report it to the broker as
+   *     cancelled; cancel every open request; clear pending and joins; status failed, error
+   *     <reason>; log one line '[engine] run <id>: run failed: <reason>[; stopped <n> running step(s)]'.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text.
@@ -353,6 +384,8 @@ export interface AppConfig {
   tickMs: number;
   /** A run that would dispatch more steps than this fails with "step limit reached". Guards loops. */
   maxStepsPerRun: number;
+  /** Steps of one run that may run at the same time. Pending entries wait their turn. Default 4. */
+  maxParallel: number;
   /** Where the model broker listens. Loopback only: rails never asks a broker on another machine. Default http://127.0.0.1:3002/broker. */
   broker: { url: string };
   /**

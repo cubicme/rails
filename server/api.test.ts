@@ -791,6 +791,26 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
   assertError(await call('GET', '/runs/nope'), 404);
 });
 
+test('runs: GET /runs lists every running step in history order, then the pending ones', async (t) => {
+  const { call, store } = await setup(t);
+  const branch = (index: number, stepName: string, status: 'running' | 'succeeded') =>
+    makeRecord({ index, stepId: stepName.toLowerCase(), stepName, status });
+  await store.runs.put(makeRun({ id: 'both', history: [makeRecord({ index: 0 }), branch(1, 'A', 'running'), branch(2, 'B', 'running')] }));
+  await store.runs.put(
+    makeRun({
+      id: 'one-left',
+      createdAt: '2026-09-01T00:00:00.000Z',
+      history: [makeRecord({ index: 0 }), branch(1, 'A', 'running'), branch(2, 'B', 'succeeded')],
+      pending: [{ stepId: 'review', from: 2 }, { stepId: 'ghost', from: 2 }],
+    }),
+  );
+  const reply = await call<RunSummary[]>('GET', '/runs');
+  assert.deepEqual(reply.body.map((r) => [r.id, r.currentStepNames]), [
+    ['both', ['A', 'B']],
+    ['one-left', ['A', 'Review', 'ghost']],
+  ]);
+});
+
 test('runs: GET /runs names the open request of a waiting run', async (t) => {
   const { call, store } = await setup(t);
   await store.runs.put(

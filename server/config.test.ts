@@ -17,7 +17,7 @@ function write(content: unknown): string {
 }
 
 function valid(): Record<string, unknown> {
-  return { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } };
+  return { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } };
 }
 
 /** The problems loadConfig reports for `raw`; fails the test when it loads. */
@@ -33,7 +33,7 @@ function problems(raw: unknown): string {
 describe('loadConfig', () => {
   it('loads the shipped config.json', () => {
     const config = loadConfig(fileURLToPath(new URL('../config.json', import.meta.url)));
-    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } });
+    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
   });
 
   it('config.json with agents or fallback is refused with a pointer to broker.json', () => {
@@ -118,15 +118,18 @@ describe('loadConfig', () => {
     assert.match(problems({ ...valid(), onRequest: 3 }), /onRequest must be a non-empty string when given/);
   });
 
-  it('defaults port, tickMs, maxStepsPerRun and the broker', () => {
+  it('defaults port, tickMs, maxStepsPerRun, maxParallel and the broker', () => {
     const config = loadConfig(write({}));
-    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, broker: { url: 'http://127.0.0.1:3002/broker' } });
+    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
   });
 
   it('rejects port, tickMs and maxStepsPerRun out of range', () => {
     assert.match(problems({ ...valid(), port: 0 }), /port must be an integer between 1 and 65535 \(got 0\)/);
     assert.match(problems({ ...valid(), tickMs: 1.5 }), /tickMs must be an integer >= 1 \(got 1\.5\)/);
     assert.match(problems({ ...valid(), maxStepsPerRun: '30' }), /maxStepsPerRun must be an integer >= 1 \(got "30"\)/);
+    assert.match(problems({ ...valid(), maxParallel: 0 }), /maxParallel must be an integer >= 1 \(got 0\)/);
+    assert.match(problems({ ...valid(), maxParallel: 1.5 }), /maxParallel must be an integer >= 1 \(got 1\.5\)/);
+    assert.equal(loadConfig(write({ ...valid(), maxParallel: 2 })).maxParallel, 2);
   });
 
   it('reports every problem at once', () => {
