@@ -1731,6 +1731,50 @@ describe('engine parallel steps (round 10)', () => {
     assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1; marked 1 running step(s) failed`]);
   });
 
+  test('A fails and B succeeded in the same tick: B finishes first and keeps its result, only then the run fails (C5)', async () => {
+    const h = await harness();
+    const run = await branched(h);
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await h.finishAt(run.id, 3, 0, 'Idea B.');
+    const { logged } = await capture(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'step exited 1');
+    assert.deepEqual([r.history[2].status, r.history[2].exitCode], ['failed', 1]);
+    assert.deepEqual([r.history[3].status, r.history[3].exitCode, r.history[3].error], ['succeeded', 0, undefined]);
+    const bAssignment = r.history[3].runner?.assignmentId;
+    assert.deepEqual(h.broker.reports.filter((x) => x.assignmentId === bAssignment).map((x) => x.report.status), ['succeeded']);
+    assert.deepEqual(h.executor.killed, [run.id]);
+    assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1`]);
+  });
+
+  test('a join whose message cannot be read or written fails the run with that reason, stops the siblings and dispatches nothing after it', async () => {
+    // Real filesystem faults: a directory where a branch message, or the join's own message, should be a file.
+    const faults = [
+      ['read', messageArtifactName(2, 'A')],
+      ['write', messageArtifactName(5, 'Join')],
+    ];
+    for (const [fault, blocked] of faults) {
+      const h = await harness();
+      const run = await branched(h, [edge('a', 'join'), edge('b', 'join'), edge('split', 'c')], [agentStep('c')]);
+      await h.finishAt(run.id, 2, 0, 'Idea A.');
+      await h.engine.tick();
+      const target = path.join(h.store.artifactsDir(run.id), blocked);
+      await rm(target, { force: true });
+      await mkdir(target, { recursive: true });
+      await h.finishAt(run.id, 3, 0, 'Idea B.');
+      const { logged } = await capture(() => h.engine.tick());
+      const r = await h.getRun(run.id);
+      assert.equal(r.status, 'failed', fault);
+      assert.match(r.error ?? '', /^join "Join": could not write its message: EISDIR/, fault);
+      assert.deepEqual([r.history[4].stepId, r.history[4].status, r.history[4].error], ['c', 'failed', `run failed: ${r.error}`], fault);
+      assert.ok(!r.history.some((x) => x.stepId === 'join' || x.stepId === 'solve'), fault);
+      assert.deepEqual([r.pending, r.joins], [[], {}], fault);
+      assert.deepEqual(h.executor.killed, [run.id], fault);
+      assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: ${r.error}; marked 1 running step(s) failed`], fault);
+    }
+  });
+
   test('a serial step that fails kills the session too; its log is still served', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([scriptStep('a', 'exit 1')], []);
