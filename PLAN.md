@@ -1544,7 +1544,7 @@ behaviour.
   file name once, so the list keeps the ledger's first producer, size and time; steps read the file itself.
   The README says so next to decision 10.
 - **C11 [gap] Every run failure writes one log line**, `[engine] run <id>: run failed: <reason>`, with
-  `; stopped <n> running step(s)` added when it stopped siblings. Today a failed run leaves only `run.error`.
+  `; marked <n> running step(s) failed` added when it stopped siblings, and `; could not kill the run's session: <error>, their processes may still run` when the kill failed. Today a failed run leaves only `run.error`.
 
 ### Gaps found in the code
 
@@ -1857,8 +1857,10 @@ dispatch costs what it costs today: a cached catalog, one runner request (10 s t
 brokerClient.ts:14), file writes, one `tmux new-window`. A gateway costs a record and, for a join, one small
 file read per branch and one write. The extra work comes from the brief's own tick rules ("within one
 tick"); the alternative is at most one dispatch per run per tick, which starts B one tick (2 s) after A and
-breaks the first acceptance scenario. A broker timeout still fails the run at the first timeout, so a slow
-broker holds a run for at most 10 s per tick, as today. The migration predicate is a few key checks per run.
+breaks the first acceptance scenario. The 10 s timeout is per request, and a run's dispatches in one pass
+are awaited one after the other: a broker that answers each request just inside the timeout holds a run for
+up to `maxParallel` x 10 s (about 40 s at the default) in one pass, and the next runs in the pass wait. A
+broker timeout fails the run at the first timeout. The migration predicate is a few key checks per run.
 An old run is written back once, on the first read after deploy (61 writes, once). The web polls read the same
 routes with the same cost: `currentStepNames` walks the history like `currentStepName` did.
 
@@ -1875,7 +1877,7 @@ routes with the same cost: `currentStepNames` walks the history like `currentSte
 
 | Read or write | When it fails | When it is slow | Log record | Next attempt |
 |---|---|---|---|---|
-| Several runner requests to the broker in one tick (network, loopback) | a refusal: run failed `broker refused step "X": ...`; unreachable: run failed with the client's error. Siblings stop (`run failed: <reason>`), the session is killed (C1); the run page shows the error banner | the run's lock is held up to the 10 s timeout; the run's other dispatches and the next runs in the pass wait; the UI shows the run as running | `[engine] run <id>: run failed: <reason>; stopped <n> running step(s)` (C11); the client's own timeout text in `run.error` | none automatic; Re-run from the Runs tab |
+| Several runner requests to the broker in one tick (network, loopback) | a refusal: run failed `broker refused step "X": ...`; unreachable: run failed with the client's error. Siblings stop (`run failed: <reason>`), the session is killed (C1); the run page shows the error banner | the run's lock is held up to the 10 s timeout; the run's other dispatches and the next runs in the pass wait; the UI shows the run as running | `[engine] run <id>: run failed: <reason>; marked <n> running step(s) failed` (C11); the client's own timeout text in `run.error` | none automatic; Re-run from the Runs tab |
 | Broker attempt reports for stopped siblings (`cancelled`) | nothing visible; best effort as today | not awaited | `[engine] run <id>: report for step <i> failed:` (engine.ts:332) | none (as today) |
 | tmux `new-window` for each parallel dispatch | run failed `could not start step: <tmux error>`; siblings stopped, session killed | each call has the executor's timeout; holds the run lock | the C11 line | Re-run |
 | tmux `kill-session` on a branch failure | records still marked failed; `run.error` gets `could not kill the run's session: ...` as cancel does; windows may keep running | holds the lock for the kill | the C11 line | kill by hand: `tmux kill-session -t wf-<id>` (shown by the attach command); the tick ignores failed runs |
@@ -2118,7 +2120,8 @@ open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pul
 - Given `maxParallel` is 1 and A sets `VARS: {"cwd": "<dir>"}`, then B runs in `<dir>` (decision 9).
 - Given A and B both set `x`, B finishing first, then `x` holds A's value (last writer wins).
 - Given A and B running and pause requested, then nothing new is dispatched; the run stays running until both
-  finish, then is paused with Solve pending; resume dispatches it.
+  finish, then is paused with Join pending (a gateway does not fire during a pause either); resume fires Join
+  and dispatches Solve.
 - Given pause is requested and a request opens with nothing else left, then the run is waiting; pause answers
   409; the answer makes it running and the next tick makes it paused (C4).
 - Given A waits on a capacity retry with a future deadline and B is pending, then B dispatches and the run is

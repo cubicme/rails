@@ -360,7 +360,7 @@ export interface RunService {
    *     a decline, a stuck join, an error thrown in the tick): kill the session, as cancel does;
    *     mark every running record failed with 'run failed: <reason>' and report it to the broker as
    *     cancelled; cancel every open request; clear pending and joins; status failed, error
-   *     <reason>; log one line '[engine] run <id>: run failed: <reason>[; stopped <n> running step(s)]'.
+   *     <reason>; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text.
