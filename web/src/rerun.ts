@@ -1,13 +1,13 @@
-// Re-run: fill Start a run from a failed run, with its workflow, context, request and start
-// variables. The Runs list or the run page hands the run to the Runs tab through the URL, like
-// Dispatch. The user checks the form and presses Start; the server then starts the workflow and
-// context as stored now, so a fix made after the failure is picked up. The failed run is not changed.
+// Re-run: fill Start a run from a run of any status, with its workflow, context, request and start
+// variables. The Runs list (every row) or a failed run's page hands the run to the Runs tab through
+// the URL, like Dispatch. The user checks the form and presses Start; the server then starts the
+// workflow and context as stored now, so a fix made since is picked up. The source run is not changed.
 import type { Run, RunStatus, Vars, Workflow } from '../../shared/types';
 import { variableDefaults } from '../../shared/variables';
 
 const RERUN_PARAM = 'rerun';
 
-/** True when a run with `status` offers Re-run. */
+/** True when the page of a run with `status` offers Re-run in its header. Every Runs row offers it. */
 export function canRerun(status: RunStatus): boolean {
   return status === 'failed';
 }

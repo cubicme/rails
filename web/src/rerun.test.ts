@@ -41,7 +41,7 @@ const failed: Run = {
   updatedAt: at,
 };
 
-test('a re-run fills the form from the failed run, with the start variables the stored workflow still declares', () => {
+test('a re-run fills the form from the run, with the start variables the stored workflow still declares', () => {
   assert.deepEqual(rerunPrefill(failed, [stored]), {
     workflowId: 'w1',
     contextId: 'c1',
@@ -49,6 +49,12 @@ test('a re-run fills the form from the failed run, with the start variables the 
     variables: { ticket: 'T-1' },
     missingWorkflow: false,
   });
+});
+
+test('a re-run of a run still going takes its start values, not the values its steps changed', () => {
+  const running: Run = { ...failed, status: 'running', error: undefined, current: { vars: { ticket: 'T-9', fresh: 'step', cwd: '/work/rails/wt' }, artifacts: ['plan.md'] } };
+  assert.deepEqual(rerunPrefill(running, [stored]), rerunPrefill(failed, [stored]));
+  assert.deepEqual(startValues(stored, rerunPrefill(running, [stored])), { ticket: 'T-1', fresh: 'new' });
 });
 
 test('a re-run whose workflow is gone keeps the context and request, and fills no variables', () => {
@@ -104,7 +110,7 @@ test('the Runs tab is the handoff: the path carries the run, and the search give
   assert.equal(rerunOf(new URLSearchParams('context=c1')), undefined);
 });
 
-test('only a failed run can be re-run', () => {
+test('the run page header offers Re-run on a failed run only; the Runs rows offer it on every run', () => {
   const statuses: RunStatus[] = ['running', 'waiting', 'paused', 'done', 'failed', 'cancelled'];
   assert.deepEqual(statuses.filter(canRerun), ['failed']);
 });

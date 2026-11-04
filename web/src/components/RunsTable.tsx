@@ -3,7 +3,6 @@ import type { RunSummary } from '../../../shared/api';
 import type { ModelPrice } from '../../../shared/broker';
 import { pricedUsd, totalOf } from '../../../shared/cost';
 import { formatDateTime, tokensTitle } from '../format';
-import { canRerun } from '../rerun';
 import { OpenableRow } from './OpenableRow';
 import { StatusBadge } from './StatusBadge';
 import { TokensCost } from './TokensCost';
@@ -11,13 +10,13 @@ import { TokensCost } from './TokensCost';
 interface Props {
   runs: RunSummary[];
   onOpen: (run: RunSummary) => void;
-  /** Fills Start a run from `run`; offered on failed runs only. */
+  /** Fills Start a run from `run`; offered on every row. */
   onRerun: (run: RunSummary) => void;
   /** Today's price of a model (shared/cost.ts priceLookup), for the Tokens column's cost. */
   priceOf: (model: string) => ModelPrice | undefined;
 }
 
-/** The runs, one row each; a click on a row opens the run. A failed run can be re-run from its row. */
+/** The runs, one row each; a click on a row opens the run. Every run can be re-run from its row. */
 export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
   return (
     <table className="table">
@@ -59,16 +58,14 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
             <td className="nowrap">{formatDateTime(run.createdAt)}</td>
             <td className="nowrap">{formatDateTime(run.updatedAt)}</td>
             <td className="actions">
-              {canRerun(run.status) && (
-                <button
-                  type="button"
-                  className="small"
-                  title="Fill Start a run with this run's workflow, context, request and variables"
-                  onClick={() => onRerun(run)}
-                >
-                  Re-run
-                </button>
-              )}
+              <button
+                type="button"
+                className="small"
+                title="Fill Start a run with this run's workflow, context, request and variables"
+                onClick={() => onRerun(run)}
+              >
+                Re-run
+              </button>
             </td>
           </OpenableRow>
         ))}
