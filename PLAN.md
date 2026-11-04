@@ -2007,6 +2007,9 @@ Done when: the web gateway tests below pass.
   literal (33-39) gains `maxParallel`.
 - server/requests.test.ts, server/config.test.ts (36, 123 compare the whole config), server/api.test.ts
   (currentStepNames with two running), server/journeys.test.ts (team-solve).
+- server/executor.test.ts: one test against real tmux, two steps of one run at once (added after the first
+  review; the executor itself is unchanged, gap 13). It proves at the process boundary what the engine tests
+  prove with the fake executor.
 - README.md: the two kinds, the join message, decisions 6 to 12, `maxParallel` in the settings list (235),
   a failed run's session is killed like a cancelled one (line 109; C1), shared ledger files (owner note),
   the requests paragraph (189, 207: "at most one open request" goes; a waiting run is one with nothing left
@@ -2095,6 +2098,11 @@ open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pul
   with their outcomes, and Solve is dispatched with the join as previous step.
 - Given A and B finished in the same tick, then both are finished before any consequence (C5), and the join
   fires in that tick.
+- Given A failed and B succeeded in the same tick, then B keeps `succeeded`, exit 0 and its `succeeded` broker
+  report, and only then the run fails on A (C5).
+- Given a join whose message cannot be read (a branch message is not a readable file) or written, then the run
+  fails `join "Join": could not write its message: <error>`, a running sibling is failed `run failed: ...`,
+  the session is killed, no join record and no step after it, and one log line is written.
 - Given A fails with no error edge while B runs, then the run is failed, B's record is failed with
   `run failed: step exited 1`, B is reported to the broker as `cancelled`, the session is killed, `pending`
   and `joins` are empty, and one log line is written (C11).
@@ -2130,6 +2138,12 @@ open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pul
   pending, ["A", "Solve"].
 - Given `maxParallel` absent, then the config has 4; given 0 or 1.5, then the server refuses to start with
   the `maxParallel` problem.
+
+#### Executor, real tmux (server/executor.test.ts, 10.4)
+
+- Given two steps of one run dispatched at once, then both run in their own live window of the run's session
+  at the same time; when A ends, only A's exit file exists and B still runs; killing the session stops B, which
+  writes no output and no exit file.
 
 #### Journey (server/journeys.test.ts, 10.4)
 
