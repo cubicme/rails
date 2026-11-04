@@ -252,6 +252,20 @@ test('runStepStates marks every pending entry, so two parallel branches are both
   assert.equal(states.s.pending, false);
 });
 
+test('runStepStates keeps a step running while an earlier visit runs, though a later one finished', () => {
+  const ok = runStepStates({ pending: [], history: [{ stepId: 'a', status: 'running' }, { stepId: 'a', status: 'succeeded' }] });
+  assert.deepEqual(ok.a, { visits: 2, running: true, pending: false, failed: false });
+  const broke = runStepStates({ pending: [], history: [{ stepId: 'a', status: 'running' }, { stepId: 'a', status: 'failed' }] });
+  assert.deepEqual(broke.a, { visits: 2, running: true, pending: false, failed: true });
+});
+
+test('runStepStates holds step ids named like Object properties as plain entries', () => {
+  const states = runStepStates({ pending: [{ stepId: 'toString' }], history: [{ stepId: 'constructor', status: 'succeeded' }] });
+  assert.deepEqual(states.constructor, { visits: 1, running: false, pending: false, failed: false });
+  assert.equal(states.toString.pending, true);
+  assert.equal(states.valueOf, undefined);
+});
+
 test('back edges route below the nodes', async () => {
   const { backEdgePath, isBackEdge } = await import('./edgePath');
   assert.equal(isBackEdge({ x: 100, y: 0 }, { x: 300, y: 0 }), false);

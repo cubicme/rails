@@ -300,7 +300,7 @@ export interface StepRunState {
   running: boolean;
   /** The step is waiting for the next engine tick. */
   pending: boolean;
-  /** The latest record for this step failed. */
+  /** The latest finished record for this step failed. */
   failed: boolean;
 }
 
@@ -308,14 +308,16 @@ export function runStepStates(run: {
   history: Pick<StepRecord, 'stepId' | 'status'>[];
   pending: Pick<Run['pending'][number], 'stepId'>[];
 }): Record<string, StepRunState> {
-  const states: Record<string, StepRunState> = {};
+  // Null prototype: step ids are user text, and "constructor" must not find Object's.
+  const states: Record<string, StepRunState> = Object.create(null);
   const get = (id: string) =>
     (states[id] ??= { visits: 0, running: false, pending: false, failed: false });
   for (const record of run.history) {
     const state = get(record.stepId);
     state.visits += 1;
-    state.running = record.status === 'running';
-    state.failed = record.status === 'failed';
+    // Visits may overlap: any running record keeps the step running, whatever finished after it.
+    if (record.status === 'running') state.running = true;
+    else state.failed = record.status === 'failed';
   }
   for (const entry of run.pending) get(entry.stepId).pending = true;
   return states;
