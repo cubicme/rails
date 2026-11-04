@@ -29,18 +29,23 @@ test('opening a run row opens that run', () => {
   assert.deepEqual(opened, ['r1', 'r2', 'r3']);
 });
 
-test('only the failed row has a Re-run button', () => {
-  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[run, waiting, failed]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
-  const rows = [...html.matchAll(/<tr[^>]*>.*?<\/tr>/g)].map((m) => /Re-run/.test(m[0]));
-  assert.deepEqual(rows, [false, false, false, true], 'header, running, waiting, failed');
+const statuses: RunSummary['status'][] = ['running', 'waiting', 'paused', 'done', 'failed', 'cancelled'];
+const everyStatus: RunSummary[] = statuses.map((status, i) => ({ ...run, id: `s${i}`, status }));
+
+test('every row has one Re-run button, whatever its status', () => {
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={everyStatus} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  const [, ...rows] = [...html.matchAll(/<tr[^>]*>.*?<\/tr>/g)].map((m) => m[0]);
+  assert.equal(rows.length, statuses.length);
+  for (const row of rows) assert.equal([...row.matchAll(/<button[^>]*>Re-run<\/button>/g)].length, 1, row);
+  assert.doesNotMatch(html, /<button[^>]*disabled/, 'no Re-run button is disabled');
 });
 
-test('Re-run hands that run on and does not open it', () => {
+test("each row's Re-run hands that row's run on and does not open it", () => {
   const rerun: string[] = [];
   const opened: string[] = [];
-  const table = RunsTable({ runs: [run, failed], onOpen: (r) => opened.push(r.id), onRerun: (r) => rerun.push(r.id) });
-  buttonsLabelled(table, 'Re-run')[0].props.onClick();
-  assert.deepEqual(rerun, ['r3']);
+  const table = RunsTable({ runs: everyStatus, onOpen: (r) => opened.push(r.id), onRerun: (r) => rerun.push(r.id) });
+  buttonsLabelled(table, 'Re-run').forEach((b) => b.props.onClick());
+  assert.deepEqual(rerun, everyStatus.map((r) => r.id));
   assert.deepEqual(opened, []);
 });
 

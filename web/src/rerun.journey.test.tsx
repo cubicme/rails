@@ -1,11 +1,11 @@
-// Journey: re-run a failed run from a filled Start a run form, in the mounted app.
+// Journey: re-run any run, whatever its status, from a filled Start a run form, in the mounted app.
 // Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/rerun.journey.test.tsx
 import './testing/dom';
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { act } from 'react';
 import type { RunSummary } from '../../shared/api';
-import type { Run, Workflow } from '../../shared/types';
+import type { Run, RunStatus, Workflow } from '../../shared/types';
 import { button, click, field, mountApp, row, type, waitFor, type MountedApp } from './testing/app';
 import { serveFakeApi } from './testing/fakeApi';
 
@@ -74,8 +74,23 @@ const copy: Workflow = {
 };
 const orbit = { ...failed.context, id: 'c2', name: 'orbit', cwd: '/work/orbit' };
 
-/** A second failed run, of another workflow name, for the overlap journey. */
-const otherFailed: Run = { ...failed, id: 'r4', request: 'Fix #14', workflow: { ...failed.workflow, name: 'deploy' } };
+/** A running run, of another workflow name, for the overlap journeys: a run need not have ended to be re-run. */
+const otherRunning: Run = { ...failed, id: 'r4', status: 'running', error: undefined, request: 'Fix #14', workflow: { ...failed.workflow, name: 'deploy' } };
+
+const STATUSES: RunStatus[] = ['running', 'waiting', 'paused', 'done', 'failed', 'cancelled'];
+/**
+ * One run per status, each with its own workflow name and request. Its steps changed `ticket` and
+ * `cwd` after the start, so a re-run that took step outputs instead of start values would show.
+ */
+const byStatus: Run[] = STATUSES.map((status) => ({
+  ...failed,
+  id: `m-${status}`,
+  status,
+  error: status === 'failed' ? failed.error : undefined,
+  request: `Redo ${status}`,
+  workflow: { ...failed.workflow, name: `${status} job` },
+  current: { vars: { ticket: 'T-2', cwd: '/work/rails/wt-step' }, artifacts: ['plan.md'] },
+}));
 
 interface Store {
   workflows: Workflow[];
@@ -88,18 +103,21 @@ interface Store {
   broken: Set<string>;
   /** Routes the server refuses with this status and `{ error }`, until removed. */
   refused: Map<string, number>;
+  /** The runs the Runs tab lists. */
+  runs: Run[];
 }
 
-/** The runs API: two failed runs and a done run, workflows `build` (v2) and its copy, two contexts. */
+/** The runs API: a failed, a running and a done run by default, workflows `build` (v2) and its copy, two contexts. */
 function fakeRuns(store: Partial<Store> = {}) {
-  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map(), broken = new Set<string>(), refused = new Map<string, number>() } = store;
+  const { workflows = [build, copy], contexts = [orbit, failed.context], missing = new Set<string>(), held = new Map(), broken = new Set<string>(), refused = new Map<string, number>(), runs = [failed, otherRunning, done] } = store;
   const run = (r: Run) => () => r;
   const api = serveFakeApi({
-    'GET /api/runs': () => [summary(failed), summary(otherFailed), summary(done)],
+    'GET /api/runs': () => runs.map(summary),
     'GET /api/runs/r1': run(failed),
     'GET /api/runs/r2': run(done),
     'GET /api/runs/r3': run(cancelled),
-    'GET /api/runs/r4': run(otherFailed),
+    'GET /api/runs/r4': run(otherRunning),
+    ...Object.fromEntries(byStatus.map((r) => [`GET /api/runs/${r.id}`, run(r)])),
     'GET /api/runs/r9': () => ({ ...failed, id: 'r9', status: 'running', error: undefined }),
     'GET /api/workflows': () => workflows,
     'GET /api/contexts': () => contexts,
@@ -122,10 +140,10 @@ function fakeRuns(store: Partial<Store> = {}) {
 const bannerWith = (text: string) => () =>
   [...document.querySelectorAll('.error-banner')].find((b) => b.textContent?.includes(text));
 
-/** The link to `runId` in the "Filled from failed run" note. */
+/** The link to `runId` in the "Filled from run" note. */
 const filledFrom = (runId: string) =>
   [...document.querySelectorAll('form p')]
-    .find((p) => p.textContent?.includes('Filled from failed run'))
+    .find((p) => p.textContent?.includes('Filled from run'))
     ?.querySelector(`a[href="/runs/${runId}"]`);
 
 const isAt = (path: string) => () => (app?.location() === path ? path : undefined);
@@ -155,7 +173,6 @@ test('Re-run on a failed row fills Start a run with the stored workflow, and sta
   app = await mountApp('/runs');
 
   const failedRow = await waitFor(() => row('build'), 'the failed row');
-  assert.equal(button('Re-run', row('done')!), undefined, 'a done run offers no Re-run');
   await click(button('Re-run', failedRow)!);
   assert.equal(app.location(), '/runs?rerun=r1');
 
@@ -169,6 +186,46 @@ test('Re-run on a failed row fills Start a run with the stored workflow, and sta
   assert.ok(filledFrom('r1'), 'the note links the failed run');
   assert.deepEqual(api.bodiesSentTo('POST /api/runs'), [], 'nothing is started');
 });
+
+test('every row of the Runs tab offers Re-run, and nothing is read or started before a click', async () => {
+  const api = fakeRuns({ runs: byStatus });
+  app = await mountApp('/runs');
+
+  for (const run of byStatus) {
+    const found = await waitFor(() => row(`${run.status} job`), `the ${run.status} row`);
+    assert.ok(button('Re-run', found), `the ${run.status} row offers Re-run`);
+    assert.equal(button('Re-run', found)!.disabled, false);
+  }
+  assert.deepEqual(api.sent.filter((r) => r.route.startsWith('GET /api/runs/')), [], 'no run is read ahead of a click');
+  assert.deepEqual(api.sent.filter((r) => !r.route.startsWith('GET ')), [], 'nothing is written');
+});
+
+for (const source of byStatus) {
+  test(`Re-run on a ${source.status} row fills Start a run from its start values, and Start starts a new run`, async () => {
+    const api = fakeRuns({ runs: byStatus });
+    app = await mountApp('/runs');
+
+    await click(button('Re-run', await waitFor(() => row(`${source.status} job`), `the ${source.status} row`))!);
+    assert.equal(app.location(), `/runs?rerun=${source.id}`);
+    const form = await filledWith(`Redo ${source.status}`);
+    assert.deepEqual(form.workflow, { value: 'w1', text: 'build (v2)' }, 'the stored workflow');
+    assert.equal(form.context, 'c1');
+    assert.equal(form.ticket, 'T-1', 'the start value, not the step output T-2');
+    assert.equal(form.fresh, 'new');
+    assert.equal(document.activeElement, form.request, 'the request is ready to edit');
+    assert.ok(filledFrom(source.id), 'the note links the source run');
+    assert.deepEqual(api.sent.filter((r) => !r.route.startsWith('GET ')), [], 'the fill writes nothing');
+
+    await type(form.request, `Redo ${source.status} again`);
+    await click(button('Start')!);
+    await waitFor(isAt('/runs/r9'), 'the new run to open');
+    assert.deepEqual(
+      api.sent.filter((r) => !r.route.startsWith('GET ')),
+      [{ route: 'POST /api/runs', body: { workflowId: 'w1', contextId: 'c1', request: `Redo ${source.status} again`, variables: { ticket: 'T-1', fresh: 'new' } } }],
+      'one start, with no step output, and nothing sent to the source run',
+    );
+  });
+}
 
 test('Start on a filled form starts the stored workflow and opens the new run', async () => {
   const api = fakeRuns();

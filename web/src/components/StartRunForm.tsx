@@ -11,7 +11,7 @@ import { VariableValueInput } from './VariableValueInput';
 interface Props {
   /** A context dispatched from the Contexts tab; picked over the first context when it exists. */
   dispatchedContextId?: string;
-  /** A failed run to re-run: the form is filled with its workflow, context, request and start variables. */
+  /** A run to re-run, of any status: the form is filled with its workflow, context, request and start variables. */
   rerunOf?: string;
   /** Changes on each Re-run click, so a click on the same run fills the form again from the stored workflows. */
   rerunKey?: string;
@@ -204,7 +204,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
       ))}
       {prefill && rerunOf && (
         <p className="muted">
-          Filled from failed run <Link to={`/runs/${rerunOf}`}>{rerunOf}</Link>. Start uses the workflow as stored now.
+          Filled from run <Link to={`/runs/${rerunOf}`}>{rerunOf}</Link>. Start uses the workflow as stored now.
         </p>
       )}
       {workflows.length === 0 && (
