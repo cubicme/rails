@@ -307,4 +307,59 @@ describe('tmux smoke', () => {
       spawnSync('tmux', ['-L', socketName, 'kill-server']);
     }
   });
+
+  test('two steps of one run at once: two live windows, their own exit files, both stopped by the kill', { skip: hasTmux ? false : 'tmux not on PATH', timeout: 20_000 }, async () => {
+    const socketName = `rails-test-par-${process.pid}-${Date.now()}`;
+    const ex = createExecutor({ socketName });
+    const runId = `parallel-${process.pid}`;
+    const session = `wf-${runId}`;
+    const root = await tempDir();
+    const cwd = path.join(root, 'work');
+    await mkdir(cwd);
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socketName, ...args], { encoding: 'utf8' }).trim();
+    const until = async (done: () => Promise<boolean>) => {
+      for (let i = 0; i < 100 && !(await done()); i++) await new Promise((r) => setTimeout(r, 100));
+      assert.ok(await done(), 'condition reached within 10 s');
+    };
+    const exists = (file: string) => readFile(file).then(() => true, () => false);
+    // Each step records its pid, then blocks until its own release file appears.
+    const blocked = (name: string) =>
+      `echo $$ > ${name}.pid; while [ ! -f ${name}.go ]; do sleep 0.1; done; echo ${name} > ${name}.out; (exit ${name === 'a' ? 4 : 5})`;
+    const stepDirA = path.join(root, 'steps', '2');
+    const stepDirB = path.join(root, 'steps', '3');
+    try {
+      await ex.ensureSession(runId, cwd);
+      await ex.runStep({ runId, stepIndex: 2, stepName: 'Ideate A', cwd, stepDir: stepDirA, command: blocked('a') });
+      await ex.runStep({ runId, stepIndex: 3, stepName: 'Ideate B', cwd, stepDir: stepDirB, command: blocked('b') });
+      await until(async () => (await exists(path.join(cwd, 'a.pid'))) && (await exists(path.join(cwd, 'b.pid'))));
+      const live = tmux('list-windows', '-t', session, '-F', '#{window_name} #{pane_dead}');
+      assert.match(live, /^2-ideate-a 0$/m, 'A runs in its own live window');
+      assert.match(live, /^3-ideate-b 0$/m, 'B runs in its own live window at the same time');
+
+      // A finishes while B still runs: only A's exit file exists.
+      await writeFile(path.join(cwd, 'a.go'), '');
+      await until(async () => (await ex.stepExit(stepDirA)) !== undefined);
+      assert.equal(await ex.stepExit(stepDirA), 4);
+      assert.equal(await ex.stepExit(stepDirB), undefined);
+      assert.equal(await readFile(path.join(cwd, 'a.out'), 'utf8'), 'a\n');
+
+      // Killing the session stops B, which never wrote its output or exit file.
+      const pidB = Number((await readFile(path.join(cwd, 'b.pid'), 'utf8')).trim());
+      await ex.killSession(runId);
+      assert.equal(await ex.isSessionAlive(runId), false);
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      await until(async () => !alive(pidB));
+      assert.equal(await exists(path.join(cwd, 'b.out')), false);
+      assert.equal(await ex.stepExit(stepDirB), undefined);
+    } finally {
+      spawnSync('tmux', ['-L', socketName, 'kill-server']);
+    }
+  });
 });
