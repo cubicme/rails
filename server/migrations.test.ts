@@ -401,6 +401,15 @@ describe('migrateRun', () => {
     assert.deepEqual(run.joins, {});
   });
 
+  it('a split or join record is not legacy and keeps its kind', async () => {
+    const run = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const gatewayRun: Run = {
+      ...run,
+      history: [...run.history, { ...run.history[0], index: 2, kind: 'split' }, { ...run.history[0], index: 3, kind: 'join', joined: [0, 1] }],
+    };
+    assert.equal(await migrateRun(gatewayRun, artifactsDir), gatewayRun);
+  });
+
   it('gives a round-4 run no requests and the new pending shape, with no pendingAnswer key', async () => {
     const round4 = await round9Run({ pendingStepId: 'plan' });
     delete round4.requests;

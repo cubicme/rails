@@ -407,12 +407,17 @@ function applyReport(context: RunContext, report: Report, stepCwd: string): RunC
 // Transitions
 // ---------------------------------------------------------------------------
 
-function next(edge: Edge): Transition {
-  return { kind: 'next', stepId: edge.to, edgeId: edge.id };
+function next(...edges: Edge[]): Transition {
+  return { kind: 'next', targets: edges.map((e) => ({ stepId: e.to, edgeId: e.id })) };
 }
 
 function transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition {
   const edges = outgoing(workflow, stepId);
+
+  // A split takes every edge at once (validation makes them all `always`).
+  if (result.exitCode === 0 && edges.length > 0 && workflow.steps.find((s) => s.id === stepId)?.kind === 'split') {
+    return next(...edges);
+  }
 
   // 1. non-zero exit
   if (result.exitCode !== 0) {

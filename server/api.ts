@@ -677,8 +677,8 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     const index = parseNonNegativeInt(req.params.index, 'index');
     const run = await mustGet(store.runs, req.params.id, 'Run');
     const record = mustGetRecord(run, index);
-    if (record.kind === 'script') {
-      throw new HttpError(404, `Step ${index} of run ${run.id} is a script step and has no prompt`);
+    if (record.kind !== 'agent') {
+      throw new HttpError(404, `Step ${index} of run ${run.id} is a ${record.kind} step and has no prompt`);
     }
     const body: PromptText = { runId: run.id, index, text: await runs.stepPrompt(run.id, index) };
     res.json(body);

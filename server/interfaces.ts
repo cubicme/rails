@@ -140,7 +140,9 @@ export interface PromptInput {
 }
 
 export type Transition =
-  | { kind: 'next'; stepId: string; edgeId: string }
+  /** One target for an agent, script or join step; every `always` edge for a split, in edge order. */
+  | { kind: 'next'; targets: { stepId: string; edgeId: string }[] }
+  /** The branch ends: the step has no outgoing edge apart from `error`. */
   | { kind: 'done' }
   | { kind: 'fail'; reason: string };
 
@@ -192,6 +194,8 @@ export interface Fsm {
    *  4. outcome edge whose label matches report.outcome (trimmed, case-insensitive) -> next
    *  5. 'fallback' edge present   -> next
    *  6. otherwise                 -> fail("no edge for outcome <x>")
+   * A split (exit 0, it runs nothing) answers next with every outgoing edge, in edge order; the
+   * other rules answer next with one target.
    */
   transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition;
 }

@@ -58,6 +58,8 @@ describe('bindableFields', () => {
   it('lets agent steps bind model, effort and dispatch, and script steps only script', () => {
     assert.deepEqual(bindableFields('agent'), ['model', 'effort', 'dispatch']);
     assert.deepEqual(bindableFields('script'), ['script']);
+    assert.deepEqual(bindableFields('split'), []);
+    assert.deepEqual(bindableFields('join'), []);
   });
 
   it('binds model and effort to their own variable types, and no field to an agent', () => {

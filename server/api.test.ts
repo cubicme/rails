@@ -683,6 +683,30 @@ test('workflows: a script step needs no model', async (t) => {
   assert.equal(created.body.steps[2].model, '', 'a step always carries the key');
 });
 
+test('workflows: a workflow with a split and a join saves and reads back with its kinds; a split with an outcome edge is refused', async (t) => {
+  const { call } = await setup(t);
+  const step = (id: string, name: string, kind: string, extra: object = {}) => ({
+    id, name, kind, model: '', dispatch: '', script: '', position: { x: 0, y: 0 }, ...extra,
+  });
+  const agent = (id: string, name: string) => step(id, name, 'agent', { model: 'opus', dispatch: `Do ${name}.` });
+  const edge = (from: string, to: string, rule: object = { kind: 'always' }) => ({ id: `${from}-${to}`, from, to, rule });
+  const input = {
+    name: 'Team solve',
+    initialStepId: 'plan',
+    steps: [step('plan', 'Plan', 'script', { script: 'echo plan' }), step('split', 'Split', 'split'), agent('a', 'Ideate A'), agent('b', 'Ideate B'), step('join', 'Join', 'join'), agent('solve', 'Solve')],
+    edges: [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+  };
+  const created = await call<Workflow>('POST', '/workflows', input);
+  assert.equal(created.status, 201, created.text);
+  const read = await call<Workflow>('GET', `/workflows/${created.body.id}`);
+  assert.deepEqual(read.body.steps.map((s) => s.kind), ['script', 'split', 'agent', 'agent', 'join', 'agent']);
+
+  const outcomeSplit = { ...input, edges: input.edges.map((e) => (e.id === 'split-b' ? { ...e, rule: { kind: 'outcome', label: 'b' } } : e)) };
+  const refused = await call('POST', '/workflows', outcomeSplit);
+  assert.equal(refused.status, 400);
+  assert.ok(refused.body.problems.includes('"Split" is a split; every edge from it must be "always".'), refused.text);
+});
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
@@ -942,6 +966,7 @@ test('runs: step prompt returns PromptText for agent steps only', async (t) => {
       history: [
         makeRecord({ index: 0 }),
         makeRecord({ index: 1, stepId: 'review', stepName: 'Check', kind: 'script', runner: undefined, status: 'running' }),
+        makeRecord({ index: 2, stepId: 'split', stepName: 'Split', kind: 'split', runner: undefined }),
       ],
     }),
   );
@@ -952,6 +977,7 @@ test('runs: step prompt returns PromptText for agent steps only', async (t) => {
   assert.deepEqual(runs.calls, [{ method: 'stepPrompt', args: ['run-1', 0] }]);
 
   assertError(await call('GET', '/runs/run-1/steps/1/prompt'), 404, /script step/);
+  assertError(await call('GET', '/runs/run-1/steps/2/prompt'), 404, /is a split step and has no prompt/);
   assertError(await call('GET', '/runs/run-1/steps/5/prompt'), 404, /no step 5/);
   assertError(await call('GET', '/runs/run-1/steps/x/prompt'), 400, /index/);
   assertError(await call('GET', '/runs/ghost/steps/0/prompt'), 404, /Run ghost/);

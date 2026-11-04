@@ -161,10 +161,10 @@ describe('validateWorkflow', () => {
     ]);
   });
 
-  it('requires kind agent or script', () => {
+  it('requires kind agent, script, split or join', () => {
     const input = workflow([agentStep('a', 'Plan', { kind: loose<Step['kind']>('human') })]);
     assert.deepEqual(validateWorkflow(input, catalog), [
-      '"Plan" has unknown kind "human"; it must be agent or script.',
+      '"Plan" has unknown kind "human"; it must be agent, script, split or join.',
     ]);
   });
 
@@ -643,5 +643,96 @@ describe('validateContextInput', () => {
         `The context's working directory (cwd) must be an absolute path such as /home/me/project, not "${cwd}".`,
       ]);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gateways (round 10)
+// ---------------------------------------------------------------------------
+
+function gateway(id: string, name: string, kind: 'split' | 'join', over: Partial<Step> = {}): Step {
+  return { id, name, kind, model: '', dispatch: '', script: '', position: { x: 0, y: 0 }, ...over };
+}
+
+/** Plan -> split -> Ideate A, Ideate B -> join -> Solve -> Test: the team-solve shape. */
+function teamSolve(): WorkflowInput {
+  return workflow(
+    [
+      scriptStep('plan', 'Plan'),
+      gateway('split', 'Split', 'split'),
+      agentStep('a', 'Ideate A'),
+      agentStep('b', 'Ideate B', { model: 'gpt-6-astra' }),
+      gateway('join', 'Join', 'join'),
+      agentStep('solve', 'Solve'),
+      scriptStep('test', 'Test'),
+    ],
+    [
+      edge('plan', 'split', always),
+      edge('split', 'a', always),
+      edge('split', 'b', always),
+      edge('a', 'join', always),
+      edge('b', 'join', always),
+      edge('join', 'solve', always),
+      edge('solve', 'test', always),
+    ],
+  );
+}
+
+/** The team-solve workflow with its edges replaced by `edges`, step ids kept. */
+function withEdges(edges: Edge[], over: Partial<WorkflowInput> = {}): WorkflowInput {
+  return { ...teamSolve(), edges, ...over };
+}
+
+describe('validateWorkflow: split and join', () => {
+  const branches = [edge('a', 'join', always), edge('b', 'join', always), edge('join', 'solve', always), edge('plan', 'split', always)];
+
+  it('a valid split and join workflow has no problems; a gateway needs no model, dispatch or script', () => {
+    assert.deepEqual(validateWorkflow(teamSolve(), catalog), []);
+  });
+
+  it('a split with one outgoing edge needs at least two', () => {
+    assert.deepEqual(validateWorkflow(withEdges([...branches, edge('split', 'a', always)]), catalog), [
+      '"Split" is a split and needs at least two outgoing edges.',
+    ]);
+  });
+
+  it('a split with an outcome, fallback or error edge says every edge must be always', () => {
+    for (const rule of [outcome('x'), fallback, error]) {
+      const input = withEdges([...branches, edge('split', 'a', always), edge('split', 'b', rule)]);
+      assert.deepEqual(validateWorkflow(input, catalog), ['"Split" is a split; every edge from it must be "always".'], rule.kind);
+    }
+  });
+
+  it('a split with two always edges has no "at most one always" and no "only edge" problem', () => {
+    const input = withEdges([...branches, edge('split', 'a', always), edge('split', 'b', always), edge('split', 'solve', always)]);
+    assert.deepEqual(validateWorkflow(input, catalog), []);
+  });
+
+  it('a join with incoming edges from one step, by one edge or two, needs two steps', () => {
+    const base = [edge('plan', 'split', always), edge('split', 'a', always), edge('split', 'b', always), edge('join', 'solve', always)];
+    const one = withEdges([...base, edge('a', 'join', always)]);
+    const twoFromA = withEdges([...base, edge('a', 'join', outcome('x')), edge('a', 'join', outcome('y'))]);
+    for (const input of [one, twoFromA]) {
+      assert.ok(validateWorkflow(input, catalog).includes('"Join" is a join and needs incoming edges from at least two steps.'));
+    }
+  });
+
+  it('a join with zero, two, or one non-always outgoing edge needs exactly one always edge', () => {
+    const base = branches.filter((e) => e.from !== 'join').concat(edge('split', 'a', always), edge('split', 'b', always));
+    const problem = '"Join" is a join and needs exactly one outgoing edge, and it must be "always".';
+    for (const out of [[], [edge('join', 'solve', always), edge('join', 'test', always)], [edge('join', 'solve', outcome('ok'))]]) {
+      assert.ok(validateWorkflow(withEdges([...base, ...out]), catalog).includes(problem), String(out.length));
+    }
+  });
+
+  it('a join cannot be the initial step', () => {
+    const input = withEdges(teamSolve().edges, { initialStepId: 'join' });
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Join" is a join and cannot be the initial step.']);
+  });
+
+  it('a gateway with a binding binds nothing', () => {
+    const input = teamSolve();
+    input.steps = input.steps.map((s) => (s.id === 'split' ? { ...s, bindings: { model: 'm' } } : s));
+    assert.deepEqual(validateWorkflow(input, catalog), ['"Split" is a split and binds nothing; remove its bindings.']);
   });
 });

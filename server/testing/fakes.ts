@@ -23,6 +23,7 @@ import type {
 import { EFFORT_LEVELS } from '../../shared/broker';
 import { RESERVED_VARS } from '../../shared/types';
 import { BrokerRequestError } from '../brokerClient';
+import { createFsm } from '../fsm';
 import type {
   AgentFailure,
   Ask,
@@ -257,6 +258,8 @@ function parseAsk(value: string): Ask | undefined {
   return { title: value, options: [], to: 'user' };
 }
 
+const realFsm = createFsm();
+
 export class FakeFsm implements Fsm {
   readonly composed: PromptInput[] = [];
 
@@ -329,21 +332,9 @@ export class FakeFsm implements Fsm {
     return { vars, artifacts: [...context.artifacts] };
   }
 
+  /** The real rules (server/fsm.ts): a copy here drifted from them once. */
   transition(workflow: Workflow, stepId: string, result: { exitCode: number; report: Report }): Transition {
-    const edges = workflow.edges.filter((e) => e.from === stepId);
-    const next = (e: (typeof edges)[number]): Transition => ({ kind: 'next', stepId: e.to, edgeId: e.id });
-    if (result.exitCode !== 0) {
-      const err = edges.find((e) => e.rule.kind === 'error');
-      return err ? next(err) : { kind: 'fail', reason: `step exited ${result.exitCode}` };
-    }
-    if (edges.length === 0) return { kind: 'done' };
-    if (edges.length === 1 && edges[0].rule.kind !== 'error') return next(edges[0]);
-    const outcome = result.report.outcome?.trim().toLowerCase();
-    const match = edges.find((e) => e.rule.kind === 'outcome' && e.rule.label.trim().toLowerCase() === outcome);
-    if (outcome && match) return next(match);
-    const fallback = edges.find((e) => e.rule.kind === 'fallback');
-    if (fallback) return next(fallback);
-    return { kind: 'fail', reason: `no edge for outcome ${result.report.outcome ?? '(none)'}` };
+    return realFsm.transition(workflow, stepId, result);
   }
 }
 

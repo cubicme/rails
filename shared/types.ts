@@ -32,11 +32,15 @@ export interface Context {
 // Workflow
 // ---------------------------------------------------------------------------
 
-export type StepKind = 'agent' | 'script';
+export const STEP_KINDS = ['agent', 'script', 'split', 'join'] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+/** The step kinds that run nothing: a split takes every outgoing edge at once; a join waits for every incoming one. */
+export type GatewayKind = Extract<StepKind, 'split' | 'join'>;
 
 /**
  * One FSM state. An agent step hands `dispatch` to an agent; a script step runs
- * `script` with bash. Both answer through the Protocol (see below).
+ * `script` with bash. Both answer through the Protocol (see below). A gateway (split or join)
+ * runs nothing: it has no model, dispatch, script or bindings, and leaves a record when it fires.
  */
 export interface Step {
   id: string;

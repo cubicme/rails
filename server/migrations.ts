@@ -49,6 +49,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { STEP_KINDS } from '../shared/types';
 import type {
   Artifact,
   Capability,
@@ -107,7 +108,7 @@ function str(value: unknown): string {
 }
 
 function isStepKind(value: unknown): value is StepKind {
-  return value === 'agent' || value === 'script';
+  return STEP_KINDS.some((kind) => kind === value);
 }
 
 /** Flat string vars; non-string values coerced like the Fsm coerces VARS. */
