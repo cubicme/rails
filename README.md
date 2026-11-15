@@ -60,8 +60,9 @@ tmux attach -t wf-<run id>
   with the account's environment and the command templates. Rails renders it and runs it.
 
 A step names a **model**, an **effort** (how hard the model thinks, `low` to `max`; none means the
-harness default) and two flags: **personal** and **interactive**. The broker picks the
-harness and the account. See [Models, harnesses and accounts](#models-harnesses-and-accounts).
+harness default) and three flags: **personal**, **interactive** and **ask for feedback**. The broker
+picks the harness and the account; rails alone uses the ask-for-feedback flag (see
+[Inbox and requests](#inbox-and-requests)). See [Models, harnesses and accounts](#models-harnesses-and-accounts).
 
 - **Context**: the stored seed of a run: a working directory and project text.
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
@@ -92,6 +93,9 @@ OUTCOME: <label>          # which outcome edge to take; required when a step has
 VARS: {"pr": "431"}       # variables for later steps
 ASK: <question>           # instead of OUTCOME: wait for an answer, then continue this step
 ```
+
+`ASK` is only for steps that may ask for feedback (the default). An agent step with the flag off is
+not told about `ASK`, and an `ASK:` line in its message is ignored.
 
 - If a line occurs more than once, the last one counts. A blank line value means the line is absent.
 - `ASK: <one-line question>` asks for a free-text answer.
@@ -204,11 +208,24 @@ prompt has only the answer and the reporting rules. Otherwise it starts **fresh*
 the previous step's message and the answer. A script step runs its script again with `WF_ANSWER`,
 `WF_ANSWER_OPTION`, `WF_REQUEST_TITLE` and `WF_REQUEST_JSON`.
 
+**Ask for feedback** is a checkbox on every agent step, ticked by default. Untick it for a step that
+must finish on its own (the workflow stores `ask: false`; a step without the key may ask). Then:
+
+- The step's `How to finish` section has no `ASK` bullet and none of the message-shape rules below.
+- An `ASK:` line in its message is ignored, so the run never waits on that step. It transitions on its
+  `OUTCOME` as usual; with two or more outcome edges and no `OUTCOME`, the existing rules apply (the
+  fallback edge, or `no edge for outcome (none)`).
+- The step is launched with `WF_ASK=0`, which the interactive claude driver reads.
+- The step record's protocol keeps `ask: false`, so a re-rendered prompt and the parse use the flag as
+  it was at dispatch. The editor shows a `no ask` badge on the node.
+
+Script steps ignore the flag: a script may always print `ASK:`.
+
 A run has at most one open request. Pause and resume answer 409 while a run waits; answer the request.
 There are no timeouts.
 
 The message a step writes above its `ASK:` line is read by someone with ADHD. The `How to finish`
-section of the prompt tells every agent to shape it after the i-have-adhd rules: the one thing to do
+section of the prompt tells every agent that may ask to shape it after the i-have-adhd rules: the one thing to do
 first, numbered steps of one bounded action each (at most five), exactly what to report back, a time
 estimate in concrete units, one line on what works and one on what is unverified, and no preamble,
 recap or tangent.
@@ -367,7 +384,9 @@ needs it and names a codex model cannot be saved: no harness that runs the model
   to the step's `session` file, and types `/exit` into the pane. The step log is the session
   transcript (JSON lines), added when claude exits.
 - A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
-  its turn with an `ASK:` line instead.
+  its turn with an `ASK:` line instead. For a step that may not ask (`WF_ASK=0`, which the wrapper
+  passes on as `--ask 0`), the reason tells the model to decide with what it knows, finish, and say
+  what it assumed.
 - If claude exits without a final message (a crash, an interrupt), the step fails.
 
 Requirements and limits:
