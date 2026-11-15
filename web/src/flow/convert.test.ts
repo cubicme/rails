@@ -164,6 +164,21 @@ test('personal and needs are form values; a work step without needs saves neithe
   assert.deepEqual([fresh.data.personal, fresh.data.needs], [false, []]);
 });
 
+test('ask for feedback is a form value, on unless the step was saved with ask: false; only false is saved', () => {
+  const { nodes, edges } = workflowToFlow({ ...workflow, steps: workflow.steps.map((s, i) => (i === 1 ? { ...s, ask: false } : s)) });
+  assert.deepEqual(nodes.map((n) => n.data.ask), [true, false, true]);
+  const kept = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes, edges }).steps;
+  assert.deepEqual(kept.map((s) => s.ask), [undefined, false, undefined]);
+  assert.ok(!('ask' in kept[0]) && !('ask' in kept[2]));
+
+  const flipped = updateNodeData(updateNodeData(nodes, 'a', { ask: false }), 'b', { ask: true });
+  const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: flipped, edges }).steps;
+  assert.equal(a.ask, false);
+  assert.ok(!('ask' in b), 'a step that may ask saves no flag');
+
+  assert.equal(newStepNode('n', { x: 0, y: 0 }, []).data.ask, true, 'a new step may ask');
+});
+
 test('a need is added once at the end and removed without touching the others', () => {
   assert.deepEqual(withNeed([], 'interactive', true), ['interactive']);
   assert.deepEqual(withNeed(['skill:review'], 'interactive', true), ['skill:review', 'interactive']);

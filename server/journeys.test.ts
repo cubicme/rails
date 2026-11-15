@@ -962,6 +962,32 @@ test('journey: an interactive claude step runs claude-step and resumes with the 
   assert.deepEqual([continuing.history[1].runner?.driver, continuing.history[1].runner?.model], ['interactive', 'opus']);
 });
 
+test('journey: an interactive claude step saved without Ask for feedback is never told about ASK, and its ASK line does not park the run', async (t) => {
+  const { call, getRun, settle, dispatched, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const saved = await saveWorkflow(implementThenShip({ needs: ['interactive'], ask: false }));
+  assert.equal(saved.steps[0].ask, false);
+  assert.ok(!('ask' in saved.steps[1]));
+  const run = await startRun(saved, context);
+
+  await settle(run.id, dispatched(0), 'the implementer is dispatched');
+  const prompt = (await call<PromptText>('GET', `/runs/${run.id}/steps/0/prompt`)).body.text;
+  assert.match(prompt, /# How to finish/);
+  assert.doesNotMatch(prompt, /ASK/);
+  assert.equal(launch(run.id, 0).env?.WF_ASK, '0');
+
+  await agentFinishes(run.id, 0, 'Built the login screen.\nASK: Should I go on?', 'interactive-session');
+  const shipping = await settle(run.id, dispatched(1), 'the shipper is dispatched without waiting');
+  assert.equal(shipping.status, 'running');
+  assert.deepEqual(shipping.requests, []);
+  assert.equal(shipping.history[0].asked, undefined);
+  assert.equal(shipping.history[0].protocol.ask, false);
+  assert.equal(shipping.history[1].stepName, 'Ship');
+  assert.equal(launch(run.id, 1).env?.WF_ASK, undefined);
+  assert.deepEqual((await call<RequestSummary[]>('GET', '/requests?status=all')).body, []);
+  assert.equal((await getRun(run.id)).status, 'running');
+});
+
 test('journey: cancelling a waiting run cancels its request, and declining one fails the run', async (t) => {
   const { call, getRun, settle, dispatched, waiting, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
   const context = await createProject();

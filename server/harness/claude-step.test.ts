@@ -123,6 +123,23 @@ describe('claude Stop hook', () => {
     });
   });
 
+  it('for a step that may not ask, denies AskUserQuestion and tells the model to decide, without naming ASK', () => {
+    const res = spawnSync(process.execPath, [HOOK, '--deny-ask', '--no-ask'], {
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: {} }),
+      env: env(),
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout).hookSpecificOutput;
+    assert.equal(out.permissionDecision, 'deny');
+    assert.equal(
+      out.permissionDecisionReason,
+      'Nobody is watching this terminal, so AskUserQuestion gets no answer, and this step cannot ask the user. ' +
+        'Decide with what you know, finish the task, and say in your final message what you assumed.',
+    );
+    assert.doesNotMatch(out.permissionDecisionReason, /ASK:|How to finish/);
+  });
+
   it('reports unreadable input as a non-blocking error and still ends the session', async () => {
     const res = runHook('not json');
     assert.equal(res.status, 1);
@@ -211,6 +228,30 @@ describe('claude Stop hook', () => {
     const denyArgv = spawnSync('sh', ['-c', deny.command.replace(/^'[^']*'/, `printf '%s\\n'`)], { encoding: 'utf8' });
     assert.deepEqual(denyArgv.stdout.split('\n').slice(0, -1), [HOOK, '--deny-ask']);
     assert.match(spawnSync('sh', ['-c', deny.command], { input: '{}', encoding: 'utf8' }).stdout, /"permissionDecision":"deny"/);
+  });
+
+  it('the AskUserQuestion hook carries --no-ask only with --ask 0', async () => {
+    const denyWords = async (ask: string[]) => {
+      const settingsFile = path.join(tmp, `settings-${ask.join('') || 'none'}.json`);
+      const res = spawnSync(
+        process.execPath,
+        [
+          HOOK, '--write-settings', settingsFile,
+          '--last-message-file', path.join(tmp, 'last.md'),
+          '--transcript-path-file', path.join(tmp, 'tp'),
+          '--session-file', path.join(tmp, 'session'),
+          '--pane', '%3',
+          ...ask,
+        ],
+        { env: env(), encoding: 'utf8' },
+      );
+      assert.equal(res.status, 0, res.stderr);
+      const deny = JSON.parse(await readFile(settingsFile, 'utf8')).hooks.PreToolUse[0].hooks[0];
+      return spawnSync('sh', ['-c', deny.command.replace(/^'[^']*'/, `printf '%s\\n'`)], { encoding: 'utf8' }).stdout.split('\n').slice(0, -1);
+    };
+    assert.deepEqual(await denyWords(['--ask', '0']), [HOOK, '--deny-ask', '--no-ask']);
+    assert.deepEqual(await denyWords(['--ask', '1']), [HOOK, '--deny-ask']);
+    assert.deepEqual(await denyWords([]), [HOOK, '--deny-ask']);
   });
 
   it('refuses to write settings without a session file', () => {
@@ -343,6 +384,35 @@ describe('claude-step wrapper', () => {
     assert.equal(res.status, 0, res.stderr);
     const args = await claudeArgs();
     assert.deepEqual(args.slice(0, 5), ['--model', 'haiku', '--resume', 'sess-7', '--settings']);
+  });
+
+  it('with WF_ASK=0 the settings deny AskUserQuestion with the no-ask reason; without it, with today\'s reason (macOS bash 3.2, set -u)', async () => {
+    const reasonFor = async (extraEnv: Record<string, string>) => {
+      const base = env({
+        TMUX_PANE: '%9',
+        CLAUDE_STEP_NODE: process.execPath,
+        CLAUDE_STEP_EXIT_DELAY_MS: '0',
+        STUB_CLAUDE_ARGS: path.join(tmp, 'claude-args'),
+        STUB_CLAUDE_MESSAGE: 'FOUND',
+        STUB_TRANSCRIPT: path.join(tmp, 'transcript.jsonl'),
+        ...extraEnv,
+      });
+      if (!('WF_ASK' in extraEnv)) delete base.WF_ASK;
+      const res = spawnSync('/bin/bash', [WRAPPER, files.prompt, files.last, files.log], { env: base, encoding: 'utf8' });
+      senderScheduled = true;
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(await exitTyped().then((c) => c.length), 1);
+      await rm(path.join(tmp, 'tmux-calls'), { force: true });
+      const args = await claudeArgs();
+      const deny = JSON.parse(await readFile(args[args.indexOf('--settings') + 1], 'utf8')).hooks.PreToolUse[0].hooks[0];
+      const out = spawnSync('sh', ['-c', deny.command], { input: '{}', encoding: 'utf8' }).stdout;
+      return JSON.parse(out).hookSpecificOutput.permissionDecisionReason as string;
+    };
+    const noAsk = await reasonFor({ WF_ASK: '0' });
+    assert.match(noAsk, /this step cannot ask the user/);
+    assert.doesNotMatch(noAsk, /ASK:/);
+    assert.match(await reasonFor({}), /end your turn with an ASK: line/);
+    senderScheduled = false;
   });
 
   it('forwards no model args when the step uses the defaults', async () => {

@@ -33,7 +33,10 @@ function protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): 
     seen.add(key);
     outcomes.push(label);
   }
-  return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir };
+  const step = workflow.steps.find((s) => s.id === stepId);
+  // Only an agent step can be barred from asking; a script decides for itself whether to print ASK.
+  const mayNotAsk = step?.kind === 'agent' && step.ask === false;
+  return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir, ...(mayNotAsk && { ask: false as const }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -211,14 +214,19 @@ function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string
     `- The reserved VARS key \`${CWD}\` sets the directory every later step runs in instead of your working directory, ` +
       'for example a git worktree you created. Use an absolute path, or one relative to your working directory. ' +
       `Example: VARS: {"${CWD}": "/absolute/path/to/worktree", "key": "value"}`,
-    '- ASK (optional): when you cannot finish without something from the user, such as a test on a ' +
-      'device, a decision or a review, end with ASK instead of OUTCOME. The run waits until the user ' +
-      'answers in the inbox; then you continue in this same session with the answer and finish as usual, ' +
-      'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
-      'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
-      "Never ask through your harness's own question tool: nobody is watching the terminal.",
-    ...ASK_MESSAGE_SHAPE,
   );
+  // A step that may not ask is told nothing about asking.
+  if (s.protocol.ask !== false) {
+    lines.push(
+      '- ASK (optional): when you cannot finish without something from the user, such as a test on a ' +
+        'device, a decision or a review, end with ASK instead of OUTCOME. The run waits until the user ' +
+        'answers in the inbox; then you continue in this same session with the answer and finish as usual, ' +
+        'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
+        'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
+        "Never ask through your harness's own question tool: nobody is watching the terminal.",
+      ...ASK_MESSAGE_SHAPE,
+    );
+  }
 
   return `# How to finish\n\n${files}\n\n${intro}\n\n${lines.join('\n')}`;
 }
@@ -337,7 +345,7 @@ function parseAsk(raw: string): Ask | undefined {
   return { title: value, options: [], to: 'user' };
 }
 
-function parseReport(output: string | undefined, _protocol: Protocol): Report {
+function parseReport(output: string | undefined, protocol: Protocol): Report {
   const report: Report = { vars: {} };
   if (!output) return report;
 
@@ -362,7 +370,8 @@ function parseReport(output: string | undefined, _protocol: Protocol): Report {
       report.vars[k] = coerce(v);
     }
   }
-  if (askLine !== undefined) {
+  // A step that may not ask cannot park the run: its ASK line is ignored.
+  if (askLine !== undefined && protocol.ask !== false) {
     const ask = parseAsk(askLine);
     if (ask) report.ask = ask;
   }

@@ -186,8 +186,10 @@ function stepProblems(step: Step, label: string, catalog: Catalog): StepProblem[
       problems.push({ field: 'dispatch', text: `${label} has no dispatch; an agent step needs instructions.` });
     }
     problems.push(...modelProblems(step, label, catalog));
+    const ask: unknown = step.ask;
+    if (ask !== undefined && typeof ask !== 'boolean') problems.push({ text: `${label} has an ask flag that is not true or false.` });
   } else if (step.kind === 'script') {
-    // Model, effort, personal and needs are ignored for script steps, so they are not checked.
+    // Model, effort, personal, needs and ask are ignored for script steps, so they are not checked.
     if (isBlank(step.script)) {
       problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
     }

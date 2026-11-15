@@ -188,6 +188,36 @@ test('ticking Interactive adds the interactive need; unticking removes it; Perso
   }
 });
 
+test('Ask for feedback is ticked unless the step was saved with ask: false; unticking saves ask: false and drops ASK from the Dispatch help', async () => {
+  const dispatchHelp = (html: string) => /Dispatch.*?<small class="help">(.*?)<\/small>/s.exec(html)?.[1] ?? '';
+  assert.match(dispatchHelp(render(opus)), /ASK:/, 'ticked: the help names ASK');
+  assert.doesNotMatch(dispatchHelp(render(opusWith({ ask: false }))), /ASK/, 'unticked: it does not');
+
+  const panel = await mount(stepToNode(nodeToStep(opus)));
+  try {
+    assert.equal(panel.box('Ask for feedback').checked, true, 'a step without the flag shows ticked');
+    await panel.tick('Ask for feedback');
+    assert.equal(panel.box('Ask for feedback').checked, false);
+    assert.equal(panel.step().ask, false);
+    await panel.tick('Ask for feedback');
+    assert.equal('ask' in panel.step(), false, 'a step that may ask saves no flag');
+  } finally {
+    await panel.unmount();
+  }
+
+  const unticked = await mount(stepToNode({ ...nodeToStep(opus), ask: false }));
+  try {
+    assert.equal(unticked.box('Ask for feedback').checked, false, 'a step saved with ask: false shows unticked');
+  } finally {
+    await unticked.unmount();
+  }
+});
+
+test('a script step has no Ask for feedback box', () => {
+  const html = render(stepToNode({ id: 's', name: 'S', kind: 'script', model: '', dispatch: '', script: 'echo hi', position: { x: 0, y: 0 } }));
+  assert.ok(!html.includes('Ask for feedback'));
+});
+
 test('Interactive is greyed out for a model no interactive harness runs, and the help line says so', async () => {
   const panel = await mount(opusWith({ model: 'gpt-6-astra' }));
   try {

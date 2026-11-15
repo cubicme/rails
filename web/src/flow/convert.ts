@@ -22,7 +22,8 @@ export const STEP_NODE_TYPE = 'step';
 /**
  * Everything of a Step except id and position, which live on the React Flow node.
  * Model and effort are form values: '' means no model chosen yet, and the harness default effort.
- * Personal and needs are always present (false and [] when not set). Bindings are always present
+ * Personal and needs are always present (false and [] when not set). Ask is always present: true
+ * unless the step was saved with `ask: false`. Bindings are always present
  * ({} when every field is literal); a blank variable name means unbound.
  */
 export type StepNodeData = {
@@ -31,6 +32,8 @@ export type StepNodeData = {
   model: string;
   effort: Effort | '';
   personal: boolean;
+  /** Ask for feedback: the step may end with an ASK line. */
+  ask: boolean;
   needs: Capability[];
   dispatch: string;
   script: string;
@@ -92,6 +95,7 @@ export function stepToNode(step: Step): StepNode {
       model: step.model ?? '',
       effort: step.effort ?? '',
       personal: step.personal ?? false,
+      ask: step.ask !== false,
       needs: [...(step.needs ?? [])],
       dispatch: step.dispatch,
       script: step.script,
@@ -122,9 +126,9 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // React Flow -> Workflow
 // ---------------------------------------------------------------------------
 
-/** The saved step: a blank effort, a work step and no needs are left out. */
+/** The saved step: a blank effort, a work step, a step that may ask and no needs are left out. */
 export function nodeToStep(node: StepNode): Step {
-  const { effort, personal, needs } = node.data;
+  const { effort, personal, ask, needs } = node.data;
   const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
@@ -133,6 +137,7 @@ export function nodeToStep(node: StepNode): Step {
     model: node.data.model.trim(),
     ...(effort && { effort }),
     ...(personal && { personal: true }),
+    ...(!ask && { ask: false }),
     ...(needs.length > 0 && { needs: [...needs] }),
     dispatch: node.data.dispatch,
     script: node.data.script,

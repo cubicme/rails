@@ -7,13 +7,15 @@
 //     tmux pane P after N ms from a detached process, so claude can finish the hook before the
 //     keys arrive. Never exits 2: that would stop claude from stopping.
 //
-//   claude-stop-hook.mjs --write-settings S <same options>
+//   claude-stop-hook.mjs --write-settings S <same options> [--ask 0|1]
 //     Writes the claude settings file S with this hook as its one Stop hook, and a PreToolUse
-//     hook on AskUserQuestion that runs this script with --deny-ask.
+//     hook on AskUserQuestion that runs this script with --deny-ask (and --no-ask with --ask 0:
+//     the step may not ask the user).
 //
-//   claude-stop-hook.mjs --deny-ask
+//   claude-stop-hook.mjs --deny-ask [--no-ask]
 //     The PreToolUse hook: denies AskUserQuestion, since nobody watches the pane to answer it,
-//     and tells the model to end its turn with an ASK: line instead.
+//     and tells the model to end its turn with an ASK: line instead. With --no-ask the step may
+//     not ask, so it tells the model to decide and finish.
 //
 //   claude-stop-hook.mjs --send-exit --tmux-bin B --pane P [--exit-delay-ms N]
 //     The detached sender: waits N ms, then uses the captured tmux executable B.
@@ -29,6 +31,9 @@ const HOOK_TIMEOUT_S = 30;
 const DENY_ASK_REASON =
   'Nobody is watching this terminal, so AskUserQuestion gets no answer. ' +
   'Write what you need in your final message and end your turn with an ASK: line, as # How to finish describes.';
+const DENY_NO_ASK_REASON =
+  'Nobody is watching this terminal, so AskUserQuestion gets no answer, and this step cannot ask the user. ' +
+  'Decide with what you know, finish the task, and say in your final message what you assumed.';
 
 /** @param {string[]} argv */
 function parseOptions(argv) {
@@ -79,7 +84,7 @@ function writeSettings(options) {
     '--pane', required(options, 'pane'),
     '--exit-delay-ms', String(exitDelayMs(options)),
   ];
-  const denyAsk = [process.execPath, SELF, '--deny-ask'];
+  const denyAsk = [process.execPath, SELF, '--deny-ask', ...(options.ask === '0' ? ['--no-ask'] : [])];
   const settings = {
     hooks: {
       Stop: [{ hooks: [{ type: 'command', command: words.map(singleQuote).join(' '), timeout: HOOK_TIMEOUT_S }] }],
@@ -147,16 +152,18 @@ function onStop(options) {
   }
 }
 
-function denyAsk() {
+/** @param {Record<string, string | true>} options */
+function denyAsk(options) {
+  const reason = options['no-ask'] ? DENY_NO_ASK_REASON : DENY_ASK_REASON;
   const decision = {
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: DENY_ASK_REASON },
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
   };
   process.stdout.write(`${JSON.stringify(decision)}\n`);
 }
 
 const options = parseOptions(process.argv.slice(2));
 try {
-  if (options['deny-ask']) denyAsk();
+  if (options['deny-ask']) denyAsk(options);
   else if (options['write-settings']) writeSettings(options);
   else if (options['send-exit']) sendExit(options);
   else onStop(options);

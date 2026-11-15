@@ -145,7 +145,10 @@ export type Transition =
   | { kind: 'fail'; reason: string };
 
 export interface Fsm {
-  /** outcomes = labels of the step's outcome edges in edge order; outcomeRequired = outcomes.length >= 2. */
+  /**
+   * outcomes = labels of the step's outcome edges in edge order; outcomeRequired = outcomes.length >= 2;
+   * ask = false only for an agent step whose `ask` is false (absent otherwise, scripts included).
+   */
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
    * Sections, in order: project (project.text, project.cwd), request (omitted when blank),
@@ -158,6 +161,7 @@ export interface Fsm {
    * Markdown: one `# Heading` per section. The protocol section explains the
    * OUTCOME, VARS (including the reserved `cwd` key) and ASK lines and the artifacts
    * directory; it lists the allowed outcomes and says whether OUTCOME is required.
+   * With protocol.ask false it says nothing about ASK.
    * Script steps never see this text; they get the same facts as environment variables.
    */
   renderPrompt(prompt: Prompt): string;
@@ -169,6 +173,7 @@ export interface Fsm {
    * ASK is a JSON object with a non-blank title, or else the whole value as a plain title;
    * options are trimmed, non-empty, de-duplicated ignoring case; `to` defaults to `user`.
    * A blank ASK means absent. `outcome` is parsed next to `ask`; the engine ignores it then.
+   * With protocol.ask false the ASK line is ignored: the report never has `ask`.
    */
   parseReport(output: string | undefined, protocol: Protocol): Report;
   /**
@@ -277,7 +282,8 @@ export interface RunService {
    *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
    *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST (run.request),
    *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
-   *            WF_VAR_<KEY> per var;
+   *            WF_VAR_<KEY> per var; WF_ASK=0 when protocol.ask is false (the interactive
+   *            claude driver reads it), absent otherwise;
    *      agent step: broker.requestRunner({ key: `<runId>/<index>`, model, effort, personal, needs,
    *        pin? }) with the step's fields;
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
