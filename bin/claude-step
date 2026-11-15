@@ -15,7 +15,9 @@
 # session it was started from (see withClaudeStepEnvironment in server/harness/claude.ts).
 #
 # Environment: TMUX_PANE (set by tmux, required), CLAUDE_STEP_NODE (node binary for the
-# hook, default `node` on PATH), CLAUDE_STEP_EXIT_DELAY_MS (wait before /exit, default 1000).
+# hook, default `node` on PATH), CLAUDE_STEP_EXIT_DELAY_MS (wait before /exit, default 1000),
+# WF_ASK (0 when the step may not ask the user: the AskUserQuestion denial then does not
+# point at the ASK line; default 1).
 
 set -u
 
@@ -51,7 +53,8 @@ rm -f "$last_message_file" "$transcript_path_file" "$session_file"
   --transcript-path-file "$transcript_path_file" \
   --session-file "$session_file" \
   --pane "$TMUX_PANE" \
-  --exit-delay-ms "${CLAUDE_STEP_EXIT_DELAY_MS:-1000}" || exit 2
+  --exit-delay-ms "${CLAUDE_STEP_EXIT_DELAY_MS:-1000}" \
+  --ask "${WF_ASK:-1}" || exit 2
 
 echo "claude-step: interactive claude in tmux pane $TMUX_PANE; the transcript is appended here when claude exits" > "$log_file"
 
