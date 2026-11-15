@@ -182,6 +182,20 @@ function optionalPersonal(raw: Json, at: string, problems: string[]): boolean | 
 }
 
 /**
+ * Optional ask flag: absent or null means the step may ask. Only `false` is kept, so a step that may
+ * ask never carries the key.
+ */
+function optionalAsk(raw: Json, at: string, problems: string[]): false | undefined {
+  const value = raw.ask;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    problems.push(`${at}.ask must be true or false`);
+    return undefined;
+  }
+  return value ? undefined : false;
+}
+
+/**
  * Optional list of needs: absent or null means none. Entries must be strings; they are trimmed and
  * blank ones dropped; an empty list is absent. Which needs exist is a validation rule.
  */
@@ -268,6 +282,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
   const personal = optionalPersonal(raw, at, problems);
+  const ask = optionalAsk(raw, at, problems);
   const needs = optionalNeeds(raw, at, problems);
   const bindings = optionalBindings(raw, at, problems);
   const position = raw.position;
@@ -285,6 +300,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     model: model ?? '',
     ...(effort !== undefined && { effort: effort as Effort }),
     ...(personal !== undefined && { personal }),
+    ...(ask === false && { ask }),
     ...(needs !== undefined && { needs }),
     dispatch: raw.dispatch as string,
     script: raw.script as string,

@@ -51,6 +51,12 @@ export interface Step {
   effort?: Effort;
   /** A personal step: only accounts that serve personal may run it. Absent means a work step. */
   personal?: boolean;
+  /**
+   * Whether the step may ask the user: end its turn with an ASK line, so the run waits for an answer.
+   * Absent means it may; only `false` is stored. false: the prompt does not mention ASK and an ASK
+   * line in the step's message is ignored. Ignored for script steps, which may always ask.
+   */
+  ask?: boolean;
   /** What the step needs from its harness: 'interactive' for the Artifact tool, 'skill:<name>'. */
   needs?: Capability[];
   /** Plain-text instructions for the agent. Not a template. Ignored for script steps. */
@@ -168,7 +174,8 @@ export interface RunContext {
  *   OUTCOME: <label>        required when outcomeRequired, else optional
  *   VARS: {"k": "v"}        one-line JSON object of string values; the reserved key
  *                           `cwd` moves later steps (absolute, or relative to the step's cwd)
- *   ASK: <question>         optional; ends the turn with a request instead of an outcome.
+ *   ASK: <question>         optional, only when the step may ask (Protocol.ask is not false);
+ *                           ends the turn with a request instead of an outcome.
  *   ASK: {"title": "<question>", "options": ["a", "b"], "to": "user"}
  *                           the same with choices (options and to optional; to defaults to `user`).
  *                           The step's final message is the request's body.
@@ -185,6 +192,11 @@ export interface Protocol {
   /** True when the step has two or more outcome edges. */
   outcomeRequired: boolean;
   artifactsDir: string;
+  /**
+   * false when the step may not ask: the prompt has no ASK text and the parser ignores an ASK line.
+   * Absent means it may (every record written before the flag, every script step).
+   */
+  ask?: false;
 }
 
 export type PromptSection =

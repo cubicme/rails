@@ -113,6 +113,21 @@ describe('protocolFor', () => {
     const w = wf([['a', 'b', out('ok')], ['a', 'c', out('  ')], ['a', 'd', out('OK')]]);
     assert.deepEqual(fsm.protocolFor(w, 'a', DIR), { outcomes: ['ok'], outcomeRequired: false, artifactsDir: DIR });
   });
+
+  test('an agent step that may not ask carries ask: false; asking steps carry no ask key', () => {
+    const w = wf([['a', 'b', out('ok')]], ['a', 'b', 'c']);
+    w.steps[0] = step('a', { ask: false });
+    w.steps[1] = step('b', { ask: true });
+    assert.deepEqual(fsm.protocolFor(w, 'a', DIR), { outcomes: ['ok'], outcomeRequired: false, artifactsDir: DIR, ask: false });
+    assert.deepEqual(fsm.protocolFor(w, 'b', DIR), { outcomes: [], outcomeRequired: false, artifactsDir: DIR });
+    assert.deepEqual(fsm.protocolFor(w, 'c', DIR), { outcomes: [], outcomeRequired: false, artifactsDir: DIR });
+  });
+
+  test('a script step may always ask: a stale ask: false is ignored', () => {
+    const w = wf([], ['a']);
+    w.steps[0] = step('a', { kind: 'script', script: 'echo hi', ask: false });
+    assert.equal('ask' in fsm.protocolFor(w, 'a', DIR), false);
+  });
 });
 
 describe('composePrompt', () => {
@@ -363,6 +378,22 @@ describe('renderPrompt', () => {
     assert.ok(finish.indexOf('The person who answers has ADHD') > finish.indexOf('- ASK'), 'the shape follows the ASK bullet');
   });
 
+  test('protocol: a step that may not ask is told nothing about asking', () => {
+    const finish = section(full({ ...protocol(['approved', 'changes']), ask: false }), 'How to finish');
+    assert.match(finish, /Artifacts directory: /);
+    assert.match(finish, /When you are done, end your final message with the reporting lines below/);
+    assert.match(finish, /OUTCOME \(required\)/);
+    assert.match(finish, /VARS \(optional\)/);
+    assert.match(finish, /reserved VARS key `cwd`/);
+    for (const word of ['ASK', 'inbox', 'ADHD', 'question tool']) assert.ok(!finish.includes(word), word);
+  });
+
+  test('protocol: a stored protocol without an ask key (an old record) still explains ASK', () => {
+    const finish = section(full(protocol(['approved'])), 'How to finish');
+    assert.ok(finish.includes('- ASK (optional)'));
+    assert.ok(finish.includes('The person who answers has ADHD'));
+  });
+
   test('the rendered prompt contains no reporting lines of its own', () => {
     assert.deepEqual(fsm.parseReport(full(), protocol(['approved', 'changes'])), { vars: {} });
   });
@@ -553,6 +584,14 @@ describe('parseReport', () => {
       vars: { a: '1' },
       ask: { title: 'Ship it?', options: [], to: 'user' },
     });
+  });
+
+  test('a step that may not ask: the ASK line is ignored, OUTCOME and VARS are kept', () => {
+    assert.deepEqual(fsm.parseReport('OUTCOME: done\nVARS: {"a":"1"}\nASK: Does it work?', { ...protocol(['done']), ask: false }), {
+      outcome: 'done',
+      vars: { a: '1' },
+    });
+    assert.deepEqual(fsm.parseReport('ASK: Does it work?', { ...protocol([]), ask: false }), { vars: {} });
   });
 
   test('long decoration-only lines parse quickly', () => {

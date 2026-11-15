@@ -1849,6 +1849,63 @@ describe('engine requests: a step that asks', () => {
     assert.equal(h.executor.steps.length, 1);
   });
 
+  test('a step that may not ask: an ASK line is ignored, the run goes on, and the record keeps the flag', async () => {
+    const h = await harness();
+    const r = await asked(h, 'Done.\nASK: Does it work?', [agentStep('a', { ask: false }), agentStep('b')]);
+    assert.equal(r.status, 'running');
+    assert.deepEqual(r.requests, []);
+    assert.equal(r.history[0].asked, undefined);
+    assert.equal(r.history[0].protocol.ask, false);
+    assert.equal(r.history.length, 2, 'b is dispatched');
+    assert.equal(r.history[1].stepId, 'b');
+    assert.ok(!(await h.promptOf(r.id, 0)).includes('ASK'), 'the prompt says nothing about asking');
+  });
+
+  test('a step that may not ask takes the edge of its OUTCOME, or fails without one, like a step without ASK', async () => {
+    const steps = [agentStep('a', { ask: false }), agentStep('b'), agentStep('c')];
+    const edges = [edge('a', 'b', on('done')), edge('a', 'c', on('redo'))];
+    const h = await harness();
+    const wf = await h.addWorkflow(steps, edges);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'OUTCOME: done\nASK: q');
+    await h.engine.tick();
+    const done = await h.getRun(run.id);
+    assert.equal(done.status, 'running');
+    assert.equal(done.history[1].stepId, 'b');
+
+    const h2 = await harness();
+    const wf2 = await h2.addWorkflow(steps, edges);
+    const run2 = await h2.start(wf2);
+    await h2.engine.tick();
+    await h2.finishCurrent(run2.id, 0, 'ASK: q');
+    await h2.engine.tick();
+    const failed = await h2.getRun(run2.id);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error ?? '', /no edge for outcome \(none\)/);
+    assert.deepEqual(failed.requests, []);
+  });
+
+  test('a script step may always ask: a stale ask: false is ignored', async () => {
+    const h = await harness();
+    const r = await asked(h, 'ASK: q', [scriptStep('s', 'deploy.sh', { ask: false }), agentStep('b')]);
+    assert.equal(r.status, 'waiting');
+    assert.equal(r.requests.length, 1);
+    assert.equal('ask' in r.history[0].protocol, false);
+    assert.equal('WF_ASK' in (h.executor.steps[0].env ?? {}), false);
+  });
+
+  test('an agent step that may not ask is launched with WF_ASK=0; an asking step gets no WF_ASK', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a', { ask: false }), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    assert.equal(h.executor.launched(run.id, 0)?.env?.WF_ASK, '0');
+    await h.finishCurrent(run.id, 0, 'Done.');
+    await h.engine.tick();
+    assert.equal('WF_ASK' in (h.executor.launched(run.id, 1)?.env ?? {}), false);
+  });
+
   test('a step that asks and exits non-zero raises no request and transitions as usual', async () => {
     const h = await harness();
     const r = await asked(h, 'ASK: Should I retry?');

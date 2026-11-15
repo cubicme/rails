@@ -455,6 +455,7 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['model not a string', { ...base, steps: [{ ...step0, model: 5 }, step1] }, /steps\[0\]\.model must be a string/],
     ['effort not a string', { ...base, steps: [step0, { ...step1, effort: ['high'] }] }, /steps\[1\]\.effort must be a string/],
     ['personal not a boolean', { ...base, steps: [{ ...step0, personal: 'yes' }, step1] }, /steps\[0\]\.personal must be true or false/],
+    ['ask not a boolean', { ...base, steps: [{ ...step0, ask: 'no' }, step1] }, /steps\[0\]\.ask must be true or false/],
     ['needs not a list', { ...base, steps: [step0, { ...step1, needs: 'interactive' }] }, /steps\[1\]\.needs must be a list of strings/],
     ['need not a string', { ...base, steps: [step0, { ...step1, needs: ['resume', 3] }] }, /steps\[1\]\.needs\[1\] must be a string/],
     ['edge not an object', { ...base, edges: [null] }, /edges\[0\] must be an object/],
@@ -645,6 +646,32 @@ test('workflows: keeps the model, effort, personal flag and needs trimmed; a bla
   for (const key of ['effort', 'personal', 'needs', 'agent', 'driver']) {
     assert.ok(!(key in plain), `${key}: ${JSON.stringify(plain)}`);
   }
+});
+
+test('workflows: only ask: false is stored; true, null or no key means the step may ask', async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', { ...input, steps: [{ ...implement, ask: false }, { ...review, ask: true }] });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.body.steps[0].ask, false);
+  assert.ok(!('ask' in created.body.steps[1]));
+
+  const updated = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...input, steps: [{ ...implement, ask: null }, review] });
+  assert.equal(updated.status, 200, updated.text);
+  for (const step of updated.body.steps) assert.ok(!('ask' in step), JSON.stringify(step));
+  const read = await call<Workflow>('GET', `/workflows/${created.body.id}`);
+  for (const step of read.body.steps) assert.ok(!('ask' in step), JSON.stringify(step));
+});
+
+test('workflows: a duplicate keeps a step that may not ask', async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', { ...input, steps: [{ ...implement, ask: false }, review] });
+  const copy = await call<Workflow>('POST', `/workflows/${created.body.id}/duplicate`);
+  assert.equal(copy.status, 201, copy.text);
+  assert.equal(copy.body.steps[0].ask, false);
 });
 
 test('workflows: a script step needs no model', async (t) => {

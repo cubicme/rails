@@ -314,6 +314,13 @@ describe('validateWorkflow', () => {
     ]);
   });
 
+  it('an ask flag that is not a boolean is refused on an agent step, ignored on a script step', () => {
+    const odd = workflow([agentStep('a', 'Plan', { ask: loose<boolean>('no') })]);
+    assert.deepEqual(validateWorkflow(odd, catalog), ['"Plan" has an ask flag that is not true or false.']);
+    assert.deepEqual(validateWorkflow(workflow([agentStep('a', 'Plan', { ask: false })]), catalog), []);
+    assert.deepEqual(validateWorkflow(workflow([scriptStep('a', 'Build', { ask: loose<boolean>('no') })]), catalog), []);
+  });
+
   it("a script step's model, effort and flags are not checked", () => {
     const input = workflow([
       scriptStep('a', 'Build', { model: 'gpt-9', effort: loose<Step['effort']>('ultra'), needs: ['skill:none'], personal: true }),

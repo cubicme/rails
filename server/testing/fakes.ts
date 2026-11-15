@@ -227,7 +227,7 @@ function renderSection(s: PromptSection): string {
         lines.push(`End with \`OUTCOME: <label>\` (${p.outcomeRequired ? 'required' : 'optional'}), one of: ${p.outcomes.join(', ')}`);
       }
       lines.push('Optionally `VARS: {"key": "value"}`; the `cwd` key moves later steps.');
-      lines.push('To ask the user instead, end with `ASK: <question>` or `ASK: {"title": "<question>", "options": ["a", "b"]}`.');
+      if (p.ask !== false) lines.push('To ask the user instead, end with `ASK: <question>` or `ASK: {"title": "<question>", "options": ["a", "b"]}`.');
       return lines.join('\n');
     }
   }
@@ -263,7 +263,9 @@ export class FakeFsm implements Fsm {
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol {
     const outcomes: string[] = [];
     for (const e of workflow.edges) if (e.from === stepId && e.rule.kind === 'outcome') outcomes.push(e.rule.label);
-    return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir };
+    const step = workflow.steps.find((s) => s.id === stepId);
+    const mayNotAsk = step?.kind === 'agent' && step.ask === false;
+    return { outcomes, outcomeRequired: outcomes.length >= 2, artifactsDir, ...(mayNotAsk && { ask: false as const }) };
   }
 
   composePrompt(input: PromptInput): Prompt {
@@ -286,7 +288,7 @@ export class FakeFsm implements Fsm {
     return prompt.sections.map((s) => `# ${HEADINGS[s.kind]}\n\n${renderSection(s)}\n`).join('\n');
   }
 
-  parseReport(output: string | undefined): Report {
+  parseReport(output: string | undefined, protocol?: Protocol): Report {
     let outcome: string | undefined;
     let ask: Ask | undefined;
     let vars: Vars = {};
@@ -297,7 +299,7 @@ export class FakeFsm implements Fsm {
       if (m[1] === 'OUTCOME') {
         outcome = value.replace(/\.$/, '').trim() || undefined;
       } else if (m[1] === 'ASK') {
-        ask = parseAsk(value);
+        if (protocol?.ask !== false) ask = parseAsk(value);
       } else {
         vars = {};
         try {

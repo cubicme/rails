@@ -489,7 +489,12 @@ export function createEngine(deps: EngineDeps): RunService {
     const context: RunContext = structuredClone(run.current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    const env = { ...buildEnv(run, index, stepDir, cwd, artifactsDir), ...(continuation ? continuationEnv(continuation) : {}) };
+    const env = {
+      ...buildEnv(run, index, stepDir, cwd, artifactsDir),
+      // The interactive claude driver reads it to stop pointing the model at ASK.
+      ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
+      ...(continuation ? continuationEnv(continuation) : {}),
+    };
     const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry'> => ({
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
       ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
