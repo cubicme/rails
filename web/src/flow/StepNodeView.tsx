@@ -59,6 +59,11 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
             interactive
           </span>
         )}
+        {isAgent && data.ask === false && (
+          <span className="badge flag" title="Cannot ask for feedback: the prompt has no ASK line and one in the message is ignored">
+            no ask
+          </span>
+        )}
         {run?.running && <span className="badge status-running">running</span>}
         {run?.pending && !run.running && <span className="badge pending">pending</span>}
         {run && run.visits > 1 && <span className="badge visits">x{run.visits}</span>}

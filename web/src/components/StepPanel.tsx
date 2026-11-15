@@ -158,6 +158,16 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
               {interactiveHelp}
             </small>
           </label>
+          <label className="field check">
+            <span>
+              <input type="checkbox" checked={data.ask} onChange={(e) => onChange({ ask: e.target.checked })} />
+              Ask for feedback
+            </span>
+            <small className="help">
+              Ticked: the prompt explains the <code>ASK:</code> line, and the run waits in the Inbox when the step asks.
+              Unticked: the prompt says nothing about asking, and an <code>ASK:</code> line is ignored.
+            </small>
+          </label>
           <label className="field">
             {head('Dispatch', 'dispatch')}
             <TextSource field="dispatch" data={data} variables={variables} onChoose={choose} />
@@ -171,8 +181,12 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
             <small className="help">
               The prompt also carries the project context, the run request, the previous step, variables (run
               variables included), artifacts and how to report with <code>OUTCOME:</code> and <code>VARS:</code>{' '}
-              lines, or how to ask the user with an <code>ASK:</code> line. Setting the <code>cwd</code> var moves
-              later steps.
+              lines{data.ask && (
+                <>
+                  , or how to ask the user with an <code>ASK:</code> line
+                </>
+              )}
+              . Setting the <code>cwd</code> var moves later steps.
             </small>
           </label>
         </>
