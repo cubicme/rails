@@ -84,6 +84,10 @@ This is the real file:
       "price": { "input": 4, "cached": 0.2, "cacheWrite": 8, "output": 20 } },
     { "id": "sonnet", "provider": "anthropic", "label": "Sonnet",
       "price": { "input": 2, "cached": 0.1, "cacheWrite": 4, "output": 10 } },
+    { "id": "gpt-6.2-astra", "provider": "openai", "label": "GPT-6.2 Astra",
+      "price": { "input": 8, "cached": 0.4, "cacheWrite": 0, "output": 40 } },
+    { "id": "gpt-6.2-sol", "provider": "openai", "label": "GPT-6.2 Sol",
+      "price": { "input": 2, "cached": 0.1, "cacheWrite": 0, "output": 10 } },
     { "id": "gpt-6-astra", "provider": "openai", "label": "GPT-6 Astra",
       "price": { "input": 10, "cached": 1, "cacheWrite": 0, "output": 50 } },
     { "id": "gpt-6-luna", "provider": "openai", "label": "GPT-6 Luna",
@@ -129,6 +133,8 @@ This is the real file:
       "defaultDriver": "batch",
       "capabilities": ["resume"],
       "models": {
+        "gpt-6.2-astra": { "id": "gpt-6.2-astra", "efforts": ["low", "medium", "high", "xhigh"] },
+        "gpt-6.2-sol": { "id": "gpt-6.2-sol", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6-luna": { "id": "gpt-6-luna", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6.1-sol": { "id": "gpt-6.1-sol", "efforts": ["low", "medium", "high", "xhigh"] },
@@ -288,14 +294,16 @@ cost         = (fresh input x input price + cached x cached price
 So when you change a price and restart the broker, every cost changes, old attempts too. The broker never tells
 you what a price was back then.
 
-**The prices** are the official list prices of 2026-11-03, per million tokens:
+**The prices** are the official list prices of 2026-11-03 (the two GPT-6.2 rows: 2026-11-19), per million tokens:
 
 | model         | input | cache read | cache write | output | source |
 | ------------- | ----: | ---------: | ----------: | -----: | ------ |
 | fable         |    10 |       0.25 |          20 |     50 | Claude Fable 5.1, [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
 | opus          |     4 |       0.20 |           8 |     20 | Claude Opus 5.5, same page |
 | sonnet        |     2 |       0.10 |           4 |     10 | Claude Sonnet 5.5, same page |
-| gpt-6-astra   |    10 |       1    |           0 |     50 | [OpenAI pricing](https://developers.openai.com/api/docs/pricing), Standard |
+| gpt-6.2-astra |     8 |       0.40 |           0 |     40 | [OpenAI pricing](https://developers.openai.com/api/docs/pricing), Standard, short context (up to 272K input tokens) |
+| gpt-6.2-sol   |     2 |       0.10 |           0 |     10 | same page, short context |
+| gpt-6-astra   |    10 |       1    |           0 |     50 | same page |
 | gpt-6-luna    |  0.10 |       0.01 |           0 |   0.50 | same page |
 | gpt-6.1-sol   |     2 |       0.10 |           0 |     10 | same page |
 | gpt-6.1-terra |     1 |       0.05 |           0 |      5 | same page |
