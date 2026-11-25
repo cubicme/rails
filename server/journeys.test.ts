@@ -384,6 +384,40 @@ test('journey: a planner on opus at max effort hands over to an implementer on c
   );
 });
 
+test('journey: a planner on GPT-6.2 Astra hands over to an implementer on GPT-6.2 Sol, both on the ChatGPT login', async (t) => {
+  const { settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+
+  const saved = await saveWorkflow({
+    name: 'Plan on Astra, implement on Sol',
+    initialStepId: 'plan',
+    steps: [
+      step('plan', { model: 'gpt-6.2-astra', effort: 'xhigh' }),
+      step('implement', { model: 'gpt-6.2-sol', effort: 'low' }),
+    ],
+    edges: [always('e1', 'plan', 'implement')],
+  });
+
+  const run = await startRun(saved, context);
+  await settle(run.id, dispatched(0), 'the planner is dispatched');
+  assert.match(launch(run.id, 0).command, /\ncodex .*exec .*-m 'gpt-6\.2-astra' -c 'model_reasoning_effort="xhigh"' -o /);
+
+  await agentFinishes(run.id, 0, 'Plan ready.');
+  await settle(run.id, dispatched(1), 'the implementer is dispatched');
+  assert.match(launch(run.id, 1).command, /\ncodex .*exec .*-m 'gpt-6\.2-sol' -c 'model_reasoning_effort="low"' -o /);
+
+  await agentFinishes(run.id, 1, 'Implemented.');
+  const finished = await settle(run.id, ended, 'the run ends');
+  assert.equal(finished.status, 'done', finished.error);
+  assert.deepEqual(
+    finished.history.map((r) => [r.runner?.harness, r.runner?.account, r.runner?.model, r.runner?.effort, r.status]),
+    [
+      ['codex', 'chatgpt', 'gpt-6.2-astra', 'xhigh', 'succeeded'],
+      ['codex', 'chatgpt', 'gpt-6.2-sol', 'low', 'succeeded'],
+    ],
+  );
+});
+
 test('journey: when the work login is out, a work step runs on the personal login under its config dir, and the record says why', async (t) => {
   const { broker, settle, dispatched, launch, createProject, saveWorkflow, startRun } = await app(t);
   broker.usage.exhaust('claude-work');
