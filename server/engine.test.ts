@@ -8,6 +8,8 @@ import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
+import { createFsm } from './fsm';
+import type { ReviewInbox } from './plannotator';
 import { createHarnessAdapters } from './harness/index';
 import { migrateRun } from './migrations';
 import { messageArtifactName, slug, stepLabel } from './names';
@@ -3036,4 +3038,92 @@ describe('engine requests: a step that asks', () => {
     ]);
     await rejectsWithStatus(h.engine.requests('closed' as 'all'), 400);
   });
+});
+
+test('Plannotator keeps a revision and resumes the asking step once after a restart', async () => {
+  const h = await harness();
+  const wf = await h.addWorkflow([scriptStep('review', 'review')], []);
+  const published: string[][] = [];
+  let messages: Awaited<ReturnType<ReviewInbox['read']>> = [];
+  const reviews: ReviewInbox = {
+    async publish(_run, _request, files) {
+      published.push(await Promise.all(files.map((f) => readFile(f, 'utf8'))));
+      return { threadId: 'thread-1', messageId: 'ask-1' };
+    },
+    async read() { return messages; },
+    async withdraw() { assert.fail('a sent answer must not be withdrawn'); },
+    async url() { return 'http://localhost:9999/#thread=thread-1'; },
+  };
+  const engine = createEngine({ ...h.deps, reviews, fsm: createFsm() });
+  const run = await engine.start({ workflowId: wf.id, contextId: 'ctx1', request: 'Review the plan' });
+  await engine.tick();
+  const plan = path.join(h.store.artifactsDir(run.id), 'plan.md');
+  await writeFile(plan, '# First revision');
+  await h.finishCurrent(run.id, 0, 'Review the **plan**.\nASK: {"title":"Proceed?","options":["Yes","Revise"],"document":"plan.md"}');
+  await engine.tick();
+  await writeFile(plan, '# Second revision');
+  await engine.syncReviews();
+  assert.deepEqual(published, [['Review the **plan**.', '# First revision']]);
+  const waiting = await h.getRun(run.id);
+  assert.equal(waiting.status, 'waiting');
+  const q = {
+    state: 'picked', key: 'q1', kind: 'single', choices: [{ label: 'Yes' }, { label: 'Revise' }],
+    answer: { selected: ['Revise'] }, sent_reply_id: null as string | null,
+  };
+  messages = [
+    { id: 'ask-1', author: { kind: 'agent' }, reply_to: null, body: '', questions: [q] },
+    { id: 'early', author: { kind: 'person' }, reply_to: 'ask-1', body: 'Keep the RTL exception.' },
+    { id: 'unrelated', author: { kind: 'person' }, reply_to: 'another-branch', body: 'Unrelated reply.' },
+  ];
+  const restarted = createEngine({ ...h.deps, reviews });
+  await restarted.syncReviews();
+  assert.equal((await h.getRun(run.id)).status, 'waiting');
+  q.state = 'sent';
+  q.sent_reply_id = 'sent';
+  messages.push({ id: 'sent', author: { kind: 'person' }, reply_to: 'ask-1', body: 'Page size: use 20.' });
+  await Promise.all([restarted.syncReviews(), restarted.syncReviews()]);
+  await restarted.syncReviews();
+  const answered = await h.getRun(run.id);
+  assert.equal(answered.pending.length, 1);
+  assert.equal(answered.requests[0].answer?.option, 'Revise');
+  assert.equal(answered.requests[0].answer?.text, 'Keep the RTL exception.\n\nPage size: use 20.');
+  await restarted.tick();
+  assert.equal((await h.getRun(run.id)).history[1].continues?.request, waiting.requests[0].id);
+  assert.equal(published.length, 1);
+});
+
+test('answering in Rails during publication withdraws the Inbox question and queues only one continuation', async () => {
+  const h = await harness();
+  const wf = await h.addWorkflow([scriptStep('review', 'review')], []);
+  const withdrawn: string[][] = [];
+  let directAnswer = false;
+  const reviews: ReviewInbox = {
+    async publish(_run, request) {
+      if (!directAnswer) {
+        directAnswer = true;
+        await engine.answer(request.id, { text: 'Direct answer' });
+      }
+      return { threadId: 'thread', messageId: 'ask' };
+    },
+    async read() {
+      return [{ id: 'ask', author: { kind: 'agent' }, reply_to: null, body: '', questions: [
+        { state: 'open', kind: 'text', key: 'q1', choices: [], answer: null, sent_reply_id: null },
+      ] }];
+    },
+    async withdraw(_request, keys) { withdrawn.push(keys); },
+    async url() { return 'http://localhost:9999/#thread=thread'; },
+  };
+  const engine = createEngine({ ...h.deps, reviews, fsm: createFsm() });
+  const run = await engine.start({ workflowId: wf.id, contextId: 'ctx1', request: 'Review' });
+  await engine.tick();
+  await h.finishCurrent(run.id, 0, 'Review the brief.\nASK: What would you change?');
+  await engine.tick();
+  await engine.syncReviews();
+  await engine.syncReviews();
+  await engine.syncReviews();
+  const saved = await h.getRun(run.id);
+  assert.equal(saved.pending.length, 1);
+  assert.equal(saved.requests[0].answer?.text, 'Direct answer');
+  assert.deepEqual(withdrawn, [['ask/q1']]);
+  assert.equal(saved.requests[0].review?.settled, true);
 });

@@ -4,6 +4,8 @@ import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared
 import type { Run } from '../../../shared/types';
 import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
+import { ArtifactContent } from '../components/ArtifactContent';
+import { ReviewLink } from '../components/ReviewLink';
 import { AnswerForm } from '../components/AnswerForm';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
@@ -195,7 +197,8 @@ export default function RunDetailPage() {
       {waitingOn.map((request) => (
         <div key={request.id} className="waiting-banner card" role="status">
           <div className="request-title">
-            <strong>Waiting for you:</strong> {request.title}
+            <span><strong>Waiting for you:</strong> {request.title}</span>
+            <ReviewLink request={request} />
             <span className="spacer" />
             <span className="muted" title={formatDateTime(request.createdAt)}>
               asked by #{request.stepIndex} {request.stepName}, {elapsed(request.createdAt)} ago
@@ -243,7 +246,7 @@ export default function RunDetailPage() {
           <h2>Run context</h2>
           <h3>Request</h3>
           {run.request.trim() ? (
-            <pre className="message request">{run.request}</pre>
+            <ArtifactContent format="markdown" text={run.request} />
           ) : (
             <p className="muted">No request.</p>
           )}
@@ -274,7 +277,7 @@ function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
   return (
     <details className="request-message" open>
       <summary>Message from the step</summary>
-      <ArtifactText runId={run.id} name={name} bytes={bytes} />
+      <ArtifactText brief runId={run.id} name={name} bytes={bytes} />
     </details>
   );
 }

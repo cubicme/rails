@@ -2,6 +2,7 @@
   "port": 3001,
   "tickMs": 2000,
   "maxStepsPerRun": 30,
+  "plannotatorInbox": true,
   "maxParallel": 4,
   "broker": { "url": "http://127.0.0.1:3002/broker" }
 }

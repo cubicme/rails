@@ -33,7 +33,7 @@ function problems(raw: unknown): string {
 describe('loadConfig', () => {
   it('loads the shipped config.json', () => {
     const config = loadConfig(fileURLToPath(new URL('../config.json', import.meta.url)));
-    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
+    assert.deepEqual(config, { plannotatorInbox: true, port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
   });
 
   it('config.json with agents or fallback is refused with a pointer to broker.json', () => {

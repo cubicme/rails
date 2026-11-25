@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { RequestSummary } from '../../../shared/api';
 import { api } from '../api';
+import { ArtifactContent } from '../components/ArtifactContent';
+import { ReviewLink } from '../components/ReviewLink';
 import { AnswerForm } from '../components/AnswerForm';
 import { ArtifactText } from '../components/ArtifactText';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -50,14 +52,14 @@ export default function InboxPage() {
                   <li key={summary.request.id} className="request card">
                     <RequestHead summary={summary} />
                     {summary.request.answer && (
-                      <p className="request-answer">
+                      <div className="request-answer">
                         {summary.request.answer.option && <code>{summary.request.answer.option}</code>}{' '}
-                        {summary.request.answer.text}
+                        {summary.request.answer.text && <ArtifactContent format="markdown" text={summary.request.answer.text} />}
                         <span className="muted">
                           {' '}
                           by {summary.request.answer.by}, {formatDateTime(summary.request.answer.at)}
                         </span>
-                      </p>
+                      </div>
                     )}
                   </li>
                 ))}
@@ -78,6 +80,7 @@ function RequestHead({ summary }: { summary: RequestSummary }) {
       <div className="request-title">
         <strong>{request.title}</strong>
         <StatusBadge status={request.status} />
+        <ReviewLink request={request} />
         <span className="spacer" />
         <span className="muted" title={formatDateTime(request.createdAt)}>
           {request.status === 'open' ? `waiting ${elapsed(request.createdAt)}` : `asked ${formatDateTime(request.createdAt)}`}
@@ -114,7 +117,7 @@ function StepMessage({ runId, name, initiallyOpen }: { runId: string; name: stri
   return (
     <details className="request-message" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Message from the step</summary>
-      {open && <ArtifactText runId={runId} name={name} />}
+      {open && <ArtifactText brief runId={runId} name={name} />}
     </details>
   );
 }

@@ -11,6 +11,7 @@ import { createEngine } from './engine';
 import { createExecutor } from './executor';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
+import { createReviewInbox } from './plannotator';
 import { createStore } from './store';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,12 +25,13 @@ const harnesses = createHarnessAdapters();
 const scripts = createScriptRunner();
 const executor = createExecutor();
 const fsm = createFsm();
-const runs = createEngine({ store, broker, harnesses, scripts, executor, fsm, config });
+const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
+const runs = createEngine({ reviews, store, broker, harnesses, scripts, executor, fsm, config });
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
-app.use('/api', createApi({ store, broker, runs }));
+app.use('/api', createApi({ store, broker, runs, reviews }));
 // Catches errors raised before the router, e.g. malformed JSON or an oversized body.
 app.use(apiErrorHandler);
 
@@ -56,6 +58,11 @@ const server = app.listen(port, () => {
   // Only tick once the port is ours, so a second instance cannot drive the same runs.
   void tick();
   setInterval(() => void tick(), config.tickMs);
+  if (reviews) {
+    const sync = () => runs.syncReviews().catch((err) => console.error('[plannotator] sync failed:', err));
+    void sync();
+    setInterval(() => void sync(), 5000);
+  }
 });
 
 server.on('error', (err) => {

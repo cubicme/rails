@@ -393,6 +393,8 @@ export interface AppConfig {
    * WF_STEP_NAME and WF_WORKFLOW_NAME. Fire and forget: a failure is logged, never fails the run.
    */
   onRequest?: string;
+  /** Deliver user requests to the local Plannotator Inbox and import submitted answers. */
+  plannotatorInbox?: boolean;
 }
 
 // ---------------------------------------------------------------------------

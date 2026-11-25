@@ -1,3 +1,5 @@
+import { ArtifactContent } from './ArtifactContent';
+import { ReviewLink } from './ReviewLink';
 import { useState } from 'react';
 import type { ModelPrice } from '../../../shared/broker';
 import { costUsd, counts } from '../../../shared/cost';
@@ -140,12 +142,9 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
             <dt>Asked</dt>
             <dd>
               {asked?.title ?? record.asked} {asked && <StatusBadge status={asked.status} />}
-              {asked?.answer && (
-                <span className="muted">
-                  {' '}
-                  {[asked.answer.option, asked.answer.text.trim()].filter(Boolean).join(': ')}
-                </span>
-              )}
+              {asked && <ReviewLink request={asked} />}
+              {asked?.answer?.option && <code>{asked.answer.option}</code>}
+              {asked?.answer?.text && <ArtifactContent format="markdown" text={asked.answer.text} />}
             </dd>
           </>
         ) : (

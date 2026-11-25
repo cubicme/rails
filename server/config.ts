@@ -131,6 +131,10 @@ export function loadConfig(path: string): AppConfig {
     maxParallel: intField(raw, 'maxParallel', 1, Infinity, problems),
     broker: parseBroker(raw.broker, problems),
   };
+  if (raw.plannotatorInbox !== undefined) {
+    if (typeof raw.plannotatorInbox !== 'boolean') problems.push('plannotatorInbox must be a boolean');
+    else config.plannotatorInbox = raw.plannotatorInbox;
+  }
   if (raw.onRequest !== undefined) {
     if (isNonEmptyString(raw.onRequest)) config.onRequest = raw.onRequest;
     else problems.push(`onRequest must be a non-empty string when given (got ${show(raw.onRequest)})`);

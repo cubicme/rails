@@ -19,6 +19,7 @@ import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
 import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
 import { EngineError } from './errors';
+import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
 import { messageArtifactName } from './names';
 import type {
@@ -48,6 +49,7 @@ export interface EngineDeps {
   fsm: Fsm;
   config: AppConfig;
   /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
+  reviews?: ReviewInbox;
   notify?: (command: string, env: Record<string, string>) => void;
   /** Clock for retry deadlines. Tests advance it without sleeping. */
   now?: () => number;
@@ -184,7 +186,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
   }
 }
 
-export function createEngine(deps: EngineDeps): RunService {
+export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Promise<void> } {
   const { store, broker, harnesses, scripts, executor, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
   const now = deps.now ?? Date.now;
@@ -526,7 +528,16 @@ export function createEngine(deps: EngineDeps): RunService {
     const report = rec.report ?? { vars: {} };
     // A step that asks ends its turn without an outcome: its branch waits for the answer, its siblings go on.
     if (exitCode === 0 && report.ask) {
-      raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
+      const request = raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
+      if (deps.reviews && request.to === 'user') {
+        const previous = run.requests.find((r) => r.review?.threadId)?.review?.threadId;
+        request.review = previous ? { replyTo: previous } : {};
+        try {
+          await snapshotReview(run, request, store);
+        } catch (err) {
+          request.review.error = errorText(err);
+        }
+      }
       return;
     }
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
@@ -1054,6 +1065,50 @@ export function createEngine(deps: EngineDeps): RunService {
     });
   }
 
+  async function syncRunReviews(run: Run, inbox: ReviewInbox): Promise<void> {
+    for (const request of run.requests) {
+      if (request.to !== 'user' || request.review?.settled ||
+          (request.status !== 'open' && !request.review)) continue;
+      let input: AnswerInput | undefined;
+      const before = JSON.stringify(request.review);
+      try {
+        input = await syncReview(run, request, store, inbox);
+        delete request.review!.error;
+      } catch (err) {
+        (request.review ??= {}).error = errorText(err);
+      }
+      if (!input && before === JSON.stringify(request.review)) continue;
+      // The CLI runs outside the lock. A direct Rails answer or cancellation can win meanwhile.
+      await withLock(run.id, async () => {
+        const live = await loadRun(run.id);
+        const target = live.requests.find((r) => r.id === request.id)!;
+        target.review = request.review;
+        if (input && target.status === 'open') {
+          answerRequest(live, target.id, input, nowIso());
+          target.review!.settled = true;
+        }
+        await save(live);
+      });
+    }
+  }
+
+  // Separate from engine ticks: a slow or unavailable Inbox must not delay unrelated steps.
+  let reviewPass: Promise<void> | undefined;
+  async function syncReviews(): Promise<void> {
+    const inbox = deps.reviews;
+    if (!inbox) return;
+    reviewPass ??= store.runs.list().then(async (runs) => {
+      for (const run of runs) {
+        try {
+          await syncRunReviews(run, inbox);
+        } catch (err) {
+          console.error(`[plannotator] could not sync run ${run.id}:`, err);
+        }
+      }
+    }).finally(() => { reviewPass = undefined; });
+    await reviewPass;
+  }
+
   function answer(requestId: string, input: AnswerInput): Promise<Run> {
     return withRequestRun(requestId, (run) => {
       answerRequest(run, requestId, input, nowIso());
@@ -1129,5 +1184,5 @@ export function createEngine(deps: EngineDeps): RunService {
     return executor.attachCommand(runId);
   }
 
-  return { start, pause, resume, cancel, answer, decline, requests, tick, stepLog, stepPrompt, artifact, attachCommand };
+  return { start, pause, resume, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };
 }

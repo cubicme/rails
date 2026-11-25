@@ -228,7 +228,8 @@ pre {
 
 /* Controls --------------------------------------------------------------- */
 
-button {
+button,
+.review-link {
   font: inherit;
   padding: 5px 12px;
   border: 1px solid var(--border);
@@ -248,13 +249,15 @@ button:disabled {
   cursor: default;
 }
 
-button.primary {
+button.primary,
+.review-link.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
 }
 
-button.primary:hover:not(:disabled) {
+button.primary:hover:not(:disabled),
+.review-link.primary:hover {
   background: #2560c4;
 }
 
@@ -1287,6 +1290,24 @@ tr.row-link.row-active > th {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.review-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.review-link:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+
+.review-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .request-message {

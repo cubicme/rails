@@ -224,11 +224,16 @@ export interface Prompt {
 }
 
 /** What a step asked for instead of reporting an outcome. */
-export interface Ask {
-  /** One-line question. Never blank. */
+export interface DecisionQuestion {
   title: string;
-  /** Choices offered, unique and non-empty. Empty means a free-text answer. */
   options: string[];
+}
+
+export interface Ask extends DecisionQuestion {
+  /** Independent decisions collected together as a single text answer. */
+  questions?: DecisionQuestion[];
+  /** Registered Markdown artifact to review. Defaults to the step's plan variable. */
+  document?: string;
   /** Who should answer. Defaults to `user`. */
   to: string;
 }
@@ -383,15 +388,22 @@ export interface Answer {
  * Raised when a step ends with an ASK line. Lives on its run. The answer re-dispatches the
  * asking step as a continuation; declining fails the run; cancelling the run cancels it.
  */
-export interface Request {
+export interface RequestReview {
+  /** Destination chosen when the request was raised, so an interrupted send retries identically. */
+  replyTo?: string;
+  threadId?: string;
+  messageId?: string;
+  error?: string;
+  settled?: boolean;
+}
+
+export interface Request extends Ask {
+  review?: RequestReview;
   id: string;
   runId: string;
   /** Index in run.history of the step that asked. */
   stepIndex: number;
   stepName: string;
-  to: string;
-  title: string;
-  options: string[];
   status: RequestStatus;
   createdAt: string;
   answer?: Answer;

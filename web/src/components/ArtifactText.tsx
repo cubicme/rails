@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from 'react';
+import { decisionBrief } from '../../../shared/decisionBrief';
 import { api } from '../api';
 import { formatBytes } from '../format';
 import { useLoad } from '../hooks/useLoad';
-import { ArtifactContent, type ArtifactFormat } from './ArtifactContent';
+import { ArtifactContent, artifactFormat, type ArtifactFormat } from './ArtifactContent';
 import { ErrorBanner } from './ErrorBanner';
 
 /** Artifacts larger than this are shown from their end. */
@@ -13,8 +14,9 @@ interface Props {
   name: string;
   /** Size from the run's artifact list, to say when only the tail is shown. */
   bytes?: number;
-  /** How to show the text; markdown can also be read raw. Defaults to text. */
+  /** How to show the text; markdown can also be read raw. Inferred from the filename by default. */
   format?: ArtifactFormat;
+  brief?: boolean;
   /** Shown after the name, like who produced the artifact. */
   detail?: ReactNode;
   /** Extra controls at the end of the head, like Close. */
@@ -22,7 +24,7 @@ interface Props {
 }
 
 /** The text of one run artifact, loaded through the artifact route. */
-export function ArtifactText({ runId, name, bytes, format = 'text', detail, actions }: Props) {
+export function ArtifactText({ runId, name, bytes, format = artifactFormat(name), brief, detail, actions }: Props) {
   const { data, error, loading, reload } = useLoad(
     () => api.artifact(runId, name, ARTIFACT_TAIL_BYTES),
     [runId, name],
@@ -53,7 +55,7 @@ export function ArtifactText({ runId, name, bytes, format = 'text', detail, acti
       </div>
       <ErrorBanner error={error} />
       {data !== undefined ? (
-        <ArtifactContent text={data} format={raw ? 'text' : format} />
+        <ArtifactContent text={brief && !raw ? decisionBrief(data) : data} format={raw ? 'text' : format} />
       ) : (
         !error && <p className="muted">Loading...</p>
       )}

@@ -43,6 +43,7 @@ import type {
 } from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
+import type { ReviewInbox } from './plannotator';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 
@@ -505,7 +506,7 @@ export function toRunSummary(run: Run): RunSummary {
 // Router
 // ---------------------------------------------------------------------------
 
-export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService }): Router {
+export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService; reviews?: ReviewInbox }): Router {
   const { store, broker, runs } = deps;
   const router = express.Router();
   const now = () => new Date().toISOString();
@@ -704,6 +705,18 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   }));
 
   // Requests ----------------------------------------------------------------
+
+  router.get('/runs/:id/requests/:requestId/review', wrap(async (req, res) => {
+    const run = await mustGet(store.runs, req.params.id, 'Run');
+    const thread = run.requests.find((r) => r.id === req.params.requestId)?.review?.threadId;
+    if (!thread) throw new HttpError(404, 'This request has no Plannotator thread');
+    if (!deps.reviews) throw new HttpError(503, 'Plannotator Inbox is disabled');
+    try {
+      res.set('Cache-Control', 'no-store').redirect(302, await deps.reviews.url(thread));
+    } catch {
+      throw new HttpError(503, 'The local Plannotator Inbox is unavailable. Return to Rails to answer here.');
+    }
+  }));
 
   router.get('/requests', wrap(async (req, res) => {
     res.json(await runs.requests(parseRequestStatus(req.query.status)));

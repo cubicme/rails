@@ -2,6 +2,7 @@
 
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { REPORT_LINE } from '../shared/decisionBrief';
 import { RESERVED_VARS } from '../shared/types';
 import type { Artifact, Ask, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Workflow } from '../shared/types';
 import type { Fsm, PromptInput, Transition } from './interfaces';
@@ -224,6 +225,8 @@ function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string
         'or ask again. Describe what to check in your message above these lines. Write `ASK: <one-line question>` ' +
         'for a free-text answer, or `ASK: {"title": "<question>", "options": ["works", "broken"]}` to offer choices. ' +
         "Never ask through your harness's own question tool: nobody is watching the terminal.",
+      '  For a document decision, set "document" to its Markdown artifact filename in the ASK object. Rails delivers it for review. Do not open a review window or wait in the terminal.',
+      '  For several independent decisions, omit top-level options and add "questions": [{"title":"…","options":["…","…"]}, …] to that same ASK. Explain the choices in the brief.',
       ...ASK_MESSAGE_SHAPE,
     );
   }
@@ -265,11 +268,6 @@ function renderPrompt(prompt: Prompt): string {
 // ---------------------------------------------------------------------------
 // Report parsing
 // ---------------------------------------------------------------------------
-
-// Optional leading markdown (quotes, headings, list bullets, emphasis, backticks), the
-// keyword, optional closing emphasis, the colon, then the value. A single character class
-// (no nested quantifiers) keeps matching linear on long lines such as `-----`.
-const KEYWORD_LINE = /^[\s>#*_`~-]*(OUTCOME|VARS|ASK)\s*[*_`~]*\s*:(.*)$/;
 
 /** Strips surrounding whitespace, emphasis markers and backticks. */
 function stripDecoration(value: string): string {
@@ -340,7 +338,13 @@ function parseAsk(raw: string): Ask | undefined {
   const obj = value.startsWith('{') ? tryParseObject(value) : undefined;
   if (obj && typeof obj.title === 'string' && obj.title.trim()) {
     const to = typeof obj.to === 'string' && obj.to.trim() ? obj.to.trim() : 'user';
-    return { title: obj.title.trim(), options: askOptions(obj.options), to };
+    const ask: Ask = { title: obj.title.trim(), options: askOptions(obj.options), to };
+    if (typeof obj.document === 'string' && obj.document.trim()) ask.document = obj.document.trim();
+    if (!ask.options.length && Array.isArray(obj.questions) && obj.questions.length &&
+        obj.questions.every((q) => q && typeof q.title === 'string' && q.title.trim())) {
+      ask.questions = obj.questions.map((q) => ({ title: q.title.trim(), options: askOptions(q.options) }));
+    }
+    return ask;
   }
   return { title: value, options: [], to: 'user' };
 }
@@ -354,7 +358,7 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
   let varsLine: { index: number; value: string } | undefined;
   let askLine: string | undefined;
   lines.forEach((line, index) => {
-    const m = KEYWORD_LINE.exec(line);
+    const m = REPORT_LINE.exec(line);
     if (!m) return;
     if (m[1] === 'OUTCOME') outcomeLine = m[2];
     else if (m[1] === 'ASK') askLine = m[2];

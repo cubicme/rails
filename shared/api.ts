@@ -31,6 +31,7 @@
 //   GET    /runs/:id/artifacts/:name?tail=<bytes>       -> ArtifactText (text/plain body)
 //
 // Requests (what waiting runs ask for; the inbox)
+//   GET    /runs/:id/requests/:requestId/review          -> redirect to the current local Inbox thread URL
 //   GET    /requests?status=open|answered|all            -> RequestSummary[]  (newest first; default open;
 //                                                                              all includes cancelled)
 //   POST   /requests/:id/answer    AnswerInput           -> Run   (400 bad option or text; 404 unknown;
