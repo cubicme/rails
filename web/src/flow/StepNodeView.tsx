@@ -1,4 +1,5 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { isGateway } from '../../../shared/variables';
 import type { StepNode } from './convert';
 import { useFlowDisplay } from './FlowDisplayContext';
 
@@ -16,6 +17,7 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
   const interactive = data.needs?.includes('interactive');
   const classes = [
     'step-node',
+    isGateway(data.kind) && 'gateway',
     selected && 'selected',
     initial && 'initial',
     run && run.visits > 0 && 'visited',

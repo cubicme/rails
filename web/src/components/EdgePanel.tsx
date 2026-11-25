@@ -12,7 +12,7 @@ interface Props {
 
 /** When each rule kind is taken, following the Fsm rules documented on EdgeRule. */
 const RULE_HELP: Record<RuleKind, string> = {
-  always: "Taken whatever the outcome. Only valid as the step's single non-error edge.",
+  always: "Taken whatever the outcome. The step's only edge apart from error. Every edge of a split is always.",
   outcome: 'Taken when the step reports OUTCOME: <label> (trimmed, case-insensitive).',
   fallback: 'Taken when the reported outcome matches no outcome edge of the step.',
   error: 'Taken when the agent or script exits non-zero. Checked before every other rule.',

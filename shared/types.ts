@@ -32,11 +32,15 @@ export interface Context {
 // Workflow
 // ---------------------------------------------------------------------------
 
-export type StepKind = 'agent' | 'script';
+export const STEP_KINDS = ['agent', 'script', 'split', 'join'] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+/** The step kinds that run nothing: a split takes every outgoing edge at once; a join waits for every incoming one. */
+export type GatewayKind = Extract<StepKind, 'split' | 'join'>;
 
 /**
  * One FSM state. An agent step hands `dispatch` to an agent; a script step runs
- * `script` with bash. Both answer through the Protocol (see below).
+ * `script` with bash. Both answer through the Protocol (see below). A gateway (split or join)
+ * runs nothing: it has no model, dispatch, script or bindings, and leaves a record when it fires.
  */
 export interface Step {
   id: string;
@@ -147,6 +151,11 @@ export const RESERVED_VARS = { cwd: 'cwd' } as const;
 export interface Artifact {
   /** File name inside the artifacts directory. Unique within a run. */
   name: string;
+  /**
+   * The step that first registered the file: a step claims every file it does not know when it
+   * finishes. With parallel steps a file one step wrote may be claimed by a sibling that finished
+   * first. A file a later step changes keeps its first producer, size and time.
+   */
   producedBy: { stepIndex: number; stepName: string };
   createdAt: string;
   bytes: number;
@@ -236,7 +245,10 @@ export interface Report {
 // Run
 // ---------------------------------------------------------------------------
 
-/** `waiting`: a step asked; no process is alive until its request is answered. */
+/**
+ * `waiting`: nothing runs or waits for dispatch and at least one request is open. `paused`: a pause
+ * was requested and nothing runs; pending entries wait for resume.
+ */
 export type RunStatus = 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
@@ -252,6 +264,22 @@ export interface PendingRetry {
   attempt: number;
   maxAttempts: number;
   notBefore: string;
+}
+
+/**
+ * A step waiting for a tick to dispatch it. The entry carries what used to live on the run:
+ * the answered request a continuation follows, the capacity retry a failed attempt waits on.
+ */
+export interface PendingStep {
+  stepId: string;
+  /** Index of the record whose transition led here: the prompt's previous step. Absent for the initial step and for entries migrated from before round 10. */
+  from?: number;
+  /** Id of the answered request this dispatch continues; the asking record is run.history[request.stepIndex]. */
+  answer?: string;
+  /** Present while a capacity retry waits for its deadline. */
+  retry?: PendingRetry;
+  /** Join steps only: the records that arrived, one per incoming edge, in the join's incoming-edge order. */
+  joined?: number[];
 }
 
 /**
@@ -284,6 +312,10 @@ export interface StepRecord {
   continues?: { request: string; resumed: boolean };
   /** `of` is the original attempt's index; attempt counts retries, starting at 1. */
   retry?: { of: number; attempt: number; resumed: boolean };
+  /** The record whose transition dispatched this one. Absent for the initial step and for records from before round 10. */
+  from?: number;
+  /** Join records only: the branch records whose messages the join combined, in incoming-edge order. */
+  joined?: number[];
   failure?: AgentFailure;
   /** The run context this step was dispatched with. */
   context: RunContext;
@@ -318,20 +350,15 @@ export interface Run {
   /** The live run context: vars (cwd seeded from context.cwd) and artifacts. */
   current: RunContext;
   status: RunStatus;
-  /**
-   * Step waiting to be dispatched by the next engine tick.
-   * null while a step is running or when the run has ended.
-   */
-  pendingStepId: string | null;
+  /** Steps waiting to be dispatched, in arrival order. Empty when nothing waits or the run has ended. */
+  pending: PendingStep[];
+  /** Arrivals at joins that have not fired: join step id -> incoming edge id -> index of the record that arrived. */
+  joins: Record<string, Record<string, number>>;
   /** When true the engine stops at the next step boundary and sets status 'paused'. */
   pauseRequested: boolean;
   history: StepRecord[];
-  /** Every request raised in this run, oldest first. At most one is open, and only while status is waiting. */
+  /** Every request raised in this run, oldest first. Any number may be open: a step that asks stops only its branch. */
   requests: Request[];
-  /** Id of the answered request the next dispatch continues; null otherwise. */
-  pendingAnswer: string | null;
-  /** Present only while a capacity retry is pending. Older runs have no retry state. */
-  pendingRetry?: PendingRetry;
   error?: string;
   createdAt: string;
   updatedAt: string;

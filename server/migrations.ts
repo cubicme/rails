@@ -13,8 +13,14 @@
 //   Run         no `variables` (becomes {})
 //
 // v2 shapes before round 5 (requests):
-//   Run         no `requests` (becomes []) and no `pendingAnswer` (becomes null);
+//   Run         no `requests` (becomes []) and no `pendingAnswer` (no answer pending);
 //               step records keep `driver` absent (unknown)
+//
+// v2 shapes before round 10 (parallel steps):
+//   Run         { pendingStepId, pendingAnswer, pendingRetry? } becomes `pending`: [] when pendingStepId
+//               is null, else one entry { stepId, answer?: pendingAnswer, retry?: pendingRetry } without
+//               `from` (its previous step falls back to the last finished record); `joins` becomes {}.
+//               Both are placed after `status`; records are untouched
 //
 // v2 shapes before round 7 (the broker picks harness and account):
 //   Step        { agent, model?, driver? }: the model becomes required (an agent without one names
@@ -43,6 +49,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { STEP_KINDS } from '../shared/types';
 import type {
   Artifact,
   Capability,
@@ -50,6 +57,8 @@ import type {
   EdgeRule,
   Effort,
   HarnessKind,
+  PendingRetry,
+  PendingStep,
   Protocol,
   Report,
   Run,
@@ -63,6 +72,8 @@ import type {
 type Obj = Record<string, unknown>;
 
 const LEGACY_RUN_KEYS = ['vars', 'initialDispatch', 'tmuxSession'] as const;
+/** The single pending pointer before round 10; `pending` holds what they held. */
+const LEGACY_PENDING_KEYS = ['pendingStepId', 'pendingAnswer', 'pendingRetry'] as const;
 const LEGACY_RECORD_KEYS = ['outcome', 'lastMessage', 'varsOut'] as const;
 /** Step record keys before round 7; `runner` holds what is still worth knowing. */
 const LEGACY_AGENT_RECORD_KEYS = ['preferredAgent', 'agent', 'allocationReason', 'model', 'effort', 'driver'] as const;
@@ -97,7 +108,7 @@ function str(value: unknown): string {
 }
 
 function isStepKind(value: unknown): value is StepKind {
-  return value === 'agent' || value === 'script';
+  return STEP_KINDS.some((kind) => kind === value);
 }
 
 /** Flat string vars; non-string values coerced like the Fsm coerces VARS. */
@@ -395,9 +406,20 @@ function isLegacyRun(run: Obj): boolean {
     !isObject(run.variables) ||
     !isObject(run.current) ||
     !Array.isArray(run.requests) ||
-    !('pendingAnswer' in run) ||
-    LEGACY_RUN_KEYS.some((k) => k in run)
+    !Array.isArray(run.pending) ||
+    !isObject(run.joins) ||
+    LEGACY_RUN_KEYS.some((k) => k in run) ||
+    LEGACY_PENDING_KEYS.some((k) => k in run)
   );
+}
+
+/** The round-10 pending list from the single pointer: one entry for a pending step, none otherwise. */
+function pendingFrom(run: Obj): PendingStep[] {
+  if (Array.isArray(run.pending)) return run.pending as PendingStep[];
+  if (typeof run.pendingStepId !== 'string' || !run.pendingStepId) return [];
+  const answer = typeof run.pendingAnswer === 'string' && run.pendingAnswer ? { answer: run.pendingAnswer } : {};
+  const retry = isObject(run.pendingRetry) ? { retry: run.pendingRetry as unknown as PendingRetry } : {};
+  return [{ stepId: run.pendingStepId, ...answer, ...retry }];
 }
 
 /** A record written before round 7: it names the agent instead of a runner. */
@@ -574,13 +596,14 @@ function migrateValues(
 
 /**
  * v1 run -> v2 run: the workflow snapshot's edges get rules; initialDispatch becomes `request`;
- * a missing `variables` becomes {}; a missing `requests` becomes [] and a missing `pendingAnswer` null;
+ * a missing `variables` becomes {}; a missing `requests` becomes [];
  * vars become `current` (see seedCurrent); tmuxSession is dropped; each step record gains kind,
  * context, protocol, artifactsOut and a report, and its lastMessage is written to
  * `<artifactsDir>/<index>-<slug>.md` and registered as the record's messageArtifact.
  * Round 7: the snapshot's steps and variables name models; agent records get a `runner`; the values
  * of old agent variables in `variables` and `current.vars` name the agent's model, and '' values of a
  * model variable take its migrated default.
+ * Round 10: pendingStepId / pendingAnswer / pendingRetry become `pending`, and `joins` is added.
  * `artifactsDir` is created only when a message is written. Throws when `raw` is not a JSON object.
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {
@@ -622,15 +645,16 @@ export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Ru
   }
 
   const rest: Obj = { ...run };
-  for (const key of LEGACY_RUN_KEYS) delete rest[key];
+  for (const key of [...LEGACY_RUN_KEYS, ...LEGACY_PENDING_KEYS]) delete rest[key];
   rest.workflow = workflow;
   if (Array.isArray(run.history) && migratedHistory.some((rec, i) => rec !== history[i])) {
     rest.history = migratedHistory;
   }
   const withRequests = withKeyAfter(rest, 'history', 'requests', Array.isArray(run.requests) ? run.requests : []);
-  const withAnswer = withKeyAfter(withRequests, 'requests', 'pendingAnswer', 'pendingAnswer' in run ? run.pendingAnswer : null);
+  const withPending = withKeyAfter(withRequests, 'status', 'pending', pendingFrom(run));
+  const withJoins = withKeyAfter(withPending, 'pending', 'joins', isObject(run.joins) ? run.joins : {});
   const request = typeof run.request === 'string' ? run.request : str(run.initialDispatch);
-  const withRequest = withKeyAfter(withAnswer, 'context', 'request', request);
+  const withRequest = withKeyAfter(withJoins, 'context', 'request', request);
   const variables = start ? migrateValues(start, agentVariables, parts.fillsFor(start), dropped) : {};
   const withVariables = withKeyAfter(withRequest, 'request', 'variables', variables);
   return withKeyAfter(withVariables, 'variables', 'current', current) as unknown as Run;

@@ -649,7 +649,7 @@ describe('applyReport', () => {
 describe('transition', () => {
   const ok = (outcome?: string) => ({ exitCode: 0, report: { outcome, vars: {} } });
   const exit = (code: number, outcome?: string) => ({ exitCode: code, report: { outcome, vars: {} } });
-  const to = (stepId: string, edgeId: string) => ({ kind: 'next', stepId, edgeId });
+  const to = (stepId: string, edgeId: string) => ({ kind: 'next', targets: [{ stepId, edgeId }] });
 
   test('rule 1: non-zero exit takes the error edge', () => {
     const w = wf([['a', 'b', out('approved')], ['a', 'c', error]]);
@@ -709,6 +709,25 @@ describe('transition', () => {
     assert.deepEqual(fsm.transition(w, 'a', ok('maybe')), { kind: 'fail', reason: 'no edge for outcome maybe' });
     assert.deepEqual(fsm.transition(w, 'a', ok()), { kind: 'fail', reason: 'no edge for outcome (none)' });
     assert.deepEqual(fsm.transition(w, 'a', ok('  ')), { kind: 'fail', reason: 'no edge for outcome (none)' });
+  });
+
+  test('a split takes every outgoing edge at once, in edge order', () => {
+    const w = { ...wf([['a', 'b', always], ['a', 'c', always], ['a', 'd', always]]) };
+    w.steps = w.steps.map((s) => (s.id === 'a' ? { ...s, kind: 'split' as const, model: '', dispatch: '' } : s));
+    assert.deepEqual(fsm.transition(w, 'a', ok()), {
+      kind: 'next',
+      targets: [
+        { stepId: 'b', edgeId: 'e0' },
+        { stepId: 'c', edgeId: 'e1' },
+        { stepId: 'd', edgeId: 'e2' },
+      ],
+    });
+  });
+
+  test('a join takes its one always edge, with one target', () => {
+    const w = wf([['b', 'a', always], ['c', 'a', always], ['a', 'd', always]]);
+    w.steps = w.steps.map((s) => (s.id === 'a' ? { ...s, kind: 'join' as const, model: '', dispatch: '' } : s));
+    assert.deepEqual(fsm.transition(w, 'a', ok()), to('d', 'e2'));
   });
 
   test('rule order: the error edge beats a matching outcome when the exit is non-zero', () => {

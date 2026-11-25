@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
 import type { Run } from '../../../shared/types';
-import { openRequest } from '../answer';
+import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
 import { AnswerForm } from '../components/AnswerForm';
 import { ArtifactModal } from '../components/ArtifactModal';
@@ -81,8 +81,8 @@ export default function RunDetailPage() {
   const canPause = status === 'running' && !pauseRequested;
   const canResume = status === 'paused' || (status === 'running' && pauseRequested);
   const canCancel = status === 'running' || status === 'paused' || status === 'waiting';
-  const waitingOn = openRequest(run);
-  const current = currentStep(run);
+  const waitingOn = openRequests(run);
+  const current = currentSteps(run);
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
   const priceOf = priceLookup(catalog?.models);
@@ -116,9 +116,9 @@ export default function RunDetailPage() {
             onClick={() =>
               act(
                 api.cancelRun,
-                waitingOn
-                  ? 'Cancel this run? Its open request is cancelled.'
-                  : 'Cancel this run? A running step is stopped.',
+                waitingOn.length > 0
+                  ? 'Cancel this run? Its open requests are cancelled.'
+                  : 'Cancel this run? Its running steps are stopped.',
               )
             }
           >
@@ -141,7 +141,17 @@ export default function RunDetailPage() {
             {run.context.name} <code className="muted">{run.context.cwd}</code>
           </dd>
           <dt>Current</dt>
-          <dd>{current ?? <span className="muted">-</span>}</dd>
+          <dd>
+            {current.length > 0 ? (
+              <ul className="current-steps">
+                {current.map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+            ) : (
+              <span className="muted">-</span>
+            )}
+          </dd>
           <dt>Started</dt>
           <dd>{formatDateTime(run.createdAt)}</dd>
           <dt>Updated</dt>
@@ -172,27 +182,29 @@ export default function RunDetailPage() {
           <strong>Run error:</strong> {run.error}
         </div>
       )}
-      {run.pendingRetry && (
-        <div className="waiting-banner card" role="status">
-          <strong>Model at capacity.</strong>{' '}
-          Retry {run.pendingRetry.attempt} of {run.pendingRetry.maxAttempts}{' '}
-          {status === 'paused' || pauseRequested ? 'is paused.' : 'is scheduled.'}{' '}
-          Earliest start: {formatDateTime(run.pendingRetry.notBefore)}.
-        </div>
+      {run.pending.map(
+        ({ stepId, retry }, i) =>
+          retry && (
+            <div key={`retry-${i}`} className="waiting-banner card" role="status">
+              <strong>Model at capacity.</strong> {stepNameOf(run, stepId)}: retry {retry.attempt} of {retry.maxAttempts}{' '}
+              {status === 'paused' || pauseRequested ? 'is paused.' : 'is scheduled.'} Earliest start:{' '}
+              {formatDateTime(retry.notBefore)}.
+            </div>
+          ),
       )}
-      {waitingOn && (
-        <div className="waiting-banner card" role="status">
+      {waitingOn.map((request) => (
+        <div key={request.id} className="waiting-banner card" role="status">
           <div className="request-title">
-            <strong>Waiting for you:</strong> {waitingOn.title}
+            <strong>Waiting for you:</strong> {request.title}
             <span className="spacer" />
-            <span className="muted" title={formatDateTime(waitingOn.createdAt)}>
-              asked by #{waitingOn.stepIndex} {waitingOn.stepName}, {elapsed(waitingOn.createdAt)} ago
+            <span className="muted" title={formatDateTime(request.createdAt)}>
+              asked by #{request.stepIndex} {request.stepName}, {elapsed(request.createdAt)} ago
             </span>
           </div>
-          <AskingMessage run={run} stepIndex={waitingOn.stepIndex} />
-          <AnswerForm key={waitingOn.id} request={waitingOn} onDone={poll.setData} />
+          <AskingMessage run={run} stepIndex={request.stepIndex} />
+          <AnswerForm key={request.id} request={request} onDone={poll.setData} />
         </div>
-      )}
+      ))}
       <ErrorBanner error={actionError} onDismiss={() => setActionError(undefined)} />
       {poll.error && <ErrorBanner error={`Refresh failed: ${poll.error}`} />}
 
@@ -267,14 +279,16 @@ function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
   );
 }
 
-function currentStep(run: Run): string | undefined {
-  const waitingOn = openRequest(run);
-  if (waitingOn) return `${waitingOn.stepName} (waiting for an answer)`;
-  const last = run.history[run.history.length - 1];
-  if (last?.status === 'running') return `${last.stepName} (running)`;
-  if (run.pendingStepId) {
-    const step = run.workflow.steps.find((s) => s.id === run.pendingStepId);
-    return `${step?.name ?? run.pendingStepId} (pending)`;
-  }
-  return undefined;
+/** The workflow step's name; an unknown id shows as the id. */
+function stepNameOf(run: Run, stepId: string): string {
+  return run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
+}
+
+/** Every running step, then every pending one, then each step that waits for an answer. */
+function currentSteps(run: Run): string[] {
+  return [
+    ...run.history.filter((r) => r.status === 'running').map((r) => `${r.stepName} (running)`),
+    ...run.pending.map((p) => `${stepNameOf(run, p.stepId)} (pending)`),
+    ...openRequests(run).map((r) => `${r.stepName} (waiting for an answer)`),
+  ];
 }

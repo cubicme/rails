@@ -6,7 +6,7 @@
 // Models and their efforts come from the broker's catalog (shared/broker.ts).
 
 import { EFFORT_LEVELS } from './types';
-import type { BindableStepField, Effort, Step, StepKind, VariableDef, VariableType, Vars } from './types';
+import type { BindableStepField, Effort, GatewayKind, Step, StepKind, VariableDef, VariableType, Vars } from './types';
 import type { Catalog, Model } from './broker';
 
 export const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -33,8 +33,23 @@ export function providerLabel(provider: string): string {
   return Object.hasOwn(PROVIDER_LABELS, provider) ? PROVIDER_LABELS[provider] : provider;
 }
 
-/** Fields a step of this kind reads: agent steps everything but script; script steps only script. */
+/** Whether a step of this kind is a gateway: it runs nothing and reads no field. */
+export function isGateway(kind: StepKind): kind is GatewayKind {
+  return kind === 'split' || kind === 'join';
+}
+
+/**
+ * The gateway as saved: it runs nothing, so it carries a blank model, dispatch and script and no
+ * effort, personal or needs, whatever the input held. Bindings are not added here; validation
+ * reports a gateway that binds.
+ */
+export function gatewayStep({ id, name, kind, position }: Pick<Step, 'id' | 'name' | 'kind' | 'position'>): Step {
+  return { id, name, kind, model: '', dispatch: '', script: '', position };
+}
+
+/** Fields a step of this kind reads: agent steps everything but script; script steps only script; gateways none. */
 export function bindableFields(kind: StepKind): BindableStepField[] {
+  if (isGateway(kind)) return [];
   return kind === 'script' ? ['script'] : ['model', 'effort', 'dispatch'];
 }
 

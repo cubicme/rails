@@ -31,8 +31,7 @@ export function answerInput(request: Pick<Request, 'options'>, option: string | 
   return chosen !== undefined ? { option: chosen, text } : { text };
 }
 
-/** The request a run waits on, while it waits. */
-export function openRequest(run: Pick<Run, 'status' | 'requests'>): Request | undefined {
-  if (run.status !== 'waiting') return undefined;
-  return run.requests.find((r) => r.status === 'open');
+/** The run's open requests, oldest first. Any number may be open, whatever the run's status. */
+export function openRequests(run: Pick<Run, 'requests'>): Request[] {
+  return run.requests.filter((r) => r.status === 'open');
 }

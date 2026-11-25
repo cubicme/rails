@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { ModelPrice } from '../../../shared/broker';
 import { costUsd, counts } from '../../../shared/cost';
 import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
+import { isGateway } from '../../../shared/variables';
 import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
 import { StatusBadge } from './StatusBadge';
@@ -27,6 +28,8 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
+  // A gateway (split, join) ran nothing: it has no prompt and no log.
+  const ranProcess = !isGateway(record.kind) && (!isAgent || record.runner !== undefined);
   // What the broker assigned this attempt. Absent when it could not serve the step: `error` says why.
   const runner = isAgent ? record.runner : undefined;
   const report = record.report;
@@ -62,7 +65,7 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
             Prompt
           </button>
         )}
-        {(!isAgent || runner) && (
+        {ranProcess && (
           <button type="button" className={`small${open.log ? ' active' : ''}`} onClick={() => toggle('log')}>
             {open.log ? 'Hide log' : 'Log'}
           </button>

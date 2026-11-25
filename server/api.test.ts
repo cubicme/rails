@@ -78,7 +78,7 @@ class FakeRuns implements RunService {
       context,
       request: opts.request,
       current: { vars: { cwd: context.cwd }, artifacts: [] },
-      pendingStepId: workflow.initialStepId,
+      pending: workflow.initialStepId ? [{ stepId: workflow.initialStepId }] : [],
     });
     await this.store.runs.put(run);
     return run;
@@ -102,7 +102,7 @@ class FakeRuns implements RunService {
   async answer(requestId: string, input: AnswerInput): Promise<Run> {
     this.calls.push({ method: 'answer', args: [requestId, input] });
     this.takeFailure('answer');
-    return makeRun({ pendingAnswer: requestId });
+    return makeRun({ pending: [{ stepId: 'implement', from: 0, answer: requestId }] });
   }
   async decline(requestId: string): Promise<Run> {
     this.calls.push({ method: 'decline', args: [requestId] });
@@ -204,11 +204,11 @@ function makeRun(over: Partial<Run> = {}): Run {
     variables: {},
     current: makeCurrent(),
     status: 'running',
-    pendingStepId: null,
+    pending: [],
+    joins: {},
     pauseRequested: false,
     history: [],
     requests: [],
-    pendingAnswer: null,
     createdAt: T0,
     updatedAt: T0,
     ...over,
@@ -683,6 +683,60 @@ test('workflows: a script step needs no model', async (t) => {
   assert.equal(created.body.steps[2].model, '', 'a step always carries the key');
 });
 
+test('workflows: a workflow with a split and a join saves and reads back with its kinds; a split with an outcome edge is refused', async (t) => {
+  const { call } = await setup(t);
+  const step = (id: string, name: string, kind: string, extra: object = {}) => ({
+    id, name, kind, model: '', dispatch: '', script: '', position: { x: 0, y: 0 }, ...extra,
+  });
+  const agent = (id: string, name: string) => step(id, name, 'agent', { model: 'opus', dispatch: `Do ${name}.` });
+  const edge = (from: string, to: string, rule: object = { kind: 'always' }) => ({ id: `${from}-${to}`, from, to, rule });
+  const input = {
+    name: 'Team solve',
+    initialStepId: 'plan',
+    steps: [step('plan', 'Plan', 'script', { script: 'echo plan' }), step('split', 'Split', 'split'), agent('a', 'Ideate A'), agent('b', 'Ideate B'), step('join', 'Join', 'join'), agent('solve', 'Solve')],
+    edges: [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+  };
+  const created = await call<Workflow>('POST', '/workflows', input);
+  assert.equal(created.status, 201, created.text);
+  const read = await call<Workflow>('GET', `/workflows/${created.body.id}`);
+  assert.deepEqual(read.body.steps.map((s) => s.kind), ['script', 'split', 'agent', 'agent', 'join', 'agent']);
+
+  const outcomeSplit = { ...input, edges: input.edges.map((e) => (e.id === 'split-b' ? { ...e, rule: { kind: 'outcome', label: 'b' } } : e)) };
+  const refused = await call('POST', '/workflows', outcomeSplit);
+  assert.equal(refused.status, 400);
+  assert.ok(refused.body.problems.includes('"Split" is a split; every edge from it must be "always".'), refused.text);
+});
+
+test('workflows: POST and PUT store a gateway without execution fields, whatever the input held; a gateway that binds is refused', async (t) => {
+  const { call } = await setup(t);
+  const gatewayExtras = { model: 'ghost', effort: 'bogus', personal: true, needs: ['bogus'], dispatch: 'execute this', script: 'exit 9' };
+  const step = (id: string, name: string, kind: string, extra: object = {}) => ({
+    id, name, kind, model: '', dispatch: '', script: '', position: { x: 1, y: 2 }, ...extra,
+  });
+  const agent = (id: string) => step(id, id.toUpperCase(), 'agent', { model: 'opus', dispatch: `Do ${id}.` });
+  const edge = (from: string, to: string) => ({ id: `${from}-${to}`, from, to, rule: { kind: 'always' } });
+  const input = {
+    name: 'Gateways',
+    initialStepId: 'plan',
+    steps: [agent('plan'), step('split', 'Split', 'split', gatewayExtras), agent('a'), agent('b'), step('join', 'Join', 'join', gatewayExtras), agent('solve')],
+    edges: [edge('plan', 'split'), edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+  };
+  const created = await call<Workflow>('POST', '/workflows', input);
+  assert.equal(created.status, 201, created.text);
+  const stored = (await call<Workflow>('GET', `/workflows/${created.body.id}`)).body;
+  assert.deepEqual([stored.steps[1], stored.steps[4]], [step('split', 'Split', 'split'), step('join', 'Join', 'join')]);
+
+  const updated = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...input, id: created.body.id });
+  assert.equal(updated.status, 200, updated.text);
+  const restored = (await call<Workflow>('GET', `/workflows/${created.body.id}`)).body;
+  assert.deepEqual([restored.steps[1], restored.steps[4]], [step('split', 'Split', 'split'), step('join', 'Join', 'join')]);
+
+  const binding = { ...input, steps: input.steps.map((s) => (s.id === 'split' ? { ...s, bindings: { model: 'm' } } : s)) };
+  const refused = await call('POST', '/workflows', binding);
+  assert.equal(refused.status, 400);
+  assert.ok(refused.body.problems.includes('"Split" is a split and binds nothing; remove its bindings.'), refused.text);
+});
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
@@ -710,7 +764,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
     makeRun({
       id: 'middle-pending',
       status: 'paused',
-      pendingStepId: 'review',
+      pending: [{ stepId: 'review', from: 0 }],
       pauseRequested: true,
       createdAt: '2026-10-02T00:00:00.000Z',
       updatedAt: '2026-10-02T00:00:00.000Z',
@@ -728,7 +782,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'running',
-      currentStepName: 'Review (as run)',
+      currentStepNames: ['Review (as run)'],
       stepsCompleted: 1,
       createdAt: '2026-10-03T00:00:00.000Z',
       updatedAt: '2026-10-03T00:05:00.000Z',
@@ -740,7 +794,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'paused',
-      currentStepName: 'Review',
+      currentStepNames: ['Review'],
       stepsCompleted: 1,
       createdAt: '2026-10-02T00:00:00.000Z',
       updatedAt: '2026-10-02T00:00:00.000Z',
@@ -752,7 +806,7 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
       workflowVersion: 3,
       contextName: 'Rails repo',
       status: 'done',
-      currentStepName: null,
+      currentStepNames: [],
       stepsCompleted: 2,
       createdAt: '2026-10-01T00:00:00.000Z',
       updatedAt: '2026-10-01T01:00:00.000Z',
@@ -765,6 +819,26 @@ test('runs: GET /runs returns summaries newest first', async (t) => {
   assert.equal(one.body.history.length, 2);
   assert.deepEqual(one.body.current, makeCurrent());
   assertError(await call('GET', '/runs/nope'), 404);
+});
+
+test('runs: GET /runs lists every running step in history order, then the pending ones', async (t) => {
+  const { call, store } = await setup(t);
+  const branch = (index: number, stepName: string, status: 'running' | 'succeeded') =>
+    makeRecord({ index, stepId: stepName.toLowerCase(), stepName, status });
+  await store.runs.put(makeRun({ id: 'both', history: [makeRecord({ index: 0 }), branch(1, 'A', 'running'), branch(2, 'B', 'running')] }));
+  await store.runs.put(
+    makeRun({
+      id: 'one-left',
+      createdAt: '2026-09-01T00:00:00.000Z',
+      history: [makeRecord({ index: 0 }), branch(1, 'A', 'running'), branch(2, 'B', 'succeeded')],
+      pending: [{ stepId: 'review', from: 2 }, { stepId: 'ghost', from: 2 }],
+    }),
+  );
+  const reply = await call<RunSummary[]>('GET', '/runs');
+  assert.deepEqual(reply.body.map((r) => [r.id, r.currentStepNames]), [
+    ['both', ['A', 'B']],
+    ['one-left', ['A', 'Review', 'ghost']],
+  ]);
 });
 
 test('runs: GET /runs names the open request of a waiting run', async (t) => {
@@ -788,10 +862,10 @@ test('runs: GET /runs names the open request of a waiting run', async (t) => {
   const reply = await call<RunSummary[]>('GET', '/runs');
   assert.equal(reply.status, 200);
   assert.deepEqual(
-    reply.body.map((r) => [r.id, r.status, r.openRequest, r.currentStepName]),
+    reply.body.map((r) => [r.id, r.status, r.openRequest, r.currentStepNames]),
     [
-      ['waiting', 'waiting', { id: 'req-2', title: 'Does it work on the device?' }, null],
-      ['answered', 'running', undefined, null],
+      ['waiting', 'waiting', { id: 'req-2', title: 'Does it work on the device?' }, []],
+      ['answered', 'running', undefined, []],
     ],
   );
   assert.ok(!('openRequest' in reply.body[1]), 'no key when the run waits on nothing');
@@ -846,7 +920,7 @@ test('runs: POST /runs checks the body and the stored workflow, then calls runs.
   const started = await call<Run>('POST', '/runs', { workflowId: 'wf-1', contextId: 'ctx-1', request: 'Fix #12' });
   assert.equal(started.status, 201);
   assert.equal(started.body.id, 'run-started');
-  assert.equal(started.body.pendingStepId, 'implement');
+  assert.deepEqual(started.body.pending, [{ stepId: 'implement' }]);
   assert.equal(started.body.request, 'Fix #12');
   assert.deepEqual(runs.calls, [{ method: 'start', args: [{ workflowId: 'wf-1', contextId: 'ctx-1', request: 'Fix #12' }] }]);
 
@@ -942,6 +1016,7 @@ test('runs: step prompt returns PromptText for agent steps only', async (t) => {
       history: [
         makeRecord({ index: 0 }),
         makeRecord({ index: 1, stepId: 'review', stepName: 'Check', kind: 'script', runner: undefined, status: 'running' }),
+        makeRecord({ index: 2, stepId: 'split', stepName: 'Split', kind: 'split', runner: undefined }),
       ],
     }),
   );
@@ -952,6 +1027,7 @@ test('runs: step prompt returns PromptText for agent steps only', async (t) => {
   assert.deepEqual(runs.calls, [{ method: 'stepPrompt', args: ['run-1', 0] }]);
 
   assertError(await call('GET', '/runs/run-1/steps/1/prompt'), 404, /script step/);
+  assertError(await call('GET', '/runs/run-1/steps/2/prompt'), 404, /is a split step and has no prompt/);
   assertError(await call('GET', '/runs/run-1/steps/5/prompt'), 404, /no step 5/);
   assertError(await call('GET', '/runs/run-1/steps/x/prompt'), 400, /index/);
   assertError(await call('GET', '/runs/ghost/steps/0/prompt'), 404, /Run ghost/);
@@ -1037,7 +1113,7 @@ test('requests: POST /requests/:id/answer checks the body shape, then delegates'
 
   const answered = await call<Run>('POST', '/requests/req-1/answer', { option: 'broken', text: 'The button is grey.', extra: 1 });
   assert.equal(answered.status, 200, answered.text);
-  assert.equal(answered.body.pendingAnswer, 'req-1');
+  assert.equal(answered.body.pending[0]?.answer, 'req-1');
   await call('POST', '/requests/req-2/answer', { text: '  free text  ' });
   assert.deepEqual(runs.calls, [
     { method: 'answer', args: ['req-1', { option: 'broken', text: 'The button is grey.' }] },

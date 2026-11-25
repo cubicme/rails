@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import type { AppConfig } from './interfaces';
 
-const DEFAULTS = { port: 3001, tickMs: 2000, maxStepsPerRun: 30 } as const;
+const DEFAULTS = { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4 } as const;
 const DEFAULT_BROKER_URL = 'http://127.0.0.1:3002/broker';
 
 /**
@@ -128,6 +128,7 @@ export function loadConfig(path: string): AppConfig {
     port: intField(raw, 'port', 1, 65535, problems),
     tickMs: intField(raw, 'tickMs', 1, Infinity, problems),
     maxStepsPerRun: intField(raw, 'maxStepsPerRun', 1, Infinity, problems),
+    maxParallel: intField(raw, 'maxParallel', 1, Infinity, problems),
     broker: parseBroker(raw.broker, problems),
   };
   if (raw.onRequest !== undefined) {

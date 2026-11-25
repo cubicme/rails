@@ -133,3 +133,11 @@ test('a failed attempt shows what it spent and says it is not counted', () => {
   assert.equal(tokensFact(failed, FABLE), '1M in / 10k out · ≈ $5.65 · not counted');
   assert.equal(tokensFact(failed), '1M in / 10k out · not counted');
 });
+
+test('a split record has no Prompt and no Log button; a join record has a Message button', () => {
+  const gateway = { ...attempt, startedAt: at, finishedAt: at, report: { vars: {} } };
+  const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(buttons(render({ ...gateway, kind: 'split' })), []);
+  assert.deepEqual(buttons(render({ ...gateway, kind: 'join', joined: [1, 2], messageArtifact: '3-join.md' })), ['Message']);
+  assert.deepEqual(buttons(render({ ...gateway, kind: 'script' })), ['Log'], 'a script record keeps its log');
+});

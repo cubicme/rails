@@ -295,20 +295,20 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
     { type: 'turn.failed', error: { message } },
   ].map((event) => JSON.stringify(event)).join('\n'));
   await writeFile(path.join(first.stepDir, 'exit'), '1\n');
-  const scheduled = await h.settle(run.id, (r) => !!r.pendingRetry, 'the retry is scheduled');
+  const scheduled = await h.settle(run.id, (r) => !!r.pending[0]?.retry, 'the retry is scheduled');
   assert.equal(scheduled.status, 'running');
   assert.equal(scheduled.history[0].error, message);
   const persisted = JSON.parse(await readFile(path.resolve(first.stepDir, '../../run.json'), 'utf8')) as Run;
-  assert.deepEqual(persisted.pendingRetry, {
+  assert.deepEqual(persisted.pending[0]?.retry, {
     stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: new Date(time + 30_000).toISOString(),
   });
   assert.equal((await h.call('POST', `/runs/${run.id}/pause`)).status, 200);
   const paused = await h.settle(run.id, (r) => r.status === 'paused', 'the scheduled retry pauses');
-  assert.deepEqual(paused.pendingRetry, persisted.pendingRetry);
+  assert.deepEqual(paused.pending[0]?.retry, persisted.pending[0]?.retry);
   time += 30_000;
   assert.equal((await h.call('POST', `/runs/${run.id}/resume`)).status, 200);
   const retried = await h.settle(run.id, h.dispatched(1), 'the retry starts');
-  assert.equal(retried.pendingRetry, undefined);
+  assert.equal(retried.pending[0]?.retry, undefined);
   assert.deepEqual(retried.history[1].retry, { of: 0, attempt: 1, resumed: true });
   assert.deepEqual(
     [retried.history[1].runner?.harness, retried.history[1].runner?.account],
@@ -422,7 +422,7 @@ test('journey: a fable step whose logins are out of their Fable week takes its e
   assert.equal(think.exitCode, 1);
   assert.equal(think.runner, undefined);
   assert.match(think.error ?? '', /^no runner: .*claude-work.*Fable/);
-  assert.equal(moved.pendingRetry, undefined, 'no runner is not a capacity failure');
+  assert.equal(moved.pending[0]?.retry, undefined, 'no runner is not a capacity failure');
   assert.ok(!wasLaunched(launch, run.id, 0), 'nothing ran for the step without a runner');
   assert.deepEqual([fallback.stepId, fallback.runner?.account, fallback.runner?.model], ['fallback', 'claude-work', 'opus']);
 
@@ -759,7 +759,7 @@ test('journey: a claude batch implementer asks, the inbox answers broken, and th
   assert.equal(launch(run.id, 0).env?.CLAUDE_CONFIG_DIR, undefined);
   await agentFinishes(run.id, 0, ASK_DEVICE, 'claude-session-1');
   const asked = await settle(run.id, waiting, 'the run waits for the answer');
-  assert.equal(asked.pendingStepId, null);
+  assert.deepEqual(asked.pending, []);
   assert.equal(asked.history[0].status, 'succeeded');
   assert.equal(asked.history[0].runner?.driver, 'batch');
   assert.equal(asked.history[0].session, 'claude-session-1');
@@ -1028,4 +1028,72 @@ test('journey: cancelling a waiting run cancels its request, and declining one f
 
   const newestFirst = (await call<RequestSummary[]>('GET', '/requests?status=all')).body;
   assert.deepEqual(newestFirst.map((s) => s.request.id), [secondAsk.id, firstAsk.id]);
+});
+
+test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel -> join -> Solve -> Test', async (t) => {
+  const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject();
+  const gateway = (id: string, name: string, kind: 'split' | 'join') => step(id, { name, kind, model: '', dispatch: '' });
+  const saved = await saveWorkflow({
+    name: 'Team solve',
+    initialStepId: 'plan',
+    variables: [],
+    steps: [
+      step('plan', { name: 'Plan', kind: 'script', model: '', dispatch: '', script: 'echo plan' }),
+      gateway('split', 'Split', 'split'),
+      step('a', { name: 'Ideate A', model: 'opus' }),
+      step('b', { name: 'Ideate B', model: 'gpt-6-astra' }),
+      gateway('join', 'Join', 'join'),
+      step('solve', { name: 'Solve' }),
+      step('test', { name: 'Test', kind: 'script', model: '', dispatch: '', script: 'echo test' }),
+    ],
+    edges: [
+      always('e1', 'plan', 'split'),
+      always('e2', 'split', 'a'),
+      always('e3', 'split', 'b'),
+      always('e4', 'a', 'join'),
+      always('e5', 'b', 'join'),
+      always('e6', 'join', 'solve'),
+      always('e7', 'solve', 'test'),
+    ],
+  });
+  /** A script finishes by leaving its log and its exit file, as run.sh does. */
+  const scriptFinishes = async (runId: string, index: number, log: string) => {
+    const { stepDir } = launch(runId, index);
+    await writeFile(path.join(stepDir, 'log.txt'), log);
+    await writeFile(path.join(stepDir, 'exit'), '0\n');
+  };
+  const prompt = async (runId: string, index: number) => (await call<PromptText>('GET', `/runs/${runId}/steps/${index}/prompt`)).body.text;
+
+  const run = await startRun(saved, context, 'Solve the puzzle');
+  await settle(run.id, dispatched(0), 'Plan is dispatched');
+  await scriptFinishes(run.id, 0, 'Plan: try two angles.');
+  const branched = await settle(run.id, (r) => dispatched(2)(r) && dispatched(3)(r), 'both ideators run');
+  assert.deepEqual(branched.history.map((r) => [r.stepName, r.kind, r.status]), [
+    ['Plan', 'script', 'succeeded'],
+    ['Split', 'split', 'succeeded'],
+    ['Ideate A', 'agent', 'running'],
+    ['Ideate B', 'agent', 'running'],
+  ]);
+  assert.deepEqual([branched.history[2].runner?.model, branched.history[3].runner?.model], ['opus', 'gpt-6-astra']);
+  const summary = (await call<RunSummary[]>('GET', '/runs')).body.find((r) => r.id === run.id);
+  assert.deepEqual(summary?.currentStepNames, ['Ideate A', 'Ideate B']);
+  for (const index of [2, 3]) assert.match(await prompt(run.id, index), /# Previous step[\s\S]*Plan/);
+
+  await agentFinishes(run.id, 3, 'Idea B: work backwards.');
+  await agentFinishes(run.id, 2, 'Idea A: brute force.');
+  const solving = await settle(run.id, dispatched(5), 'Solve runs after the join');
+  const join = solving.history[4];
+  assert.deepEqual([join.stepName, join.kind, join.joined, join.messageArtifact], ['Join', 'join', [2, 3], '4-join.md']);
+  const message = await call('GET', `/runs/${run.id}/artifacts/4-join.md`);
+  assert.equal(message.text, '## Ideate A (#2, outcome none)\n\nIdea A: brute force.\n\n## Ideate B (#3, outcome none)\n\nIdea B: work backwards.\n');
+  const solvePrompt = await prompt(run.id, 5);
+  assert.match(solvePrompt, /# Previous step[\s\S]*Join/);
+  for (const name of ['2-ideate-a.md', '3-ideate-b.md', '4-join.md']) assert.ok(solvePrompt.includes(name), name);
+
+  await agentFinishes(run.id, 5, 'Solved.');
+  await settle(run.id, dispatched(6), 'Test runs');
+  await scriptFinishes(run.id, 6, 'All green.');
+  const done = await settle(run.id, ended, 'the run ends');
+  assert.equal(done.status, 'done', done.error);
 });

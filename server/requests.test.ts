@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Ask, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
-import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -32,11 +32,11 @@ function run(extra: Partial<Run> = {}): Run {
     variables: {},
     current: { vars: { cwd: '/p' }, artifacts: [] },
     status: 'running',
-    pendingStepId: null,
+    pending: [],
+    joins: {},
     pauseRequested: false,
     history: [record(0)],
     requests: [],
-    pendingAnswer: null,
     createdAt: AT,
     updatedAt: AT,
     ...extra,
@@ -55,16 +55,17 @@ function failsWith(fn: () => unknown, status: number, message: RegExp) {
   });
 }
 
-/** A run whose step 0 asked `ask` and now waits. */
+/** A run whose step 0 asked `ask` and now waits (the engine settles the status). */
 function waiting(ask: Ask = choice): { r: Run; req: Request } {
   const r = run();
   const req = raiseRequest(r, r.history[0], ask, { id: 'q1', at: AT });
+  r.status = 'waiting';
   return { r, req };
 }
 
 describe('raiseRequest', () => {
-  test('opens a request on the run, marks the asking record and makes the run wait', () => {
-    const r = run({ pendingStepId: 'x', pauseRequested: true });
+  test('opens a request on the run and marks the asking record; the status is left to the engine', () => {
+    const r = run({ pauseRequested: true });
     const rec = r.history[0];
     const req = raiseRequest(r, rec, { ...choice, to: 'reviewer' }, { id: 'q1', at: AT });
 
@@ -81,16 +82,19 @@ describe('raiseRequest', () => {
     });
     assert.deepEqual(r.requests, [req]);
     assert.equal(rec.asked, 'q1');
-    assert.equal(r.status, 'waiting');
-    assert.equal(r.pendingStepId, null);
-    assert.equal(r.pauseRequested, true, 'a requested pause survives the wait');
+    assert.equal(r.status, 'running');
+    assert.deepEqual(r.pending, []);
+    assert.equal(r.pauseRequested, true, 'a requested pause survives the request');
     assert.equal(openRequestOf(r), req);
   });
 
-  test('refuses a second open request on the same run', () => {
-    const { r } = waiting();
-    failsWith(() => raiseRequest(r, r.history[0], freeText, { id: 'q2', at: AT }), 409, /asked while request "Which word\?" is still open/);
-    assert.equal(r.requests.length, 1);
+  test('a second step may ask while the first request is open: both stay open, the oldest first', () => {
+    const r = run({ history: [record(0), record(1)] });
+    const first = raiseRequest(r, r.history[0], choice, { id: 'q1', at: AT });
+    const second = raiseRequest(r, r.history[1], freeText, { id: 'q2', at: AT });
+    assert.deepEqual(r.requests.map((q) => [q.id, q.status]), [['q1', 'open'], ['q2', 'open']]);
+    assert.equal(openRequestOf(r), first);
+    assert.equal(r.history[1].asked, second.id);
   });
 });
 
@@ -102,8 +106,7 @@ describe('answerRequest', () => {
     assert.equal(req.status, 'answered');
     assert.deepEqual(req.answer, { option: 'Beta', text: 'looks fine', by: 'user', at: AT });
     assert.equal(r.status, 'running');
-    assert.equal(r.pendingStepId, 's0');
-    assert.equal(r.pendingAnswer, 'q1');
+    assert.deepEqual(r.pending, [{ stepId: 's0', from: 0, answer: 'q1' }]);
     assert.equal(openRequestOf(r), undefined);
   });
 
@@ -128,38 +131,52 @@ describe('answerRequest', () => {
     const { r } = waiting();
     answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT);
     failsWith(() => answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT), 409, /is answered/);
-    const paused = waiting().r;
-    paused.status = 'paused';
-    failsWith(() => answerRequest(paused, 'q1', { option: 'alpha', text: '' }, AT), 409, /is paused, not waiting/);
+    const ended = waiting().r;
+    ended.status = 'failed';
+    failsWith(() => answerRequest(ended, 'q1', { option: 'alpha', text: '' }, AT), 409, /run run1 is failed/);
+  });
+
+  test('answering while a sibling runs queues the continuation and keeps the run running; a paused run stays paused', () => {
+    for (const status of ['running', 'paused'] as const) {
+      const r = run({ history: [record(0), record(1, { status: 'running' })] });
+      raiseRequest(r, r.history[0], freeText, { id: 'q1', at: AT });
+      r.status = status;
+      answerRequest(r, 'q1', { text: 'go on' }, AT);
+      assert.equal(r.status, status);
+      assert.deepEqual(r.pending, [{ stepId: 's0', from: 0, answer: 'q1' }]);
+    }
   });
 });
 
-describe('declineRequest and cancelOpenRequest', () => {
+describe('declineRequest and cancelOpenRequests', () => {
   test('decline cancels the open request and returns it; the same 404/409 rules apply', () => {
     const { r, req } = waiting();
     assert.equal(declineRequest(r, 'q1'), req);
     assert.equal(req.status, 'cancelled');
-    assert.equal(r.pendingAnswer, null);
+    assert.deepEqual(r.pending, []);
     failsWith(() => declineRequest(r, 'q1'), 409, /is cancelled/);
     failsWith(() => declineRequest(r, 'nope'), 404, /not found/);
   });
 
-  test('cancelOpenRequest closes the open request, and is a no-op without one', () => {
-    const { r, req } = waiting();
-    cancelOpenRequest(r);
-    assert.equal(req.status, 'cancelled');
-    assert.equal(req.answer, undefined);
-    cancelOpenRequest(r);
-    cancelOpenRequest(run());
+  test('cancelOpenRequests closes every open request, leaves answered ones, and is a no-op without any', () => {
+    const r = run({ history: [record(0), record(1), record(2)] });
+    const done = raiseRequest(r, r.history[0], freeText, { id: 'q0', at: AT });
+    answerRequest(r, 'q0', { text: 'yes' }, AT);
+    const a = raiseRequest(r, r.history[1], freeText, { id: 'q1', at: AT });
+    const b = raiseRequest(r, r.history[2], choice, { id: 'q2', at: AT });
+    cancelOpenRequests(r);
+    assert.deepEqual([done.status, a.status, b.status], ['answered', 'cancelled', 'cancelled']);
+    cancelOpenRequests(r);
+    cancelOpenRequests(run());
   });
 });
 
 describe('continuationOf', () => {
-  test('undefined without a pending answer; else the answered request and the asking record', () => {
-    assert.equal(continuationOf(run()), undefined);
+  test('undefined for an entry without an answer; else the answered request and the asking record', () => {
+    assert.equal(continuationOf(run(), { stepId: 's0' }), undefined);
     const { r, req } = waiting();
     answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT);
-    const c = continuationOf(r);
+    const c = continuationOf(r, r.pending[0]);
     assert.ok(c);
     assert.equal(c.request, req);
     assert.equal(c.answer, req.answer);
@@ -168,9 +185,7 @@ describe('continuationOf', () => {
 
   test('a pending answer that names no answered request is an error', () => {
     const { r } = waiting();
-    r.pendingAnswer = 'q1';
-    assert.throws(() => continuationOf(r), /pending answer q1 is not an answered request/);
-    r.pendingAnswer = 'gone';
-    assert.throws(() => continuationOf(r), /pending answer gone is not an answered request/);
+    assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'q1' }), /pending answer q1 is not an answered request/);
+    assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'gone' }), /pending answer gone is not an answered request/);
   });
 });

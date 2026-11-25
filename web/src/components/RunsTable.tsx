@@ -45,11 +45,10 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
             </td>
             <td>{run.contextName}</td>
             <td>
-              {run.openRequest ? (
-                <Link to={`/runs/${run.id}`}>Waiting: {run.openRequest.title}</Link>
-              ) : (
-                (run.currentStepName ?? <span className="muted">-</span>)
-              )}
+              {run.openRequest && <Link to={`/runs/${run.id}`}>Waiting: {run.openRequest.title}</Link>}
+              {run.openRequest && run.currentStepNames.length > 0 && ' · '}
+              {run.currentStepNames.join(', ')}
+              {!run.openRequest && run.currentStepNames.length === 0 && <span className="muted">-</span>}
             </td>
             <td>{run.stepsCompleted}</td>
             <td className="nowrap" title={run.counted && tokensTitle(totalOf(run.counted).tokens)}>

@@ -32,11 +32,11 @@ const run: Run = {
   variables: {},
   current: { vars: {}, artifacts: [] },
   status: 'done',
-  pendingStepId: null,
+  pending: [],
+  joins: {},
   pauseRequested: false,
   history: [],
   requests: [],
-  pendingAnswer: null,
   createdAt: at,
   updatedAt: at,
 };

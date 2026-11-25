@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Request, Run } from '../../shared/types';
-import { answerInput, answerProblem, openRequest } from './answer';
+import { answerInput, answerProblem, openRequests } from './answer';
 
 const choice = { options: ['works', 'broken'] };
 const free = { options: [] };
@@ -27,12 +27,11 @@ test('the body sent carries the option only when the request offers options, and
   assert.deepEqual(answerInput(free, 'stale', ' as is '), { text: ' as is ' });
 });
 
-test("a run's open request is the open one on run.requests, only while it waits", () => {
+test("a run's open requests are every open one on run.requests, oldest first, whatever the run's status", () => {
   const request = (id: string, status: Request['status']): Request => ({
     id, runId: 'r', stepIndex: 0, stepName: 'Test', to: 'user', title: id, options: [], status, createdAt: '',
   });
-  const run = { status: 'waiting', requests: [request('a', 'answered'), request('b', 'open')] } as Pick<Run, 'status' | 'requests'>;
-  assert.equal(openRequest(run)?.id, 'b');
-  assert.equal(openRequest({ ...run, status: 'cancelled' }), undefined);
-  assert.equal(openRequest({ status: 'waiting', requests: [] }), undefined);
+  const run: Pick<Run, 'requests'> = { requests: [request('a', 'answered'), request('b', 'open'), request('c', 'cancelled'), request('d', 'open')] };
+  assert.deepEqual(openRequests(run).map((r) => r.id), ['b', 'd']);
+  assert.deepEqual(openRequests({ requests: [] }), []);
 });

@@ -52,11 +52,11 @@ function runWith(history: StepRecord[]): Run {
     variables: {},
     current: { vars: {}, artifacts: [] },
     status: 'done',
-    pendingStepId: null,
+    pending: [],
+    joins: {},
     pauseRequested: false,
     history,
     requests: [],
-    pendingAnswer: null,
     createdAt: at,
     updatedAt: at,
   };
@@ -123,4 +123,62 @@ test('a run with no counted attempt shows no tokens', async () => {
   await openRun(runWith([attempt(0, 'fable', 'failed', onFable)]));
   await waitFor(() => attemptFacts()[0]?.includes('$'), 'the catalog prices');
   assert.equal(runFact('Tokens'), '-');
+});
+
+const ideate: Workflow = {
+  ...build,
+  steps: [
+    { id: 'a', name: 'Ideate A', kind: 'agent', model: 'fable', dispatch: 'Idea.', script: '', position: { x: 0, y: 0 } },
+    { id: 'b', name: 'Ideate B', kind: 'agent', model: 'fable', dispatch: 'Idea.', script: '', position: { x: 0, y: 0 } },
+    { id: 'c', name: 'Ideate C', kind: 'agent', model: 'fable', dispatch: 'Idea.', script: '', position: { x: 0, y: 0 } },
+  ],
+};
+
+function asked(index: number, stepId: string, stepName: string): StepRecord {
+  return { ...attempt(index, 'fable', 'succeeded'), stepId, stepName, asked: `q${index}` };
+}
+
+test('a running run with two open requests shows a waiting banner with an answer form for each', async () => {
+  const run: Run = {
+    ...runWith([asked(0, 'a', 'Ideate A'), asked(1, 'b', 'Ideate B'), { ...attempt(2, 'fable', 'running'), stepId: 'c', stepName: 'Ideate C' }]),
+    workflow: ideate,
+    status: 'running',
+    requests: [0, 1].map((i) => ({
+      id: `q${i}`, runId: 'r1', stepIndex: i, stepName: i === 0 ? 'Ideate A' : 'Ideate B', to: 'user',
+      title: `Question ${i}`, options: [], status: 'open' as const, createdAt: at,
+    })),
+  };
+  await openRun(run);
+  const banners = [...document.querySelectorAll('.waiting-banner')];
+  assert.deepEqual(
+    banners.map((b) => b.querySelector('.request-title')?.textContent?.match(/Waiting for you: (Question \d)/)?.[1]),
+    ['Question 0', 'Question 1'],
+  );
+  assert.equal(banners.filter((b) => b.querySelector('form')).length, 2);
+  assert.equal(
+    runFact('Current'),
+    'Ideate C (running)Ideate A (waiting for an answer)Ideate B (waiting for an answer)',
+  );
+});
+
+test('two capacity retries waiting show two retry banners, and the current fact lists them as pending', async () => {
+  const retry = (stepIndex: number, attemptNo: number) => ({ stepIndex, attempt: attemptNo, maxAttempts: 3, notBefore: at });
+  const run: Run = {
+    ...runWith([
+      { ...attempt(0, 'fable', 'failed'), stepId: 'a', stepName: 'Ideate A' },
+      { ...attempt(1, 'fable', 'failed'), stepId: 'b', stepName: 'Ideate B' },
+    ]),
+    workflow: ideate,
+    status: 'running',
+    pending: [
+      { stepId: 'a', retry: retry(0, 1) },
+      { stepId: 'b', retry: retry(1, 2) },
+    ],
+  };
+  await openRun(run);
+  const banners = [...document.querySelectorAll('.waiting-banner')].map((b) => b.textContent ?? '');
+  assert.equal(banners.length, 2);
+  assert.match(banners[0], /Ideate A: retry 1 of 3 is scheduled/);
+  assert.match(banners[1], /Ideate B: retry 2 of 3 is scheduled/);
+  assert.equal(runFact('Current'), 'Ideate A (pending)Ideate B (pending)');
 });

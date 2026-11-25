@@ -13,9 +13,9 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, PendingStep, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
-import { resolveStep, runVariables } from '../shared/variables';
+import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
 import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
 import { EngineError } from './errors';
@@ -34,8 +34,9 @@ import type {
   ScriptRunner,
   StartRunOptions,
   Store,
+  Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequest, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
 import { nextCapacityRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -132,12 +133,11 @@ function earlierSessionTotal(run: Run, rec: StepRecord): TokenUsage | undefined 
   return undefined;
 }
 
-function lastRunning(run: Run): StepRecord | undefined {
-  for (let i = run.history.length - 1; i >= 0; i--) {
-    if (run.history[i].status === 'running') return run.history[i];
-  }
-  return undefined;
+/** The records still running, in history order. */
+function running(run: Run): StepRecord[] {
+  return run.history.filter((rec) => rec.status === 'running');
 }
+
 
 function stepFiles(stepDir: string) {
   return {
@@ -149,6 +149,16 @@ function stepFiles(stepDir: string) {
 
 function tailSize(tailBytes: number | undefined, fallback: number): number {
   return tailBytes !== undefined && Number.isFinite(tailBytes) && tailBytes > 0 ? Math.floor(tailBytes) : fallback;
+}
+
+/** A file's text; '' when it does not exist. */
+async function readOrEmpty(file: string): Promise<string> {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw err;
+  }
 }
 
 /** Reads the last `bytes` bytes of a file, dropping a split UTF-8 sequence at the start. */
@@ -333,28 +343,89 @@ export function createEngine(deps: EngineDeps): RunService {
     });
   }
 
-  function endRun(run: Run, status: 'done' | 'failed', error?: string): void {
+  function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
     run.status = status;
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
+    run.pending = [];
+    run.joins = {};
     run.pauseRequested = false;
     if (error !== undefined) run.error = error;
   }
 
-  /** The finished step that led to the next dispatch, as the prompt names it. */
-  function previousOf(run: Run, before = run.history.length): PromptInput['previous'] {
-    for (let i = before - 1; i >= 0; i--) {
-      const rec = run.history[i];
-      if (rec.status === 'running') continue;
-      if (!rec.messageArtifact) return undefined;
-      return {
-        stepName: rec.stepName,
-        ...(rec.report?.outcome !== undefined ? { outcome: rec.report.outcome } : {}),
-        messageArtifact: rec.messageArtifact,
-      };
+  /**
+   * Stops what still runs: kills the run's session (a failure is returned, not thrown), marks every
+   * running record failed with `error` and reports it to the broker as cancelled, and cancels every
+   * open request. Returns how many records it stopped and the kill error, if any.
+   */
+  async function stopRun(run: Run, error: string): Promise<{ stopped: number; killError?: string }> {
+    let killError: string | undefined;
+    try {
+      await executor.killSession(run.id);
+    } catch (err) {
+      killError = `could not kill the run's session: ${errorText(err)}`;
     }
-    return undefined;
+    const live = running(run);
+    for (const rec of live) {
+      rec.status = 'failed';
+      rec.finishedAt = nowIso();
+      rec.error = error;
+    }
+    await Promise.all(live.map((rec) => reportAttempt(run, rec, 'cancelled')));
+    cancelOpenRequests(run);
+    return { stopped: live.length, ...(killError ? { killError } : {}) };
+  }
+
+  /**
+   * Fails the run at once, as cancel does with another reason: the session is killed, every running
+   * record fails with `run failed: <reason>`, every open request is cancelled, pending entries and
+   * join arrivals are dropped. One log line says why, how many running records were marked failed
+   * and, when the session could not be killed, that their processes may still run.
+   */
+  async function failRun(run: Run, reason: string): Promise<void> {
+    const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
+    endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
+    const kill = killError ? `; ${killError}, their processes may still run` : '';
+    console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
+  }
+
+  /** The record as the prompt's previous step names it; undefined when it has no message. */
+  function previousSection(rec: StepRecord | undefined): PromptInput['previous'] {
+    if (!rec?.messageArtifact) return undefined;
+    return {
+      stepName: rec.stepName,
+      ...(rec.report?.outcome !== undefined ? { outcome: rec.report.outcome } : {}),
+      messageArtifact: rec.messageArtifact,
+    };
+  }
+
+  /**
+   * The step that led to `entry`, as the prompt names it: the record at `entry.from`, or the record
+   * before it when that is a split. An entry without
+   * `from` (the initial step, its retries, an entry saved before round 10) falls back to the last
+   * finished record before the dispatch, or before a retry's original attempt.
+   */
+  function previousOf(run: Run, entry: PendingStep, failed: StepRecord | undefined): PromptInput['previous'] {
+    if (entry.from !== undefined) {
+      // A split writes no message: a step after it names the step before the split.
+      let rec: StepRecord | undefined = run.history[entry.from];
+      while (rec?.kind === 'split' && rec.from !== undefined) rec = run.history[rec.from];
+      return previousSection(rec);
+    }
+    const before = failed ? failed.retry?.of ?? failed.index : run.history.length;
+    let i = before - 1;
+    while (i >= 0 && run.history[i].status === 'running') i--;
+    return previousSection(run.history[i]);
+  }
+
+  /** Queues `entry` for dispatch; an undefined `from` (no record led here) is left out. */
+  function pushPending(run: Run, { from, ...entry }: PendingStep): void {
+    run.pending.push({ ...entry, ...(from !== undefined ? { from } : {}) });
+  }
+
+  /** Removes `entry` from the pending list: its dispatch has started. */
+  function takePending(run: Run, entry: PendingStep): void {
+    const i = run.pending.indexOf(entry);
+    if (i >= 0) run.pending.splice(i, 1);
   }
 
   // ---- artifacts -------------------------------------------------------------
@@ -434,40 +505,148 @@ export function createEngine(deps: EngineDeps): RunService {
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
     await reportAttempt(run, rec, exitCode === 0 ? 'succeeded' : 'failed');
+  }
 
+  /**
+   * What a finished record leads to: a capacity retry, a request when it asked, else its transition.
+   * Runs after every record of the tick has finished, in history order.
+   */
+  async function afterStep(run: Run, rec: StepRecord): Promise<void> {
     const retry = nextCapacityRetry(rec, now());
     if (retry && run.history.length < config.maxStepsPerRun) {
-      run.pendingStepId = rec.stepId;
-      run.pendingRetry = retry;
-      run.pendingAnswer = rec.continues?.request ?? null;
+      // A retried continuation keeps its answer.
+      pushPending(run, { stepId: rec.stepId, from: rec.from, retry, ...(rec.continues ? { answer: rec.continues.request } : {}) });
       return;
     }
     if (rec.failure) {
       rec.error += retry ? ' Retry stopped: step limit reached.' : ` Retry limit reached (${rec.retry?.attempt ?? 0} retries).`;
     }
 
-    // A step that asks ends its turn without an outcome: the run waits for the answer.
+    const exitCode = rec.exitCode ?? 1;
+    const report = rec.report ?? { vars: {} };
+    // A step that asks ends its turn without an outcome: its branch waits for the answer, its siblings go on.
     if (exitCode === 0 && report.ask) {
       raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
       return;
     }
-
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
-    if (t.kind === 'next') run.pendingStepId = t.stepId;
-    else if (t.kind === 'done') endRun(run, 'done');
-    else endRun(run, 'failed', rec.failure ? `${t.reason}: ${rec.error}` : t.reason);
+    await follow(run, rec, t, t.kind === 'fail' && rec.failure ? `${t.reason}: ${rec.error}` : undefined);
+  }
+
+  /**
+   * Applies `rec`'s transition: next queues its targets (arrive), done ends only the branch, fail
+   * fails the run with `failReason`, or the transition's own reason.
+   */
+  async function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): Promise<void> {
+    if (t.kind === 'next') arrive(run, rec, t.targets);
+    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason);
+  }
+
+  /**
+   * Queues each target of `rec`'s transition. A join target records the arrival on its incoming edge
+   * and is queued once every incoming edge has one, with the arrived records in incoming-edge order.
+   */
+  function arrive(run: Run, rec: StepRecord, targets: { stepId: string; edgeId: string }[]): void {
+    for (const { stepId, edgeId } of targets) {
+      if (findStep(run, stepId).kind !== 'join') {
+        pushPending(run, { stepId, from: rec.index });
+        continue;
+      }
+      // Ids are user text ("__proto__", "constructor"): read own keys only, write with computed keys,
+      // which define own properties instead of calling an inherited setter.
+      const arrivals = { ...arrivalsAt(run, stepId), [edgeId]: rec.index };
+      const incoming = run.workflow.edges.filter((e) => e.to === stepId);
+      if (incoming.every((e) => Object.hasOwn(arrivals, e.id))) {
+        pushPending(run, { stepId, from: rec.index, joined: incoming.map((e) => arrivals[e.id]) });
+        delete run.joins[stepId];
+      } else {
+        run.joins = { ...run.joins, [stepId]: arrivals };
+      }
+    }
+  }
+
+  /** The arrivals recorded at join `joinId`: its own entry in run.joins, never an inherited property. */
+  function arrivalsAt(run: Run, joinId: string): Record<string, number> {
+    return Object.hasOwn(run.joins, joinId) ? run.joins[joinId] : {};
+  }
+
+  // ---- gateways ----------------------------------------------------------------
+
+  /**
+   * The join's message: per arrived record, in incoming-edge order, a heading with its name, index
+   * and outcome, then its message text. A record without a message, or whose file is gone, has an
+   * empty body. Written to <index>-<slug(join name)>.md and registered as the join's artifact.
+   * Throws when the entry does not name one finished record per incoming edge, or the file cannot be
+   * written or registered: the run fails with that reason.
+   */
+  async function writeJoinMessage(run: Run, rec: StepRecord, joined: number[] | undefined): Promise<void> {
+    const incoming = run.workflow.edges.filter((e) => e.to === rec.stepId).length;
+    const branches = (joined ?? []).map((index) => run.history[index]);
+    if (!joined || joined.length !== incoming || branches.some((b) => b === undefined || b.status === 'running')) {
+      throw new Error(`join "${rec.stepName}": its pending entry does not name one finished record per incoming edge (${JSON.stringify(joined ?? null)})`);
+    }
+    const artifactsDir = store.artifactsDir(run.id);
+    const name = messageArtifactName(rec.index, rec.stepName);
+    let message: Artifact | undefined;
+    try {
+      const parts = await Promise.all(
+        branches.map(async (branch) => {
+          const body = branch.messageArtifact ? await readOrEmpty(path.join(artifactsDir, branch.messageArtifact)) : '';
+          return `## ${branch.stepName} (#${branch.index}, outcome ${branch.report?.outcome ?? 'none'})\n\n${body.trimEnd()}\n`;
+        }),
+      );
+      await mkdir(artifactsDir, { recursive: true });
+      await writeFile(path.join(artifactsDir, name), parts.join('\n'));
+      message = await describeArtifact(artifactsDir, name, { stepIndex: rec.index, stepName: rec.stepName });
+      if (!message) throw new Error('the written file is not a readable file');
+    } catch (err) {
+      throw new Error(`join "${rec.stepName}": could not write its message: ${errorText(err)}`);
+    }
+    rec.joined = [...joined];
+    rec.messageArtifact = name;
+    run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
+  }
+
+  /**
+   * A gateway fires at once: its record is succeeded, exit 0, started = finished, with no runner,
+   * prompt, process or window. A join first writes its message. Then its transition is followed:
+   * a split queues every branch, a join its one next step.
+   */
+  async function fireGateway(run: Run, entry: PendingStep, step: Step): Promise<void> {
+    const at = nowIso();
+    const rec: StepRecord = {
+      index: run.history.length,
+      stepId: step.id,
+      stepName: step.name,
+      kind: step.kind,
+      ...(entry.from !== undefined ? { from: entry.from } : {}),
+      context: structuredClone(run.current),
+      protocol: fsm.protocolFor(run.workflow, step.id, store.artifactsDir(run.id)),
+      startedAt: at,
+      finishedAt: at,
+      exitCode: 0,
+      status: 'succeeded',
+      report: { vars: {} },
+      artifactsOut: [],
+    };
+    if (step.kind === 'join') await writeJoinMessage(run, rec, entry.joined);
+    run.history.push(rec);
+    takePending(run, entry);
+    await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
   // ---- step dispatch ---------------------------------------------------------
 
-  async function dispatch(run: Run, stepId: string): Promise<void> {
+  async function dispatch(run: Run, entry: PendingStep): Promise<void> {
     if (run.history.length >= config.maxStepsPerRun) {
-      endRun(run, 'failed', 'step limit reached');
+      await failRun(run, 'step limit reached');
       return;
     }
+    const { stepId, retry } = entry;
+    const gateway = findStep(run, stepId);
+    if (isGateway(gateway.kind)) return fireGateway(run, entry, gateway);
     // An answered request makes this dispatch a continuation of the step that asked.
-    const continuation = continuationOf(run);
-    const retry = run.pendingRetry;
+    const continuation = continuationOf(run, entry);
     const failed = retry ? run.history[retry.stepIndex] : undefined;
     if (retry && (!failed || failed.stepId !== stepId || failed.status !== 'failed' || failed.failure?.kind !== 'capacity')) {
       throw new Error('pending retry does not name a failed capacity attempt');
@@ -495,16 +674,18 @@ export function createEngine(deps: EngineDeps): RunService {
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
-    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry'> => ({
+    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from'> => ({
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
       ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
+      ...(entry.from !== undefined ? { from: entry.from } : {}),
     });
 
     let runner: Runner | undefined;
     if (step.kind === 'agent') {
       const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, pinned));
       if (assignment.kind === 'none') {
-        noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
+        takePending(run, entry);
+        await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
         return;
       }
       runner = assignment.runner;
@@ -527,7 +708,7 @@ export function createEngine(deps: EngineDeps): RunService {
           request: run.request,
           context,
           protocol,
-          previous: previousOf(run, failed ? failed.retry?.of ?? failed.index : undefined),
+          previous: previousOf(run, entry, failed),
           // Retry prompts retain full context and any user answer, even when resuming a session.
           ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
         });
@@ -555,9 +736,7 @@ export function createEngine(deps: EngineDeps): RunService {
       artifactsOut: [],
     };
     run.history.push(rec);
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
+    takePending(run, entry);
     // Persist before launching: after a crash a recorded-but-unstarted step is recoverable
     // (cancel), whereas an unrecorded-but-started one would be dispatched twice.
     await save(run);
@@ -568,8 +747,8 @@ export function createEngine(deps: EngineDeps): RunService {
       rec.status = 'failed';
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
-      endRun(run, 'failed', rec.error);
       await reportAttempt(run, rec, 'failed');
+      await failRun(run, rec.error);
     }
   }
 
@@ -579,11 +758,11 @@ export function createEngine(deps: EngineDeps): RunService {
    * one, else the run fails with the record's error. It is not a provider failure, so it is never
    * retried as one.
    */
-  function noRunner(
+  async function noRunner(
     run: Run,
-    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'context' | 'protocol'>,
+    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'from' | 'context' | 'protocol'>,
     reason: string,
-  ): void {
+  ): Promise<void> {
     const at = nowIso();
     const rec: StepRecord = {
       ...base,
@@ -595,28 +774,38 @@ export function createEngine(deps: EngineDeps): RunService {
       error: `no runner: ${reason}`,
     };
     run.history.push(rec);
-    run.pendingStepId = null;
-    run.pendingAnswer = null;
-    delete run.pendingRetry;
-    const t = fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } });
-    if (t.kind === 'next') run.pendingStepId = t.stepId;
-    else if (t.kind === 'done') endRun(run, 'done');
-    else endRun(run, 'failed', rec.error);
+    await follow(run, rec, fsm.transition(run.workflow, rec.stepId, { exitCode: 1, report: { vars: {} } }), rec.error);
   }
 
   // ---- tick ------------------------------------------------------------------
 
-  /** Advances one run by at most one completion and one dispatch. Returns true if it changed. */
+  /**
+   * One tick of a run: finish every running record whose exit file exists (or whose session is
+   * gone), then act on each in history order, dispatch pending entries, and settle the status.
+   * Returns true if the run changed.
+   */
   async function advance(run: Run): Promise<boolean> {
-    let changed = false;
+    const finished = await finishRunning(run);
+    for (const rec of finished) {
+      if (TERMINAL.has(run.status)) break;
+      await afterStep(run, rec);
+    }
+    const dispatched = await dispatchPending(run);
+    const settled = await settle(run);
+    return finished.length > 0 || dispatched || settled;
+  }
 
-    const running = lastRunning(run);
-    if (running) {
-      const stepDir = store.stepDir(run.id, running.index);
+  /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
+  async function finishRunning(run: Run): Promise<StepRecord[]> {
+    const finished: StepRecord[] = [];
+    let alive: boolean | undefined;
+    for (const rec of running(run)) {
+      const stepDir = store.stepDir(run.id, rec.index);
       let exitCode = await executor.stepExit(stepDir);
       let lostSession = false;
       if (exitCode === undefined) {
-        if (await executor.isSessionAlive(run.id)) return false;
+        alive ??= await executor.isSessionAlive(run.id);
+        if (alive) continue;
         // The step may have finished between the two checks.
         exitCode = await executor.stepExit(stepDir);
         if (exitCode === undefined) {
@@ -624,37 +813,67 @@ export function createEngine(deps: EngineDeps): RunService {
           lostSession = true;
         }
       }
-      await finishStep(run, running, exitCode, lostSession);
+      await finishStep(run, rec, exitCode, lostSession);
+      finished.push(rec);
+    }
+    return finished;
+  }
+
+  /**
+   * Dispatches pending entries in order while the run goes on, no pause is requested and fewer than
+   * config.maxParallel records run. An entry whose retry deadline is ahead is skipped, not waited on.
+   * Entries queued meanwhile (a split's branches) are dispatched in the same pass.
+   */
+  async function dispatchPending(run: Run): Promise<boolean> {
+    let changed = false;
+    let i = 0;
+    while (i < run.pending.length && !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < config.maxParallel) {
+      const entry = run.pending[i];
+      if (entry.retry && now() < Date.parse(entry.retry.notBefore)) {
+        i++;
+        continue;
+      }
+      await dispatch(run, entry);
       changed = true;
-    }
-
-    if (run.status !== 'running') return changed;
-
-    if (run.pendingStepId) {
-      if (run.pauseRequested) run.status = 'paused';
-      else if (run.pendingRetry && now() < Date.parse(run.pendingRetry.notBefore)) return changed;
-      else await dispatch(run, run.pendingStepId);
-      return true;
-    }
-
-    if (!lastRunning(run)) {
-      endRun(run, 'failed', 'run has no pending or running step');
-      return true;
+      if (run.pending[i] === entry) i++;
     }
     return changed;
+  }
+
+  /**
+   * The run's status from what is left: running while anything runs or waits for dispatch (paused
+   * when a pause is requested and nothing runs), waiting while only requests are open, done when
+   * nothing is left, failed when a join still waits for a branch that will never come.
+   */
+  async function settle(run: Run): Promise<boolean> {
+    if (TERMINAL.has(run.status)) return false;
+    const before = run.status;
+    if (running(run).length > 0) run.status = 'running';
+    else if (run.pending.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
+    else if (openRequestOf(run)) run.status = 'waiting';
+    else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
+    else await failRun(run, stuckReason(run));
+    return run.status !== before;
+  }
+
+  /** `stuck: join "<name>" waits for "<step>", ...`, one clause per waiting join in workflow order. */
+  function stuckReason(run: Run): string {
+    const clauses = run.workflow.steps
+      .filter((step) => Object.hasOwn(run.joins, step.id))
+      .map((join) => {
+        const arrivals = arrivalsAt(run, join.id);
+        const missing = run.workflow.edges
+          .filter((e) => e.to === join.id && !Object.hasOwn(arrivals, e.id))
+          .map((e) => `"${run.workflow.steps.find((s) => s.id === e.from)?.name ?? e.from}"`);
+        return `join "${join.name}" waits for ${[...new Set(missing)].join(', ')}`;
+      });
+    return `stuck: ${clauses.join('; ')}`;
   }
 
   async function failFromError(run: Run, err: unknown): Promise<void> {
     const message = errorText(err);
     try {
-      for (const rec of run.history) {
-        if (rec.status !== 'running') continue;
-        rec.status = 'failed';
-        rec.finishedAt = nowIso();
-        rec.error = message;
-        await reportAttempt(run, rec, 'failed');
-      }
-      endRun(run, 'failed', message);
+      await failRun(run, message);
       await save(run);
     } catch (saveErr) {
       console.error(`[engine] run ${run.id}: could not record failure (${message}):`, saveErr);
@@ -664,6 +883,8 @@ export function createEngine(deps: EngineDeps): RunService {
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
+    // Requests are only appended, so the ones past this count were raised in this tick.
+    const known = run.requests.length;
     try {
       if (!(await advance(run))) return;
       await save(run);
@@ -671,15 +892,13 @@ export function createEngine(deps: EngineDeps): RunService {
       await failFromError(run, err);
       return;
     }
-    // An active run has an open request only when a step just asked. Announce it after the
-    // save, so a hook that reads GET /requests sees the request.
-    announce(run);
+    // Announce after the save, so a hook that reads GET /requests sees the request.
+    for (const request of run.requests.slice(known)) announce(run, request);
   }
 
-  /** Runs config.onRequest for the run's open request, if it has one. Never fails the run. */
-  function announce(run: Run): void {
-    const request = openRequestOf(run);
-    if (!config.onRequest || !request) return;
+  /** Runs config.onRequest for a request a step raised in this tick. Never fails the run. */
+  function announce(run: Run, request: Request): void {
+    if (!config.onRequest) return;
     try {
       notify(config.onRequest, {
         WF_RUN_ID: run.id,
@@ -772,11 +991,11 @@ export function createEngine(deps: EngineDeps): RunService {
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
-      pendingStepId: initial,
+      pending: [{ stepId: initial }],
+      joins: {},
       pauseRequested: false,
       history: [],
       requests: [],
-      pendingAnswer: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -814,25 +1033,8 @@ export function createEngine(deps: EngineDeps): RunService {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
-      let killError: string | undefined;
-      try {
-        await executor.killSession(run.id);
-      } catch (err) {
-        killError = `could not kill the run's session: ${errorText(err)}`;
-      }
-      for (const rec of run.history) {
-        if (rec.status !== 'running') continue;
-        rec.status = 'failed';
-        rec.finishedAt = nowIso();
-        rec.error = 'cancelled';
-        await reportAttempt(run, rec, 'cancelled');
-      }
-      cancelOpenRequest(run);
-      run.status = 'cancelled';
-      run.pendingStepId = null;
-      run.pauseRequested = false;
-      delete run.pendingRetry;
-      if (killError) run.error = killError;
+      const { killError } = await stopRun(run, 'cancelled');
+      endRun(run, 'cancelled', killError);
       await save(run);
       return run;
     });
@@ -841,12 +1043,12 @@ export function createEngine(deps: EngineDeps): RunService {
   // ---- requests ----------------------------------------------------------------
 
   /** Runs `fn` on the run that holds request `requestId`, under that run's lock, and saves it. 404 when no run has it. */
-  async function withRequestRun(requestId: string, fn: (run: Run) => void): Promise<Run> {
+  async function withRequestRun(requestId: string, fn: (run: Run) => void | Promise<void>): Promise<Run> {
     const holder = (await store.runs.list()).find((r) => r.requests.some((q) => q.id === requestId));
     if (!holder) throw new EngineError(404, `request ${requestId} not found`);
     return withLock(holder.id, async () => {
       const run = await loadRun(holder.id);
-      fn(run);
+      await fn(run);
       await save(run);
       return run;
     });
@@ -859,9 +1061,9 @@ export function createEngine(deps: EngineDeps): RunService {
   }
 
   function decline(requestId: string): Promise<Run> {
-    return withRequestRun(requestId, (run) => {
+    return withRequestRun(requestId, async (run) => {
       const request = declineRequest(run, requestId);
-      endRun(run, 'failed', `request declined: ${request.title}`);
+      await failRun(run, `request declined: ${request.title}`);
     });
   }
 
@@ -903,7 +1105,7 @@ export function createEngine(deps: EngineDeps): RunService {
 
   async function stepPrompt(runId: string, index: number): Promise<string> {
     const rec = await recordAt(runId, index);
-    if (rec.kind === 'script') throw new EngineError(404, `step ${index} of run ${runId} is a script step and has no prompt`);
+    if (rec.kind !== 'agent') throw new EngineError(404, `step ${index} of run ${runId} is a ${rec.kind} step and has no prompt`);
     try {
       return await readFile(stepFiles(store.stepDir(runId, index)).promptFile, 'utf8');
     } catch (err) {

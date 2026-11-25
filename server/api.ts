@@ -42,6 +42,7 @@ import type {
   Workflow,
 } from '../shared/types';
 import { validateContextInput, validateWorkflow } from '../shared/validate';
+import { gatewayStep, isGateway } from '../shared/variables';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 
@@ -290,13 +291,18 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     problems.push(`${at}.position must be an object with numeric x and y`);
   }
   if (problems.length > before) return undefined;
-  const pos = position as { x: number; y: number };
+  const pos = { x: (position as { x: number }).x, y: (position as { y: number }).y };
+  const kind = raw.kind as StepKind;
+  const name = (raw.name as string).trim();
+  if (isGateway(kind)) {
+    return { ...gatewayStep({ id: raw.id as string, name, kind, position: pos }), ...(bindings && { bindings }) };
+  }
   // kind, model, effort and needs are only known to be strings here; validateWorkflow rejects unknown ones.
   // The model of a script step is ignored, so it may be blank; Step always carries the key.
   return {
     id: raw.id as string,
-    name: (raw.name as string).trim(),
-    kind: raw.kind as StepKind,
+    name,
+    kind,
     model: model ?? '',
     ...(effort !== undefined && { effort: effort as Effort }),
     ...(personal !== undefined && { personal }),
@@ -305,7 +311,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     dispatch: raw.dispatch as string,
     script: raw.script as string,
     ...(bindings && { bindings }),
-    position: { x: pos.x, y: pos.y },
+    position: pos,
   };
 }
 
@@ -469,15 +475,11 @@ function byName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name);
 }
 
-function currentStepName(run: Run): string | null {
-  for (let i = run.history.length - 1; i >= 0; i--) {
-    const record = run.history[i];
-    if (record.status === 'running') return record.stepName;
-  }
-  if (run.pendingStepId !== null) {
-    return run.workflow.steps.find((s) => s.id === run.pendingStepId)?.name ?? null;
-  }
-  return null;
+/** The running steps in history order, then the pending ones; an unknown pending step id shows as the id. */
+function currentStepNames(run: Run): string[] {
+  const running = run.history.filter((r) => r.status === 'running').map((r) => r.stepName);
+  const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
+  return [...running, ...pending];
 }
 
 export function toRunSummary(run: Run): RunSummary {
@@ -490,7 +492,7 @@ export function toRunSummary(run: Run): RunSummary {
     workflowVersion: run.workflow.version,
     contextName: run.context.name,
     status: run.status,
-    currentStepName: currentStepName(run),
+    currentStepNames: currentStepNames(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
     ...(open && { openRequest: { id: open.id, title: open.title } }),
     ...(counted.length > 0 && { counted }),
@@ -681,8 +683,8 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     const index = parseNonNegativeInt(req.params.index, 'index');
     const run = await mustGet(store.runs, req.params.id, 'Run');
     const record = mustGetRecord(run, index);
-    if (record.kind === 'script') {
-      throw new HttpError(404, `Step ${index} of run ${run.id} is a script step and has no prompt`);
+    if (record.kind !== 'agent') {
+      throw new HttpError(404, `Step ${index} of run ${run.id} is a ${record.kind} step and has no prompt`);
     }
     const body: PromptText = { runId: run.id, index, text: await runs.stepPrompt(run.id, index) };
     res.json(body);

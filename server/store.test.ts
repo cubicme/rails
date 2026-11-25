@@ -52,11 +52,11 @@ function run(id: string, createdAt = '2026-10-14T09:00:00.000Z'): Run {
     variables: {},
     current: { vars: { cwd: '/tmp/worktree' }, artifacts: [] },
     status: 'running',
-    pendingStepId: 's1',
+    pending: [{ stepId: 's1' }],
+    joins: {},
     pauseRequested: false,
     history: [],
     requests: [],
-    pendingAnswer: null,
     createdAt,
     updatedAt: createdAt,
   };
@@ -365,9 +365,10 @@ describe('store migration of v1 items', () => {
     assert.equal(statSync(runFile('r1')).ino, ino, 'already migrated: no second write');
   });
 
-  it('get() gives a round-4 run requests and pendingAnswer, writes it back once, and round-trips it', async () => {
+  it('get() gives a round-4 run requests and the pending list, writes it back once, and round-trips it', async () => {
     const store = createStore(dataDir);
-    const { requests: _requests, pendingAnswer: _pendingAnswer, ...round4 } = run('r1');
+    const { requests: _requests, pending: _pending, joins: _joins, ...rest } = run('r1');
+    const round4 = { ...rest, pendingStepId: 's1' };
     await writeRaw(runFile('r1'), round4);
 
     const r = await store.runs.get('r1');

@@ -12,6 +12,7 @@ import {
   makeRule,
   newStepNode,
   nextStepName,
+  nodeToStep,
   removeSteps,
   RULE_KINDS,
   ruleClass,
@@ -19,6 +20,7 @@ import {
   ruleOutcome,
   runStepStates,
   setEdgeRule,
+  stepToNode,
   updateNodeData,
   withNeed,
   workflowToFlow,
@@ -124,6 +126,25 @@ test('a new connection is always for the first edge of a step, then an outcome w
   assert.equal(connectionToEdge({ ...connect('a', 'b'), target: '' }, 'n4'), null);
 });
 
+test('every new edge of a split is always; an agent source still gets an outcome edge for its second one', () => {
+  const connect = (source: string, target: string) => ({ source, target, sourceHandle: null, targetHandle: null });
+  const { edges } = workflowToFlow(workflow);
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n1', edges, 'split')?.data?.rule, { kind: 'always' });
+  assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n2', edges, 'agent')?.data?.rule, { kind: 'outcome', label: '' });
+});
+
+test('a gateway node is saved with a blank model, dispatch and script and no bindings, whatever it kept while edited', () => {
+  const node = stepToNode({
+    id: 'g', name: 'Split', kind: 'agent', model: 'opus', effort: 'max', personal: true, needs: ['interactive'],
+    dispatch: 'Do it.', script: 'echo', bindings: { model: 'm' }, position: { x: 1.4, y: 2.6 },
+  });
+  for (const kind of ['split', 'join'] as const) {
+    assert.deepEqual(nodeToStep({ ...node, data: { ...node.data, kind } }), {
+      id: 'g', name: 'Split', kind, model: '', dispatch: '', script: '', position: { x: 1, y: 3 },
+    });
+  }
+});
+
 test('a step names a model; a blank effort is the harness default and is not saved', () => {
   const { nodes, edges } = workflowToFlow(workflow);
   assert.deepEqual(nodes.map((n) => [n.data.model, n.data.effort]), [['opus', 'max'], ['gpt-6-astra', ''], ['', '']]);
@@ -211,7 +232,7 @@ test('editing helpers', () => {
 
 test('runStepStates marks visited, running and pending steps', () => {
   const states = runStepStates({
-    pendingStepId: null,
+    pending: [],
     history: [
       { stepId: 'a', status: 'succeeded' },
       { stepId: 'b', status: 'succeeded' },
@@ -221,7 +242,28 @@ test('runStepStates marks visited, running and pending steps', () => {
   assert.deepEqual(states.a, { visits: 2, running: true, pending: false, failed: false });
   assert.deepEqual(states.b, { visits: 1, running: false, pending: false, failed: false });
   assert.equal(states.c, undefined);
-  assert.equal(runStepStates({ history: [], pendingStepId: 'c' }).c.pending, true);
+  assert.equal(runStepStates({ history: [], pending: [{ stepId: 'c' }] }).c.pending, true);
+});
+
+test('runStepStates marks every pending entry, so two parallel branches are both pending', () => {
+  const states = runStepStates({ history: [{ stepId: 's', status: 'succeeded' }], pending: [{ stepId: 'a' }, { stepId: 'b' }] });
+  assert.equal(states.a.pending, true);
+  assert.equal(states.b.pending, true);
+  assert.equal(states.s.pending, false);
+});
+
+test('runStepStates keeps a step running while an earlier visit runs, though a later one finished', () => {
+  const ok = runStepStates({ pending: [], history: [{ stepId: 'a', status: 'running' }, { stepId: 'a', status: 'succeeded' }] });
+  assert.deepEqual(ok.a, { visits: 2, running: true, pending: false, failed: false });
+  const broke = runStepStates({ pending: [], history: [{ stepId: 'a', status: 'running' }, { stepId: 'a', status: 'failed' }] });
+  assert.deepEqual(broke.a, { visits: 2, running: true, pending: false, failed: true });
+});
+
+test('runStepStates holds step ids named like Object properties as plain entries', () => {
+  const states = runStepStates({ pending: [{ stepId: 'toString' }], history: [{ stepId: 'constructor', status: 'succeeded' }] });
+  assert.deepEqual(states.constructor, { visits: 1, running: false, pending: false, failed: false });
+  assert.equal(states.toString.pending, true);
+  assert.equal(states.valueOf, undefined);
 });
 
 test('back edges route below the nodes', async () => {

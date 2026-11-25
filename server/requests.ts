@@ -3,28 +3,26 @@
 // Lifecycle of a Request:   open ──answer──> answered
 //                              └──decline / cancel──> cancelled
 //
-// A run holds at most one open request, and only while its status is `waiting`. Answering puts
-// the run back to `running` with the asking step pending and `pendingAnswer` set, so the next
-// dispatch is a continuation of that step (see continuationOf). The engine owns everything else:
+// A run may hold any number of open requests: a step that asks stops only its own branch, its
+// siblings go on. The run is `waiting` only while nothing runs or waits for dispatch and a request
+// is open (the engine settles the status). Answering queues a pending entry for the asking step that
+// carries the answer, so its dispatch is a continuation of that step (see continuationOf). The engine owns everything else:
 // failing the run on decline, persisting, and announcing a new request.
 
 import type { AnswerInput } from '../shared/api';
-import type { Answer, Ask, Request, Run, StepRecord } from '../shared/types';
+import type { Answer, Ask, PendingStep, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 
-/** The run's open request, if any. */
+/** The run's oldest open request, if any. */
 export function openRequestOf(run: Run): Request | undefined {
   return run.requests.find((r) => r.status === 'open');
 }
 
 /**
- * Opens a request for `ask`, raised by the finished record `rec`: pushes it onto run.requests,
- * sets rec.asked, and makes the run wait (status waiting, no pending step). A requested pause is
- * kept, so it takes effect once the answer arrives. 409 when the run already has an open request.
+ * Opens a request for `ask`, raised by the finished record `rec`: pushes it onto run.requests and
+ * sets rec.asked. Other open requests stay open; the status is the engine's to settle.
  */
 export function raiseRequest(run: Run, rec: StepRecord, ask: Ask, opts: { id: string; at: string }): Request {
-  const open = openRequestOf(run);
-  if (open) throw new EngineError(409, `step "${rec.stepName}" asked while request "${open.title}" is still open`);
   const request: Request = {
     id: opts.id,
     runId: run.id,
@@ -38,17 +36,17 @@ export function raiseRequest(run: Run, rec: StepRecord, ask: Ask, opts: { id: st
   };
   run.requests.push(request);
   rec.asked = request.id;
-  run.status = 'waiting';
-  run.pendingStepId = null;
   return request;
 }
 
-/** 404 unknown id; 409 when the request is not open or the run does not wait on it. */
+/** 404 unknown id; 409 when the request is not open or the run has ended. */
 function openRequest(run: Run, requestId: string): Request {
   const request = run.requests.find((r) => r.id === requestId);
   if (!request) throw new EngineError(404, `request ${requestId} not found`);
   if (request.status !== 'open') throw new EngineError(409, `request "${request.title}" is ${request.status}`);
-  if (run.status !== 'waiting') throw new EngineError(409, `run ${run.id} is ${run.status}, not waiting`);
+  if (run.status !== 'running' && run.status !== 'waiting' && run.status !== 'paused') {
+    throw new EngineError(409, `run ${run.id} is ${run.status}`);
+  }
   return request;
 }
 
@@ -74,8 +72,9 @@ function answerFor(request: Request, input: AnswerInput, at: string): Answer {
 }
 
 /**
- * Answers the open request `requestId` of the waiting `run`: the request is answered, and the run
- * runs again with the asking step pending and pendingAnswer = requestId. Throws 400/404/409.
+ * Answers the open request `requestId` of `run`: the request is answered and a pending entry
+ * { asking step, from: the asking record, answer: requestId } is queued. A waiting run runs again;
+ * a running or paused run keeps its status. Throws 400/404/409.
  */
 export function answerRequest(run: Run, requestId: string, input: AnswerInput, at: string): Request {
   const request = openRequest(run, requestId);
@@ -84,25 +83,21 @@ export function answerRequest(run: Run, requestId: string, input: AnswerInput, a
   if (!asking) throw new Error(`request ${request.id} names step ${request.stepIndex}, which the run does not have`);
   request.answer = answer;
   request.status = 'answered';
-  run.status = 'running';
-  run.pendingStepId = asking.stepId;
-  run.pendingAnswer = request.id;
+  if (run.status === 'waiting') run.status = 'running';
+  run.pending.push({ stepId: asking.stepId, from: asking.index, answer: request.id });
   return request;
 }
 
-/** Cancels the open request `requestId` of the waiting `run` and returns it. Same 404/409 as answerRequest. */
+/** Cancels the open request `requestId` of `run` and returns it. Same 404/409 as answerRequest. */
 export function declineRequest(run: Run, requestId: string): Request {
   const request = openRequest(run, requestId);
   request.status = 'cancelled';
-  run.pendingAnswer = null;
   return request;
 }
 
-/** Cancels the run's open request, if any, and drops a pending continuation. */
-export function cancelOpenRequest(run: Run): void {
-  const open = openRequestOf(run);
-  if (open) open.status = 'cancelled';
-  run.pendingAnswer = null;
+/** Cancels every open request of the run. */
+export function cancelOpenRequests(run: Run): void {
+  for (const request of run.requests) if (request.status === 'open') request.status = 'cancelled';
 }
 
 /** What the next dispatch continues: the answered request, its answer and the record that asked. */
@@ -112,13 +107,13 @@ export interface Continuation {
   asking: StepRecord;
 }
 
-/** The continuation run.pendingAnswer names, or undefined when the next dispatch is an ordinary step. */
-export function continuationOf(run: Run): Continuation | undefined {
-  if (!run.pendingAnswer) return undefined;
-  const request = run.requests.find((r) => r.id === run.pendingAnswer);
+/** The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. */
+export function continuationOf(run: Run, entry: PendingStep): Continuation | undefined {
+  if (!entry.answer) return undefined;
+  const request = run.requests.find((r) => r.id === entry.answer);
   const asking = request && run.history[request.stepIndex];
   if (!request || request.status !== 'answered' || !request.answer || !asking) {
-    throw new Error(`pending answer ${run.pendingAnswer} is not an answered request of this run`);
+    throw new Error(`pending answer ${entry.answer} is not an answered request of this run`);
   }
   return { request, answer: request.answer, asking };
 }

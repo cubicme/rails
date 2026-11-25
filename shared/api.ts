@@ -62,9 +62,10 @@ export interface RunSummary {
   workflowVersion: number;
   contextName: string;
   status: RunStatus;
-  currentStepName: string | null;
+  /** The running steps in history order, then the pending ones in arrival order. Empty when the run has ended. */
+  currentStepNames: string[];
   stepsCompleted: number;
-  /** The request the run waits on, when it waits. */
+  /** The oldest open request of the run, when it has one. */
   openRequest?: { id: string; title: string };
   /** The run's counted tokens per model: succeeded attempts with counts (shared/cost.ts countedByModel). Absent when none. */
   counted?: ModelTokens[];

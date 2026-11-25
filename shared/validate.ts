@@ -13,12 +13,16 @@
 // An agent step's model, effort and flags are checked against the broker's catalog: the model
 // exists, the effort is one the model has, every need is offered by a harness that runs the
 // model, and a personal step has an account that serves personal and can run the model.
+//
+// Gateways run nothing, so only their edges are checked: a split takes two or more edges, all
+// `always`; a join has incoming edges from two or more steps and one `always` edge out, and is never
+// the initial step. Nested fan-out (a split inside a branch) is allowed and not checked further.
 
-import { BINDABLE_STEP_FIELDS, RESERVED_VARS, VARIABLE_TYPES } from './types';
-import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, VariableDef, Vars } from './types';
+import { BINDABLE_STEP_FIELDS, RESERVED_VARS, STEP_KINDS, VARIABLE_TYPES } from './types';
+import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
 import type { Capability, Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
-import { BINDING_TYPES, VARIABLE_NAME, bindableFields, resolveStep, variableDefaults, variableValueProblem } from './variables';
+import { BINDING_TYPES, VARIABLE_NAME, bindableFields, isGateway, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
 const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'];
 /** Rule kinds a step may have at most one outgoing edge of. */
@@ -29,12 +33,16 @@ export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?
   const problems: string[] = [];
   if (isBlank(input.name)) problems.push('The workflow needs a name.');
 
-  // Label of the first step with each id; later duplicates are reported, not checked twice.
+  // Label and kind of the first step with each id; later duplicates are reported, not checked twice.
   const labels = new Map<string, string>();
+  const kinds = new Map<string, StepKind>();
   const labelsById = new Map<string, string[]>();
   input.steps.forEach((step, index) => {
     const label = stepLabel(step, index);
-    if (!labels.has(step.id)) labels.set(step.id, label);
+    if (!labels.has(step.id)) {
+      labels.set(step.id, label);
+      kinds.set(step.id, step.kind);
+    }
     labelsById.set(step.id, [...(labelsById.get(step.id) ?? []), label]);
   });
 
@@ -61,12 +69,18 @@ export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?
   problems.push(...edgeProblems(input.edges, labels));
 
   for (const [id, label] of labels) {
-    problems.push(...outgoingProblems(input.edges.filter((e) => e.from === id), label));
+    const kind = kinds.get(id);
+    const outgoing = input.edges.filter((e) => e.from === id);
+    if (kind === 'split') problems.push(...splitProblems(outgoing, label));
+    else if (kind === 'join') problems.push(...joinProblems(outgoing, input.edges.filter((e) => e.to === id), label));
+    else problems.push(...outgoingProblems(outgoing, label));
   }
 
   const initial = input.initialStepId;
   if (initial !== null && initial !== undefined && !labels.has(initial)) {
     problems.push(`The initial step id "${initial}" does not match any step.`);
+  } else if (initial && kinds.get(initial) === 'join') {
+    problems.push(`${labels.get(initial)} is a join and cannot be the initial step.`);
   }
 
   return problems;
@@ -142,6 +156,10 @@ interface BindingCheck {
 function bindingProblems(step: Step, label: string, variables: VariableDef[]): BindingCheck {
   const check: BindingCheck = { problems: [], valid: {}, reported: new Set() };
   const bindings: Record<string, unknown> = step.bindings ?? {};
+  if (isGateway(step.kind)) {
+    if (Object.keys(bindings).length > 0) check.problems.push(`${label} is a ${step.kind} and binds nothing; remove its bindings.`);
+    return check;
+  }
   const readable = bindableFields(step.kind);
   for (const key of Object.keys(bindings)) {
     if (!BINDABLE_STEP_FIELDS.includes(key as BindableStepField)) {
@@ -193,8 +211,9 @@ function stepProblems(step: Step, label: string, catalog: Catalog): StepProblem[
     if (isBlank(step.script)) {
       problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
     }
-  } else {
-    problems.push({ text: `${label} has unknown kind "${String(step.kind)}"; it must be agent or script.` });
+  } else if (!isGateway(step.kind)) {
+    // A gateway runs nothing: its model, dispatch and script are not read, so they are not checked.
+    problems.push({ text: `${label} has unknown kind "${String(step.kind)}"; it must be ${joinOr([...STEP_KINDS])}.` });
   }
   return problems;
 }
@@ -324,7 +343,27 @@ function edgeProblems(edges: Edge[], labels: Map<string, string>): string[] {
   return problems;
 }
 
-/** Rules over one step's outgoing edges. */
+/** A split takes every outgoing edge at once: two or more, each `always`. */
+function splitProblems(outgoing: Edge[], label: string): string[] {
+  const problems: string[] = [];
+  if (outgoing.length < 2) problems.push(`${label} is a split and needs at least two outgoing edges.`);
+  if (outgoing.some((e) => ruleKind(e) !== 'always')) problems.push(`${label} is a split; every edge from it must be "always".`);
+  return problems;
+}
+
+/** A join waits for incoming edges from two or more steps, then takes its one `always` edge. */
+function joinProblems(outgoing: Edge[], incoming: Edge[], label: string): string[] {
+  const problems: string[] = [];
+  if (new Set(incoming.map((e) => e.from)).size < 2) {
+    problems.push(`${label} is a join and needs incoming edges from at least two steps.`);
+  }
+  if (outgoing.length !== 1 || ruleKind(outgoing[0]) !== 'always') {
+    problems.push(`${label} is a join and needs exactly one outgoing edge, and it must be "always".`);
+  }
+  return problems;
+}
+
+/** Rules over the outgoing edges of an agent or script step. */
 function outgoingProblems(outgoing: Edge[], label: string): string[] {
   const problems: string[] = [];
   const kinds = countBy(outgoing.map(ruleKind));
