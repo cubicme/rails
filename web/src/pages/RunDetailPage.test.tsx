@@ -161,6 +161,29 @@ test('a running run with two open requests shows a waiting banner with an answer
   );
 });
 
+test('the run page sends ready reviews to Plannotator and shows the Rails form for an unavailable review', async () => {
+  const history = ['Plan A', 'Plan B'].map((name, i) => ({
+    ...asked(i, 's1', name), messageArtifact: `${i}-plan.md`,
+  }));
+  const run: Run = {
+    ...runWith(history),
+    status: 'waiting',
+    requests: history.map((step, i) => ({
+      id: `q${i}`, runId: 'r1', stepIndex: i, stepName: step.stepName, to: 'user',
+      title: step.stepName, document: 'plan.md', options: [], status: 'open', createdAt: at,
+      review: i === 0 ? { threadId: 'thread' } : { threadId: 'thread', error: 'Unavailable' },
+    })),
+  };
+  await openRun(run);
+  const [ready, unavailable] = document.querySelectorAll('.waiting-banner');
+  assert.equal(ready.querySelector('a.review-link')?.getAttribute('href'), '/api/runs/r1/requests/q0/review');
+  assert.equal(ready.querySelector('.request-message'), null);
+  assert.ok(ready.querySelector('form')?.closest('[hidden]'));
+  assert.ok(unavailable.querySelector('.request-message[open]'));
+  assert.ok(unavailable.querySelector('form'));
+  assert.equal(unavailable.querySelector('form')?.closest('[hidden]'), null);
+});
+
 test('two capacity retries waiting show two retry banners, and the current fact lists them as pending', async () => {
   const retry = (stepIndex: number, attemptNo: number) => ({ stepIndex, attempt: attemptNo, maxAttempts: 3, notBefore: at });
   const run: Run = {

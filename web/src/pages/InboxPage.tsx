@@ -1,11 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { RequestSummary } from '../../../shared/api';
 import { api } from '../api';
 import { ArtifactContent } from '../components/ArtifactContent';
 import { ReviewLink } from '../components/ReviewLink';
-import { AnswerForm } from '../components/AnswerForm';
-import { ArtifactText } from '../components/ArtifactText';
+import { RequestBody } from '../components/RequestBody';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StatusBadge } from '../components/StatusBadge';
 import { elapsed, formatDateTime } from '../format';
@@ -39,7 +38,7 @@ export default function InboxPage() {
               {open.map((summary) => (
                 <li key={summary.request.id} className="request card">
                   <RequestHead summary={summary} />
-                  <AnswerForm request={summary.request} onDone={poll.refresh} />
+                  <RequestBody request={summary.request} messageArtifact={summary.messageArtifact} onDone={poll.refresh} />
                 </li>
               ))}
             </ul>
@@ -51,6 +50,7 @@ export default function InboxPage() {
                 {closed.map((summary) => (
                   <li key={summary.request.id} className="request card">
                     <RequestHead summary={summary} />
+                    <RequestBody request={summary.request} messageArtifact={summary.messageArtifact} />
                     {summary.request.answer && (
                       <div className="request-answer">
                         {summary.request.answer.option && <code>{summary.request.answer.option}</code>}{' '}
@@ -72,9 +72,9 @@ export default function InboxPage() {
   );
 }
 
-/** Title, where the request comes from, and the asking step's message. */
+/** Title and where the request comes from. */
 function RequestHead({ summary }: { summary: RequestSummary }) {
-  const { request, workflowName, contextName, runStatus, messageArtifact } = summary;
+  const { request, workflowName, contextName, runStatus } = summary;
   return (
     <>
       <div className="request-title">
@@ -104,20 +104,6 @@ function RequestHead({ summary }: { summary: RequestSummary }) {
           </>
         )}
       </dl>
-      {messageArtifact && (
-        <StepMessage runId={request.runId} name={messageArtifact} initiallyOpen={request.status === 'open'} />
-      )}
     </>
-  );
-}
-
-/** The asking step's final message, collapsible; loaded only while shown. */
-function StepMessage({ runId, name, initiallyOpen }: { runId: string; name: string; initiallyOpen: boolean }) {
-  const [open, setOpen] = useState(initiallyOpen);
-  return (
-    <details className="request-message" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>Message from the step</summary>
-      {open && <ArtifactText brief runId={runId} name={name} />}
-    </details>
   );
 }

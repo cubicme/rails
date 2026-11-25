@@ -6,10 +6,9 @@ import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
 import { ArtifactContent } from '../components/ArtifactContent';
 import { ReviewLink } from '../components/ReviewLink';
-import { AnswerForm } from '../components/AnswerForm';
+import { RequestBody } from '../components/RequestBody';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
-import { ArtifactText } from '../components/ArtifactText';
 import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
@@ -204,8 +203,12 @@ export default function RunDetailPage() {
               asked by #{request.stepIndex} {request.stepName}, {elapsed(request.createdAt)} ago
             </span>
           </div>
-          <AskingMessage run={run} stepIndex={request.stepIndex} />
-          <AnswerForm key={request.id} request={request} onDone={poll.setData} />
+          <RequestBody
+            request={request}
+            messageArtifact={run.history[request.stepIndex]?.messageArtifact}
+            bytes={run.current.artifacts.find((a) => a.name === run.history[request.stepIndex]?.messageArtifact)?.bytes}
+            onDone={poll.setData}
+          />
         </div>
       ))}
       <ErrorBanner error={actionError} onDismiss={() => setActionError(undefined)} />
@@ -266,19 +269,6 @@ export default function RunDetailPage() {
         </section>
       </div>
     </div>
-  );
-}
-
-/** The asking step's final message, which says what to check. */
-function AskingMessage({ run, stepIndex }: { run: Run; stepIndex: number }) {
-  const name = run.history[stepIndex]?.messageArtifact;
-  if (!name) return null;
-  const bytes = run.current.artifacts.find((a) => a.name === name)?.bytes;
-  return (
-    <details className="request-message" open>
-      <summary>Message from the step</summary>
-      <ArtifactText brief runId={run.id} name={name} bytes={bytes} />
-    </details>
   );
 }
 

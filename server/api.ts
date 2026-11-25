@@ -708,11 +708,11 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.get('/runs/:id/requests/:requestId/review', wrap(async (req, res) => {
     const run = await mustGet(store.runs, req.params.id, 'Run');
-    const thread = run.requests.find((r) => r.id === req.params.requestId)?.review?.threadId;
-    if (!thread) throw new HttpError(404, 'This request has no Plannotator thread');
+    const request = run.requests.find((r) => r.id === req.params.requestId);
+    if (!request?.review?.threadId) throw new HttpError(404, 'This request has no Plannotator thread');
     if (!deps.reviews) throw new HttpError(503, 'Plannotator Inbox is disabled');
     try {
-      res.set('Cache-Control', 'no-store').redirect(302, await deps.reviews.url(thread));
+      res.set('Cache-Control', 'no-store').redirect(302, await deps.reviews.url(request));
     } catch {
       throw new HttpError(503, 'The local Plannotator Inbox is unavailable. Return to Rails to answer here.');
     }

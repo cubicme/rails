@@ -23,16 +23,39 @@ interface InboxMessage {
   author: { kind: string };
   body: string;
   questions?: InboxQuestion[];
+  attachments?: { id: string; name: string; kind: string }[];
 }
 export interface ReviewInbox {
   publish(run: Run, request: Request, files: string[]): Promise<{ threadId: string; messageId: string }>;
   read(request: Request): Promise<InboxMessage[]>;
   withdraw(request: Request, keys: string[]): Promise<void>;
-  url(threadId: string): Promise<string>;
+  url(request: Request): Promise<string>;
 }
 
 function oneLine(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+/** Open the document belonging to this request beside its decisions, even on a thread with later reviews. */
+export function reviewUrl(base: string, request: Request, messages: InboxMessage[]): string {
+  const url = new URL(base);
+  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    throw new Error('Plannotator did not return a local Inbox address');
+  }
+  const hash = new URLSearchParams({ thread: request.review!.threadId! });
+  const asked = messages.find((m) => m.id === request.review?.messageId);
+  if (asked) {
+    hash.set('msg', asked.id);
+    const documents = asked.attachments?.filter((file) => file.kind === 'markdown');
+    const file = documents?.find((f) => f.name.startsWith(`Step-${request.stepIndex}-`))
+      ?? documents?.find((f) => f.name === 'Decision.md');
+    if (file) {
+      hash.set('file', file.id);
+      hash.set('view', 'side');
+    }
+  }
+  url.hash = hash.toString();
+  return url.href;
 }
 
 export function createReviewInbox(project: string): ReviewInbox {
@@ -57,6 +80,11 @@ export function createReviewInbox(project: string): ReviewInbox {
     const output = await cli(['call', '--session', `rails-${request.id}`, action, '-'], payload);
     return JSON.parse(output);
   }
+  async function readThread(request: Request): Promise<{ url?: string; messages: InboxMessage[] }> {
+    const result = await call(request, 'read_thread', { thread_id: request.review!.threadId, format: 'full' });
+    if (!Array.isArray(result.thread?.messages)) throw new Error('Inbox did not return thread messages');
+    return { url: result.url, messages: result.thread.messages };
+  }
   return {
     async publish(run, request, files) {
       const blocks = (request.questions ?? [request]).map((q) => [
@@ -75,9 +103,7 @@ export function createReviewInbox(project: string): ReviewInbox {
       return { threadId: result.thread_id, messageId: result.message_id };
     },
     async read(request) {
-      const result = await call(request, 'read_thread', { thread_id: request.review!.threadId, format: 'full' });
-      if (!Array.isArray(result.thread?.messages)) throw new Error('Inbox did not return thread messages');
-      return result.thread.messages;
+      return (await readThread(request)).messages;
     },
     async withdraw(request, keys) {
       await call(request, 'send_message', {
@@ -85,13 +111,9 @@ export function createReviewInbox(project: string): ReviewInbox {
         body: `This request was ${request.status} in Rails.`, idempotency_key: `${request.id}-closed`,
       });
     },
-    async url(threadId) {
-      const url = new URL(await cli(['--background']));
-      if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
-        throw new Error('Plannotator did not return a local Inbox address');
-      }
-      url.hash = `thread=${encodeURIComponent(threadId)}`;
-      return url.href;
+    async url(request) {
+      const thread = await readThread(request);
+      return reviewUrl(thread.url ?? await cli(['--background']), request, thread.messages);
     },
   };
 }

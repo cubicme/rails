@@ -279,14 +279,18 @@ first, numbered steps of one bounded action each (at most five), exactly what to
 estimate in concrete units, one line on what works and one on what is unverified, and no preamble,
 recap or tangent.
 
-**Review and comment.** With `plannotatorInbox: true` in config.json and the local
+**Plan and decision reviews.** With `plannotatorInbox: true` in config.json and the local
 `plannotator` CLI installed, Rails sends each user request to a Plannotator Inbox thread.
 A plan-review step should finish with an `ASK` and process the answer on continuation.
-Open **Review and comment** from the Rails Inbox or the run page. The thread holds a clean
-Markdown decision brief and a snapshot of the registered plan artifact, when the step
-supplied one. Later reviews of the same run appear in that thread. A saved choice or a
-comment on its own leaves the question open. Sending the answers returns the decisions
-and comments to the asking step. You can also answer directly in Rails.
+The Plannotator link in the Rails Inbox and on the run page opens the plan beside its
+decision cards. When a step has no plan, the link opens its Markdown decision brief instead.
+You can annotate the document, pick answers, and send them together. Sending the answers
+returns the decisions and comments to the asking step. A saved choice or a comment on
+its own leaves the question open. Later reviews share the run's thread. Each Rails link
+opens the document and decisions from that particular step.
+
+Choose **Answer in Rails** to expand the step message and local form. Rails shows them
+automatically when the Plannotator review is unavailable.
 
 Use the optional `document` field of a JSON `ASK` to name a Markdown file in the run's
 artifacts directory. Otherwise Rails uses the asking step's `plan` variable when it

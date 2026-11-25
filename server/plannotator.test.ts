@@ -2,7 +2,27 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Request } from '../shared/types';
 import { decisionBrief } from '../shared/decisionBrief';
-import { reviewResponse, type ReviewInbox } from './plannotator';
+import { reviewResponse, reviewUrl, type ReviewInbox } from './plannotator';
+
+test('a review link opens this message and its plan beside its decisions and falls back to its brief', () => {
+  const request: Request = { id: 'r', runId: 'run', stepIndex: 7, stepName: 'Plan', to: 'user',
+    title: 'Decide', status: 'open', createdAt: '', options: [], review: { threadId: 'thread', messageId: 'ask' } };
+  const ask = { id: 'ask', author: { kind: 'agent' }, body: '', reply_to: null, attachments: [
+    { id: 'brief', name: 'Decision.md', kind: 'markdown' },
+    { id: 'plan', name: 'Step-7-plan.md', kind: 'markdown' },
+  ] };
+  const later = { ...ask, id: 'second', attachments: [{ id: 'other-plan', name: 'Step-7-plan.md', kind: 'markdown' }] };
+  const messages = [later, ask];
+  const link = () => new URL(reviewUrl('http://localhost:59712/#thread=thread', request, messages));
+  assert.equal(link().hash, '#thread=thread&msg=ask&file=plan&view=side');
+  ask.attachments.pop();
+  assert.equal(link().hash, '#thread=thread&msg=ask&file=brief&view=side');
+  ask.attachments.pop();
+  assert.equal(link().hash, '#thread=thread&msg=ask');
+  messages.pop();
+  assert.equal(link().hash, '#thread=thread');
+  assert.throws(() => reviewUrl('https://example.com', request, messages), /local Inbox/);
+});
 
 test('the clean brief hides the reporting footer and keeps examples and prose', () => {
   const prose = '# Decisions\n\n```text\nASK: example\n```\n\n**Recommended**';
