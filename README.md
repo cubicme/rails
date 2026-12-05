@@ -198,6 +198,15 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
 | `string` | any text                                        | dispatch, script |
 | `model`  | a model the broker offers, or empty (no model yet) | model         |
 | `effort` | an effort level, or empty (the harness default) | effort           |
+| `enum`   | one of the options the variable lists           | nothing          |
+| `boolean`| `true` or `false`                               | nothing          |
+
+- An `enum` variable lists its options, one on each line in the editor, and the start form offers them
+  in a menu. It needs at least one option, and its default is one of them: there is no empty value.
+  No step field binds an enum; a step reads it as `WF_VAR_<NAME>` or under `# Variables`.
+- A `boolean` variable is a checkbox in the editor and in the start form. Its value is the text `true` or
+  `false`, so a script step tests `[ "$WF_VAR_<NAME>" = true ]`. It is never empty: one saved without a
+  default starts unticked.
 
 - There is no `agent` type any more: the broker picks the harness. Old `agent` variables are migrated
   (see [Workflows and runs from before round 7](#workflows-and-runs-from-before-round-7)).

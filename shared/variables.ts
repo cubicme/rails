@@ -78,7 +78,7 @@ export function resolveStep(step: Step, vars: Vars): Step {
 
 /** One sentence naming the variable when `value` is not valid for its type, else undefined. */
 export function variableValueProblem(def: VariableDef, value: string, catalog: Catalog): string | undefined {
-  return VARIABLE_KINDS[def.type]?.problem(def.name, value, catalog);
+  return VARIABLE_KINDS[def.type]?.problem(def.name, value, catalog, def);
 }
 
 /**
@@ -108,13 +108,14 @@ export function runVariables(
 }
 
 /**
- * Choices a select for this variable may offer; [] for string (free text).
+ * Choices a select for this variable may offer; [] for string (free text) and boolean (a checkbox).
+ * Enum choices are the variable's own options.
  * Model choices are every model of the catalog, grouped by provider: the broker finds the harness.
  * Effort choices are narrowed to the efforts every model of the steps that bind the variable has
  * (when their model is literal), so a pick is valid for every step it reaches.
  */
 export function variableOptions(def: VariableDef, workflow: { steps: Step[] }, catalog: Catalog): VariableOption[] {
-  return VARIABLE_KINDS[def.type]?.options(bindingModels(def, workflow, catalog), catalog) ?? [];
+  return VARIABLE_KINDS[def.type]?.options(bindingModels(def, workflow, catalog), catalog, def) ?? [];
 }
 
 // ---------------------------------------------------------------------------
@@ -122,9 +123,9 @@ export function variableOptions(def: VariableDef, workflow: { steps: Step[] }, c
 // ---------------------------------------------------------------------------
 
 interface VariableKind {
-  problem(name: string, value: string, catalog: Catalog): string | undefined;
+  problem(name: string, value: string, catalog: Catalog, def: VariableDef): string | undefined;
   /** `binding` are the models of steps bound to the variable ([] when none); `catalog` has them all. */
-  options(binding: Model[], catalog: Catalog): VariableOption[];
+  options(binding: Model[], catalog: Catalog, def: VariableDef): VariableOption[];
 }
 
 const HARNESS_DEFAULT: VariableOption = { value: '', label: 'harness default' };
@@ -155,7 +156,42 @@ const VARIABLE_KINDS: Record<VariableType, VariableKind> = {
       return [HARNESS_DEFAULT, ...EFFORT_LEVELS.filter(accepted).map((e) => ({ value: e, label: e }))];
     },
   },
+  // No field binds an enum: steps read it as a variable (WF_VAR_<NAME>, # Variables).
+  enum: {
+    problem: (name, value, _catalog, def) =>
+      enumOptions(def).includes(value)
+        ? undefined
+        : `Variable "${name}" must be one of its options, not "${value}" (available: ${listOrNone(enumOptions(def))}).`,
+    options: (_binding, _catalog, def) => enumOptions(def).map((value) => ({ value, label: value })),
+  },
+  // A checkbox. The value is text like every other variable, so a step reads WF_VAR_<NAME>=true.
+  boolean: {
+    problem: (name, value) =>
+      BOOLEAN_VALUES.includes(value)
+        ? undefined
+        : `Variable "${name}" must be true or false, not "${value}".`,
+    options: () => [],
+  },
 };
+
+/** The two values of a boolean variable, as the text a run stores. */
+export const BOOLEAN_VALUES = ['true', 'false'];
+
+/** The options of an enum variable; [] when the stored value is not a list. */
+export function enumOptions(def: VariableDef): string[] {
+  return Array.isArray(def.options) ? def.options.filter((o): o is string => typeof o === 'string') : [];
+}
+
+/** What is wrong with the option list of an enum variable, one sentence each; [] when it is sound. */
+export function enumOptionProblems(def: VariableDef): string[] {
+  const label = `Variable "${def.name}"`;
+  if (!Array.isArray(def.options) || def.options.length === 0) return [`${label} is an enum and needs at least one option.`];
+  const problems: string[] = [];
+  if (def.options.some((o) => typeof o !== 'string' || o.trim() === '')) problems.push(`${label} has a blank option.`);
+  const repeated = [...new Set(def.options.filter((o, i) => def.options!.indexOf(o) !== i))];
+  if (repeated.length > 0) problems.push(`${label} repeats the option ${repeated.map((o) => `"${o}"`).join(', ')}.`);
+  return problems;
+}
 
 /** Catalog models of the agent steps binding `def` whose model is literal (not itself bound). */
 function bindingModels(def: VariableDef, workflow: { steps: Step[] }, catalog: Catalog): Model[] {

@@ -539,6 +539,26 @@ describe('validateWorkflow with run variables', () => {
     ]);
   });
 
+  it('requires an enum to list its options and to default to one of them', () => {
+    const input = withVars(
+      [
+        { name: 'backend', type: 'enum', default: 'dev', options: ['dev', 'local'] },
+        { name: 'none', type: 'enum', default: '' },
+        { name: 'messy', type: 'enum', default: 'a', options: ['a', ' ', 'b', 'b'] },
+        { name: 'stray', type: 'enum', default: 'staging', options: ['dev', 'local'] },
+        { name: 'unset', type: 'enum', default: '', options: ['dev', 'local'] },
+      ],
+      [],
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      'Variable "none" is an enum and needs at least one option.',
+      'Variable "messy" has a blank option.',
+      'Variable "messy" repeats the option "b".',
+      'Variable "stray" must be one of its options, not "staging" (available: dev, local).',
+      'Variable "unset" must be one of its options, not "" (available: dev, local).',
+    ]);
+  });
+
   it('requires a known type and a default valid for it', () => {
     const input = withVars(
       [
@@ -551,8 +571,8 @@ describe('validateWorkflow with run variables', () => {
       [],
     );
     assert.deepEqual(validateWorkflow(input, catalog), [
-      'Variable "size" has unknown type "number"; it must be string, model or effort.',
-      'Variable "who" has unknown type "agent"; it must be string, model or effort.',
+      'Variable "size" has unknown type "number"; it must be string, model, effort, enum or boolean.',
+      'Variable "who" has unknown type "agent"; it must be string, model, effort, enum or boolean.',
       'Variable "effort" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
       `Variable "model" must name a model the broker offers, not "gpt-5.5" (available: ${MODELS}).`,
       'Variable "text" has a default that is not text.',

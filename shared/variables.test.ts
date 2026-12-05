@@ -144,6 +144,26 @@ describe('variableValueProblem', () => {
     assert.match(variableValueProblem(modelVar, 'gpt-9', catalog)!, /"reviewer_model".*"gpt-9"/);
   });
 
+  it('an enum variable takes one of its options and nothing else, the empty value included', () => {
+    const backend: VariableDef = { name: 'backend', type: 'enum', default: 'dev', options: ['dev', 'local'] };
+    assert.equal(variableValueProblem(backend, 'local', catalog), undefined);
+    for (const value of ['trunk', 'Local', '']) {
+      assert.equal(
+        variableValueProblem(backend, value, catalog),
+        `Variable "backend" must be one of its options, not "${value}" (available: dev, local).`,
+      );
+    }
+  });
+
+  it('a boolean variable takes true or false and nothing else, the empty value included', () => {
+    const android: VariableDef = { name: 'android', type: 'boolean', default: 'false' };
+    assert.equal(variableValueProblem(android, 'true', catalog), undefined);
+    assert.equal(variableValueProblem(android, 'false', catalog), undefined);
+    for (const value of ['yes', 'True', '1', '']) {
+      assert.equal(variableValueProblem(android, value, catalog), `Variable "android" must be true or false, not "${value}".`);
+    }
+  });
+
   it('leaves a type it does not know, such as the old agent type, to the type check', () => {
     const agentVar = { name: 'worker', type: 'agent', default: 'claude' } as unknown as VariableDef;
     assert.equal(variableValueProblem(agentVar, 'claude', catalog), undefined);
@@ -218,6 +238,14 @@ describe('variableOptions', () => {
 
   it('offers nothing for a string variable', () => {
     assert.deepEqual(variableOptions(textVar, workflow, catalog), []);
+  });
+
+  it("offers an enum variable's own options, in their order", () => {
+    const backend: VariableDef = { name: 'backend', type: 'enum', default: 'dev', options: ['dev', 'local'] };
+    assert.deepEqual(variableOptions(backend, workflow, catalog), [
+      { value: 'dev', label: 'dev' },
+      { value: 'local', label: 'local' },
+    ]);
   });
 });
 

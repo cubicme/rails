@@ -245,13 +245,19 @@ function parseVariable(raw: unknown, at: string, problems: string[]): VariableDe
   if (raw.description !== undefined && typeof raw.description !== 'string') {
     problems.push(`${at}.description must be a string`);
   }
+  if (raw.options !== undefined && !(Array.isArray(raw.options) && raw.options.every((o) => typeof o === 'string'))) {
+    problems.push(`${at}.options must be an array of strings`);
+  }
   if (problems.length > before) return undefined;
   const description = (raw.description as string | undefined)?.trim();
   // type is only known to be a string here; validateWorkflow rejects unknown ones.
+  // Only an enum keeps options; validateWorkflow checks the list.
   return {
     name: (raw.name as string).trim(),
     type: raw.type as VariableType,
-    default: (raw.default as string | undefined) ?? '',
+    // A boolean is never empty: one without a default starts unticked.
+    default: (raw.default as string | undefined) ?? (raw.type === 'boolean' ? 'false' : ''),
+    ...(raw.type === 'enum' && { options: ((raw.options as string[] | undefined) ?? []).map((o) => o.trim()) }),
     ...(description && { description }),
   };
 }

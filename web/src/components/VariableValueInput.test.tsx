@@ -58,3 +58,23 @@ test('a choice waits for the catalog', () => {
   );
   assert.match(html, /^<select disabled=""/);
 });
+
+test("an enum variable's choices are its own options, and they do not wait for the catalog", () => {
+  const backend: VariableDef = { name: 'backend', type: 'enum', default: 'dev', options: ['dev', 'local'] };
+  assert.deepEqual(values(render(backend, 'local')), ['dev', 'local']);
+  const loading = renderToStaticMarkup(
+    <VariableValueInput variable={backend} value="dev" catalog={undefined} steps={[]} onChange={() => {}} />,
+  );
+  assert.match(loading, /^<select>/);
+  assert.match(render(backend, 'trunk'), /<option value="trunk"[^>]*>trunk \(not available\)/);
+});
+
+test('a boolean variable is a checkbox, ticked for true, and it does not wait for the catalog', () => {
+  const android: VariableDef = { name: 'android', type: 'boolean', default: 'false' };
+  assert.equal(render(android, 'true'), '<input type="checkbox" checked=""/>');
+  assert.equal(render(android, 'false'), '<input type="checkbox"/>');
+  const loading = renderToStaticMarkup(
+    <VariableValueInput variable={android} value="true" catalog={undefined} steps={[]} onChange={() => {}} />,
+  );
+  assert.equal(loading, '<input type="checkbox" checked=""/>');
+});

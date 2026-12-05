@@ -94,20 +94,24 @@ export interface Edge {
 }
 
 /** What a run variable holds. The start form picks a control from it; validation checks values against it. */
-export type VariableType = 'string' | 'model' | 'effort';
-export const VARIABLE_TYPES: VariableType[] = ['string', 'model', 'effort'];
+export type VariableType = 'string' | 'model' | 'effort' | 'enum' | 'boolean';
+export const VARIABLE_TYPES: VariableType[] = ['string', 'model', 'effort', 'enum', 'boolean'];
 
 /**
  * A run input declared by the workflow. Its value seeds run.current.vars[name] at start, so every
  * step sees it (prompt, WF_VAR_<NAME>) and a step may bind a field to it (Step.bindings).
  *   name     /^[A-Za-z_][A-Za-z0-9_]*$/, unique ignoring case, never the reserved `cwd`
  *   default  used when the run does not give a value; for effort '' means the harness default,
- *            for model '' means the step has no model (it then fails validation at dispatch)
+ *            for model '' means the step has no model (it then fails validation at dispatch);
+ *            a boolean holds the text 'true' or 'false', never ''
+ *   options  enum only: the values the variable may take, in the order a form offers them.
+ *            At least one; none blank, none repeated. The default is one of them.
  */
 export interface VariableDef {
   name: string;
   type: VariableType;
   default: string;
+  options?: string[];
   description?: string;
 }
 

@@ -14,7 +14,11 @@ interface Props {
   id?: string;
 }
 
-/** A textarea for string variables (they may hold a script or a dispatch), a select of valid values for the others. */
+/**
+ * A textarea for string variables (they may hold a script or a dispatch), a select of valid values for the others.
+ * An enum's choices are its own options, so its select does not wait for the catalog.
+ * A boolean is a checkbox; its value is the text 'true' or 'false'.
+ */
 export function VariableValueInput({ variable, value, catalog, steps, onChange, id }: Props) {
   if (variable.type === 'string') {
     const script = steps.some((s) => s.kind === 'script' && s.bindings?.script === variable.name);
@@ -29,11 +33,14 @@ export function VariableValueInput({ variable, value, catalog, steps, onChange, 
       />
     );
   }
+  if (variable.type === 'boolean') {
+    return <input id={id} type="checkbox" checked={value === 'true'} onChange={(e) => onChange(String(e.target.checked))} />;
+  }
   const options = variableOptions(variable, { steps }, catalog ?? EMPTY_CATALOG);
   const groups = [...new Set(options.map((o) => o.group))];
   const known = options.some((o) => o.value === value);
   return (
-    <select id={id} value={value} disabled={!catalog} onChange={(e) => onChange(e.target.value)}>
+    <select id={id} value={value} disabled={!catalog && variable.type !== 'enum'} onChange={(e) => onChange(e.target.value)}>
       {!known && <option value={value}>{value || '(none)'} (not available)</option>}
       {groups.map((group) =>
         group === undefined ? (

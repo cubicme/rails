@@ -22,7 +22,7 @@ import { BINDABLE_STEP_FIELDS, RESERVED_VARS, STEP_KINDS, VARIABLE_TYPES } from 
 import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
 import type { Capability, Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
-import { BINDING_TYPES, VARIABLE_NAME, bindableFields, isGateway, resolveStep, variableDefaults, variableValueProblem } from './variables';
+import { BINDING_TYPES, VARIABLE_NAME, bindableFields, enumOptionProblems, isGateway, resolveStep, variableDefaults, variableValueProblem } from './variables';
 
 const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'];
 /** Rule kinds a step may have at most one outgoing edge of. */
@@ -136,6 +136,8 @@ function variableProblems(variables: VariableDef[], catalog: Catalog): string[] 
       problems.push(`${label} has unknown type "${String(def.type)}"; it must be ${joinOr(VARIABLE_TYPES)}.`);
     } else if (typeof def.default !== 'string') {
       problems.push(`${label} has a default that is not text.`);
+    } else if (def.type === 'enum' && enumOptionProblems(def).length > 0) {
+      problems.push(...enumOptionProblems(def));
     } else {
       const problem = variableValueProblem(def, def.default, catalog);
       if (problem) problems.push(problem);

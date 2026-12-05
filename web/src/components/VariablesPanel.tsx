@@ -38,7 +38,11 @@ export function VariablesPanel({ variables, catalog, steps, onChange, onRename }
             <select
               value={variable.type}
               // The old default rarely fits the new type, so it goes back to empty.
-              onChange={(e) => update(index, { type: e.target.value as VariableType, default: '' })}
+              onChange={(e) => {
+                const type = e.target.value as VariableType;
+                // Only an enum has options; another type drops them. A boolean is never empty.
+                update(index, { type, default: type === 'boolean' ? 'false' : '', options: type === 'enum' ? [] : undefined });
+              }}
             >
               {VARIABLE_TYPES.map((type) => (
                 <option key={type} value={type}>
@@ -47,6 +51,20 @@ export function VariablesPanel({ variables, catalog, steps, onChange, onRename }
               ))}
             </select>
           </label>
+          {variable.type === 'enum' && (
+            <label className="field">
+              <span>Options</span>
+              <textarea
+                className="mono"
+                rows={Math.max(2, (variable.options ?? []).length + 1)}
+                placeholder="One option on each line"
+                value={(variable.options ?? []).join('\n')}
+                onChange={(e) => update(index, enumOptionsPatch(variable, e.target.value))}
+                // Typing keeps blank lines so a new line can be started; leaving the field removes them.
+                onBlur={() => update(index, { options: (variable.options ?? []).map((o) => o.trim()).filter(Boolean) })}
+              />
+            </label>
+          )}
           <label className="field">
             <span>Default</span>
             <VariableValueInput
@@ -83,6 +101,16 @@ export function VariablesPanel({ variables, catalog, steps, onChange, onRename }
       </p>
     </aside>
   );
+}
+
+/**
+ * The options as typed, one on each line, and a default that is still one of them: the first option
+ * when the old default is gone, so a new enum starts with a valid default.
+ */
+export function enumOptionsPatch(variable: VariableDef, text: string): Partial<VariableDef> {
+  const options = text.split('\n');
+  const usable = options.map((o) => o.trim()).filter(Boolean);
+  return { options, default: usable.includes(variable.default) ? variable.default : (usable[0] ?? '') };
 }
 
 /**
