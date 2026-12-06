@@ -49,3 +49,12 @@ test('Dispatch dispatches a run with its context and does not edit it', () => {
   assert.deepEqual(dispatched, ['c1']);
   assert.deepEqual(edited, []);
 });
+
+test('a personal context shows a personal badge by its name; a work context shows none', () => {
+  const html = renderToStaticMarkup(
+    <ContextsTable contexts={[{ ...rails, personal: true }, orbit]} editingId={null} onEdit={noop} onDelete={noop} onDispatch={noop} />,
+  );
+  const names = [...html.matchAll(/<tr[^>]*><td>(.*?)<\/td>/g)].map((m) => m[1].replace(/<[^>]+>/g, ' ').trim().split(/\s+/));
+  assert.deepEqual(names, [['rails', 'personal'], ['orbit']]);
+  assert.match(html, /<span class="badge flag" title="Runs use only personal accounts">personal<\/span>/);
+});
