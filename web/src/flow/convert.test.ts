@@ -133,10 +133,24 @@ test('every new edge of a split is always; an agent source still gets an outcome
   assert.deepEqual(connectionToEdge(connect('a', 'c'), 'n2', edges, 'agent')?.data?.rule, { kind: 'outcome', label: '' });
 });
 
+test("a step's working directory round-trips trimmed, with its binding; an empty one is the run's directory and is not saved", () => {
+  const steps: Workflow['steps'] = [
+    { id: 'a', name: 'Review', kind: 'agent', model: 'opus', dispatch: 'Review.', script: '', cwd: '/work/wt-1', position: { x: 0, y: 0 } },
+    { id: 'b', name: 'Test', kind: 'script', model: '', dispatch: '', script: 'npm test', bindings: { cwd: 'wt_2' }, position: { x: 0, y: 0 } },
+  ];
+  const { nodes } = workflowToFlow({ steps, edges: [] });
+  assert.deepEqual(nodes.map((n) => n.data.cwd), ['/work/wt-1', '']);
+  assert.deepEqual(nodes.map(nodeToStep), steps);
+  const edited = updateNodeData(updateNodeData(nodes, 'a', { cwd: ' packages/app ' }), 'b', { cwd: ' ' });
+  const [a, b] = edited.map(nodeToStep);
+  assert.equal(a.cwd, 'packages/app');
+  assert.ok(!('cwd' in b));
+});
+
 test('a gateway node is saved with a blank model, dispatch and script and no bindings, whatever it kept while edited', () => {
   const node = stepToNode({
     id: 'g', name: 'Split', kind: 'agent', model: 'opus', effort: 'max', needs: ['interactive'],
-    dispatch: 'Do it.', script: 'echo', bindings: { model: 'm' }, position: { x: 1.4, y: 2.6 },
+    dispatch: 'Do it.', script: 'echo', cwd: '/work/wt', bindings: { model: 'm', cwd: 'wt' }, position: { x: 1.4, y: 2.6 },
   });
   for (const kind of ['split', 'join'] as const) {
     assert.deepEqual(nodeToStep({ ...node, data: { ...node.data, kind } }), {

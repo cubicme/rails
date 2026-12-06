@@ -45,7 +45,7 @@ export type GatewayKind = Extract<StepKind, 'split' | 'join'>;
 /**
  * One FSM state. An agent step hands `dispatch` to an agent; a script step runs
  * `script` with bash. Both answer through the Protocol (see below). A gateway (split or join)
- * runs nothing: it has no model, dispatch, script or bindings, and leaves a record when it fires.
+ * runs nothing: it has no model, dispatch, script, cwd or bindings, and leaves a record when it fires.
  */
 export interface Step {
   id: string;
@@ -70,6 +70,13 @@ export interface Step {
   dispatch: string;
   /** Bash source. Ignored for agent steps. See Protocol for the environment it gets. */
   script: string;
+  /**
+   * The directory this one step runs in, for example a git worktree. Absent or blank means the run's
+   * `cwd` variable. A relative path resolves against the run's cwd at dispatch. It is private to the
+   * step: it never changes the run's `cwd`, so siblings and later steps are unaffected. Agent and
+   * script steps only; a gateway has none.
+   */
+  cwd?: string;
   /** Fields bound to run variables; see resolveStep. Absent or empty means every field is literal. */
   bindings?: StepBindings;
   /** Canvas position for the editor. */
@@ -119,8 +126,8 @@ export interface VariableDef {
 }
 
 /** Step fields that may take their value from a run variable at dispatch. */
-export type BindableStepField = 'model' | 'effort' | 'dispatch' | 'script';
-export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['model', 'effort', 'dispatch', 'script'];
+export type BindableStepField = 'model' | 'effort' | 'dispatch' | 'script' | 'cwd';
+export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['model', 'effort', 'dispatch', 'script', 'cwd'];
 
 /** Field -> variable name. A bound field's literal value is ignored; the variable's value at dispatch is used. */
 export type StepBindings = Partial<Record<BindableStepField, string>>;
@@ -149,7 +156,8 @@ export interface Workflow {
  * Reserved key:
  *   cwd  the directory the next step runs in. Seeded from Context.cwd at start.
  *        A step may set it (absolute, or relative to its own cwd) to move later
- *        steps, e.g. into a worktree.
+ *        steps, e.g. into a worktree. A step with a directory of its own (Step.cwd)
+ *        runs there instead and leaves this key alone.
  */
 export type Vars = Record<string, string>;
 export const RESERVED_VARS = { cwd: 'cwd' } as const;
@@ -197,8 +205,8 @@ export interface RunContext {
  *                           The step's final message is the request's body.
  * Files written to artifactsDir are registered as artifacts after the step.
  *
- * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST,
- * WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON, WF_VAR_<KEY>
+ * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD (the directory the step
+ * runs in), WF_REQUEST, WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON, WF_VAR_<KEY>
  * (key upper-cased, non [A-Z0-9] -> _). A continuation also gets WF_ANSWER (the answer text),
  * WF_ANSWER_OPTION (the chosen option or ''), WF_REQUEST_TITLE and WF_REQUEST_JSON (the answered Request).
  */
@@ -329,6 +337,12 @@ export interface StepRecord {
   /** Join records only: the branch records whose messages the join combined, in incoming-edge order. */
   joined?: number[];
   failure?: AgentFailure;
+  /**
+   * The directory the step ran in when it had one of its own (Step.cwd, resolved and absolute).
+   * Absent means it ran in the run's cwd, context.vars.cwd. A continuation or a capacity retry of
+   * this attempt runs here again.
+   */
+  cwd?: string;
   /** The run context this step was dispatched with. */
   context: RunContext;
   protocol: Protocol;

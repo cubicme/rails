@@ -599,10 +599,41 @@ describe('validateWorkflow with run variables', () => {
       ],
     );
     assert.deepEqual(validateWorkflow(input, catalog), [
-      '"Plan" binds "agent", which cannot be bound (bindable: model, effort, dispatch).',
+      '"Plan" binds "agent", which cannot be bound (bindable: model, effort, dispatch, cwd).',
       '"Plan" binds model to variable "missing", which the workflow does not declare.',
       '"Plan" binds effort to variable "task" of type string; effort needs a variable of type effort.',
       '"Plan" binds dispatch to a variable with no name.',
+    ]);
+  });
+
+  it('lets an agent or script step work in a directory of its own, literal or bound to a string variable', () => {
+    const input = withVars(
+      [{ name: 'wt_1', type: 'string', default: '' }],
+      [
+        agentStep('review', 'Review', { cwd: '/work/wt-review' }),
+        agentStep('fix', 'Fix', { cwd: '', bindings: { cwd: 'wt_1' } }),
+        scriptStep('test', 'Test', { cwd: 'packages/app' }),
+        scriptStep('lint', 'Lint', { bindings: { cwd: 'wt_1' } }),
+      ],
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), []);
+  });
+
+  it("refuses a working directory that is not text, and one bound to a variable that does not hold text", () => {
+    const input = withVars(
+      [{ name: 'reviewer', type: 'model', default: 'opus' }, effortVar],
+      [
+        agentStep('review', 'Review', { cwd: loose<string>(['/work']) }),
+        scriptStep('test', 'Test', { cwd: loose<string>(7) }),
+        agentStep('fix', 'Fix', { bindings: { cwd: 'reviewer' } }),
+        scriptStep('lint', 'Lint', { bindings: { cwd: 'planning_effort' } }),
+      ],
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      '"Review" has a working directory (cwd) that is not text.',
+      '"Test" has a working directory (cwd) that is not text.',
+      '"Fix" binds cwd to variable "reviewer" of type model; cwd needs a variable of type string.',
+      '"Lint" binds cwd to variable "planning_effort" of type effort; cwd needs a variable of type string.',
     ]);
   });
 
@@ -768,5 +799,18 @@ describe('validateWorkflow: split and join', () => {
     const input = teamSolve();
     input.steps = input.steps.map((s) => (s.id === 'split' ? { ...s, bindings: { model: 'm' } } : s));
     assert.deepEqual(validateWorkflow(input, catalog), ['"Split" is a split and binds nothing; remove its bindings.']);
+  });
+
+  it('a gateway with a working directory runs in none; a blank one is no directory', () => {
+    const input = teamSolve();
+    input.steps = input.steps.map((s) =>
+      s.id === 'split' ? { ...s, cwd: '/work/wt' } : s.id === 'join' ? { ...s, cwd: loose<string>(3) } : s,
+    );
+    assert.deepEqual(validateWorkflow(input, catalog), [
+      '"Split" is a split and runs in no directory; remove its cwd.',
+      '"Join" is a join and runs in no directory; remove its cwd.',
+    ]);
+    input.steps = input.steps.map((s) => (s.id === 'split' || s.id === 'join' ? { ...s, cwd: ' ' } : s));
+    assert.deepEqual(validateWorkflow(input, catalog), []);
   });
 });

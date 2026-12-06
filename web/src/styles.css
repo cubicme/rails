@@ -555,7 +555,8 @@ tr.row-link.row-active > th {
 }
 
 .badge.model,
-.badge.effort {
+.badge.effort,
+.badge.cwd {
   background: #fff;
   border-color: var(--border);
   color: var(--muted);

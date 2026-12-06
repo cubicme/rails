@@ -55,15 +55,15 @@ const modelVar: VariableDef = { name: 'reviewer_model', type: 'model', default: 
 const textVar: VariableDef = { name: 'ticket', type: 'string', default: '' };
 
 describe('bindableFields', () => {
-  it('lets agent steps bind model, effort and dispatch, and script steps only script', () => {
-    assert.deepEqual(bindableFields('agent'), ['model', 'effort', 'dispatch']);
-    assert.deepEqual(bindableFields('script'), ['script']);
+  it('lets agent steps bind model, effort, dispatch and cwd, and script steps script and cwd', () => {
+    assert.deepEqual(bindableFields('agent'), ['model', 'effort', 'dispatch', 'cwd']);
+    assert.deepEqual(bindableFields('script'), ['script', 'cwd']);
     assert.deepEqual(bindableFields('split'), []);
     assert.deepEqual(bindableFields('join'), []);
   });
 
-  it('binds model and effort to their own variable types, and no field to an agent', () => {
-    assert.deepEqual(BINDING_TYPES, { model: 'model', effort: 'effort', dispatch: 'string', script: 'string' });
+  it('binds model and effort to their own variable types, text fields and the cwd to a string, and no field to an agent', () => {
+    assert.deepEqual(BINDING_TYPES, { model: 'model', effort: 'effort', dispatch: 'string', script: 'string', cwd: 'string' });
   });
 });
 
@@ -87,6 +87,17 @@ describe('resolveStep', () => {
     const resolved = resolveStep(agentStep({ bindings: { model: 'm', effort: 'e' } }), { m: '', e: '' });
     assert.ok(!('model' in resolved));
     assert.ok(!('effort' in resolved));
+  });
+
+  it("gives a step bound to a worktree variable that directory; an empty value leaves it in the run's directory", () => {
+    for (const kind of ['agent', 'script'] as const) {
+      const step = agentStep({ kind, cwd: '/literal/ignored', bindings: { cwd: 'wt_1' } });
+      assert.equal(resolveStep(step, { wt_1: '/work/wt-1' }).cwd, '/work/wt-1');
+      assert.ok(!('cwd' in resolveStep(step, { wt_1: '' })));
+      assert.ok(!('cwd' in resolveStep(step, {})));
+    }
+    // A literal cwd stays.
+    assert.equal(resolveStep(agentStep({ cwd: 'packages/app' }), {}).cwd, 'packages/app');
   });
 
   it('keeps needs literal', () => {

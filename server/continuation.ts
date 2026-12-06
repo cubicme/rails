@@ -3,9 +3,11 @@
 // broker again with that runner's harness and account as the pin and its model and effort, so a
 // fresh runner (current templates) lands on the same login and its session can be resumed; the
 // broker still answers none when that account is exhausted. A legacy record without a runner is not
-// pinned. The command resumes the earlier session when the adapter captured a token, the new runner
-// has a resume template, runs on the same harness and account, and the cwd did not move; otherwise it
-// starts fresh and the prompt carries the answer next to the asking step's message. Both paths must work.
+// pinned. An earlier attempt that ran in its step's own directory pins that directory too (the engine
+// dispatches there again); otherwise the step runs in the run's cwd at dispatch. The command resumes
+// the earlier session when the adapter captured a token, the new runner has a resume template, runs on
+// the same harness and account, and the cwd did not move; otherwise it starts fresh and the prompt
+// carries the answer next to the asking step's message. Both paths must work.
 
 import type { Capability, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
@@ -16,6 +18,14 @@ import type { Continuation } from './requests';
 /** The runner of an earlier agent attempt, when it has one. */
 function runnerOf(record: StepRecord): StepRecord['runner'] {
   return record.kind === 'agent' ? record.runner : undefined;
+}
+
+/**
+ * The directory an attempt ran in: its step's own (record.cwd) when it had one, else the run's cwd it
+ * was dispatched with. A continuation or a retry of an attempt with its own directory runs there again.
+ */
+export function attemptCwd(record: Pick<StepRecord, 'cwd' | 'context'>): string {
+  return record.cwd ?? record.context.vars[RESERVED_VARS.cwd] ?? '';
 }
 
 /** The earlier attempt's harness and account; undefined for a script record or a legacy record without a runner. */
@@ -86,9 +96,9 @@ export function continuationCommand(
 }
 
 /**
- * Resumes the earlier attempt `record` when it has a session, ran in the same directory and on the
- * same harness and account as `runner`, and the runner can resume (the adapter renders its resume
- * template); otherwise the fresh command. A session never moves to another login or harness.
+ * Resumes the earlier attempt `record` when it has a session, ran in the same directory (attemptCwd)
+ * and on the same harness and account as `runner`, and the runner can resume (the adapter renders its
+ * resume template); otherwise the fresh command. A session never moves to another login or harness.
  */
 export function commandForSession(
   adapter: HarnessAdapter,
@@ -96,9 +106,9 @@ export function commandForSession(
   runner: Runner,
   record: StepRecord,
 ): { command: string; resumed: boolean } {
-  const { session, context } = record;
+  const { session } = record;
   const earlier = runnerOf(record);
-  const sameCwd = inv.cwd === (context.vars[RESERVED_VARS.cwd] ?? '');
+  const sameCwd = inv.cwd === attemptCwd(record);
   const sameLogin = earlier !== undefined && earlier.harness === runner.harness && earlier.account === runner.account;
   const resume = session && sameCwd && sameLogin ? adapter.resumeCommand(inv, runner, session) : undefined;
   return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, runner), resumed: false };

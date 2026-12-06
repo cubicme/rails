@@ -33,6 +33,7 @@ test('a field can bind only the variables of the type it takes', () => {
   assert.deepEqual(bindableVariables('effort', variables).map((v) => v.name), ['planning_effort']);
   assert.deepEqual(bindableVariables('dispatch', variables).map((v) => v.name), ['task']);
   assert.deepEqual(bindableVariables('script', variables).map((v) => v.name), ['task']);
+  assert.deepEqual(bindableVariables('cwd', variables).map((v) => v.name), ['task']);
   assert.deepEqual(bindableVariables('model', variables).map((v) => v.name), ['worker']);
 });
 
@@ -108,8 +109,8 @@ describe('extracting a variable from a step field', () => {
   });
 
   test('every bindable field extracts to its own type', () => {
-    const nodes = [boundNode('a', {}, { name: 'A', model: 'gpt-6-astra', effort: 'xhigh', dispatch: 'Do it.', script: 'echo' })];
-    const types = (['model', 'effort', 'dispatch', 'script'] as const).map((field) => {
+    const nodes = [boundNode('a', {}, { name: 'A', model: 'gpt-6-astra', effort: 'xhigh', dispatch: 'Do it.', script: 'echo', cwd: '/work/wt-a' })];
+    const types = (['model', 'effort', 'dispatch', 'script', 'cwd'] as const).map((field) => {
       const { variables } = extractVariable({ variables: [], nodes }, 'a', field);
       return [variables[0].name, variables[0].type, variables[0].default];
     });
@@ -118,6 +119,7 @@ describe('extracting a variable from a step field', () => {
       ['a_effort', 'effort', 'xhigh'],
       ['a_dispatch', 'string', 'Do it.'],
       ['a_script', 'string', 'echo'],
+      ['a_cwd', 'string', '/work/wt-a'],
     ]);
   });
 

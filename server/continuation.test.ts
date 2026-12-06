@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Runner } from '../shared/broker';
 import type { Request, Step, StepRecord } from '../shared/types';
-import { commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerRequest } from './continuation';
 import { runnerRecordOf } from './engine';
 import type { AgentInvocation } from './interfaces';
 import type { Continuation } from './requests';
@@ -192,6 +192,22 @@ describe('commandForSession', () => {
     const runner = codexRunner();
     assert.equal(commandForSession(adapter, inv, runner, asking({ status: 'failed' })).resumed, true);
     assert.deepEqual(adapter.resumes.map((r) => r.session), ['thread-1']);
+  });
+
+  test("an attempt that ran in its step's own directory resumes there, not in the run's cwd", () => {
+    const runner = codexRunner();
+    const inWorktree = asking({ cwd: '/work/wt-1' });
+    const at = (cwd: string) => commandForSession(new FakeHarnessAdapter('codex'), { ...inv, cwd }, runner, inWorktree).resumed;
+    assert.equal(at('/work/wt-1'), true);
+    assert.equal(at('/work/app'), false, "the run's cwd is not where that session ran");
+  });
+});
+
+describe('attemptCwd', () => {
+  test("the step's own directory when it had one, else the run's cwd it was dispatched with", () => {
+    assert.equal(attemptCwd(asking()), '/work/app');
+    assert.equal(attemptCwd(asking({ cwd: '/work/wt-1' })), '/work/wt-1');
+    assert.equal(attemptCwd(asking({ context: { vars: {}, artifacts: [] } })), '');
   });
 });
 

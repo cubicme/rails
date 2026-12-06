@@ -14,6 +14,8 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
     return name ? `$${name}` : data[field];
   };
   const bound = (field: 'model' | 'effort') => (data.bindings?.[field] ? ' bound' : '');
+  // A literal directory is too long for a badge; a bound one shows its variable like the fields above.
+  const cwdVariable = !isGateway(data.kind) ? data.bindings?.cwd : undefined;
   const interactive = data.needs?.includes('interactive');
   const classes = [
     'step-node',
@@ -49,6 +51,11 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
         {isAgent && shown('effort') && (
           <span className={`badge effort${bound('effort')}`} title={`Effort: ${shown('effort')}`}>
             {shown('effort')}
+          </span>
+        )}
+        {cwdVariable && (
+          <span className="badge cwd bound" title={`Working directory: $${cwdVariable}`}>
+            ${cwdVariable}
           </span>
         )}
         {isAgent && interactive && (

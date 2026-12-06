@@ -125,7 +125,7 @@ export interface Executor {
 export interface PromptInput {
   /** The resolved step: bindings applied. */
   step: Step;
-  /** Context.text and the directory this step runs in (context.vars.cwd). */
+  /** Context.text and the directory this step runs in: its own (Step.cwd) or the run's (context.vars.cwd). */
   project: { text: string; cwd: string };
   /** Run.request. */
   request: string;
@@ -264,7 +264,8 @@ export interface RunService {
    *      register every other new file in artifactsDir (name not yet in
    *        current.artifacts) with producedBy = this step -> record.artifactsOut;
    *      report = fsm.parseReport(output, record.protocol);
-   *      current = fsm.applyReport(current, report, record.context.vars.cwd) + the new artifacts;
+   *      current = fsm.applyReport(current, report, attemptCwd(record)) + the new artifacts, where
+   *        attemptCwd is record.cwd (the step's own directory) or else record.context.vars.cwd;
    *      agent steps: record.session = adapter.readSession;
    *      nonzero agent exit: readFailure classifies terminal provider errors. Capacity failures
    *        keep artifacts but do not apply partial reports. Schedule up to three retries with
@@ -310,7 +311,12 @@ export interface RunService {
    *        ('step "X" cannot be dispatched with the current variables: ...'), where catalog is
    *        broker.catalog() for an agent step (a script step never asks the broker);
    *        everything below uses this step;
-   *      cwd = current.vars.cwd; fail if it is not an existing absolute directory;
+   *      cwd = the step's own directory when it has one, else current.vars.cwd. Own: a continuation's
+   *        or retry's earlier record.cwd (it runs where that attempt ran); otherwise step.cwd when not
+   *        blank, `~` expanded and a relative path resolved against current.vars.cwd. Fail if cwd is
+   *        not an existing absolute directory ('working directory of step "X" does not exist: <dir>'
+   *        for an own one). An own cwd goes on the record as record.cwd; current.vars.cwd is never
+   *        changed by it;
    *      protocol = fsm.protocolFor(workflow, stepId, artifactsDir);
    *      env = WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST (run.request),
    *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
@@ -340,8 +346,8 @@ export interface RunService {
    *      and personal follows run.context; the broker hands out a fresh runner with current
    *      templates and still answers none when that account is exhausted. A legacy record without a runner is
    *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
-   *      session, the new runner has the same harness and account, and cwd equals the earlier cwd;
-   *      else a fresh command.
+   *      session, the new runner has the same harness and account, and cwd equals the directory the
+   *      earlier attempt ran in (attemptCwd); else a fresh command.
    *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
    *      Script continuations re-run the script with the extra env.

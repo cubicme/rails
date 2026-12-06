@@ -39,7 +39,8 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
   const message = record.messageArtifact;
   const varsOut = report?.vars ?? {};
   const varsOutCount = Object.keys(varsOut).length;
-  const ranIn = record.context.vars[RESERVED_VARS.cwd];
+  // The step's own directory when it had one, else the run's cwd it was dispatched with.
+  const ranIn = record.cwd ?? record.context.vars[RESERVED_VARS.cwd];
   const titleOf = (id: string) => requests.find((r) => r.id === id)?.title ?? id;
   const asked = record.asked ? requests.find((r) => r.id === record.asked) : undefined;
 

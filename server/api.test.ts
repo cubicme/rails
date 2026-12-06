@@ -492,6 +492,7 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['variable description not a string', { ...base, variables: [{ name: 'x', type: 'string', default: '', description: [] }] }, /variables\[0\]\.description must be a string/],
     ['bindings not an object', { ...base, steps: [{ ...step0, bindings: ['effort'] }, step1] }, /steps\[0\]\.bindings must be an object/],
     ['binding not a string', { ...base, steps: [step0, { ...step1, bindings: { effort: 2 } }] }, /steps\[1\]\.bindings\.effort must be a string/],
+    ['cwd not a string', { ...base, steps: [{ ...step0, cwd: ['/work'] }, step1] }, /steps\[0\]\.cwd must be a string/],
   ];
   for (const [label, body, pattern] of cases) {
     assertMalformed(await call('POST', '/workflows', body), pattern, label);
@@ -669,6 +670,26 @@ test('workflows: keeps the model, effort and needs trimmed; a blank effort is th
   }
 });
 
+test("workflows: a step's working directory and its binding are saved trimmed; a blank or null one means the run's directory", async (t) => {
+  const { call } = await setup(t);
+  const input = validWorkflowInput();
+  const [implement, review] = input.steps;
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...input,
+    variables: [{ name: 'wt_1', type: 'string', default: '' }],
+    steps: [{ ...implement, cwd: ' /work/wt-impl ' }, { ...review, cwd: ' ', bindings: { cwd: ' wt_1 ' } }],
+  });
+  assert.equal(created.status, 201, created.text);
+  const [saved, bound] = created.body.steps;
+  assert.equal(saved.cwd, '/work/wt-impl');
+  assert.ok(!('cwd' in bound), JSON.stringify(bound));
+  assert.deepEqual(bound.bindings, { cwd: 'wt_1' });
+
+  const cleared = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...input, steps: [{ ...implement, cwd: null }, review] });
+  assert.equal(cleared.status, 200, cleared.text);
+  for (const step of cleared.body.steps) assert.ok(!('cwd' in step), JSON.stringify(step));
+});
+
 test('workflows: only ask: false is stored; true, null or no key means the step may ask', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();
@@ -756,6 +777,11 @@ test('workflows: POST and PUT store a gateway without execution fields, whatever
   const refused = await call('POST', '/workflows', binding);
   assert.equal(refused.status, 400);
   assert.ok(refused.body.problems.includes('"Split" is a split and binds nothing; remove its bindings.'), refused.text);
+
+  const directory = { ...input, steps: input.steps.map((s) => (s.id === 'join' ? { ...s, cwd: '/work/wt' } : s)) };
+  const noDirectory = await call('POST', '/workflows', directory);
+  assert.equal(noDirectory.status, 400);
+  assert.deepEqual(noDirectory.body.problems, ['"Join" is a join and runs in no directory; remove its cwd.']);
 });
 
 // ---------------------------------------------------------------------------

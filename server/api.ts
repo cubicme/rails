@@ -215,6 +215,21 @@ function optionalNeeds(raw: Json, at: string, problems: string[]): Capability[] 
   return needs.length > 0 ? (needs as Capability[]) : undefined;
 }
 
+/**
+ * Optional working directory of one step: absent, null or blank means the run's cwd (undefined).
+ * Anything else must be a string; it is trimmed. Whether it exists is checked at dispatch.
+ */
+function optionalCwd(raw: Json, at: string, problems: string[]): string | undefined {
+  const value = raw.cwd;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    problems.push(`${at}.cwd must be a string`);
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
 /** Optional field -> variable map. Blank names mean unbound and are dropped; an empty map is absent. */
 function optionalBindings(raw: Json, at: string, problems: string[]): StepBindings | undefined {
   const value = raw.bindings;
@@ -292,6 +307,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   const effort = optionalSetting(raw, 'effort', at, problems);
   const ask = optionalAsk(raw, at, problems);
   const needs = optionalNeeds(raw, at, problems);
+  const cwd = optionalCwd(raw, at, problems);
   const bindings = optionalBindings(raw, at, problems);
   const position = raw.position;
   if (!isObject(position) || !isFiniteNumber(position.x) || !isFiniteNumber(position.y)) {
@@ -302,7 +318,8 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   const kind = raw.kind as StepKind;
   const name = (raw.name as string).trim();
   if (isGateway(kind)) {
-    return { ...gatewayStep({ id: raw.id as string, name, kind, position: pos }), ...(bindings && { bindings }) };
+    // Kept so that validateWorkflow refuses a gateway that binds or names a directory.
+    return { ...gatewayStep({ id: raw.id as string, name, kind, position: pos }), ...(cwd && { cwd }), ...(bindings && { bindings }) };
   }
   // kind, model, effort and needs are only known to be strings here; validateWorkflow rejects unknown ones.
   // The model of a script step is ignored, so it may be blank; Step always carries the key.
@@ -316,6 +333,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     ...(needs !== undefined && { needs }),
     dispatch: raw.dispatch as string,
     script: raw.script as string,
+    ...(cwd && { cwd }),
     ...(bindings && { bindings }),
     position: pos,
   };

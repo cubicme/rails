@@ -17,8 +17,9 @@ import type { Artifact, PendingStep, Prompt, Request, Run, RunContext, RunnerRec
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
 import { EngineError } from './errors';
+import { resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
 import { messageArtifactName } from './names';
@@ -222,12 +223,25 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- helpers ---------------------------------------------------------------
 
-  /** The directory a step with this context runs in: the reserved `cwd` var. */
-  function cwdOf(context: RunContext): string {
+  /** The run's directory: the reserved `cwd` var. A step without a directory of its own runs there. */
+  function runCwdOf(context: RunContext): string {
     return context.vars[RESERVED_VARS.cwd] ?? '';
   }
 
-  async function assertDirectory(dir: string): Promise<void> {
+  /**
+   * The directory `step` has of its own, absolute; undefined when it runs in the run's cwd. A
+   * continuation or a retry runs where the earlier attempt (`pinned`) ran: its own directory, or the
+   * run's cwd when it had none. Otherwise the resolved step's cwd: blank is none, and a relative path
+   * resolves against `runCwd`.
+   */
+  function ownCwdOf(step: Step, runCwd: string, pinned: StepRecord | undefined): string | undefined {
+    if (pinned) return pinned.cwd;
+    const dir = step.cwd?.trim();
+    return dir ? resolveCwd(dir, runCwd) : undefined;
+  }
+
+  /** Throws unless `dir` is an existing absolute directory; `stepName` names the step whose own directory it is. */
+  async function assertDirectory(dir: string, stepName?: string): Promise<void> {
     if (!dir) throw new Error(`working directory is not set (vars.${RESERVED_VARS.cwd} is empty)`);
     let ok = false;
     try {
@@ -235,7 +249,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     } catch {
       ok = false;
     }
-    if (!ok) throw new Error(`working directory does not exist: ${dir}`);
+    if (!ok) {
+      throw new Error(
+        stepName === undefined ? `working directory does not exist: ${dir}` : `working directory of step "${stepName}" does not exist: ${dir}`,
+      );
+    }
   }
 
   function buildEnv(run: Run, index: number, stepDir: string, cwd: string, artifactsDir: string): Record<string, string> {
@@ -289,7 +307,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   // ---- attempt reports -------------------------------------------------------
 
   function invocationOf(run: Run, rec: StepRecord): AgentInvocation {
-    return { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: cwdOf(rec.context) };
+    return { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: attemptCwd(rec) };
   }
 
   /** The adapter of an agent record's runner; undefined for a script record or an agent record without a runner. */
@@ -456,7 +474,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   // ---- step completion -------------------------------------------------------
 
   async function finishStep(run: Run, rec: StepRecord, exitCode: number, lostSession: boolean): Promise<void> {
-    const stepCwd = cwdOf(rec.context);
+    // Where the step ran: a relative cwd it reports resolves against it.
+    const stepCwd = attemptCwd(rec);
     const inv: AgentInvocation = { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: stepCwd };
 
     const errors: string[] = [];
@@ -671,8 +690,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // A leftover exit file would make the new step look finished immediately.
     await rm(path.join(stepDir, 'exit'), { force: true });
 
-    const cwd = cwdOf(run.current);
-    await assertDirectory(cwd);
+    // A step with a directory of its own runs there; it never changes the run's cwd.
+    const runCwd = runCwdOf(run.current);
+    const ownCwd = ownCwdOf(step, runCwd, pinned);
+    const cwd = ownCwd ?? runCwd;
+    await assertDirectory(cwd, ownCwd === undefined ? undefined : step.name);
     const artifactsDir = store.artifactsDir(run.id);
     await mkdir(artifactsDir, { recursive: true });
 
@@ -685,10 +707,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
-    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from'> => ({
+    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from' | 'cwd'> => ({
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
       ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
       ...(entry.from !== undefined ? { from: entry.from } : {}),
+      ...(ownCwd !== undefined ? { cwd: ownCwd } : {}),
     });
 
     let runner: Runner | undefined;
@@ -771,7 +794,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   async function noRunner(
     run: Run,
-    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'from' | 'context' | 'protocol'>,
+    base: Pick<StepRecord, 'index' | 'stepId' | 'stepName' | 'kind' | 'continues' | 'retry' | 'from' | 'cwd' | 'context' | 'protocol'>,
     reason: string,
   ): Promise<void> {
     const at = nowIso();

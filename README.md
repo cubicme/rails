@@ -111,7 +111,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
 - With `ASK`, the engine ignores `OUTCOME` but applies `VARS`. The step's final message is the body of
   the request: write what to check above the lines.
 
-- The reserved variable `cwd` moves all later steps into that directory, for example a worktree.
+- The reserved variable `cwd` moves all later steps into that directory, for example a worktree. A step
+  with a working directory of its own runs there instead (see [Parallel steps](#parallel-steps-split-and-join)).
 - Run variables are in the same list, so a step can change one with `VARS:` and a later step
   bound to it uses the new value. A model variable takes a model id, an effort variable an effort.
 - **Artifacts are files.** Every run has an artifacts directory. A step saves files there and they
@@ -134,8 +135,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
 ### Parallel steps: split and join
 
 A run may have several steps in flight. Two step kinds express it. They have no model, dispatch,
-script or bindings, open no tmux window and never ask the broker; each leaves a record in the history
-(succeeded, no prompt, no log) that counts toward `maxStepsPerRun`.
+script, working directory or bindings, open no tmux window and never ask the broker; each leaves a
+record in the history (succeeded, no prompt, no log) that counts toward `maxStepsPerRun`.
 
 - A **split** takes every one of its outgoing edges at once. It needs two or more edges, all `always`.
 - A **join** waits until every one of its incoming edges has arrived, then writes one message,
@@ -158,8 +159,25 @@ The rules while steps run in parallel:
 - **A branch that ends** (a step with no outgoing edges) ends only that branch. The run is `done` when
   nothing is left. When nothing is left but a join still waits, the run fails with
   `stuck: join "<name>" waits for "<step>"`.
-- **Variables merge in finish order; the last writer wins.** A `cwd` a step sets applies to every later
-  dispatch, its parallel siblings too.
+- **Variables merge in finish order; the last writer wins.** A `cwd` a step reports moves every step
+  dispatched after it, its parallel siblings too, but not a step with a working directory of its own.
+  A sibling that already runs stays where it is.
+- **A step can run in a working directory of its own**, so the branches of a split can each work in a
+  different git worktree with the same prompt. Agent and script steps have it ("Working directory" in the
+  step panel, `cwd` on the step); gateways do not.
+  - Empty means the run's `cwd`. A relative path resolves against the run's `cwd` at dispatch. The
+    directory must exist; if not, the run fails with `working directory of step "<name>" does not exist: <dir>`.
+    The path rules of [Rendering the command](#how-an-agent-step-runs) apply to it as to the run's `cwd`.
+  - Bind it to a `string` variable to take the directory at dispatch. For example, a setup script
+    reports `VARS: {"wt_1": "/path/a", "wt_2": "/path/b"}`, and each branch binds its working directory to
+    one of them (`"bindings": {"cwd": "wt_1"}`). A variable that is empty at dispatch means the run's `cwd`.
+  - It belongs to that step only: it never changes the run's `cwd`. The prompt's working directory,
+    `WF_CWD`, the tmux window, the command's `{cwd}` and the step record (Ran in) show it.
+    `WF_VAR_CWD` and `cwd` in `WF_VARS_JSON` stay the run's `cwd`.
+  - Such a step can still report `VARS: {"cwd": ...}` to move later steps. A relative path resolves
+    against the step's own directory, where it ran.
+  - A continuation after `ASK` and a capacity retry run in the directory of the attempt they continue,
+    even when the bound variable changed in the meantime. So the session can resume there.
 - **Artifacts:** a step claims every file it does not know when it finishes, so with two steps writing
   at once a file may be listed with the sibling as its producer. To share work across branches, write a
   file such as a ledger in the artifacts directory and let the branches append to it; later steps find
@@ -199,11 +217,14 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
 
 | Type     | Values                                          | Binds            |
 |----------|-------------------------------------------------|------------------|
-| `string` | any text                                        | dispatch, script |
+| `string` | any text                                        | dispatch, script, cwd |
 | `model`  | a model the broker offers, or empty (no model yet) | model         |
 | `effort` | an effort level, or empty (the harness default) | effort           |
 | `enum`   | one of the options the variable lists           | nothing          |
 | `boolean`| `true` or `false`                               | nothing          |
+
+`cwd` is a step's own working directory (agent and script steps), not the reserved run variable `cwd`.
+See [Parallel steps](#parallel-steps-split-and-join).
 
 - An `enum` variable lists its options, one on each line in the editor, and the start form offers them
   in a menu. It needs at least one option, and its default is one of them: there is no empty value.
@@ -216,7 +237,8 @@ A workflow declares the variables a run exposes. Each one has a name, a type and
   (see [Workflows and runs from before round 7](#workflows-and-runs-from-before-round-7)).
 - Empty (`''`) means different things per type. For an effort it means the harness default. For a model
   it means no model yet. An agent step needs a model, so saving refuses a step bound to a model variable
-  whose default is empty, and starting a run refuses an empty value for it.
+  whose default is empty, and starting a run refuses an empty value for it. For a working directory it
+  means the run's `cwd`.
 - The start form asks for each variable, prefilled with its default. The run records the values
   as `run.variables` and adds them to its variables next to `cwd`.
 - A step field bound to a variable ignores its own value. At dispatch it takes the variable's
@@ -264,7 +286,9 @@ earlier runner's harness and account, with its model and effort. So the session 
 login, and the command templates are the current ones. The broker still refuses when that account is
 exhausted; then the step fails as in [When the broker has no runner](#when-the-broker-has-no-runner).
 The continuation **resumes** the session when the adapter captured a session id, the new runner has a
-`resume` template, it runs on the same harness and account, and the run's `cwd` did not change. Then its
+`resume` template, it runs on the same harness and account, and it runs in the same directory as the
+asking attempt: the run's `cwd` did not change, or the asking attempt ran in a working directory of its
+own (the continuation always runs there again). Then its
 prompt has only the answer and the reporting rules. Otherwise it starts **fresh** with the full prompt,
 the previous step's message and the answer. A script step runs its script again with `WF_ANSWER`,
 `WF_ANSWER_OPTION`, `WF_REQUEST_TITLE` and `WF_REQUEST_JSON`.
@@ -372,8 +396,8 @@ Rendering the command:
   `{session}` in `resume`. A template without `{model_args}` is refused, so a step never runs on the
   CLI's default model.
 - A path placeholder must be quoted in the template (`"{x}"` or `'{x}'`). A path with a quote, `$`, a
-  backtick, `\`, a newline or a shell character (`; & | < > ( ) { } * ? [ ] ~ ! #`) is refused, so a step's
-  `cwd` must not contain one. Spaces are fine.
+  backtick, `\`, a newline or a shell character (`; & | < > ( ) { } * ? [ ] ~ ! #`) is refused, so the run's
+  `cwd` and a step's own working directory must not contain one. Spaces are fine.
 - A session id that is not `[A-Za-z0-9_-]+` is never put in a command.
 - The account's environment goes into one `export` line, with single-quoted values.
 - The claude batch driver reads its session id from the stream-json log; codex runs with `--json` and

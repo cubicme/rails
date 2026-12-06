@@ -1185,6 +1185,178 @@ describe('engine run context', () => {
   });
 });
 
+describe('engine step working directory', () => {
+  const worktrees: VariableDef[] = [
+    { name: 'wt_1', type: 'string', default: '' },
+    { name: 'wt_2', type: 'string', default: '' },
+  ];
+
+  test('two parallel reviewers with one prompt each run in the worktree their cwd is bound to; neither moves the run cwd', async () => {
+    const h = await harness();
+    const [wt1, wt2] = [path.join(h.root, 'wt-1'), path.join(h.root, 'wt-2')];
+    await mkdir(wt1);
+    await mkdir(wt2);
+    const prompt = 'Review the change in your working directory.';
+    const wf = await h.addWorkflow(
+      [
+        scriptStep('setup', 'make-worktrees.sh'),
+        gateway('split', 'split'),
+        agentStep('r1', { dispatch: prompt, bindings: { cwd: 'wt_1' } }),
+        codexStep('r2', { dispatch: prompt, bindings: { cwd: 'wt_2' } }),
+        gateway('join', 'join'),
+        agentStep('solve'),
+      ],
+      [edge('setup', 'split'), edge('split', 'r1'), edge('split', 'r2'), edge('r1', 'join'), edge('r2', 'join'), edge('join', 'solve')],
+      'setup',
+      worktrees,
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, `VARS: {"wt_1": "${wt1}", "wt_2": "${wt2}"}`);
+    await h.engine.tick();
+
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['setup', 'succeeded'], ['split', 'succeeded'], ['r1', 'running'], ['r2', 'running']]);
+    for (const [index, dir] of [[2, wt1], [3, wt2]] as const) {
+      const launched = h.executor.launched(run.id, index);
+      assert.equal(launched?.cwd, dir, 'the tmux window opens in the worktree');
+      assert.equal(launched?.env?.WF_CWD, dir);
+      assert.equal(r.history[index].cwd, dir, 'the record says where the step ran');
+      assert.equal(r.history[index].context.vars.cwd, h.projectDir, "the record keeps the run's cwd it was dispatched with");
+    }
+    assert.deepEqual(h.fsm.composed.map((c) => [c.step.dispatch, c.project.cwd]), [[prompt, wt1], [prompt, wt2]]);
+    assert.deepEqual([h.claude.commands[0].inv.cwd, h.codex.commands[0].inv.cwd], [wt1, wt2], 'the command renders {cwd} as the worktree');
+    assert.ok((await h.promptOf(run.id, 2)).includes(`Working directory: ${wt1}`));
+    assert.equal(r.current.vars.cwd, h.projectDir, 'the run cwd did not move');
+
+    await h.finishAt(run.id, 3, 0, 'Two nits.');
+    await h.finishAt(run.id, 2, 0, 'Looks good.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(4).map((x) => x.stepId), ['join', 'solve']);
+    assert.equal(r.current.vars.cwd, h.projectDir);
+    assert.equal(h.executor.launched(run.id, 5)?.cwd, h.projectDir, "the step after the join runs in the run's cwd");
+    assert.equal(r.history[5].cwd, undefined);
+  });
+
+  test("a cwd bound to a variable that is still empty leaves the step in the run's cwd; a start value moves it", async () => {
+    const h = await harness();
+    const wt = path.join(h.root, 'wt');
+    await mkdir(wt);
+    const wf = await h.addWorkflow([agentStep('a', { bindings: { cwd: 'wt_1' } })], [], 'a', worktrees);
+
+    const empty = await h.start(wf);
+    await h.engine.tick();
+    assert.equal(h.executor.launched(empty.id, 0)?.cwd, h.projectDir);
+    assert.equal(h.executor.launched(empty.id, 0)?.env?.WF_CWD, h.projectDir);
+    assert.equal((await h.getRun(empty.id)).history[0].cwd, undefined);
+
+    const given = await h.start(wf, '', { wt_1: wt });
+    await h.engine.tick();
+    assert.equal(h.executor.launched(given.id, 0)?.cwd, wt);
+    assert.equal((await h.getRun(given.id)).history[0].cwd, wt);
+  });
+
+  test("a relative step cwd resolves against the run's cwd; a relative cwd the step reports resolves against its own directory", async () => {
+    const h = await harness();
+    const app = path.join(h.projectDir, 'packages', 'app');
+    await mkdir(path.join(app, 'wt'), { recursive: true });
+    const wf = await h.addWorkflow([agentStep('a', { cwd: 'packages/app/' }), scriptStep('b', 'ls')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.history[0].cwd, app);
+    assert.equal(h.executor.launched(run.id, 0)?.cwd, app);
+
+    await h.finishCurrent(run.id, 0, 'VARS: {"cwd": "wt"}');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.current.vars.cwd, path.join(app, 'wt'), 'a reported cwd still moves later steps');
+    assert.equal(h.executor.launched(run.id, 1)?.cwd, path.join(app, 'wt'));
+    assert.equal(r.history[1].cwd, undefined);
+  });
+
+  test('a step whose directory does not exist fails the run the way a missing run cwd does', async () => {
+    const h = await harness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b', { cwd: '/definitely/not/here' })], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Done.');
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.error, 'working directory of step "B" does not exist: /definitely/not/here');
+    assert.equal(r.history.length, 1);
+    assert.equal(h.executor.steps.length, 1);
+    assert.equal(h.broker.requests.length, 1, 'no runner is asked for a step that cannot start');
+  });
+
+  test('a continuation after ASK runs where the asking attempt ran and resumes its session, even after the variable moved', async () => {
+    const h = await harness();
+    const [wt, elsewhere] = [path.join(h.root, 'wt'), path.join(h.root, 'elsewhere')];
+    await mkdir(wt);
+    await mkdir(elsewhere);
+    h.claude.session = 'sess-wt';
+    const wf = await h.addWorkflow([agentStep('a', { bindings: { cwd: 'wt_1' } }), agentStep('b')], [edge('a', 'b')], 'a', worktrees);
+    const run = await h.start(wf, '', { wt_1: wt });
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, `VARS: {"wt_1": "${elsewhere}"}\nASK: Which branch?`);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    assert.equal(r.current.vars.wt_1, elsewhere);
+
+    await h.engine.answer(r.requests[0].id, { text: 'main' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    const rec = r.history[1];
+    assert.deepEqual(rec.continues, { request: r.requests[0].id, resumed: true });
+    assert.equal(rec.cwd, wt);
+    assert.equal(h.executor.launched(run.id, 1)?.cwd, wt);
+    assert.equal(h.executor.launched(run.id, 1)?.env?.WF_CWD, wt);
+    assert.deepEqual(h.claude.resumes.map((x) => [x.session, x.inv.cwd]), [['sess-wt', wt]]);
+  });
+
+  test("a script step sees its own directory in WF_CWD; WF_VAR_CWD stays the run's cwd", async () => {
+    const h = await harness();
+    const wt = path.join(h.root, 'wt');
+    await mkdir(wt);
+    const wf = await h.addWorkflow([scriptStep('s', 'git status', { cwd: wt })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const launched = h.executor.launched(run.id, 0);
+    assert.equal(launched?.cwd, wt);
+    assert.equal(launched?.env?.WF_CWD, wt);
+    assert.equal(launched?.env?.WF_VAR_CWD, h.projectDir);
+    assert.equal(h.scripts.calls[0].inv.cwd, wt);
+    assert.equal((await h.getRun(run.id)).history[0].cwd, wt);
+  });
+
+  test('a step directory with a shell character is refused where a command renders {cwd}, as the run cwd is', async () => {
+    const h = await harness();
+    const unsafe = path.join(h.root, 'wt;rm');
+    await mkdir(unsafe);
+    // The real adapters render the broker's template, which here puts the directory in the command line.
+    const engine = createEngine({ ...h.deps, harnesses: createHarnessAdapters() });
+    const withCwd = (a: Assignment & { kind: 'runner' }) => {
+      a.runner.command.run = `cd "{cwd}" && claude {model_args} < "{prompt_file}" | tee "{log_file}"`;
+    };
+    await h.store.contexts.put({ ...h.context, id: 'ctx-unsafe', cwd: unsafe });
+    const ownDir = await h.addWorkflow([agentStep('a', { cwd: unsafe })], []);
+    const runDir = await h.addWorkflow([agentStep('b')], []);
+    const starts = [() => h.start(ownDir), () => engine.start({ workflowId: runDir.id, contextId: 'ctx-unsafe', request: '' })];
+    for (const begin of starts) {
+      const run = await begin();
+      h.answer(`${run.id}/0`, { model: 'opus' }, withCwd);
+      await quiet(() => engine.tick());
+      const r = await h.getRun(run.id);
+      assert.equal(r.status, 'failed');
+      assert.equal(r.error, 'unsafe path for {cwd}: contains a shell character');
+    }
+    assert.equal(h.executor.steps.length, 0);
+  });
+});
+
 describe('engine transitions', () => {
   test('OUTCOME selects the matching edge; finishing and the next dispatch happen in one tick', async () => {
     const h = await harness();
@@ -1322,6 +1494,26 @@ describe('engine capacity retries', () => {
     assert.notEqual(retry.runner?.assignmentId, failed.runner?.assignmentId, 'a fresh runner, with current templates');
     assert.deepEqual(retry.retry, { of: 0, attempt: 1, resumed: true });
     assert.deepEqual(h.claude.resumes.map((x) => [x.session, x.runner.account]), [['failed-session', 'claude-personal']]);
+  });
+
+  test("a capacity retry runs in the failed attempt's own directory and resumes its session there", async () => {
+    const h = await capacityHarness();
+    const wt = path.join(h.root, 'wt');
+    await mkdir(wt);
+    const wf = await h.addWorkflow([codexStep('review', { cwd: wt })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.codex.session = 'failed-thread';
+    await failCapacity(h, run.id);
+    h.advance(30_000);
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history[1].retry, { of: 0, attempt: 1, resumed: true });
+    assert.equal(r.history[1].cwd, wt);
+    assert.equal(h.executor.launched(run.id, 1)?.cwd, wt);
+    assert.deepEqual(h.codex.resumes.map((x) => [x.session, x.inv.cwd]), [['failed-thread', wt]]);
+    assert.equal(r.current.vars.cwd, h.projectDir);
   });
 
   test('a capacity retry whose pinned account has no room takes the error edge and is not retried again', async () => {

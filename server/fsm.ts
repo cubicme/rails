@@ -386,13 +386,17 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
 // Applying a report
 // ---------------------------------------------------------------------------
 
-/** Absolute form of a cwd a step reported; relative paths resolve against the step's own cwd. */
-function resolveCwd(target: string, stepCwd: string): string {
+/**
+ * Absolute form of a directory: `~` is expanded and a relative path resolves against `base`. A cwd a
+ * step reported resolves against the step's own cwd; a step's own directory (Step.cwd) against the
+ * run's cwd at dispatch.
+ */
+export function resolveCwd(target: string, base: string): string {
   let p = target;
   if (p === '~') p = homedir();
   else if (p.startsWith('~/')) p = path.join(homedir(), p.slice(2));
   // join + normalize rather than resolve, so process.cwd() never leaks in.
-  const resolved = path.isAbsolute(p) ? path.normalize(p) : path.join(stepCwd, p);
+  const resolved = path.isAbsolute(p) ? path.normalize(p) : path.join(base, p);
   return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
 }
 

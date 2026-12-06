@@ -99,6 +99,12 @@ test('an attempt the broker could not serve shows its error', () => {
   assert.doesNotMatch(html, />\s*(Log|Hide log)\s*</);
 });
 
+test("an attempt shows where it ran: its step's own directory when it had one, else the run's cwd", () => {
+  const inRun = { ...attempt, context: { vars: { cwd: '/work/app' }, artifacts: [] } };
+  assert.equal(new Map(facts(render(inRun))).get('Ran in'), '/work/app');
+  assert.equal(new Map(facts(render({ ...inRun, cwd: '/work/wt-1' }))).get('Ran in'), '/work/wt-1');
+});
+
 test('a script step names no runner', () => {
   const html = render({ ...attempt, kind: 'script' });
   assert.doesNotMatch(html, /<dt>(Runner|Harness)<\/dt>/);

@@ -23,7 +23,7 @@ const GATEWAY_HELP = {
 
 /** Decision 9 of round 10: what parallel steps do to variables and the cwd. */
 const PARALLEL_HELP =
-  'Variables from parallel steps merge in the order they finish; the last one wins. A cwd a step sets applies to every later step, its parallel siblings too.';
+  'Variables from parallel steps merge in the order they finish; the last one wins. A cwd a step reports moves every step dispatched after it, its parallel siblings too, except the steps that have a working directory of their own.';
 
 interface Props {
   node: StepNode;
@@ -76,6 +76,26 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
       : interactiveHarnesses.length > 0
         ? `Runs ${interactiveHarnesses.map((h) => h.label).join(' or ')} as an interactive session in the step's pane instead of in batch mode. The Artifact tool needs this.`
         : `No harness runs ${model.label} as an interactive session${effort ? ` with effort ${effort}` : ''}.${interactive ? ' Untick it or change the model.' : ''}`;
+
+  const workingDirectory = (
+    <label className="field">
+      {head('Working directory', 'cwd')}
+      <TextSource field="cwd" data={data} variables={variables} onChoose={choose} />
+      <input
+        className="mono"
+        spellCheck={false}
+        value={data.cwd}
+        disabled={!!data.bindings.cwd}
+        onChange={(e) => onChange({ cwd: e.target.value })}
+        placeholder="Empty: the run's directory (cwd)"
+      />
+      <small className="help">
+        Where this step runs, such as a git worktree. Empty, or bound to a variable that is empty at dispatch: the
+        run's directory. A relative path is resolved against the run's directory. It never moves the run's{' '}
+        <code>cwd</code>, so parallel steps can each work in a directory of their own.
+      </small>
+    </label>
+  );
 
   return (
     <aside className="side-panel">
@@ -198,28 +218,33 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
               . Setting the <code>cwd</code> var moves later steps.
             </small>
           </label>
+          {workingDirectory}
         </>
       ) : (
-        <label className="field">
-          {head('Script (bash)', 'script')}
-          <TextSource field="script" data={data} variables={variables} onChoose={choose} />
-          <textarea
-            className="mono"
-            rows={14}
-            spellCheck={false}
-            disabled={!!data.bindings.script}
-            value={data.script}
-            onChange={(e) => onChange({ script: e.target.value })}
-            placeholder={'#!/bin/bash\necho "OUTCOME: ok"'}
-          />
-          <small className="help">
-            Runs in the run's cwd with WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD, WF_REQUEST, WF_ARTIFACTS_DIR,
-            WF_ARTIFACTS_JSON, WF_VARS_JSON and WF_VAR_&lt;KEY&gt; (run variables included). Files written to WF_ARTIFACTS_DIR become
-            artifacts. Output may end with <code>OUTCOME:</code> and <code>VARS:</code> lines; a <code>cwd</code> var
-            moves later steps. An <code>ASK:</code> line waits for an answer, after which the script runs again with
-            WF_ANSWER, WF_ANSWER_OPTION, WF_REQUEST_TITLE and WF_REQUEST_JSON.
-          </small>
-        </label>
+        <>
+          <label className="field">
+            {head('Script (bash)', 'script')}
+            <TextSource field="script" data={data} variables={variables} onChoose={choose} />
+            <textarea
+              className="mono"
+              rows={14}
+              spellCheck={false}
+              disabled={!!data.bindings.script}
+              value={data.script}
+              onChange={(e) => onChange({ script: e.target.value })}
+              placeholder={'#!/bin/bash\necho "OUTCOME: ok"'}
+            />
+            <small className="help">
+              Runs in its working directory (below) with WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD (that directory),
+              WF_REQUEST, WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON and WF_VAR_&lt;KEY&gt; (run variables included).
+              Files written to WF_ARTIFACTS_DIR become artifacts. Output may end with <code>OUTCOME:</code> and{' '}
+              <code>VARS:</code> lines; a <code>cwd</code> var moves later steps. An <code>ASK:</code> line waits for an
+              answer, after which the script runs again with WF_ANSWER, WF_ANSWER_OPTION, WF_REQUEST_TITLE and
+              WF_REQUEST_JSON.
+            </small>
+          </label>
+          {workingDirectory}
+        </>
       )}
 
       {!isGateway(data.kind) && <p className="help">{PARALLEL_HELP}</p>}
@@ -288,14 +313,14 @@ function BindingOptions({ field, data, variables }: { field: BindableStepField; 
   );
 }
 
-/** Whether a text field (dispatch, script) is written here or taken from a string run variable. */
+/** Whether a text field (dispatch, script, cwd) is written here or taken from a string run variable. */
 function TextSource({
   field,
   data,
   variables,
   onChoose,
 }: {
-  field: 'dispatch' | 'script';
+  field: 'dispatch' | 'script' | 'cwd';
   data: StepNodeData;
   variables: VariableDef[];
   onChoose: (field: BindableStepField, value: string) => void;

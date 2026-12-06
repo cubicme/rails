@@ -98,20 +98,57 @@ const extracted = (html: string) => extractTitles(html).map((t) => /"([^"]+)"/.e
 
 test('every literal field offers to extract a variable named after the step and the field', () => {
   const html = render(opus);
-  assert.deepEqual(extracted(html), ['a_model', 'a_effort', 'a_dispatch']);
+  assert.deepEqual(extracted(html), ['a_model', 'a_effort', 'a_dispatch', 'a_cwd']);
   assert.match(extractTitles(html)[1], /the effort run variable/);
+  assert.match(extractTitles(html)[3], /the string run variable/);
 });
 
-test('a bound field has no extract button; a script step offers only its script', () => {
-  assert.deepEqual(extracted(render(opusWith({ bindings: { model: 'worker' } }))), ['a_effort', 'a_dispatch']);
-  assert.deepEqual(extracted(render(opusWith({ kind: 'script' }))), ['a_script']);
+test('a bound field has no extract button; a script step offers its script and its working directory', () => {
+  assert.deepEqual(extracted(render(opusWith({ bindings: { model: 'worker' } }))), ['a_effort', 'a_dispatch', 'a_cwd']);
+  assert.deepEqual(extracted(render(opusWith({ kind: 'script' }))), ['a_script', 'a_cwd']);
 });
 
-test('a split or a join shows no model, effort, flag, dispatch or script field, only what it does', () => {
+test("an agent or script step has a Working directory field; left empty, the step runs in the run's directory", () => {
+  for (const node of [opus, opusWith({ kind: 'script' })]) {
+    const html = render(node);
+    const field = /<span class="field-head">Working directory.*?<\/label>/.exec(html)?.[0] ?? '';
+    assert.match(field, /<input[^>]*placeholder="Empty: the run&#x27;s directory \(cwd\)"/);
+    assert.match(field, /relative path is resolved against the run&#x27;s directory/);
+  }
+});
+
+test('the working directory is typed here or bound to a string variable, such as a worktree a setup step reported', async () => {
+  const panel = await mount(opus, { variables: [{ name: 'wt_1', type: 'string', default: '' }, ...variables] });
+  const input = () => {
+    const found = document.querySelector<HTMLInputElement>('input[placeholder^="Empty: the run"]');
+    assert.ok(found, 'a working directory input');
+    return found;
+  };
+  try {
+    await type(input(), ' /work/wt-review ');
+    assert.equal(panel.step().cwd, '/work/wt-review', 'saved trimmed');
+
+    await panel.choose('Working directory', 'var:wt_1');
+    assert.deepEqual(panel.step().bindings, { cwd: 'wt_1' });
+    assert.equal(input().disabled, true, 'the variable decides at dispatch');
+    assert.match(document.body.textContent ?? '', /Bound to run variable wt_1/);
+
+    await panel.choose('Working directory', '');
+    assert.equal(panel.step().bindings, undefined);
+    assert.equal(panel.step().cwd, '/work/wt-review', 'the typed directory is back');
+
+    await type(input(), '');
+    assert.equal('cwd' in panel.step(), false, "an empty field saves no cwd: the run's directory");
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test('a split or a join shows no model, effort, flag, dispatch, script or working directory field, only what it does', () => {
   for (const [kind, help] of [['split', /starts every outgoing step at once/], ['join', /waits until every incoming step has arrived/]] as const) {
     const html = render(opusWith({ kind }));
     assert.match(html, help);
-    for (const field of ['Model', 'Effort', 'Interactive', 'Dispatch', 'Script']) {
+    for (const field of ['Model', 'Effort', 'Interactive', 'Dispatch', 'Script', 'Working directory']) {
       assert.doesNotMatch(html, new RegExp(`>${field}`), `${kind} has no ${field}`);
     }
     assert.deepEqual(extracted(html), [], `${kind} binds nothing`);
@@ -125,6 +162,15 @@ test('an agent or script step says how variables and cwd behave with parallel st
     assert.match(render(node), /Variables from parallel steps merge in the order they finish; the last one wins/);
   }
 });
+
+/** Types `value` into a text field the way React notices: through the native setter and an input event. */
+async function type(element: HTMLInputElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')?.set;
+  await act(async () => {
+    setter?.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
 
 /** The panel mounted with its node kept up to date, as the editor does; `step()` is the node as saved. */
 async function mount(

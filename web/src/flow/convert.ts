@@ -24,8 +24,8 @@ export const STEP_NODE_TYPE = 'step';
  * Everything of a Step except id and position, which live on the React Flow node.
  * Model and effort are form values: '' means no model chosen yet, and the harness default effort.
  * Needs are always present ([] when not set). Ask is always present: true
- * unless the step was saved with `ask: false`. Bindings are always present
- * ({} when every field is literal); a blank variable name means unbound.
+ * unless the step was saved with `ask: false`. Cwd is a form value: '' means the run's directory.
+ * Bindings are always present ({} when every field is literal); a blank variable name means unbound.
  */
 export type StepNodeData = {
   name: string;
@@ -37,6 +37,8 @@ export type StepNodeData = {
   needs: Capability[];
   dispatch: string;
   script: string;
+  /** The step's own working directory; '' runs it in the run's cwd. */
+  cwd: string;
   bindings: StepBindings;
 };
 export type StepNode = FlowNode<StepNodeData, typeof STEP_NODE_TYPE>;
@@ -98,6 +100,7 @@ export function stepToNode(step: Step): StepNode {
       needs: [...(step.needs ?? [])],
       dispatch: step.dispatch,
       script: step.script,
+      cwd: step.cwd ?? '',
       bindings: { ...step.bindings },
     },
   };
@@ -126,10 +129,10 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // ---------------------------------------------------------------------------
 
 /**
- * The saved step: a blank effort, a step that may ask and no needs are left out.
- * A gateway (split, join)
- * runs nothing, so it is saved with a blank model, dispatch and script and no bindings, whatever the
- * node kept while it was edited as another kind.
+ * The saved step: a blank effort, a step that may ask, no needs and a blank cwd (the
+ * run's directory) are left out; a cwd is trimmed. A gateway (split, join)
+ * runs nothing, so it is saved with a blank model, dispatch and script and no cwd or bindings,
+ * whatever the node kept while it was edited as another kind.
  */
 export function nodeToStep(node: StepNode): Step {
   if (isGateway(node.data.kind)) {
@@ -137,6 +140,7 @@ export function nodeToStep(node: StepNode): Step {
     return gatewayStep({ id: node.id, name, kind, position: roundedPosition(node) });
   }
   const { effort, ask, needs } = node.data;
+  const cwd = node.data.cwd.trim();
   const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
@@ -148,6 +152,7 @@ export function nodeToStep(node: StepNode): Step {
     ...(needs.length > 0 && { needs: [...needs] }),
     dispatch: node.data.dispatch,
     script: node.data.script,
+    ...(cwd && { cwd }),
     ...(Object.keys(bindings).length > 0 && { bindings }),
     position: roundedPosition(node),
   };

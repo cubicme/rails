@@ -968,6 +968,29 @@ describe('round 7: models instead of agents', () => {
     assert.equal(await migrateRun(withRunner, artifactsDir), withRunner);
     assert.equal(existsSync(artifactsDir), false, 'nothing written');
   });
+
+  it("keeps a step's working directory, its cwd binding and a record's directory: nothing is rewritten", async () => {
+    const wf = JSON.parse(JSON.stringify(migrateWorkflow(round6Workflow()))) as Workflow;
+    const inWorktree: Workflow = {
+      ...wf,
+      steps: wf.steps.map((s) => (s.id === 'build' ? { ...s, cwd: '/repo/wt-1' } : s.id === 'check' ? { ...s, bindings: { cwd: 'wt_2' } } : s)),
+    };
+    assert.equal(migrateWorkflow(inWorktree), inWorktree);
+
+    // A step still in the round-6 shape keeps them through its own migration.
+    const old = round6Workflow();
+    const build = old.steps.find((s) => s.id === 'build') as Record<string, unknown>;
+    Object.assign(build, { cwd: 'packages/app', bindings: { cwd: 'wt_1' } });
+    const migrated = stepOf(migrateWorkflow(old), 'build');
+    assert.deepEqual([migrated.model, migrated.cwd, migrated.bindings], ['gpt-6-astra', 'packages/app', { cwd: 'wt_1' }]);
+
+    const run = JSON.parse(JSON.stringify(await migrateRun({ ...v1Run(), workflow: round6Workflow() }, path.join(tmp, 'first')))) as Run;
+    const ranInWorktree: Run = { ...run, history: [{ ...run.history[0], cwd: '/repo/wt-1' }] };
+    assert.equal(await migrateRun(ranInWorktree, artifactsDir), ranInWorktree);
+    const fromRound6: Run = { ...run, workflow: { ...run.workflow, steps: old.steps as unknown as Workflow['steps'] } };
+    const rerun = await migrateRun(JSON.parse(JSON.stringify(fromRound6)), artifactsDir);
+    assert.equal(stepOf(rerun.workflow, 'build').cwd, 'packages/app');
+  });
 });
 
 describe('context personal: the step flag moves to the context', () => {

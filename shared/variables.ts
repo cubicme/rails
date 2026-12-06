@@ -17,6 +17,7 @@ export const BINDING_TYPES: Record<BindableStepField, VariableType> = {
   effort: 'effort',
   dispatch: 'string',
   script: 'string',
+  cwd: 'string',
 };
 
 /** A choice a select for a variable may offer. `group` is the provider label for models. */
@@ -40,17 +41,17 @@ export function isGateway(kind: StepKind): kind is GatewayKind {
 
 /**
  * The gateway as saved: it runs nothing, so it carries a blank model, dispatch and script and no
- * effort or needs, whatever the input held. Bindings are not added here; validation
- * reports a gateway that binds.
+ * effort or needs, whatever the input held. Bindings and a cwd are not added here;
+ * validation reports a gateway that binds or has a cwd.
  */
 export function gatewayStep({ id, name, kind, position }: Pick<Step, 'id' | 'name' | 'kind' | 'position'>): Step {
   return { id, name, kind, model: '', dispatch: '', script: '', position };
 }
 
-/** Fields a step of this kind reads: agent steps everything but script; script steps only script; gateways none. */
+/** Fields a step of this kind reads: agent steps everything but script; script steps script and cwd; gateways none. */
 export function bindableFields(kind: StepKind): BindableStepField[] {
   if (isGateway(kind)) return [];
-  return kind === 'script' ? ['script'] : ['model', 'effort', 'dispatch'];
+  return kind === 'script' ? ['script', 'cwd'] : ['model', 'effort', 'dispatch', 'cwd'];
 }
 
 /** Declared defaults as Vars. */
@@ -58,10 +59,13 @@ export function variableDefaults(defs: VariableDef[]): Vars {
   return Object.fromEntries(defs.map((def) => [def.name, def.default]));
 }
 
+/** Fields that an empty value unsets instead of setting to ''. */
+const UNSET_WHEN_EMPTY: ReadonlySet<BindableStepField> = new Set(['model', 'effort', 'cwd']);
+
 /**
  * Copy of `step` with each bound field replaced by vars[name] ('' when missing).
- * '' unsets model and effort: no effort is the harness default; no model fails validation at
- * dispatch, since an agent step needs one. Fields the kind ignores stay literal.
+ * '' unsets model, effort and cwd: no effort is the harness default; no cwd is the run's cwd; no
+ * model fails validation at dispatch, since an agent step needs one. Fields the kind ignores stay literal.
  * The result has no `bindings`: it is the step as it will be dispatched.
  */
 export function resolveStep(step: Step, vars: Vars): Step {
@@ -70,7 +74,7 @@ export function resolveStep(step: Step, vars: Vars): Step {
     const name = bindings?.[field];
     if (name === undefined) continue;
     const value = vars[name] ?? '';
-    if ((field === 'model' || field === 'effort') && value === '') delete (resolved as Partial<Step>)[field];
+    if (UNSET_WHEN_EMPTY.has(field) && value === '') delete (resolved as Partial<Step>)[field];
     else (resolved as Record<BindableStepField, string>)[field] = value;
   }
   return resolved;

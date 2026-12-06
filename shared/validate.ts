@@ -14,9 +14,10 @@
 // exists, the effort is one the model has, and every need is offered by a harness that runs the
 // model.
 //
-// Gateways run nothing, so only their edges are checked: a split takes two or more edges, all
-// `always`; a join has incoming edges from two or more steps and one `always` edge out, and is never
-// the initial step. Nested fan-out (a split inside a branch) is allowed and not checked further.
+// Gateways run nothing, so only their edges are checked (and that they bind nothing and have no
+// cwd): a split takes two or more edges, all `always`; a join has incoming edges from two or more
+// steps and one `always` edge out, and is never the initial step. Nested fan-out (a split inside a
+// branch) is allowed and not checked further.
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, STEP_KINDS, VARIABLE_TYPES } from './types';
 import type { BindableStepField, Context, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
@@ -204,6 +205,9 @@ interface StepProblem {
 function stepProblems(step: Step, label: string, catalog: Catalog, context?: Pick<Context, 'personal'>): StepProblem[] {
   const problems: StepProblem[] = [];
   if (isBlank(step.name)) problems.push({ text: `${label} has no name.` });
+  // Absent or blank is the run's cwd; whether the directory exists is only known at dispatch.
+  const cwd: unknown = step.cwd;
+  const cwdIsText = cwd === undefined || typeof cwd === 'string';
   if (step.kind === 'agent') {
     if (isBlank(step.dispatch)) {
       problems.push({ field: 'dispatch', text: `${label} has no dispatch; an agent step needs instructions.` });
@@ -211,13 +215,20 @@ function stepProblems(step: Step, label: string, catalog: Catalog, context?: Pic
     problems.push(...modelProblems(step, label, catalog, context));
     const ask: unknown = step.ask;
     if (ask !== undefined && typeof ask !== 'boolean') problems.push({ text: `${label} has an ask flag that is not true or false.` });
+    if (!cwdIsText) problems.push({ field: 'cwd', text: `${label} has a working directory (cwd) that is not text.` });
   } else if (step.kind === 'script') {
     // Model, effort, needs and ask are ignored for script steps, so they are not checked.
     if (isBlank(step.script)) {
       problems.push({ field: 'script', text: `${label} has no script; a script step needs bash source.` });
     }
-  } else if (!isGateway(step.kind)) {
+    if (!cwdIsText) problems.push({ field: 'cwd', text: `${label} has a working directory (cwd) that is not text.` });
+  } else if (isGateway(step.kind)) {
     // A gateway runs nothing: its model, dispatch and script are not read, so they are not checked.
+    // A cwd would look like it means something, so it is refused like a binding.
+    if (cwd !== undefined && !(typeof cwd === 'string' && cwd.trim() === '')) {
+      problems.push({ text: `${label} is a ${step.kind} and runs in no directory; remove its cwd.` });
+    }
+  } else {
     problems.push({ text: `${label} has unknown kind "${String(step.kind)}"; it must be ${joinOr([...STEP_KINDS])}.` });
   }
   return problems;
