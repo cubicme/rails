@@ -283,6 +283,8 @@ describe('engine start', () => {
         WF_ARTIFACTS_JSON: '[]',
         WF_VARS_JSON: JSON.stringify({ cwd: h.projectDir }),
         WF_VAR_CWD: h.projectDir,
+        WF_TOOLS_JSON: '[]',
+        WF_CALLS_JSON: '[]',
       },
       stepDir,
     });

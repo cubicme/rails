@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Runner } from '../shared/broker';
 import type { Request, Step, StepRecord } from '../shared/types';
-import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptContinuation, runnerRequest } from './continuation';
+import type { Continuation } from './continuation';
 import { runnerRecordOf } from './engine';
 import type { AgentInvocation } from './interfaces';
-import type { Continuation } from './requests';
 import { FakeBrokerClient, FakeHarnessAdapter } from './testing/fakes';
 
 const AT = '2026-10-21T10:00:00.000Z';
@@ -35,7 +35,7 @@ function asking(extra: Partial<StepRecord> = {}): StepRecord {
   };
 }
 
-function continuation(rec = asking()): Continuation {
+function continuation(rec = asking()): Extract<Continuation, { kind: 'answer' }> {
   const request: Request = {
     id: 'q1',
     runId: 'run1',
@@ -48,7 +48,7 @@ function continuation(rec = asking()): Continuation {
     createdAt: AT,
     answer: { option: 'broken', text: 'crashes on rotate', by: 'user', at: AT },
   };
-  return { request, answer: request.answer!, asking: rec };
+  return { kind: 'answer', request, answer: request.answer!, asking: rec };
 }
 
 const work = {};
@@ -226,9 +226,9 @@ describe('continuationEnv', () => {
   });
 });
 
-describe('promptAnswer', () => {
+describe('promptContinuation', () => {
   test('the request, its answer and where the asking step’s message is', () => {
     const c = continuation();
-    assert.deepEqual(promptAnswer(c), { request: c.request, answer: c.answer, askedAt: { stepIndex: 2, messageArtifact: '2-implement.md' } });
+    assert.deepEqual(promptContinuation(c), { answer: { request: c.request, answer: c.answer, askedAt: { stepIndex: 2, messageArtifact: '2-implement.md' } } });
   });
 });

@@ -265,10 +265,17 @@ export interface RunService {
   answer(requestId: string, input: AnswerInput): Promise<Run>;
   /** Same 404/409 as answer. Request cancelled; the run fails (failRun) with "request declined: <title>". */
   decline(requestId: string): Promise<Run>;
-  /** Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). */
+  /**
+   * Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). Never a
+   * request to the caller. A request of a child run carries topRun: the run a person started.
+   */
   requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
   /**
-   * One pass over all runs with status running or paused. Per run, in four stages:
+   * One pass over all runs with status running or paused, and child runs that wait. A child run
+   * first reads its caller from the store (calls.ts callerAction): it takes a step's ANSWER to its
+   * request to the caller, takes the workflow's release answer, or ends cancelled (its caller or call
+   * is gone, or the call was released to be cancelled or with no release answer). Then, per run, in
+   * four stages:
    *
    *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),
    *     in history order; the session is asked at most once per run per tick. Finishing:
@@ -363,7 +370,7 @@ export interface RunService {
    *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
    *      session, the new runner has the same harness and account, and cwd equals the directory the
    *      earlier attempt ran in (attemptCwd); else a fresh command.
-   *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
+   *    Continuation: prompt with `answer` (resumed: answer, open calls + protocol only); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
    *      Script continuations re-run the script with the extra env.
    *      Continuations count toward maxStepsPerRun.
@@ -375,10 +382,10 @@ export interface RunService {
    *      without `from` (the initial step, an entry saved before round 10): the last finished record.
    *      Every record keeps the entry's `from`.
    *
-   *  4. Settle: running while a record runs or an entry is pending (paused instead when
-   *     pauseRequested and nothing runs); waiting when only open requests are left; done when
-   *     nothing is left; failed 'stuck: join "<name>" waits for "<step>", ...' when a join still
-   *     waits for an incoming edge that never arrived.
+   *  4. Settle: running while a record runs, a call works or an entry is pending (paused instead
+   *     when pauseRequested and nothing runs or works); waiting when only open requests are left;
+   *     done when nothing is left; failed 'stuck: join "<name>" waits for "<step>", ...' when a join
+   *     still waits for an incoming edge that never arrived.
    *
    *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
    *     a decline, a stuck join, an error thrown in the tick): kill the session, as cancel does;

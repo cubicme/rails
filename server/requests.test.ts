@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Ask, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { continuationOf } from './continuation';
+import { answerRequest, cancelOpenRequests, declineRequest, openRequestOf, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -184,7 +185,7 @@ describe('continuationOf', () => {
     const { r, req } = waiting();
     answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT);
     const c = continuationOf(r, r.pending[0]);
-    assert.ok(c);
+    assert.ok(c && c.kind === 'answer');
     assert.equal(c.request, req);
     assert.equal(c.answer, req.answer);
     assert.equal(c.asking, r.history[0]);

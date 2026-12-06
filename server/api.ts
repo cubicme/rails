@@ -25,6 +25,7 @@ import type {
   WorkflowInput,
 } from '../shared/api';
 import type { Catalog } from '../shared/broker';
+import { workingCalls } from '../shared/calls';
 import { countedByModel } from '../shared/cost';
 import type {
   Capability,
@@ -573,11 +574,15 @@ function byName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name);
 }
 
-/** The running steps in history order, then the pending ones; an unknown pending step id shows as the id. */
+/**
+ * The running steps in history order, then the pending ones, then `in tool: <name>` per working call;
+ * an unknown pending step id shows as the id.
+ */
 function currentStepNames(run: Run): string[] {
   const running = run.history.filter((r) => r.status === 'running').map((r) => r.stepName);
   const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
-  return [...running, ...pending];
+  const tools = workingCalls(run).map((c) => `in tool: ${c.tool}`);
+  return [...running, ...pending, ...tools];
 }
 
 export function toRunSummary(run: Run): RunSummary {
@@ -593,6 +598,7 @@ export function toRunSummary(run: Run): RunSummary {
     currentStepNames: currentStepNames(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
     ...(open && { openRequest: { id: open.id, title: open.title } }),
+    ...(run.parent && { parentRunId: run.parent.runId }),
     ...(counted.length > 0 && { counted }),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,

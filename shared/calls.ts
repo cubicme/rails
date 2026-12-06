@@ -1,4 +1,4 @@
-import type { Call, Run, Tool, ToolView, Workflow } from './types';
+import type { Call, OpenCallView, Run, Tool, ToolView, Workflow } from './types';
 
 export const MAX_CALL_DEPTH = 3;
 
@@ -36,4 +36,21 @@ export function openCalls(run: Pick<Run, 'calls'>): Call[] {
 
 export function workingCalls(run: Pick<Run, 'calls'>): Call[] {
   return (run.calls ?? []).filter((c) => c.status === 'working');
+}
+
+export function openCallViews(run: Pick<Run, 'calls'>): OpenCallView[] {
+  return openCalls(run).flatMap((c): OpenCallView[] =>
+    c.result?.state === 'ready'
+      ? [
+          {
+            id: c.id,
+            tool: c.tool,
+            input: { ...c.input },
+            question: { title: c.result.question.title, options: [...c.result.question.options] },
+            outputs: { ...c.result.outputs },
+            ...(c.result.messageArtifact !== undefined ? { messageArtifact: c.result.messageArtifact } : {}),
+          },
+        ]
+      : [],
+  );
 }

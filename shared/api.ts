@@ -69,7 +69,10 @@ export interface RunSummary {
   workflowVersion: number;
   contextName: string;
   status: RunStatus;
-  /** The running steps in history order, then the pending ones in arrival order. Empty when the run has ended. */
+  /**
+   * The running steps in history order, then the pending ones in arrival order, then `in tool: <name>`
+   * for each call whose child works. Empty when the run has ended.
+   */
   currentStepNames: string[];
   stepsCompleted: number;
   /** The oldest open request of the run, when it has one. */
