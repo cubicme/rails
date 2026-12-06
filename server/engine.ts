@@ -267,7 +267,7 @@ export function createEngine(deps: EngineDeps): RunService {
     const resolved = resolveStep(findStep(run, stepId), run.current.vars);
     const step = pinned ? pinStep(resolved, pinned) : resolved;
     const catalog = step.kind === 'agent' ? await broker.catalog() : NO_CATALOG;
-    const problems = validateStep(step, catalog);
+    const problems = validateStep(step, catalog, run.context);
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
     }
@@ -682,7 +682,7 @@ export function createEngine(deps: EngineDeps): RunService {
 
     let runner: Runner | undefined;
     if (step.kind === 'agent') {
-      const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, pinned));
+      const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, run.context, pinned));
       if (assignment.kind === 'none') {
         takePending(run, entry);
         await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
@@ -975,6 +975,10 @@ export function createEngine(deps: EngineDeps): RunService {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
     const variables = startVariables(workflow, opts.variables ?? {}, catalog);
+    const contextProblems = validateWorkflow(workflow, catalog, variables, context);
+    if (contextProblems.length) {
+      throw new EngineError(409, `workflow ${workflow.name} cannot run in context ${context.name}: ${contextProblems.join(' ')}`, contextProblems);
+    }
     const initial = workflow.initialStepId;
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);

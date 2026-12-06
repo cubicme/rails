@@ -4,7 +4,7 @@
 // Request bodies go through two gates:
 //   1. shape: types and required fields, checked here -> 400 { error }
 //   2. rules: shared/validate.ts (validateWorkflow / validateContextInput) -> 400 { error, problems }
-// Workflows are checked against the broker's catalog (models, efforts, needs, personal accounts).
+// Workflows are checked against the broker's catalog (models, efforts, needs).
 // When the catalog cannot be read, the routes that need it answer 503 { error: 'broker unavailable: ...' }.
 // A workflow without agent steps and without model or effort variables never needs it (needsCatalog).
 // Run variable values are checked against the workflow by runs.start, whose 400 { error, problems }
@@ -171,12 +171,11 @@ function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problem
   return trimmed === '' ? undefined : trimmed;
 }
 
-/** Optional personal flag: absent or null is a work step. Only `true` is kept, so a work step never carries the key. */
-function optionalPersonal(raw: Json, at: string, problems: string[]): boolean | undefined {
+function optionalPersonal(raw: Json, problems: string[]): true | undefined {
   const value = raw.personal;
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'boolean') {
-    problems.push(`${at}.personal must be true or false`);
+    problems.push('personal must be true or false');
     return undefined;
   }
   return value ? true : undefined;
@@ -261,11 +260,13 @@ function parseContextInput(rawBody: unknown): ContextInput {
   if (typeof body.name !== 'string') problems.push('name must be a string');
   if (typeof body.cwd !== 'string') problems.push('cwd must be a string');
   if (body.text !== undefined && typeof body.text !== 'string') problems.push('text must be a string');
+  const personal = optionalPersonal(body, problems);
   failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     cwd: (body.cwd as string).trim(),
     text: (body.text as string | undefined) ?? '',
+    ...(personal && { personal }),
   };
 }
 
@@ -282,7 +283,6 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
-  const personal = optionalPersonal(raw, at, problems);
   const ask = optionalAsk(raw, at, problems);
   const needs = optionalNeeds(raw, at, problems);
   const bindings = optionalBindings(raw, at, problems);
@@ -305,7 +305,6 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
     kind,
     model: model ?? '',
     ...(effort !== undefined && { effort: effort as Effort }),
-    ...(personal !== undefined && { personal }),
     ...(ask === false && { ask }),
     ...(needs !== undefined && { needs }),
     dispatch: raw.dispatch as string,

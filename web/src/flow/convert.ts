@@ -23,7 +23,7 @@ export const STEP_NODE_TYPE = 'step';
 /**
  * Everything of a Step except id and position, which live on the React Flow node.
  * Model and effort are form values: '' means no model chosen yet, and the harness default effort.
- * Personal and needs are always present (false and [] when not set). Ask is always present: true
+ * Needs are always present ([] when not set). Ask is always present: true
  * unless the step was saved with `ask: false`. Bindings are always present
  * ({} when every field is literal); a blank variable name means unbound.
  */
@@ -32,7 +32,6 @@ export type StepNodeData = {
   kind: StepKind;
   model: string;
   effort: Effort | '';
-  personal: boolean;
   /** Ask for feedback: the step may end with an ASK line. */
   ask: boolean;
   needs: Capability[];
@@ -95,7 +94,6 @@ export function stepToNode(step: Step): StepNode {
       kind: step.kind,
       model: step.model ?? '',
       effort: step.effort ?? '',
-      personal: step.personal ?? false,
       ask: step.ask !== false,
       needs: [...(step.needs ?? [])],
       dispatch: step.dispatch,
@@ -128,7 +126,7 @@ export function workflowToFlow(workflow: Pick<Workflow, 'steps' | 'edges'>): Flo
 // ---------------------------------------------------------------------------
 
 /**
- * The saved step: a blank effort, a work step, a step that may ask and no needs are left out.
+ * The saved step: a blank effort, a step that may ask and no needs are left out.
  * A gateway (split, join)
  * runs nothing, so it is saved with a blank model, dispatch and script and no bindings, whatever the
  * node kept while it was edited as another kind.
@@ -138,7 +136,7 @@ export function nodeToStep(node: StepNode): Step {
     const { name, kind } = node.data;
     return gatewayStep({ id: node.id, name, kind, position: roundedPosition(node) });
   }
-  const { effort, personal, ask, needs } = node.data;
+  const { effort, ask, needs } = node.data;
   const bindings = boundFields(node.data.bindings);
   return {
     id: node.id,
@@ -146,7 +144,6 @@ export function nodeToStep(node: StepNode): Step {
     kind: node.data.kind,
     model: node.data.model.trim(),
     ...(effort && { effort }),
-    ...(personal && { personal: true }),
     ...(!ask && { ask: false }),
     ...(needs.length > 0 && { needs: [...needs] }),
     dispatch: node.data.dispatch,

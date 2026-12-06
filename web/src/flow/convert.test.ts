@@ -33,7 +33,7 @@ const workflow: Workflow = {
   initialStepId: 'a',
   variables: [{ name: 'impl_effort', type: 'effort', default: 'high', description: 'How hard to think' }],
   steps: [
-    { id: 'a', name: 'Implement', kind: 'agent', model: 'opus', effort: 'max', personal: true, needs: ['interactive'], dispatch: 'do it', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
+    { id: 'a', name: 'Implement', kind: 'agent', model: 'opus', effort: 'max', needs: ['interactive'], dispatch: 'do it', script: '', bindings: { effort: 'impl_effort' }, position: { x: 0, y: 0 } },
     { id: 'b', name: 'Review', kind: 'agent', model: 'gpt-6-astra', dispatch: 'review', script: '', position: { x: 10.4, y: 200.6 } },
     { id: 'c', name: 'Test', kind: 'script', model: '', dispatch: '', script: 'npm test', position: { x: 0, y: 400 } },
   ],
@@ -135,7 +135,7 @@ test('every new edge of a split is always; an agent source still gets an outcome
 
 test('a gateway node is saved with a blank model, dispatch and script and no bindings, whatever it kept while edited', () => {
   const node = stepToNode({
-    id: 'g', name: 'Split', kind: 'agent', model: 'opus', effort: 'max', personal: true, needs: ['interactive'],
+    id: 'g', name: 'Split', kind: 'agent', model: 'opus', effort: 'max', needs: ['interactive'],
     dispatch: 'Do it.', script: 'echo', bindings: { model: 'm' }, position: { x: 1.4, y: 2.6 },
   });
   for (const kind of ['split', 'join'] as const) {
@@ -171,18 +171,17 @@ test('changing the model keeps the effort only when the new model has it', () =>
   assert.deepEqual(changeModel({ ...opus, effort: 'low' }, 'unknown', CATALOG), { model: 'unknown', effort: '' }, 'an unknown model has no efforts');
 });
 
-test('personal and needs are form values; a work step without needs saves neither', () => {
+test('needs are a form value; a step without needs saves none', () => {
   const { nodes, edges } = workflowToFlow(workflow);
-  assert.deepEqual(nodes.map((n) => [n.data.personal, n.data.needs]), [[true, ['interactive']], [false, []], [false, []]]);
+  assert.deepEqual(nodes.map((n) => n.data.needs), [['interactive'], [], []]);
 
-  const flipped = updateNodeData(updateNodeData(nodes, 'a', { personal: false, needs: [] }), 'b', { personal: true, needs: ['skill:review'] });
+  const flipped = updateNodeData(updateNodeData(nodes, 'a', { needs: [] }), 'b', { needs: ['skill:review'] });
   const [a, b] = flowToWorkflowInput({ name: 'x', initialStepId: 'a', variables: [], nodes: flipped, edges }).steps;
-  assert.ok(!('personal' in a) && !('needs' in a));
-  assert.equal(b.personal, true);
+  assert.ok(!('needs' in a));
   assert.deepEqual(b.needs, ['skill:review']);
 
   const fresh = newStepNode('n', { x: 0, y: 0 }, []);
-  assert.deepEqual([fresh.data.personal, fresh.data.needs], [false, []]);
+  assert.deepEqual(fresh.data.needs, []);
 });
 
 test('ask for feedback is a form value, on unless the step was saved with ask: false; only false is saved', () => {

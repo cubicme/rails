@@ -954,7 +954,7 @@ describe('round 7: models instead of agents', () => {
     assert.equal(migrateWorkflow(wf), wf);
     const fresh: Workflow = {
       ...wf,
-      steps: [{ id: 'a', name: 'A', kind: 'agent', model: '', effort: 'low', personal: true, needs: ['interactive'], dispatch: 'Go', script: '', position: { x: 0, y: 0 } }],
+      steps: [{ id: 'a', name: 'A', kind: 'agent', model: '', effort: 'low', needs: ['interactive'], dispatch: 'Go', script: '', position: { x: 0, y: 0 } }],
     };
     assert.equal(migrateWorkflow(fresh), fresh);
 
@@ -967,5 +967,62 @@ describe('round 7: models instead of agents', () => {
     };
     assert.equal(await migrateRun(withRunner, artifactsDir), withRunner);
     assert.equal(existsSync(artifactsDir), false, 'nothing written');
+  });
+});
+
+describe('context personal: the step flag moves to the context', () => {
+  function stepFlagWorkflow() {
+    return {
+      id: 'wp',
+      name: 'Home project',
+      version: 3,
+      initialStepId: 'plan',
+      variables: [{ name: 'planner', type: 'model', default: '' }],
+      steps: [
+        { id: 'plan', name: 'Plan', kind: 'agent', model: 'fable', personal: true, dispatch: 'Plan it', script: '', bindings: { model: 'planner' }, position: { x: 0, y: 0 } },
+        { id: 'build', name: 'Build', kind: 'agent', model: 'gpt-6-astra', dispatch: 'Build it', script: '', position: { x: 100, y: 0 } },
+      ],
+      edges: [{ id: 'e1', from: 'plan', to: 'build', rule: { kind: 'always' } }],
+      createdAt: T(0),
+      updatedAt: T(1),
+    };
+  }
+
+  async function modernRun(): Promise<Run> {
+    return JSON.parse(JSON.stringify(await migrateRun(v1Run(), path.join(tmp, 'first')))) as Run;
+  }
+
+  it('a stored workflow loses the flag and keeps its blank model-variable default; a second migration changes nothing', () => {
+    const raw = stepFlagWorkflow();
+    const before = structuredClone(raw);
+    const { personal: _personal, ...plan } = raw.steps[0];
+    const wf = migrateWorkflow(raw);
+    assert.deepEqual(wf, { ...raw, steps: [plan, raw.steps[1]] });
+    assert.equal(wf.variables[0].default, '', 'the start form still asks for the planner');
+    assert.equal(migrateWorkflow(wf), wf);
+    assert.deepEqual(raw, before, 'input not mutated');
+
+    const { variables: _variables, ...older } = raw;
+    assert.deepEqual(migrateWorkflow(older), { ...older, variables: [], steps: [plan, raw.steps[1]] });
+  });
+
+  it('a run saved with a personal step only loses the flag: it stays a work run, and a second migration changes nothing', async () => {
+    const base = await modernRun();
+    const raw = { ...base, workflow: stepFlagWorkflow() };
+    const before = structuredClone(raw);
+    const run = await migrateRun(raw, artifactsDir);
+    assert.ok(run.workflow.steps.every((s) => !('personal' in s)), JSON.stringify(run.workflow.steps));
+    assert.deepEqual(run.context, base.context, 'Plan now runs as a work step');
+    assert.deepEqual(run, { ...base, workflow: migrateWorkflow(stepFlagWorkflow()) }, 'the steps lose the flag and nothing else changes');
+    assert.equal(await migrateRun(run, artifactsDir), run, 'a second migration changes nothing');
+    assert.deepEqual(raw, before, 'input not mutated');
+  });
+
+  it('a run without a personal step is returned as it is', async () => {
+    const base = await modernRun();
+    const [flagged, build] = stepFlagWorkflow().steps;
+    const { personal: _personal, ...plan } = flagged;
+    const work = { ...base, workflow: { ...stepFlagWorkflow(), steps: [plan, build] } };
+    assert.equal(await migrateRun(work, artifactsDir), work);
   });
 });

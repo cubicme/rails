@@ -40,7 +40,7 @@ export function isGateway(kind: StepKind): kind is GatewayKind {
 
 /**
  * The gateway as saved: it runs nothing, so it carries a blank model, dispatch and script and no
- * effort, personal or needs, whatever the input held. Bindings are not added here; validation
+ * effort or needs, whatever the input held. Bindings are not added here; validation
  * reports a gateway that binds.
  */
 export function gatewayStep({ id, name, kind, position }: Pick<Step, 'id' | 'name' | 'kind' | 'position'>): Step {

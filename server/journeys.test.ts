@@ -223,8 +223,8 @@ async function app(
     await writeFile(path.join(stepDir, 'exit'), `${opts.exitCode ?? 0}\n`);
   }
 
-  async function createProject(): Promise<Context> {
-    const res = await call<Context>('POST', '/contexts', { name: 'Project', cwd: projectDir, text: 'A web app.' });
+  async function createProject(extra: Record<string, unknown> = {}): Promise<Context> {
+    const res = await call<Context>('POST', '/contexts', { name: 'Project', cwd: projectDir, text: 'A web app.', ...extra });
     assert.equal(res.status, 201, res.text);
     return res.body;
   }
@@ -436,6 +436,28 @@ test('journey: when the work login is out, a work step runs on the personal logi
   const runner = running.history[0].runner;
   assert.deepEqual([runner?.harness, runner?.account, runner?.model, runner?.effort], ['claude', 'claude-personal', 'opus', 'high']);
   assert.match(runner?.reason ?? '', /work accounts exhausted/);
+});
+
+test('journey: in a personal context an opus step runs on the personal login while the work login has room, and gets no runner once the personal login is out', async (t) => {
+  const { broker, settle, dispatched, ended, launch, createProject, saveWorkflow, startRun } = await app(t);
+  const context = await createProject({ personal: true });
+  assert.equal(context.personal, true);
+  const saved = await saveWorkflow({ name: 'Review', initialStepId: 'review', steps: [step('review', { effort: 'high' })], edges: [] });
+
+  const run = await startRun(saved, context);
+  const running = await settle(run.id, dispatched(0), 'the review is dispatched');
+  const runner = running.history[0].runner;
+  assert.deepEqual([runner?.harness, runner?.account, runner?.model, runner?.effort], ['claude', 'claude-personal', 'opus', 'high']);
+  const personal = broker.config.accounts.find((a) => a.id === 'claude-personal');
+  assert.ok(personal?.env.CLAUDE_CONFIG_DIR, 'sanity: the personal login has a config dir');
+  assert.ok(launch(run.id, 0).command.split('\n').includes(`export CLAUDE_CONFIG_DIR='${personal.env.CLAUDE_CONFIG_DIR}'`));
+
+  broker.usage.exhaust('claude-personal');
+  const failed = await settle((await startRun(saved, context)).id, ended, 'the second run ends');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.history[0].runner, undefined, 'it never lands on claude-work');
+  assert.match(failed.error ?? '', /^no runner: .*personal/);
+  assert.ok(!wasLaunched(launch, failed.id, 0), 'nothing ran for the step without a runner');
 });
 
 test('journey: a fable step whose logins are out of their Fable week takes its error edge, while opus runs on the same logins', async (t) => {
