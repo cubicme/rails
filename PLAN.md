@@ -2182,3 +2182,19 @@ open the final draft MR `feat/parallel-steps` -> `main`. Before the merge is pul
 Nested fan-out is allowed at runtime but not validated. No rework or resume-at-step. No done checks
 (targets). No per-branch artifact folders. No auto layout in the editor. No per-window kill in the executor. No
 re-registration of an artifact a later step appends to (a shared ledger keeps its first entry in the list).
+
+## Tools and calls
+
+A step can call a tool: a workflow its run's context lists. The call starts a child run; the step
+continues with its result.
+
+- `shared/calls.ts` (pure, server and web): `MAX_CALL_DEPTH`, `findTool`, `lineage`, `callableTools`,
+  `toolView`, `openCalls`, `workingCalls`, `openCallViews`.
+- `server/calls.ts` (pure over Run, like requests.ts): `makeCall`, `answerCall`, `deliver`, `childOutcome`,
+  `releaseCalls`, `callerAction`.
+- `server/continuation.ts` owns `continuationOf`; the continuation is a union of an answer and a call result.
+- `server/engine.ts`: `syncCalls` (calling side, in `advance`), `syncCaller` (child side, in `tickRun`),
+  `endRun` releases open calls. Each run writes only its own record.
+- `server/fsm.ts`: `CALL` and `ANSWER` lines; the `# Tools`, `# Open calls`, `# Call result` and
+  `# Your caller` prompt sections.
+
