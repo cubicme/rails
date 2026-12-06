@@ -5,7 +5,7 @@
 //
 // Contexts
 //   GET    /contexts                      -> Context[]
-//   POST   /contexts        ContextInput  -> Context
+//   POST   /contexts        ContextInput  -> Context            (400 with problems; tools name stored workflows)
 //   PUT    /contexts/:id    ContextInput  -> Context
 //   DELETE /contexts/:id                  -> 204
 //
@@ -35,7 +35,8 @@
 // Requests (what waiting runs ask for; the inbox)
 //   GET    /runs/:id/requests/:requestId/review          -> redirect to the current local Inbox thread URL
 //   GET    /requests?status=open|answered|all            -> RequestSummary[]  (newest first; default open;
-//                                                                              all includes cancelled)
+//                                                                              all includes cancelled; never a
+//                                                                              request addressed to a caller)
 //   POST   /requests/:id/answer    AnswerInput           -> Run   (400 bad option or text; 404 unknown;
 //                                                                 409 not open or run not waiting)
 //   POST   /requests/:id/decline                         -> Run   (fails the run; 404, 409 as above)
@@ -45,9 +46,12 @@
 import type { ModelTokens } from './broker';
 import type { Context, Request, Run, RunStatus, Workflow } from './types';
 
-export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text' | 'personal'>;
+export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text' | 'personal' | 'tools'>;
 
-export type WorkflowInput = Pick<Workflow, 'name' | 'initialStepId' | 'steps' | 'edges' | 'variables'>;
+export type WorkflowInput = Pick<
+  Workflow,
+  'name' | 'initialStepId' | 'steps' | 'edges' | 'variables' | 'description' | 'outputs' | 'release'
+>;
 
 export interface StartRunInput {
   workflowId: string;
@@ -70,6 +74,8 @@ export interface RunSummary {
   stepsCompleted: number;
   /** The oldest open request of the run, when it has one. */
   openRequest?: { id: string; title: string };
+  /** The run whose step called this run as a tool. Absent on a run a person started. */
+  parentRunId?: string;
   /** The run's counted tokens per model: succeeded attempts with counts (shared/cost.ts countedByModel). Absent when none. */
   counted?: ModelTokens[];
   createdAt: string;
@@ -86,6 +92,8 @@ export interface RequestSummary {
   runStatus: RunStatus;
   /** The asking step's final message, when written. */
   messageArtifact?: string;
+  /** Set when the request comes from a child run: the run a person started, at the top of the call chain. */
+  topRun?: { id: string; workflowName: string };
 }
 
 /**

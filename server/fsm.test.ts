@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
-import type { Answer, Artifact, Edge, EdgeRule, Prompt, Protocol, Report, Request, RunContext, Step, Workflow } from '../shared/types';
+import type { Answer, Artifact, CallResult, Edge, EdgeRule, OpenCallView, Prompt, Protocol, Report, Request, RunContext, Step, ToolView, Workflow } from '../shared/types';
 import { createFsm } from './fsm';
 import type { PromptInput } from './interfaces';
 
@@ -754,5 +754,156 @@ describe('transition', () => {
   test('rule order: the error edge beats a matching outcome when the exit is non-zero', () => {
     const w = wf([['a', 'b', out('approved')], ['a', 'c', error]]);
     assert.deepEqual(fsm.transition(w, 'a', exit(3, 'approved')), to('c', 'e1'));
+  });
+});
+
+describe('tools and calls', () => {
+  const parse = (output: string, p: Protocol = protocol(['approved', 'changes'])) => fsm.parseReport(output, p);
+
+  const tool: ToolView = {
+    name: 'run app',
+    description: 'Starts the app and holds while you test it.',
+    inputs: [
+      { name: 'platform', type: 'enum', default: 'ios', options: ['ios', 'android'], description: 'where to run it' },
+      { name: 'port', type: 'string', default: '' },
+    ],
+    outputs: [{ name: 'url', description: 'where the app listens' }],
+  };
+  const open: OpenCallView = {
+    id: 'c1',
+    tool: 'run app',
+    input: { platform: 'ios' },
+    question: { title: 'Stop the app?', options: ['stop'] },
+    outputs: { url: 'http://localhost:9999' },
+    messageArtifact: '0-run.md',
+  };
+  const ready: CallResult = {
+    state: 'ready',
+    requestId: 'q9',
+    question: { title: 'Stop the app?', options: ['stop'] },
+    outputs: { url: 'http://localhost:9999' },
+    messageArtifact: '1-run-app.result.md',
+    at: now,
+  };
+  const result = (r: CallResult, how: 'called' | 'answered' = 'called'): NonNullable<PromptInput['result']> => ({
+    call: { id: 'c1', tool: 'run app' },
+    result: r,
+    how,
+    askedAt: { stepIndex: 1, stepName: 'Build', messageArtifact: '1-build.md' },
+  });
+
+  test('CALL is read with its input, values as text; OUTCOME stays next to it', () => {
+    assert.deepEqual(parse('Starting.\nOUTCOME: approved\nCALL: {"tool": " run app ", "input": {"port": 8080, "flags": {"a": 1}}}'), {
+      outcome: 'approved',
+      vars: {},
+      call: { ok: true, tool: 'run app', input: { port: '8080', flags: '{"a":1}' } },
+    });
+    assert.deepEqual(parse('CALL: {"tool": "echo"}').call, { ok: true, tool: 'echo', input: {} });
+  });
+
+  test('a CALL line that cannot be read is kept as not ok with its reason', () => {
+    assert.deepEqual(parse('CALL: {not json}').call?.ok, false);
+    assert.match((parse('CALL: echo').call as { problem: string }).problem, /not a one-line JSON object/);
+    assert.match((parse('CALL: {"tool": "  "}').call as { problem: string }).problem, /names no tool/);
+    assert.deepEqual(parse('CALL: {"tool": "echo", "input": ["a"]}').call, { ok: false, tool: 'echo', problem: 'the CALL line\'s "input" must be a JSON object' });
+  });
+
+  test('ANSWER is read with option and text; a blank option is none and absent text is empty', () => {
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": "stop", "text": "done testing"}').answer, { ok: true, call: 'c1', option: 'stop', text: 'done testing' });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": " "}').answer, { ok: true, call: 'c1', text: '' });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": 3}').answer?.ok, false);
+    assert.match((parse('ANSWER: {"option": "stop"}').answer as { problem: string }).problem, /names no call/);
+  });
+
+  test('CALL and ANSWER count only in the closing block', () => {
+    assert.deepEqual(parse('CALL: {"tool": "echo"}\nThen I wait.'), { vars: {} });
+    assert.deepEqual(parse('- ANSWER: {"call": "c1"} is how to answer.\nMore prose.'), { vars: {} });
+    assert.equal(parse('Done.\n\nCALL: {"tool": "echo"}\n\nVARS: {"a": "1"}\n').call?.ok, true);
+  });
+
+  test('of ASK, CALL and ANSWER the last one wins and the others are dropped', () => {
+    const r = parse('ASK: Ready?\nCALL: {"tool": "echo"}');
+    assert.equal(r.ask, undefined);
+    assert.equal(r.call?.ok, true);
+    const r2 = parse('CALL: {"tool": "echo"}\nANSWER: {"call": "c1", "text": "go"}\nASK: Ready?');
+    assert.deepEqual([r2.call, r2.answer, r2.ask?.title], [undefined, undefined, 'Ready?']);
+    const r3 = parse('ASK: Ready?\nANSWER: {"call": "c1", "text": "go"}');
+    assert.deepEqual([r3.ask, r3.answer?.ok], [undefined, true]);
+  });
+
+  test('a step that may not ask still calls and answers; its ASK line never wins', () => {
+    const p: Protocol = { ...protocol([]), ask: false };
+    assert.equal(parse('CALL: {"tool": "echo"}', p).call?.ok, true);
+    assert.equal(parse('ANSWER: {"call": "c1", "text": "go"}', p).answer?.ok, true);
+    const r = parse('CALL: {"tool": "echo"}\nASK: Ready?', p);
+    assert.deepEqual([r.call?.ok, r.ask], [true, undefined]);
+  });
+
+  test('composePrompt: tools, open calls and caller sit after the continuation and before the variables', () => {
+    const p = fsm.composePrompt(
+      input({
+        context: ctx({ vars: { cwd: '/repo', a: '1' } }),
+        result: result({ state: 'done', outputs: {}, at: now }),
+        tools: [tool],
+        calls: [open],
+        caller: true,
+      }),
+    );
+    assert.deepEqual(kinds(p), ['project', 'task', 'result', 'tools', 'calls', 'askCaller', 'variables', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ tools: [], calls: [] }))), ['project', 'task', 'protocol']);
+  });
+
+  test('a resumed continuation gets the result or answer, the open calls and how to finish only', () => {
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, tools: [tool], calls: [open], caller: true }))), ['result', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered(), resumed: true, tools: [tool], calls: [open] }))), ['answer', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true }))), ['result', 'protocol']);
+  });
+
+  test('# Tools lists each tool with its inputs (type, options, default, description), outputs and how to call', () => {
+    const text = section(fsm.renderPrompt(fsm.composePrompt(input({ tools: [tool, { name: 'echo', description: '', inputs: [], outputs: [] }] }))), 'Tools');
+    assert.match(text, /^## run app\nStarts the app and holds while you test it\.\n/m);
+    assert.match(text, /^- platform \(enum: ios, android, default ios\): where to run it$/m);
+    assert.match(text, /^- port \(string, default empty\)$/m);
+    assert.match(text, /^Returns: url: where the app listens$/m);
+    assert.match(text, /^## echo\n\(no description\)\n\nInputs you may set: none\.\nReturns: nothing$/m);
+    assert.match(text, /^CALL: \{"tool": "<name>", "input": \{"<input>": "<value>"\}\}$/m);
+    assert.match(text, /- failed: the tool failed, or the call was refused/);
+    assert.match(text, /- ready: the tool holds and asks you a question/);
+  });
+
+  test('# Open calls names each call, its question, options, outputs and message, and how to answer', () => {
+    const text = section(fsm.renderPrompt(fsm.composePrompt(input({ calls: [open] }))), 'Open calls');
+    assert.ok(
+      text.includes(
+        `- Call c1, tool "run app", input {"platform":"ios"}. Asks: Stop the app?. Options: \`stop\`. Outputs: url=http://localhost:9999. Message: artifact 0-run.md at ${join(DIR, '0-run.md')}.`,
+      ),
+      text,
+    );
+    assert.match(text, /^ANSWER: \{"call": "<call id>", "option": "<one of the options>", "text": "<optional text>"\}$/m);
+  });
+
+  test('# Call result for each state', () => {
+    const render = (r: CallResult, how: 'called' | 'answered' = 'called') =>
+      section(fsm.renderPrompt(fsm.composePrompt(input({ result: result(r, how) }))), 'Call result');
+    const done = render({ state: 'done', outputs: { reply: 'hi back' }, messageArtifact: '1-echo.result.md', at: now });
+    assert.match(done, /You continue step 1 "Build", which called tool "run app" \(call c1\)\./);
+    assert.match(done, /^State: done$/m);
+    assert.match(done, /^Outputs: reply=hi back$/m);
+    assert.match(done, /^Message: artifact 1-echo\.result\.md at .*\(the tool's final message\)$/m);
+    const failed = render({ state: 'failed', error: 'no tool is called "nope"', outputs: {}, at: now });
+    assert.match(failed, /^State: failed$/m);
+    assert.match(failed, /^Outputs: none$/m);
+    assert.match(failed, /^Reason: no tool is called "nope"$/m);
+    const held = render(ready, 'answered');
+    assert.match(held, /which answered call c1 of tool "run app"\./);
+    assert.match(held, /^Question: Stop the app\?$/m);
+    assert.match(held, /^Options: `stop`$/m);
+    assert.match(held, /The call stays open/);
+  });
+
+  test('# Your caller says how to ask the calling step', () => {
+    const text = section(fsm.renderPrompt(fsm.composePrompt(input({ caller: true }))), 'Your caller');
+    assert.match(text, /"to": "caller"/);
+    assert.match(text, /A plain ASK goes to the person's inbox\./);
   });
 });

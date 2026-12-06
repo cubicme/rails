@@ -32,16 +32,18 @@ import type {
   Edge,
   EdgeRule,
   Effort,
+  OutputDef,
   Run,
   Step,
   StepBindings,
   StepKind,
   StepRecord,
+  Tool,
   VariableDef,
   VariableType,
   Workflow,
 } from '../shared/types';
-import { validateContextInput, validateWorkflow } from '../shared/validate';
+import { toolProblems, validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
 import type { ReviewInbox } from './plannotator';
 import { needsCatalog, NO_CATALOG } from './engine';
@@ -276,6 +278,41 @@ function parseVariable(raw: unknown, at: string, problems: string[]): VariableDe
   };
 }
 
+function stringRecord(value: unknown, at: string, problems: string[]): Record<string, string> | undefined {
+  if (!isObject(value) || Object.values(value).some((v) => typeof v !== 'string')) {
+    problems.push(`${at} must be an object of strings`);
+    return undefined;
+  }
+  return { ...(value as Record<string, string>) };
+}
+
+function parseTool(raw: unknown, at: string, problems: string[]): Tool | undefined {
+  if (!isObject(raw)) {
+    problems.push(`${at} must be an object`);
+    return undefined;
+  }
+  const before = problems.length;
+  if (typeof raw.name !== 'string') problems.push(`${at}.name must be a string`);
+  if (typeof raw.workflowId !== 'string') problems.push(`${at}.workflowId must be a string`);
+  const fixed = raw.fixed === undefined ? {} : stringRecord(raw.fixed, `${at}.fixed`, problems);
+  if (problems.length > before || !fixed) return undefined;
+  return { name: (raw.name as string).trim(), workflowId: raw.workflowId as string, fixed };
+}
+
+function optionalTools(raw: Json, problems: string[]): Tool[] | undefined {
+  if (raw.tools === undefined) return undefined;
+  if (!Array.isArray(raw.tools)) {
+    problems.push('tools must be an array');
+    return undefined;
+  }
+  const tools: Tool[] = [];
+  raw.tools.forEach((item: unknown, i: number) => {
+    const tool = parseTool(item, `tools[${i}]`, problems);
+    if (tool) tools.push(tool);
+  });
+  return tools.length > 0 ? tools : undefined;
+}
+
 function parseContextInput(rawBody: unknown): ContextInput {
   const body = requireObjectBody(rawBody);
   const problems: string[] = [];
@@ -283,13 +320,44 @@ function parseContextInput(rawBody: unknown): ContextInput {
   if (typeof body.cwd !== 'string') problems.push('cwd must be a string');
   if (body.text !== undefined && typeof body.text !== 'string') problems.push('text must be a string');
   const personal = optionalPersonal(body, problems);
+  const tools = optionalTools(body, problems);
   failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     cwd: (body.cwd as string).trim(),
     text: (body.text as string | undefined) ?? '',
     ...(personal && { personal }),
+    ...(tools && { tools }),
   };
+}
+
+function optionalText(raw: Json, key: 'description' | 'release', problems: string[]): string | undefined {
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    problems.push(`${key} must be a string`);
+    return undefined;
+  }
+  return value.trim() || undefined;
+}
+
+function optionalOutputs(raw: Json, problems: string[]): OutputDef[] | undefined {
+  if (raw.outputs === undefined) return undefined;
+  if (!Array.isArray(raw.outputs)) {
+    problems.push('outputs must be an array');
+    return undefined;
+  }
+  const outputs: OutputDef[] = [];
+  raw.outputs.forEach((item: unknown, i: number) => {
+    if (!isObject(item)) return void problems.push(`outputs[${i}] must be an object`);
+    if (typeof item.name !== 'string') return void problems.push(`outputs[${i}].name must be a string`);
+    if (item.description !== undefined && typeof item.description !== 'string') {
+      return void problems.push(`outputs[${i}].description must be a string`);
+    }
+    const description = (item.description as string | undefined)?.trim();
+    outputs.push({ name: item.name.trim(), ...(description && { description }) });
+  });
+  return outputs.length > 0 ? outputs : undefined;
 }
 
 function parseStep(raw: unknown, at: string, problems: string[]): Step | undefined {
@@ -406,6 +474,9 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
   if (initial !== undefined && initial !== null && typeof initial !== 'string') {
     problems.push('initialStepId must be null or a step id');
   }
+  const description = optionalText(body, 'description', problems);
+  const outputs = optionalOutputs(body, problems);
+  const release = optionalText(body, 'release', problems);
 
   failIfMalformed(problems);
   return {
@@ -414,6 +485,9 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
     variables,
     steps,
     edges,
+    ...(description && { description }),
+    ...(outputs && { outputs }),
+    ...(release && { release }),
   };
 }
 
@@ -534,9 +608,11 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   const router = express.Router();
   const now = () => new Date().toISOString();
 
-  function contextInput(body: unknown): ContextInput {
+  async function contextInput(body: unknown): Promise<ContextInput> {
     const input = parseContextInput(body);
-    failIfInvalid(validateContextInput(input), 'Context');
+    const problems = validateContextInput(input);
+    if (input.tools) problems.push(...toolProblems(input.tools, await store.workflows.list()));
+    failIfInvalid(problems, 'Context');
     return input;
   }
 
@@ -568,7 +644,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   }));
 
   router.post('/contexts', wrap(async (req, res) => {
-    const input = contextInput(req.body);
+    const input = await contextInput(req.body);
     const at = now();
     const context: Context = { id: randomUUID(), ...input, createdAt: at, updatedAt: at };
     await store.contexts.put(context);
@@ -577,7 +653,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.put('/contexts/:id', wrap(async (req, res) => {
     const existing = await mustGet(store.contexts, req.params.id, 'Context');
-    const input = contextInput(req.body);
+    const input = await contextInput(req.body);
     const context: Context = { ...input, id: existing.id, createdAt: existing.createdAt, updatedAt: now() };
     await store.contexts.put(context);
     res.json(context);
@@ -634,6 +710,9 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
       variables: structuredClone(source.variables),
       steps: structuredClone(source.steps),
       edges: structuredClone(source.edges),
+      ...(source.description !== undefined && { description: source.description }),
+      ...(source.outputs !== undefined && { outputs: structuredClone(source.outputs) }),
+      ...(source.release !== undefined && { release: source.release }),
       createdAt: at,
       updatedAt: at,
     };

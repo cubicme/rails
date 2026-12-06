@@ -16,7 +16,10 @@ import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerReq
 import type {
   AgentFailure,
   Answer,
+  CallerRef,
+  CallResult,
   Context,
+  OpenCallView,
   Prompt,
   Protocol,
   Report,
@@ -24,6 +27,7 @@ import type {
   Run,
   RunContext,
   Step,
+  ToolView,
   Workflow,
 } from '../shared/types';
 
@@ -135,8 +139,17 @@ export interface PromptInput {
   previous?: { stepName: string; outcome?: string; messageArtifact: string };
   /** Set on a continuation: the answered request and where the asking step's message is. */
   answer?: { request: Request; answer: Answer; askedAt: { stepIndex: number; messageArtifact: string } };
-  /** With `answer`: the agent resumes the asking session, so the prompt carries only answer + protocol. */
+  result?: {
+    call: { id: string; tool: string };
+    result: CallResult;
+    how: 'called' | 'answered';
+    askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
+  };
+  /** With `answer` or `result`: the agent resumes the earlier session, so the prompt carries only that section, open calls and protocol. */
   resumed?: boolean;
+  tools?: ToolView[];
+  calls?: OpenCallView[];
+  caller?: boolean;
 }
 
 export type Transition =
@@ -154,9 +167,10 @@ export interface Fsm {
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
    * Sections, in order: project (project.text, project.cwd), request (omitted when blank),
-   * task, previous (omitted for the first step), answer (continuations only), variables
-   * (omitted when empty), artifacts (omitted when empty), protocol.
-   * A resumed continuation (answer and resumed) gets only answer and protocol.
+   * task, previous (omitted for the first step), answer or result (continuations only), tools,
+   * calls (each omitted when empty), caller (child runs only), variables (omitted when empty),
+   * artifacts (omitted when empty), protocol.
+   * A resumed continuation (answer or result, and resumed) gets only that section, calls and protocol.
    */
   composePrompt(input: PromptInput): Prompt;
   /**
@@ -210,6 +224,7 @@ export interface StartRunOptions {
   request: string;
   /** Values for the workflow's variables by name; missing ones take their default. */
   variables?: Record<string, string>;
+  parent?: CallerRef;
 }
 
 export interface RunService {

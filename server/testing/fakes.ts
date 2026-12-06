@@ -26,7 +26,9 @@ import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
 import type {
   AgentFailure,
+  AnswerLine,
   Ask,
+  CallLine,
   Context,
   Prompt,
   PromptSection,
@@ -194,6 +196,10 @@ const HEADINGS: Record<PromptSection['kind'], string> = {
   task: 'Task',
   previous: 'Previous step',
   answer: 'Answer',
+  result: 'Call result',
+  tools: 'Tools',
+  calls: 'Open calls',
+  askCaller: 'Your caller',
   variables: 'Variables',
   artifacts: 'Artifacts',
   protocol: 'How to finish',
@@ -217,6 +223,21 @@ function renderSection(s: PromptSection): string {
         ...(s.answer.option !== undefined ? [`Chosen option: ${s.answer.option}`] : []),
         `Answer: ${s.answer.text || '(no text)'}`,
       ].join('\n');
+    case 'result':
+      return [
+        `Continues step ${s.askedAt.stepIndex} "${s.askedAt.stepName}" (${s.how} call ${s.call.id} of tool "${s.call.tool}")`,
+        `State: ${s.result.state}`,
+        `Outputs: ${JSON.stringify(s.result.outputs)}`,
+        ...(s.result.state === 'failed' ? [`Reason: ${s.result.error}`] : []),
+        ...(s.result.state === 'ready' ? [`Question: ${s.result.question.title}`] : []),
+        ...(s.result.messageArtifact ? [`Message: ${s.result.messageArtifact}`] : []),
+      ].join('\n');
+    case 'tools':
+      return s.tools.map((t) => `- ${t.name}: ${t.description} (inputs: ${t.inputs.map((v) => v.name).join(', ') || 'none'})`).join('\n');
+    case 'calls':
+      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}": ${c.question.title}`).join('\n');
+    case 'askCaller':
+      return 'Add "to": "caller" to an ASK to ask the calling step.';
     case 'variables':
       return Object.entries(s.vars).map(([k, v]) => `${k}: ${v}`).join('\n');
     case 'artifacts':
@@ -234,7 +255,36 @@ function renderSection(s: PromptSection): string {
   }
 }
 
-const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS|ASK)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
+const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS|ASK|CALL|ANSWER)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
+
+function jsonObject(value: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseCallLine(value: string): CallLine {
+  const obj = jsonObject(value);
+  const tool = typeof obj?.tool === 'string' ? obj.tool.trim() : '';
+  if (!obj || !tool) return { ok: false, tool, problem: 'unreadable CALL line' };
+  if (obj.input !== undefined && (obj.input === null || typeof obj.input !== 'object' || Array.isArray(obj.input))) {
+    return { ok: false, tool, problem: 'input must be an object' };
+  }
+  const input: Vars = {};
+  for (const [k, v] of Object.entries((obj.input ?? {}) as Record<string, unknown>)) input[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+  return { ok: true, tool, input };
+}
+
+function parseAnswerLine(value: string): AnswerLine {
+  const obj = jsonObject(value);
+  const call = typeof obj?.call === 'string' ? obj.call.trim() : '';
+  if (!obj || !call) return { ok: false, call, problem: 'unreadable ANSWER line' };
+  const option = typeof obj.option === 'string' && obj.option.trim() ? obj.option : undefined;
+  return { ok: true, call, ...(option !== undefined ? { option } : {}), text: typeof obj.text === 'string' ? obj.text : '' };
+}
 
 /** ASK value -> Ask: a JSON object with a non-blank title, else the whole value as a plain title; blank -> none. */
 function parseAsk(value: string): Ask | undefined {
@@ -273,14 +323,24 @@ export class FakeFsm implements Fsm {
 
   composePrompt(input: PromptInput): Prompt {
     this.composed.push(structuredClone(input));
-    const { step, project, request, context, protocol, previous, answer, resumed } = input;
-    const answerSection: PromptSection[] = answer ? [{ kind: 'answer', ...structuredClone(answer) }] : [];
-    if (answer && resumed) return { sections: [...answerSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+    const { step, project, request, context, protocol, previous, answer, result, resumed } = input;
+    const answerSection: PromptSection[] = answer
+      ? [{ kind: 'answer', ...structuredClone(answer) }]
+      : result
+        ? [{ kind: 'result', ...structuredClone(result) }]
+        : [];
+    const callsSection: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
+    if (answerSection.length && resumed) {
+      return { sections: [...answerSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+    }
     const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
     if (request.trim()) sections.push({ kind: 'request', text: request });
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
     sections.push(...answerSection);
+    if (input.tools?.length) sections.push({ kind: 'tools', tools: structuredClone(input.tools) });
+    sections.push(...callsSection);
+    if (input.caller) sections.push({ kind: 'askCaller' });
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
     if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });
     sections.push({ kind: 'protocol', protocol: structuredClone(protocol) });
@@ -293,7 +353,7 @@ export class FakeFsm implements Fsm {
 
   parseReport(output: string | undefined, protocol?: Protocol): Report {
     let outcome: string | undefined;
-    let ask: Ask | undefined;
+    let suspend: Pick<Report, 'ask' | 'call' | 'answer'> = {};
     let vars: Vars = {};
     for (const raw of (output ?? '').split('\n')) {
       const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
@@ -302,7 +362,14 @@ export class FakeFsm implements Fsm {
       if (m[1] === 'OUTCOME') {
         outcome = value.replace(/\.$/, '').trim() || undefined;
       } else if (m[1] === 'ASK') {
-        if (protocol?.ask !== false) ask = parseAsk(value);
+        if (protocol?.ask !== false) {
+          const ask = parseAsk(value);
+          suspend = ask ? { ask } : {};
+        }
+      } else if (m[1] === 'CALL') {
+        suspend = { call: parseCallLine(value) };
+      } else if (m[1] === 'ANSWER') {
+        suspend = { answer: parseAnswerLine(value) };
       } else {
         vars = {};
         try {
@@ -315,7 +382,7 @@ export class FakeFsm implements Fsm {
         }
       }
     }
-    return { ...(outcome !== undefined ? { outcome } : {}), vars, ...(ask ? { ask } : {}) };
+    return { ...(outcome !== undefined ? { outcome } : {}), vars, ...suspend };
   }
 
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {

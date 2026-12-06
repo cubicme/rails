@@ -8,7 +8,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { dispatchPath } from '../dispatch';
 import { PageSidebar } from '../layout/PageSidebar';
 
-const EMPTY: Required<ContextInput> = { name: '', cwd: '', text: '', personal: false };
+const EMPTY: Required<ContextInput> = { name: '', cwd: '', text: '', personal: false, tools: [] };
 
 export default function ContextsPage() {
   const navigate = useNavigate();
@@ -30,7 +30,7 @@ export default function ContextsPage() {
 
   const startEdit = (ctx: Context) => {
     setEditingId(ctx.id);
-    setForm({ name: ctx.name, cwd: ctx.cwd, text: ctx.text, personal: ctx.personal === true });
+    setForm({ name: ctx.name, cwd: ctx.cwd, text: ctx.text, personal: ctx.personal === true, tools: ctx.tools ?? [] });
   };
 
   const resetForm = () => {
@@ -40,7 +40,7 @@ export default function ContextsPage() {
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text, personal: form.personal };
+    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text, personal: form.personal, ...(form.tools.length > 0 && { tools: form.tools }) };
     if (!input.name || !input.cwd) {
       setError('Name and working directory are required.');
       return;

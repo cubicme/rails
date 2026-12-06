@@ -29,8 +29,15 @@ export interface Context {
    * on a work-only account. Absent means work. Only `true` is stored.
    */
   personal?: boolean;
+  tools?: Tool[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface Tool {
+  name: string;
+  workflowId: string;
+  fixed: Vars;
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +139,11 @@ export const BINDABLE_STEP_FIELDS: BindableStepField[] = ['model', 'effort', 'di
 /** Field -> variable name. A bound field's literal value is ignored; the variable's value at dispatch is used. */
 export type StepBindings = Partial<Record<BindableStepField, string>>;
 
+export interface OutputDef {
+  name: string;
+  description?: string;
+}
+
 export interface Workflow {
   id: string;
   name: string;
@@ -142,6 +154,9 @@ export interface Workflow {
   variables: VariableDef[];
   steps: Step[];
   edges: Edge[];
+  description?: string;
+  outputs?: OutputDef[];
+  release?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -202,13 +217,24 @@ export interface RunContext {
  *                           ends the turn with a request instead of an outcome.
  *   ASK: {"title": "<question>", "options": ["a", "b"], "to": "user"}
  *                           the same with choices (options and to optional; to defaults to `user`).
- *                           The step's final message is the request's body.
+ *                           The step's final message is the request's body. In a child run,
+ *                           "to": "caller" addresses the step that called the run instead of the person.
+ *   CALL: {"tool": "<name>", "input": {"k": "v"}}
+ *                           calls a tool of the run's context: a child run starts and the step
+ *                           continues with the result. Read for every step.
+ *   ANSWER: {"call": "<id>", "option": "<option>", "text": "<text>"}
+ *                           answers an open call (its child holds); the step continues when the
+ *                           child ends or asks again. Read for every step.
+ * ASK, CALL and ANSWER count only in the closing block of the message; the last of them wins.
  * Files written to artifactsDir are registered as artifacts after the step.
  *
  * Script environment: WF_RUN_ID, WF_STEP_INDEX, WF_STEP_DIR, WF_CWD (the directory the step
  * runs in), WF_REQUEST, WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON, WF_VARS_JSON, WF_VAR_<KEY>
  * (key upper-cased, non [A-Z0-9] -> _). A continuation also gets WF_ANSWER (the answer text),
  * WF_ANSWER_OPTION (the chosen option or ''), WF_REQUEST_TITLE and WF_REQUEST_JSON (the answered Request).
+ * Every step also gets WF_TOOLS_JSON (ToolView[]) and WF_CALLS_JSON (OpenCallView[]). A continuation
+ * after a call or an answer gets WF_CALL_ID, WF_CALL_TOOL, WF_CALL_STATE, WF_CALL_JSON ({ id, tool,
+ * result }) and WF_CALL_OUT_<NAME> per output (same name rule as WF_VAR_<KEY>).
  */
 export interface Protocol {
   /** Labels of the step's outcome edges, in edge order. */
@@ -229,9 +255,35 @@ export type PromptSection =
   | { kind: 'task'; dispatch: string }
   | { kind: 'previous'; stepName: string; outcome?: string; messageArtifact: string }
   | { kind: 'answer'; request: Request; answer: Answer; askedAt: { stepIndex: number; messageArtifact: string } }
+  | {
+      kind: 'result';
+      call: { id: string; tool: string };
+      result: CallResult;
+      how: 'called' | 'answered';
+      askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
+    }
+  | { kind: 'tools'; tools: ToolView[] }
+  | { kind: 'calls'; calls: OpenCallView[] }
+  | { kind: 'askCaller' }
   | { kind: 'variables'; vars: Vars }
   | { kind: 'artifacts'; dir: string; items: Artifact[] }
   | { kind: 'protocol'; protocol: Protocol };
+
+export interface ToolView {
+  name: string;
+  description: string;
+  inputs: VariableDef[];
+  outputs: OutputDef[];
+}
+
+export interface OpenCallView {
+  id: string;
+  tool: string;
+  input: Vars;
+  question: DecisionQuestion;
+  outputs: Vars;
+  messageArtifact?: string;
+}
 
 /** What an agent step was told, as structure. Rendered to text by the Fsm. */
 export interface Prompt {
@@ -253,12 +305,20 @@ export interface Ask extends DecisionQuestion {
   to: string;
 }
 
-/** What a step answered, parsed against its Protocol. */
+export type CallLine = { ok: true; tool: string; input: Vars } | { ok: false; tool: string; problem: string };
+
+export type AnswerLine =
+  | { ok: true; call: string; option?: string; text: string }
+  | { ok: false; call: string; problem: string };
+
+/** What a step answered, parsed against its Protocol. At most one of ask, call and answer is set. */
 export interface Report {
   outcome?: string;
   vars: Vars;
   /** When present the engine ignores `outcome` and waits for an answer; vars still apply. */
   ask?: Ask;
+  call?: CallLine;
+  answer?: AnswerLine;
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +356,7 @@ export interface PendingStep {
   from?: number;
   /** Id of the answered request this dispatch continues; the asking record is run.history[request.stepIndex]. */
   answer?: string;
+  call?: { id: string; result: CallResult };
   /** Present while a capacity retry waits for its deadline. */
   retry?: PendingRetry;
   /** Join steps only: the records that arrived, one per incoming edge, in the join's incoming-edge order. */
@@ -328,8 +389,13 @@ export interface StepRecord {
   session?: string;
   /** Id of the request this step raised. */
   asked?: string;
-  /** Set on a continuation: the request it answers, and whether it resumed the asking step's session. */
-  continues?: { request: string; resumed: boolean };
+  called?: string;
+  answered?: { call: string; error?: string };
+  /**
+   * Set on a continuation: the request it answers, or the call whose result it continues with, and
+   * whether it resumed the earlier step's session.
+   */
+  continues?: { request: string; resumed: boolean } | { call: string; result: CallResult; resumed: boolean };
   /** `of` is the original attempt's index; attempt counts retries, starting at 1. */
   retry?: { of: number; attempt: number; resumed: boolean };
   /** The record whose transition dispatched this one. Absent for the initial step and for records from before round 10. */
@@ -385,6 +451,8 @@ export interface Run {
   history: StepRecord[];
   /** Every request raised in this run, oldest first. Any number may be open: a step that asks stops only its branch. */
   requests: Request[];
+  parent?: CallerRef;
+  calls?: Call[];
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -428,4 +496,42 @@ export interface Request extends Ask {
   status: RequestStatus;
   createdAt: string;
   answer?: Answer;
+}
+
+export interface CallerRef {
+  runId: string;
+  callId: string;
+  tool: string;
+  chain: string[];
+}
+
+export type CallResult =
+  | { state: 'ready'; requestId: string; question: DecisionQuestion; outputs: Vars; messageArtifact?: string; at: string }
+  | { state: 'done'; outputs: Vars; messageArtifact?: string; at: string }
+  | { state: 'failed'; error: string; outputs: Vars; messageArtifact?: string; at: string };
+
+export type CallStatus = 'working' | 'ready' | 'done' | 'failed' | 'released';
+
+export interface CallAnswer {
+  stepIndex: number;
+  requestId: string;
+  option?: string;
+  text: string;
+  at: string;
+}
+
+export interface Call {
+  id: string;
+  tool: string;
+  workflowId?: string;
+  input: Vars;
+  stepIndex: number;
+  stepName: string;
+  childRunId?: string;
+  status: CallStatus;
+  waiter?: number;
+  result?: CallResult;
+  answers: CallAnswer[];
+  release?: 'answer' | 'cancel';
+  createdAt: string;
 }

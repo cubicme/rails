@@ -136,6 +136,12 @@ function earlierSessionTotal(run: Run, rec: StepRecord): TokenUsage | undefined 
   return undefined;
 }
 
+function continuedBy(rec: StepRecord): Pick<PendingStep, 'answer' | 'call'> {
+  const c = rec.continues;
+  if (c === undefined) return {};
+  return 'request' in c ? { answer: c.request } : { call: { id: c.call, result: c.result } };
+}
+
 /** The records still running, in history order. */
 function running(run: Run): StepRecord[] {
   return run.history.filter((rec) => rec.status === 'running');
@@ -535,8 +541,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function afterStep(run: Run, rec: StepRecord): Promise<void> {
     const retry = nextCapacityRetry(rec, now());
     if (retry && run.history.length < config.maxStepsPerRun) {
-      // A retried continuation keeps its answer.
-      pushPending(run, { stepId: rec.stepId, from: rec.from, retry, ...(rec.continues ? { answer: rec.continues.request } : {}) });
+      // A retried continuation keeps its answer or its call result.
+      pushPending(run, { stepId: rec.stepId, from: rec.from, retry, ...continuedBy(rec) });
       return;
     }
     if (rec.failure) {

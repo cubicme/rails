@@ -122,7 +122,9 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
           <>
             <dt>Continues</dt>
             <dd>
-              {titleOf(record.continues.request)}{' '}
+              {'request' in record.continues
+                ? titleOf(record.continues.request)
+                : `call ${record.continues.call}, ${record.continues.result.state}`}{' '}
               <span className="muted">({record.continues.resumed ? 'resumed' : 'fresh'})</span>
             </dd>
           </>

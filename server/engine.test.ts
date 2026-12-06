@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
-import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
+import type { Context, Edge, EdgeRule, Run, Step, StepRecord, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createFsm } from './fsm';
@@ -16,6 +16,10 @@ import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
 import { openRequestOf } from './requests';
 import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+
+function continuedRequest(rec: StepRecord): string | undefined {
+  return rec.continues && 'request' in rec.continues ? rec.continues.request : undefined;
+}
 
 const roots: string[] = [];
 after(async () => {
@@ -2191,7 +2195,7 @@ describe('engine parallel steps (round 10)', () => {
     assert.equal(answered.status, 'running');
     await h.engine.tick();
     r = await h.getRun(run.id);
-    assert.deepEqual([r.history[4].stepId, r.history[4].from, r.history[4].continues?.request], ['a', 2, r.requests[0].id]);
+    assert.deepEqual([r.history[4].stepId, r.history[4].from, continuedRequest(r.history[4])], ['a', 2, r.requests[0].id]);
     assert.equal(r.status, 'running');
   });
 
@@ -3234,7 +3238,7 @@ describe('engine requests: a step that asks', () => {
     await h.engine.tick();
     const third = (await h.getRun(r.id)).history[2];
     assert.match(third.runner?.reason ?? '', /^pinned: claude on claude-work/);
-    assert.equal(third.continues?.request, again.requests[1].id);
+    assert.equal(continuedRequest(third), again.requests[1].id);
   });
 
   test('decline cancels the request and fails the run; it needs an open request on a waiting run', async () => {
@@ -3287,7 +3291,7 @@ describe('engine requests: a step that asks', () => {
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.equal(r.history.length, 2);
-    assert.equal(r.history[1].continues?.request, r.requests[0].id);
+    assert.equal(continuedRequest(r.history[1]), r.requests[0].id);
   });
 
   test('continuations count toward maxStepsPerRun', async () => {
@@ -3420,7 +3424,7 @@ test('Plannotator keeps a revision and resumes the asking step once after a rest
   assert.equal(answered.requests[0].answer?.option, 'Revise');
   assert.equal(answered.requests[0].answer?.text, 'Keep the RTL exception.\n\nPage size: use 20.');
   await restarted.tick();
-  assert.equal((await h.getRun(run.id)).history[1].continues?.request, waiting.requests[0].id);
+  assert.equal(continuedRequest((await h.getRun(run.id)).history[1]), waiting.requests[0].id);
   assert.equal(published.length, 1);
 });
 

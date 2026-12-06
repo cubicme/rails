@@ -20,10 +20,11 @@
 // branch) is allowed and not checked further.
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, STEP_KINDS, VARIABLE_TYPES } from './types';
-import type { BindableStepField, Context, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
+import type { BindableStepField, Context, Edge, EdgeRule, OutputDef, Step, StepBindings, StepKind, Tool, VariableDef, Vars, Workflow } from './types';
 import type { Capability, Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, enumOptionProblems, isGateway, resolveStep, variableDefaults, variableValueProblem } from './variables';
+import { toolKey } from './calls';
 
 const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'];
 /** Rule kinds a step may have at most one outgoing edge of. */
@@ -56,6 +57,7 @@ export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?
 
   const variables = Array.isArray(input.variables) ? input.variables : [];
   problems.push(...variableProblems(variables, catalog));
+  problems.push(...outputProblems(Array.isArray(input.outputs) ? input.outputs : []));
   const vars = values ?? variableDefaults(variables);
 
   input.steps.forEach((step, index) => {
@@ -103,6 +105,44 @@ export function validateContextInput(input: ContextInput): string[] {
   return problems;
 }
 
+const CATALOG_FREE_TYPES = new Set(['string', 'enum', 'boolean']);
+
+export function toolProblems(tools: readonly Tool[], workflows: readonly Pick<Workflow, 'id' | 'name' | 'variables'>[]): string[] {
+  const problems: string[] = [];
+  const firstByKey = new Map<string, string>();
+  tools.forEach((tool, index) => {
+    if (isBlank(tool.name)) {
+      problems.push(`Tool ${index + 1} has no name.`);
+    } else {
+      const key = toolKey(tool.name);
+      const first = firstByKey.get(key);
+      if (first !== undefined) problems.push(`Tool "${tool.name.trim()}" repeats the name "${first}" (ignoring case); tool names must be unique.`);
+      else firstByKey.set(key, tool.name.trim());
+    }
+    const label = isBlank(tool.name) ? `Tool ${index + 1}` : `Tool "${tool.name.trim()}"`;
+    if (isBlank(tool.workflowId)) {
+      problems.push(`${label} has no workflow.`);
+      return;
+    }
+    const workflow = workflows.find((w) => w.id === tool.workflowId);
+    if (!workflow) {
+      problems.push(`${label} names workflow ${tool.workflowId}, which does not exist.`);
+      return;
+    }
+    for (const [name, value] of Object.entries(tool.fixed ?? {})) {
+      const def = workflow.variables.find((v) => v.name === name);
+      if (!def) {
+        problems.push(`${label} fixes "${name}", which workflow "${workflow.name}" does not declare.`);
+        continue;
+      }
+      if (!CATALOG_FREE_TYPES.has(def.type)) continue;
+      const problem = variableValueProblem(def, value, { models: [], harnesses: [], accounts: [] });
+      if (problem) problems.push(`${label}: ${problem}`);
+    }
+  });
+  return problems;
+}
+
 /**
  * Problems of one step as it would be dispatched: literal values, bindings ignored.
  * The engine runs it on the step resolved with the run's current variables.
@@ -145,6 +185,30 @@ function variableProblems(variables: VariableDef[], catalog: Catalog): string[] 
     } else {
       const problem = variableValueProblem(def, def.default, catalog);
       if (problem) problems.push(problem);
+    }
+  });
+  return problems;
+}
+
+function outputProblems(outputs: OutputDef[]): string[] {
+  const problems: string[] = [];
+  const firstByKey = new Map<string, string>();
+  outputs.forEach((output, index) => {
+    const name: unknown = output.name;
+    if (isBlank(name)) {
+      problems.push(`Output ${index + 1} has no name.`);
+      return;
+    }
+    const label = `Output "${String(name)}"`;
+    const key = (name as string).toLowerCase();
+    if (!VARIABLE_NAME.test(name as string)) {
+      problems.push(`${label} has an invalid name; use letters, digits and _, starting with a letter or _.`);
+    } else if (key === RESERVED_VARS.cwd) {
+      problems.push(`${label} uses a reserved name.`);
+    } else if (firstByKey.has(key)) {
+      problems.push(`${label} repeats the name "${firstByKey.get(key)}" (ignoring case); output names must be unique.`);
+    } else {
+      firstByKey.set(key, name as string);
     }
   });
   return problems;

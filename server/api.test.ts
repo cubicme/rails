@@ -410,6 +410,73 @@ test('contexts: inputs that break the rules get 400 with problems', async (t) =>
   assert.equal((await call<Context[]>('GET', '/contexts')).body[0].name, 'Repo');
 });
 
+test('contexts: tools are stored with their fixed inputs; [] or no key stores none; a bad tool is refused with problems', async (t) => {
+  const { call, store } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo', variables: [{ name: 'word', type: 'string', default: '' }, { name: 'mode', type: 'enum', default: 'a', options: ['a', 'b'] }] }));
+  const created = await call<Context>('POST', '/contexts', {
+    name: 'Repo',
+    cwd: '/tmp/repo',
+    tools: [{ name: ' echo ', workflowId: 'wf-echo', fixed: { mode: 'b' } }, { name: 'echo2', workflowId: 'wf-echo' }],
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(created.body.tools, [
+    { name: 'echo', workflowId: 'wf-echo', fixed: { mode: 'b' } },
+    { name: 'echo2', workflowId: 'wf-echo', fixed: {} },
+  ]);
+  const cleared = await call<Context>('PUT', `/contexts/${created.body.id}`, { name: 'Repo', cwd: '/tmp/repo', tools: [] });
+  assert.equal(cleared.status, 200, cleared.text);
+  assert.equal('tools' in cleared.body, false);
+
+  assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', tools: {} }), /^tools must be an array$/);
+  assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', tools: [{ name: 'a', workflowId: 'wf-echo', fixed: { word: 1 } }] }), /tools\[0\]\.fixed must be an object of strings/);
+  const problems = assertInvalid(
+    await call('POST', '/contexts', {
+      name: 'x',
+      cwd: '/tmp',
+      tools: [
+        { name: 'Echo', workflowId: 'wf-echo', fixed: { nope: '1', mode: 'c' } },
+        { name: 'echo ', workflowId: 'wf-gone' },
+        { name: ' ', workflowId: '' },
+      ],
+    }),
+  );
+  assert.deepEqual(problems, [
+    'Tool "Echo" fixes "nope", which workflow "Echo" does not declare.',
+    problems[1],
+    'Tool "echo" repeats the name "Echo" (ignoring case); tool names must be unique.',
+    'Tool "echo" names workflow wf-gone, which does not exist.',
+    'Tool 3 has no name.',
+    'Tool 3 has no workflow.',
+  ]);
+  assert.match(problems[1], /^Tool "Echo": .*mode/);
+  assert.equal(store.contexts.items.size, 1);
+});
+
+test('workflows: description, outputs and release are stored trimmed, dropped when blank, checked, and kept by duplicate', async (t) => {
+  const { call } = await setup(t);
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...validWorkflowInput(),
+    description: '  Runs the app.  ',
+    outputs: [{ name: 'url', description: ' where it listens ' }, { name: 'pid' }],
+    release: ' stop ',
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual([created.body.description, created.body.outputs, created.body.release], ['Runs the app.', [{ name: 'url', description: 'where it listens' }, { name: 'pid' }], 'stop']);
+  const copy = await call<Workflow>('POST', `/workflows/${created.body.id}/duplicate`);
+  assert.deepEqual([copy.body.description, copy.body.outputs, copy.body.release], [created.body.description, created.body.outputs, created.body.release]);
+  const blank = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...validWorkflowInput(), description: ' ', outputs: [], release: '' });
+  assert.equal(blank.status, 200, blank.text);
+  assert.deepEqual(['description' in blank.body, 'outputs' in blank.body, 'release' in blank.body], [false, false, false]);
+
+  assertMalformed(await call('POST', '/workflows', { ...validWorkflowInput(), outputs: 'url' }), /^outputs must be an array$/);
+  assertMalformed(await call('POST', '/workflows', { ...validWorkflowInput(), release: 1 }), /^release must be a string$/);
+  assert.deepEqual(assertInvalid(await call('POST', '/workflows', { ...validWorkflowInput(), outputs: [{ name: 'cwd' }, { name: 'a b' }, { name: 'X' }, { name: 'x' }] })), [
+    'Output "cwd" uses a reserved name.',
+    'Output "a b" has an invalid name; use letters, digits and _, starting with a letter or _.',
+    'Output "x" repeats the name "X" (ignoring case); output names must be unique.',
+  ]);
+});
+
 test('contexts: create, list, update and delete', async (t) => {
   const { call } = await setup(t);
   const created = await call<Context>('POST', '/contexts', { name: ' Repo ', cwd: '/tmp/repo', text: 'notes' });
