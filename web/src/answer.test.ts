@@ -7,9 +7,10 @@ import { answerInput, answerProblem, openRequests } from './answer';
 const choice = { options: ['works', 'broken'] };
 const free = { options: [] };
 
-test('with options, an answer must choose one of them; the text is optional', () => {
-  assert.equal(answerProblem(choice, undefined, 'it crashed'), 'Choose one of: works, broken.');
-  assert.equal(answerProblem(choice, '', ''), 'Choose one of: works, broken.');
+test('with options, a chosen option makes the text optional; without one the text is the answer', () => {
+  assert.equal(answerProblem(choice, undefined, 'it crashed'), undefined);
+  assert.equal(answerProblem(choice, '', ''), 'Choose one of: works, broken, or write your own answer.');
+  assert.equal(answerProblem(choice, undefined, '  \n'), 'Choose one of: works, broken, or write your own answer.');
   assert.equal(answerProblem(choice, 'maybe', ''), '"maybe" is not one of: works, broken.');
   assert.equal(answerProblem(choice, 'works', ''), undefined);
   assert.equal(answerProblem(choice, ' BROKEN ', 'login fails'), undefined);
@@ -24,6 +25,7 @@ test('without options, an answer needs non-blank text and no option', () => {
 
 test('the body sent carries the option only when the request offers options, and the text as written', () => {
   assert.deepEqual(answerInput(choice, 'broken', ''), { option: 'broken', text: '' });
+  assert.deepEqual(answerInput(choice, undefined, 'my own'), { text: 'my own' });
   assert.deepEqual(answerInput(free, 'stale', ' as is '), { text: ' as is ' });
 });
 

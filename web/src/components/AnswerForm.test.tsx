@@ -14,9 +14,9 @@ test('a request with options offers a button per option and an optional note', (
   const html = renderToStaticMarkup(<AnswerForm request={request} />);
   const buttons = [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
   assert.deepEqual(buttons, ['works', 'broken', 'Answer', 'Decline']);
-  assert.match(html, /placeholder="Optional note for the step."/);
+  assert.match(html, /placeholder="Optional note, or your own answer instead of an option."/);
   assert.match(html, /<button type="submit" class="primary" disabled=""/, 'nothing chosen yet');
-  assert.match(html, /Choose one of: works, broken\./);
+  assert.match(html, /Choose one of: works, broken, or write your own answer\./);
 });
 
 test('a free-text request asks for the answer in the text area', () => {

@@ -48,3 +48,25 @@ test('grouped questions wait for every sent answer and preserve notes from separ
   messages.push({ id: 'second', author: { kind: 'person' }, reply_to: 'ask', body: 'Section 3: left to right.' });
   assert.deepEqual(reviewResponse(request, messages), { text: 'Keep the direction\n\nSection 3: left to right.' });
 });
+
+test('an Other reply to a choice question answers with its text, or picks the step\'s own Other option', () => {
+  const request: Request = { id: 'r', runId: 'run', stepIndex: 27, stepName: 'Implementer', to: 'user',
+    title: 'How should the findings be fixed?', status: 'open', createdAt: '', review: { messageId: 'ask' },
+    options: ['A: redesign', 'B: patch', 'C: leave as is'] };
+  const body = 'Answered 1 question.\n\n## Answers to your questions\n\n1 of 1 question answered.\n\n' +
+    '### Q1. How should the findings be fixed? (line 8)\nAnswer: Other:\n> Drop the device list.';
+  const question = { kind: 'single', key: 'q', state: 'sent', sent_reply_id: 'reply',
+    choices: request.options.map((label) => ({ label })), answer: { selected: [], other: 'Drop the device list.' } };
+  const messages: Awaited<ReturnType<ReviewInbox['read']>> = [
+    { id: 'ask', author: { kind: 'agent' }, reply_to: null, body: '', questions: [question] },
+    { id: 'reply', author: { kind: 'person' }, reply_to: 'ask', body },
+  ];
+  assert.deepEqual(reviewResponse(request, messages), { text: body });
+
+  const withOther = { ...request, options: ['A: redesign', 'Other (describe)'] };
+  question.choices = withOther.options.map((label) => ({ label }));
+  assert.deepEqual(reviewResponse(withOther, messages), { option: 'Other (describe)', text: body });
+
+  question.answer = { selected: [], other: '  ' };
+  assert.throws(() => reviewResponse(request, messages), /requires one of the offered choices/);
+});

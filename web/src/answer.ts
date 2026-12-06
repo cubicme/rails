@@ -10,13 +10,14 @@ function matchOption(options: string[], option: string | undefined): string | un
 }
 
 /**
- * Why the form cannot send this answer, or undefined when it can. With options one must be chosen
- * and the text is optional; without options the text must be non-blank.
+ * Why the form cannot send this answer, or undefined when it can. With options, a chosen option makes
+ * the text optional; with none chosen the text is the user's own answer and must be non-blank.
+ * Without options the text must be non-blank.
  */
 export function answerProblem(request: Pick<Request, 'options'>, option: string | undefined, text: string): string | undefined {
   const { options } = request;
   if (options.length > 0) {
-    if (!option?.trim()) return `Choose one of: ${options.join(', ')}.`;
+    if (!option?.trim()) return text.trim() ? undefined : `Choose one of: ${options.join(', ')}, or write your own answer.`;
     if (!matchOption(options, option)) return `"${option.trim()}" is not one of: ${options.join(', ')}.`;
     return undefined;
   }
@@ -25,9 +26,9 @@ export function answerProblem(request: Pick<Request, 'options'>, option: string 
   return undefined;
 }
 
-/** The body for `POST /requests/:id/answer`: the option only when the request offers options, the text as written. */
+/** The body for `POST /requests/:id/answer`: the option only when the request offers options and one is chosen, the text as written. */
 export function answerInput(request: Pick<Request, 'options'>, option: string | undefined, text: string): AnswerInput {
-  const chosen = request.options.length > 0 ? (matchOption(request.options, option) ?? option) : undefined;
+  const chosen = request.options.length > 0 && option?.trim() ? (matchOption(request.options, option) ?? option) : undefined;
   return chosen !== undefined ? { option: chosen, text } : { text };
 }
 

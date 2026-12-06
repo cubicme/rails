@@ -86,7 +86,10 @@ export interface RequestSummary {
   messageArtifact?: string;
 }
 
-/** With options, `option` must be one of them (case-insensitive); without, `text` must be non-blank. */
+/**
+ * With options, a given `option` must be one of them (case-insensitive); leaving it out makes `text` the
+ * user's own answer, which must be non-blank. Without options, `option` is absent and `text` non-blank.
+ */
 export interface AnswerInput {
   option?: string;
   text: string;

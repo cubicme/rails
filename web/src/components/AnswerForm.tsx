@@ -11,7 +11,8 @@ interface Props {
 }
 
 /**
- * Answers an open request: option buttons and an optional note, or a required text answer.
+ * Answers an open request: option buttons and an optional note (or, with no option chosen, the
+ * user's own answer), or a required text answer.
  * Declining fails the run.
  */
 export function AnswerForm({ request, onDone }: Props) {
@@ -94,7 +95,7 @@ export function AnswerForm({ request, onDone }: Props) {
         value={text}
         disabled={busy}
         onChange={(e) => setText(e.target.value)}
-        placeholder={hasOptions || answers ? 'Optional note for the step.' : 'Your answer.'}
+        placeholder={hasOptions ? 'Optional note, or your own answer instead of an option.' : answers ? 'Optional note for the step.' : 'Your answer.'}
       />
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
       <div className="panel-actions">

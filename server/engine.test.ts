@@ -2641,7 +2641,7 @@ describe('engine requests: a step that asks', () => {
     const h = await harness();
     const r = await asked(h);
     const id = r.requests[0].id;
-    await rejectsWithStatus(h.engine.answer(id, { text: 'x' }), 400);
+    await rejectsWithStatus(h.engine.answer(id, { text: ' ' }), 400);
     await rejectsWithStatus(h.engine.answer(id, { option: 'maybe', text: 'x' }), 400);
     await rejectsWithStatus(h.engine.answer('missing', { option: 'works', text: '' }), 404);
     assert.equal((await h.getRun(r.id)).status, 'waiting', 'a rejected answer changes nothing');

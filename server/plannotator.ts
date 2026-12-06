@@ -184,6 +184,8 @@ export function reviewResponse(request: Request, messages: InboxMessage[]): Answ
   const unique = q.choices.filter((c) => c.label === selected).length === 1;
   let index = unique && q.choices.length === request.options.length ? q.choices.findIndex((c) => c.label === selected) : -1;
   if (index < 0 && answer.other) index = request.options.findIndex((o) => /^other\b/i.test(o));
+  // "Other" with no matching option is the user's own answer: the full reply, with no option.
+  if (index < 0 && answer.other?.trim()) return { text };
   if (index < 0 || !request.options[index]) {
     throw new Error('This question requires one of the offered choices. Answer it in Rails to continue.');
   }

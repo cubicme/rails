@@ -50,18 +50,25 @@ function openRequest(run: Run, requestId: string): Request {
 }
 
 /**
- * The answer `input` gives to `request`, or 400. With options, `option` is required and matches one
- * of them trimmed and ignoring case (the canonical spelling is kept); the text may be empty.
- * Without options, `option` must be absent and the text non-blank. The text is kept as given.
+ * The answer `input` gives to `request`, or 400. With options, a given `option` matches one of them
+ * trimmed and ignoring case (the canonical spelling is kept) and the text may be empty; without an
+ * option the text is the user's own answer and must be non-blank. Without options, `option` must be
+ * absent and the text non-blank. The text is kept as given.
  */
 function answerFor(request: Request, input: AnswerInput, at: string): Answer {
-  if (request.options.length) {
-    const wanted = input.option?.trim().toLowerCase();
+  if (request.options.length && input.option !== undefined) {
+    const wanted = input.option.trim().toLowerCase();
     const option = request.options.find((o) => o.toLowerCase() === wanted);
     if (!option) {
-      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}`);
+      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or answer with text only`);
     }
     return { option, text: input.text, by: 'user', at };
+  }
+  if (request.options.length) {
+    if (!input.text.trim()) {
+      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or give its own text`);
+    }
+    return { text: input.text, by: 'user', at };
   }
   if (input.option !== undefined) {
     throw new EngineError(400, `request "${request.title}" has no options; answer with text only`);

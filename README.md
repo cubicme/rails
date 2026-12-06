@@ -250,7 +250,9 @@ instead of `OUTCOME:`. Then:
    workflow, context, step, question, age, and the asking step's message. The run page shows the
    same form in a "Waiting for you" banner.
 3. **Answer** picks an option (when the step offered some) and optionally adds text, or gives the
-   free text. The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
+   free text. A step that offered options also takes your own text with no option; in Plannotator,
+   that is **Other**. The continuation then gets no chosen option (`WF_ANSWER_OPTION` is empty).
+   The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
 4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels every open request.
 
 A continuation runs on the asking attempt's runner. Rails asks the broker again with a **pin**: the

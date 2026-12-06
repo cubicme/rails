@@ -110,12 +110,19 @@ describe('answerRequest', () => {
     assert.equal(openRequestOf(r), undefined);
   });
 
-  test('with options, the option is required and must be one of them; the text may be empty', () => {
-    failsWith(() => answerRequest(waiting().r, 'q1', { text: 'x' }, AT), 400, /one of: alpha, Beta/);
+  test('with options, a given option must be one of them and the text may be empty', () => {
     failsWith(() => answerRequest(waiting().r, 'q1', { option: 'gamma', text: 'x' }, AT), 400, /one of: alpha, Beta/);
     const { r, req } = waiting();
     answerRequest(r, 'q1', { option: 'ALPHA', text: '' }, AT);
     assert.deepEqual(req.answer, { option: 'alpha', text: '', by: 'user', at: AT });
+  });
+
+  test('with options, no option makes the text the answer; it must not be blank', () => {
+    failsWith(() => answerRequest(waiting().r, 'q1', { text: '  \n' }, AT), 400, /one of: alpha, Beta, or give its own text/);
+    const { r, req } = waiting();
+    answerRequest(r, 'q1', { text: 'Neither: ask Apple per UDID.' }, AT);
+    assert.deepEqual(req.answer, { text: 'Neither: ask Apple per UDID.', by: 'user', at: AT });
+    assert.equal(r.status, 'running');
   });
 
   test('without options, no option is accepted and the text must not be blank; it is stored as given', () => {
