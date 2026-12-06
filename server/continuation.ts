@@ -9,7 +9,7 @@
 
 import type { Capability, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Step, StepRecord } from '../shared/types';
+import type { Context, Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
 import type { Continuation } from './requests';
 
@@ -38,9 +38,9 @@ function needsAsRan(needs: Capability[] | undefined, driver: Driver): Capability
 /**
  * The resolved step with the earlier attempt's model and effort in place of whatever the current
  * variables bind them to, and its needs following the driver that ran (see needsAsRan), so
- * validating the step and asking the broker check what will run on the pinned harness. personal and
- * every other field keep their current value. A script record, or one without a runner, leaves the
- * step as it is. Continuations and retries both pin through here.
+ * validating the step and asking the broker check what will run on the pinned harness. Every other
+ * field keeps its current value. A script record, or one without a runner, leaves the step as it is.
+ * Continuations and retries both pin through here.
  */
 export function pinStep(step: Step, pinned: StepRecord): Step {
   const runner = runnerOf(pinned);
@@ -56,18 +56,17 @@ export function pinStep(step: Step, pinned: StepRecord): Step {
 }
 
 /**
- * What the engine asks the broker for an agent step: its model, effort, personal flag and needs as
- * given (absent fields stay absent), pinned to the earlier attempt's harness and account for a
- * continuation or a retry. `step` is the step to dispatch, so for a pinned dispatch it is already
- * the pinStep of `pinned`.
+ * What the engine asks the broker for an agent step: its model, effort and needs as given (absent
+ * fields stay absent), pinned to the earlier attempt's harness and account for a continuation or a
+ * retry. `step` is the step to dispatch, so for a pinned dispatch it is already the pinStep of `pinned`.
  */
-export function runnerRequest(key: string, step: Step, pinned?: StepRecord): RunnerRequest {
+export function runnerRequest(key: string, step: Step, context: Pick<Context, 'personal'>, pinned?: StepRecord): RunnerRequest {
   const pin = pinned === undefined ? undefined : pinOf(pinned);
   return {
     key,
     model: step.model,
     ...(step.effort !== undefined ? { effort: step.effort } : {}),
-    ...(step.personal !== undefined ? { personal: step.personal } : {}),
+    ...(context.personal === true ? { personal: true } : {}),
     ...(step.needs !== undefined ? { needs: [...step.needs] } : {}),
     ...(pin !== undefined ? { pin } : {}),
   };

@@ -10,16 +10,16 @@
 // Steps are checked as a run would dispatch them: bound fields take the value of their
 // variable (the default unless given), and a problem with a bound field names it.
 //
-// An agent step's model, effort and flags are checked against the broker's catalog: the model
-// exists, the effort is one the model has, every need is offered by a harness that runs the
-// model, and a personal step has an account that serves personal and can run the model.
+// An agent step's model, effort and needs are checked against the broker's catalog: the model
+// exists, the effort is one the model has, and every need is offered by a harness that runs the
+// model.
 //
 // Gateways run nothing, so only their edges are checked: a split takes two or more edges, all
 // `always`; a join has incoming edges from two or more steps and one `always` edge out, and is never
 // the initial step. Nested fan-out (a split inside a branch) is allowed and not checked further.
 
 import { BINDABLE_STEP_FIELDS, RESERVED_VARS, STEP_KINDS, VARIABLE_TYPES } from './types';
-import type { BindableStepField, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
+import type { BindableStepField, Context, Edge, EdgeRule, Step, StepBindings, StepKind, VariableDef, Vars } from './types';
 import type { Capability, Catalog, Harness, Model } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
 import { BINDING_TYPES, VARIABLE_NAME, bindableFields, isGateway, resolveStep, variableDefaults, variableValueProblem } from './variables';
@@ -28,8 +28,11 @@ const RULE_KINDS: EdgeRule['kind'][] = ['always', 'outcome', 'fallback', 'error'
 /** Rule kinds a step may have at most one outgoing edge of. */
 const SINGLE_RULE_KINDS: EdgeRule['kind'][] = ['always', 'fallback', 'error'];
 
-/** `values` are the variable values the steps are checked with; the declared defaults when absent. */
-export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?: Vars): string[] {
+/**
+ * `values` are the variable values the steps are checked with; the declared defaults when absent.
+ * `context` is the context a run would work in; absent checks for a work context.
+ */
+export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?: Vars, context?: Pick<Context, 'personal'>): string[] {
   const problems: string[] = [];
   if (isBlank(input.name)) problems.push('The workflow needs a name.');
 
@@ -59,7 +62,7 @@ export function validateWorkflow(input: WorkflowInput, catalog: Catalog, values?
     const binding = bindingProblems(step, label, variables);
     problems.push(...binding.problems);
     const resolved = resolveStep({ ...step, bindings: binding.valid }, vars);
-    for (const { field, text } of stepProblems(resolved, label, catalog)) {
+    for (const { field, text } of stepProblems(resolved, label, catalog, context)) {
       if (field && binding.reported.has(field)) continue;
       const name = field && binding.valid[field];
       problems.push(name ? `${text} (bound to variable "${name}")` : text);
@@ -103,8 +106,8 @@ export function validateContextInput(input: ContextInput): string[] {
  * Problems of one step as it would be dispatched: literal values, bindings ignored.
  * The engine runs it on the step resolved with the run's current variables.
  */
-export function validateStep(step: Step, catalog: Catalog): string[] {
-  return stepProblems(step, stepLabel(step, 0), catalog).map((p) => p.text);
+export function validateStep(step: Step, catalog: Catalog, context?: Pick<Context, 'personal'>): string[] {
+  return stepProblems(step, stepLabel(step, 0), catalog, context).map((p) => p.text);
 }
 
 // ---------------------------------------------------------------------------
@@ -196,14 +199,14 @@ interface StepProblem {
   text: string;
 }
 
-function stepProblems(step: Step, label: string, catalog: Catalog): StepProblem[] {
+function stepProblems(step: Step, label: string, catalog: Catalog, context?: Pick<Context, 'personal'>): StepProblem[] {
   const problems: StepProblem[] = [];
   if (isBlank(step.name)) problems.push({ text: `${label} has no name.` });
   if (step.kind === 'agent') {
     if (isBlank(step.dispatch)) {
       problems.push({ field: 'dispatch', text: `${label} has no dispatch; an agent step needs instructions.` });
     }
-    problems.push(...modelProblems(step, label, catalog));
+    problems.push(...modelProblems(step, label, catalog, context));
     const ask: unknown = step.ask;
     if (ask !== undefined && typeof ask !== 'boolean') problems.push({ text: `${label} has an ask flag that is not true or false.` });
   } else if (step.kind === 'script') {
@@ -218,8 +221,7 @@ function stepProblems(step: Step, label: string, catalog: Catalog): StepProblem[
   return problems;
 }
 
-/** Model, effort, needs and personal of an agent step, against the broker's catalog. */
-function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem[] {
+function modelProblems(step: Step, label: string, catalog: Catalog, context?: Pick<Context, 'personal'>): StepProblem[] {
   const available = listOrNone(catalog.models.map((m) => m.id));
   const id: unknown = step.model;
   if (isBlank(id)) {
@@ -245,7 +247,7 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
     }
   }
 
-  // No `field` for needs and personal: they are literals, never bound.
+  // No `field` for needs: they are literals, never bound.
   const harnesses = catalog.harnesses.filter((h) => Object.hasOwn(h.models, model.id));
   const needs: unknown = step.needs;
   if (needs !== undefined && !Array.isArray(needs)) {
@@ -273,14 +275,14 @@ function modelProblems(step: Step, label: string, catalog: Catalog): StepProblem
     }
   }
 
-  const personal: unknown = step.personal;
-  if (personal !== undefined && typeof personal !== 'boolean') {
-    problems.push({ text: `${label} has a personal flag that is not true or false.` });
-  } else if (personal === true && !personalAccountRuns(catalog, model, harnesses)) {
-    problems.push({ text: `${label} is personal, but no personal account can run ${model.id}.` });
-  } else if (personal === true && fitting.length > 0 && !personalAccountRuns(catalog, model, fitting)) {
+  if (context?.personal !== true) return problems;
+  if (!personalAccountRuns(catalog, model, harnesses)) {
+    problems.push({ field: 'model', text: `${label} uses ${model.id}, which no personal account can run, and the context is personal.` });
+  } else if (fitting.length > 0 && !personalAccountRuns(catalog, model, fitting)) {
     // When no harness fits at all, the needs or effort problem above already says so.
-    problems.push({ text: `${label} is personal, but no personal account can run ${model.id} with what the step needs.` });
+    problems.push({
+      text: `${label} uses ${model.id}, which no personal account can run with what the step needs, and the context is personal.`,
+    });
   }
   return problems;
 }

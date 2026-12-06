@@ -51,6 +51,9 @@ function continuation(rec = asking()): Continuation {
   return { request, answer: request.answer!, asking: rec };
 }
 
+const work = {};
+const personal = { personal: true };
+
 const inv: AgentInvocation = { promptFile: '/s/prompt.md', logFile: '/s/log.txt', lastMessageFile: '/s/last.md', cwd: '/work/app' };
 
 const step: Step = {
@@ -59,7 +62,6 @@ const step: Step = {
   kind: 'agent',
   model: 'fable',
   effort: 'max',
-  personal: true,
   needs: ['resume'],
   dispatch: 'Build it.',
   script: '',
@@ -76,7 +78,7 @@ describe('pinOf', () => {
 });
 
 describe('pinStep', () => {
-  test("the earlier runner's model and effort replace the resolved ones; personal, needs and the rest stay", () => {
+  test("the earlier runner's model and effort replace the resolved ones; needs and the rest stay", () => {
     assert.deepEqual(pinStep(step, asking()), { ...step, model: 'gpt-6-astra', effort: 'high' });
   });
 
@@ -104,10 +106,10 @@ describe('pinned needs follow the driver that ran', () => {
     // A migrated step: driver interactive became needs interactive, while its old record ran on codex in batch.
     const rec = asking();
     assert.deepEqual([rec.runner?.harness, rec.runner?.kind, rec.runner?.driver], ['codex', 'codex', 'batch']);
-    const interactive: Step = { ...step, model: 'opus', personal: undefined, needs: ['interactive'] };
+    const interactive: Step = { ...step, model: 'opus', needs: ['interactive'] };
     const pinned = pinStep(interactive, rec);
     assert.ok(!('needs' in pinned), 'no need is left');
-    assert.deepEqual(runnerRequest('run1/3', pinned, rec), {
+    assert.deepEqual(runnerRequest('run1/3', pinned, work, rec), {
       key: 'run1/3',
       model: 'gpt-6-astra',
       effort: 'high',
@@ -124,27 +126,29 @@ describe('pinned needs follow the driver that ran', () => {
     const { needs: _needs, ...withoutNeeds } = step;
     const pinned = pinStep(withoutNeeds, rec);
     assert.deepEqual(pinned.needs, ['interactive']);
-    assert.deepEqual(runnerRequest('run1/3', pinned, rec).needs, ['interactive']);
-    assert.deepEqual(runnerRequest('run1/3', pinned, rec).pin, { harness: 'claude', account: 'claude-work' });
+    assert.deepEqual(runnerRequest('run1/3', pinned, work, rec).needs, ['interactive']);
+    assert.deepEqual(runnerRequest('run1/3', pinned, work, rec).pin, { harness: 'claude', account: 'claude-work' });
   });
 });
 
 describe('runnerRequest', () => {
-  test("a fresh dispatch asks with the step's model, effort, personal flag and needs, without a pin", () => {
-    assert.deepEqual(runnerRequest('run1/0', step), {
+  test("a fresh dispatch asks with the step's model, effort and needs, personal when the context is, without a pin", () => {
+    assert.deepEqual(runnerRequest('run1/0', step, personal), {
       key: 'run1/0',
       model: 'fable',
       effort: 'max',
       personal: true,
       needs: ['resume'],
     });
-    const plain: Step = { ...step, effort: undefined, personal: undefined, needs: undefined };
-    assert.deepEqual(runnerRequest('run1/0', plain), { key: 'run1/0', model: 'fable' }, 'absent fields stay absent');
+    const plain: Step = { ...step, effort: undefined, needs: undefined };
+    for (const context of [work, { personal: false }]) {
+      assert.deepEqual(runnerRequest('run1/0', plain, context), { key: 'run1/0', model: 'fable' }, 'absent fields stay absent');
+    }
   });
 
-  test("a pinned dispatch asks for the earlier runner's harness and account", () => {
+  test("a pinned dispatch asks for the earlier runner's harness and account, still personal in a personal context", () => {
     const rec = asking();
-    assert.deepEqual(runnerRequest('run1/3', pinStep(step, rec), rec), {
+    assert.deepEqual(runnerRequest('run1/3', pinStep(step, rec), personal, rec), {
       key: 'run1/3',
       model: 'gpt-6-astra',
       effort: 'high',
@@ -152,7 +156,7 @@ describe('runnerRequest', () => {
       needs: ['resume'],
       pin: { harness: 'codex', account: 'chatgpt' },
     });
-    assert.ok(!('pin' in runnerRequest('run1/3', step, asking({ runner: undefined }))), 'a legacy record is dispatched fresh');
+    assert.ok(!('pin' in runnerRequest('run1/3', step, work, asking({ runner: undefined }))), 'a legacy record is dispatched fresh');
   });
 });
 
