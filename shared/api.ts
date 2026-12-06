@@ -20,9 +20,11 @@
 // Runs
 //   GET    /runs                          -> RunSummary[]
 //   GET    /runs/:id                      -> Run
-//   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid; 400 with problems
-//                                                                when a variable value is unknown, invalid for its type
-//                                                                or makes a bound step invalid)
+//   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid, or when the
+//                                                                context is personal and no personal account can run
+//                                                                an agent step; 400 with problems when a variable value
+//                                                                is unknown, invalid for its type or makes a bound step
+//                                                                invalid)
 //   POST   /runs/:id/pause                -> Run
 //   POST   /runs/:id/resume               -> Run
 //   POST   /runs/:id/cancel               -> Run
