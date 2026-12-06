@@ -51,11 +51,6 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
             {shown('effort')}
           </span>
         )}
-        {isAgent && data.personal && (
-          <span className="badge flag" title="Runs only on a personal account">
-            personal
-          </span>
-        )}
         {isAgent && interactive && (
           <span className="badge flag" title="Interactive: the harness runs as an interactive session in the step's pane (the Artifact tool works)">
             interactive

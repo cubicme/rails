@@ -475,7 +475,6 @@ test('workflows: malformed bodies get 400 with an error and no problems', async 
     ['bad position', { ...base, steps: [{ ...step0, position: { x: '1', y: 2 } }, step1] }, /steps\[0\]\.position/],
     ['model not a string', { ...base, steps: [{ ...step0, model: 5 }, step1] }, /steps\[0\]\.model must be a string/],
     ['effort not a string', { ...base, steps: [step0, { ...step1, effort: ['high'] }] }, /steps\[1\]\.effort must be a string/],
-    ['personal not a boolean', { ...base, steps: [{ ...step0, personal: 'yes' }, step1] }, /steps\[0\]\.personal must be true or false/],
     ['ask not a boolean', { ...base, steps: [{ ...step0, ask: 'no' }, step1] }, /steps\[0\]\.ask must be true or false/],
     ['needs not a list', { ...base, steps: [step0, { ...step1, needs: 'interactive' }] }, /steps\[1\]\.needs must be a list of strings/],
     ['need not a string', { ...base, steps: [step0, { ...step1, needs: ['resume', 3] }] }, /steps\[1\]\.needs\[1\] must be a string/],
@@ -649,7 +648,7 @@ test('workflows: edges keep only their rule, and outcome labels are trimmed', as
   ]);
 });
 
-test('workflows: keeps the model, effort, personal flag and needs trimmed; a blank effort is the harness default', async (t) => {
+test('workflows: keeps the model, effort and needs trimmed; a blank effort is the harness default; a step personal flag is not stored', async (t) => {
   const { call } = await setup(t);
   const input = validWorkflowInput();
   const [implement, review] = input.steps;
@@ -662,7 +661,8 @@ test('workflows: keeps the model, effort, personal flag and needs trimmed; a bla
   });
   assert.equal(created.status, 201, created.text);
   const [saved, plain] = created.body.steps;
-  assert.deepEqual([saved.model, saved.effort, saved.personal, saved.needs], ['opus', 'max', true, ['interactive']]);
+  assert.deepEqual([saved.model, saved.effort, saved.needs], ['opus', 'max', ['interactive']]);
+  assert.ok(!('personal' in saved), `whether a run is personal is its context's: ${JSON.stringify(saved)}`);
   assert.equal(plain.model, 'gpt-6-astra');
   for (const key of ['effort', 'personal', 'needs', 'agent', 'driver']) {
     assert.ok(!(key in plain), `${key}: ${JSON.stringify(plain)}`);

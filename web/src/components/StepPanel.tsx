@@ -154,13 +154,6 @@ export function StepPanel({ node, catalog, variables, isInitial, onChange, onExt
           {/* Literal only: the flags are not bindable, so they have no extract button. */}
           <label className="field check">
             <span>
-              <input type="checkbox" checked={data.personal} onChange={(e) => onChange({ personal: e.target.checked })} />
-              Personal
-            </span>
-            <small className="help">Runs only on a personal account.</small>
-          </label>
-          <label className="field check">
-            <span>
               <input
                 type="checkbox"
                 checked={interactive}

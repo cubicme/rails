@@ -225,6 +225,12 @@ function isLegacyVariable(def: unknown): def is Obj {
   return isObject(def) && def.type === 'agent';
 }
 
+function withoutPersonal(step: unknown): unknown {
+  if (!isObject(step) || !('personal' in step)) return step;
+  const { personal: _personal, ...rest } = step;
+  return rest;
+}
+
 /** An `agent` variable -> a `model` variable with the mapped default. */
 function migrateVariable(def: unknown): unknown {
   if (!isLegacyVariable(def)) return def;
@@ -333,7 +339,8 @@ function migrateWorkflowParts(raw: unknown, values?: Obj): WorkflowParts {
   let steps = mapSame(rawSteps, migrateStep);
   const stepsChanged = steps !== rawSteps;
   if (!Array.isArray(wf.variables)) {
-    if (stepsChanged) wf = { ...wf, steps };
+    steps = mapSame(steps, withoutPersonal);
+    if (steps !== rawSteps) wf = { ...wf, steps };
     parts.workflow = withKeyAfter(wf, 'initialStepId', 'variables', []) as unknown as Workflow;
     return parts;
   }
@@ -382,6 +389,7 @@ function migrateWorkflowParts(raw: unknown, values?: Obj): WorkflowParts {
       variables = variables.filter((def) => !(isObject(def) && parts.dropped.has(def.name as string)));
     }
   }
+  steps = mapSame(steps, withoutPersonal);
   if (steps !== rawSteps) wf = { ...wf, steps };
   if (variables !== rawVariables) wf = { ...wf, variables };
   parts.workflow = wf as unknown as Workflow;
@@ -389,8 +397,8 @@ function migrateWorkflowParts(raw: unknown, values?: Obj): WorkflowParts {
 }
 
 /**
- * v1 edges `outcome` -> `rule`; missing `variables` -> []; agent steps and variables -> models
- * (see the header). Throws when `raw` is not a JSON object.
+ * v1 edges `outcome` -> `rule`; missing `variables` -> []; agent steps and variables -> models; steps
+ * lose `personal` (see the header). Throws when `raw` is not a JSON object.
  */
 export function migrateWorkflow(raw: unknown): Workflow {
   return migrateWorkflowParts(raw).workflow;
@@ -604,6 +612,7 @@ function migrateValues(
  * of old agent variables in `variables` and `current.vars` name the agent's model, and '' values of a
  * model variable take its migrated default.
  * Round 10: pendingStepId / pendingAnswer / pendingRetry become `pending`, and `joins` is added.
+ * Context personal: the snapshot's steps lose the flag, and the context snapshot is untouched.
  * `artifactsDir` is created only when a message is written. Throws when `raw` is not a JSON object.
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {

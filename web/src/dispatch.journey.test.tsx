@@ -19,7 +19,7 @@ const build: Workflow = {
   variables: [{ name: 'worker', type: 'model', default: 'opus' }],
   steps: [
     { id: 's1', name: 'Implement', kind: 'agent', model: 'opus', effort: 'high', dispatch: 'Ship it.', script: '', bindings: { model: 'worker' }, position: { x: 0, y: 0 } },
-    { id: 's2', name: 'Review', kind: 'agent', model: 'gpt-6-astra', personal: true, dispatch: 'Review it.', script: '', position: { x: 200, y: 0 } },
+    { id: 's2', name: 'Review', kind: 'agent', model: 'gpt-6-astra', dispatch: 'Review it.', script: '', position: { x: 200, y: 0 } },
   ],
   edges: [{ id: 'e1', from: 's1', to: 's2', rule: { kind: 'always' } }],
   createdAt: at,

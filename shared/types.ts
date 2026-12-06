@@ -58,8 +58,6 @@ export interface Step {
   model: string;
   /** One of the model's efforts. Absent means the harness default. Ignored for script steps. */
   effort?: Effort;
-  /** A personal step: only accounts that serve personal may run it. Absent means a work step. */
-  personal?: boolean;
   /**
    * Whether the step may ask the user: end its turn with an ASK line, so the run waits for an answer.
    * Absent means it may; only `false` is stored. false: the prompt does not mention ASK and an ASK
