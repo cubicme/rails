@@ -681,6 +681,24 @@ tr.row-link.row-active > th {
   margin: 0;
 }
 
+.side-column {
+  width: 340px;
+  flex: none;
+  overflow: auto;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+}
+
+.side-column > .side-panel {
+  width: auto;
+  overflow: visible;
+  border-left: none;
+}
+
+.side-column > .side-panel + .side-panel {
+  border-top: 1px solid var(--border);
+}
+
 .side-panel p {
   margin: 0;
 }
