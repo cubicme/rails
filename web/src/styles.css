@@ -496,7 +496,8 @@ tr.row-link.row-active > th {
   vertical-align: middle;
 }
 
-.badge.status-running {
+.badge.status-running,
+.badge.status-working {
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -504,6 +505,7 @@ tr.row-link.row-active > th {
 .badge.status-paused,
 .badge.status-waiting,
 .badge.status-open,
+.badge.status-ready,
 .badge.warn,
 .badge.pending {
   background: var(--warn-soft);
@@ -522,7 +524,8 @@ tr.row-link.row-active > th {
   color: var(--danger);
 }
 
-.badge.status-cancelled {
+.badge.status-cancelled,
+.badge.status-released {
   background: #eceef1;
   color: #57606a;
 }

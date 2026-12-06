@@ -205,3 +205,55 @@ test('two capacity retries waiting show two retry banners, and the current fact 
   assert.match(banners[1], /Ideate B: retry 2 of 3 is scheduled/);
   assert.equal(runFact('Current'), 'Ideate A (pending)Ideate B (pending)');
 });
+
+test("a child run's header names the run that called it, with a link, and the tool", async () => {
+  await openRun({ ...runWith([]), parent: { runId: 'parent-1', callId: 'call-1', tool: 'run app', chain: ['w0'] } });
+  assert.equal(runFact('Called by'), 'parent-1 as tool run app');
+  const link = document.querySelector('.run-header .facts a');
+  assert.equal(link?.getAttribute('href'), '/runs/parent-1');
+});
+
+test('a run a person started names no caller', async () => {
+  await openRun(runWith([]));
+  assert.equal(runFact('Called by'), undefined);
+});
+
+test('the current fact names each step whose tool works', async () => {
+  const call = (id: string, tool: string, status: 'working' | 'done') => ({
+    id, tool, input: {}, stepIndex: 0, stepName: 'Implement', childRunId: `child-${id}`, status, answers: [], createdAt: at,
+  });
+  await openRun({
+    ...runWith([attempt(0, 'fable', 'succeeded')]),
+    status: 'running',
+    calls: [call('c1', 'run app', 'working'), call('c2', 'echo', 'done')],
+  });
+  assert.equal(runFact('Current'), 'Implement (in tool: run app)');
+});
+
+test('after a later step answers a call, the current fact names that step', async () => {
+  const records = [attempt(0, 'fable', 'succeeded'), { ...attempt(1, 'fable', 'succeeded'), stepName: 'Test' }];
+  await openRun({
+    ...runWith(records),
+    status: 'running',
+    calls: [{ id: 'c1', tool: 'run app', input: {}, stepIndex: 0, stepName: 'Implement', childRunId: 'child-c1', status: 'working', waiter: 1, answers: [], createdAt: at }],
+  });
+  assert.equal(runFact('Current'), 'Test (in tool: run app)');
+});
+
+test('a request to the caller says the run waits for its caller and offers no answer form', async () => {
+  const run: Run = {
+    ...runWith([asked(0, 's1', 'Implement')]),
+    status: 'waiting',
+    parent: { runId: 'parent-1', callId: 'call-1', tool: 'run app', chain: ['w0'] },
+    requests: [{
+      id: 'q0', runId: 'r1', stepIndex: 0, stepName: 'Implement', to: 'caller',
+      title: 'Stop the app?', options: ['stop'], status: 'open', createdAt: at,
+    }],
+  };
+  await openRun(run);
+  const [banner] = document.querySelectorAll('.waiting-banner');
+  assert.match(banner.querySelector('.request-title')?.textContent ?? '', /^Waiting for its caller: Stop the app\?/);
+  assert.equal(banner.querySelector('form'), null);
+  assert.equal(document.querySelector('.answer-form'), null);
+  assert.equal(runFact('Current'), 'Implement (waiting for its caller)');
+});
