@@ -569,6 +569,27 @@ describe('parseReport', () => {
     assert.equal(parse('ASK:').ask, undefined);
   });
 
+  test('ASK counts only in the closing block: a line of prose that starts with ASK is not a question', () => {
+    // A report about the ASK protocol itself: a bullet starts with the keyword, and the step did not ask.
+    const report = [
+      'Nothing needs your decision now, so I am not asking anything.',
+      '- **Prompt:** each step sees the tools.',
+      '- **ASK:** a new optional `"to": "caller"` field.',
+      '- **Screens:** the five listed in the request.',
+      '',
+      'VARS: {"goal": "/tmp/goal.md"}',
+    ].join('\n');
+    assert.deepEqual(parse(report), { vars: { goal: '/tmp/goal.md' } });
+    // Text after the line takes it out of the closing block; blank lines, fences and other
+    // reporting lines do not.
+    assert.equal(parse('ASK: Ready?\nI will wait here.').ask, undefined);
+    assert.equal(parse('Check it.\n\nASK: Ready?\n\nVARS: {"a": "1"}\n').ask?.title, 'Ready?');
+    assert.equal(parse('Check it.\n```\nASK: Ready?\n```\n').ask?.title, 'Ready?');
+    assert.equal(parse('Check it.\nASK: Ready?\nVARS: {\n  "a": "1"\n}\nOUTCOME: ok').ask?.title, 'Ready?');
+    // OUTCOME and VARS keep the old rule: the last one in the message counts.
+    assert.equal(parse('OUTCOME: done\nThanks.').outcome, 'done');
+  });
+
   test('ASK: decoration, bullets and backticks', () => {
     assert.equal(parse('- ASK: Ready?').ask?.title, 'Ready?');
     assert.equal(parse('**ASK:** Ready?').ask?.title, 'Ready?');

@@ -105,6 +105,9 @@ ASK: <question>           # instead of OUTCOME: wait for an answer, then continu
 not told about `ASK`, and an `ASK:` line in its message is ignored.
 
 - If a line occurs more than once, the last one counts. A blank line value means the line is absent.
+- `ASK` counts only in the closing block of the message: the reporting lines at its end, with blank
+  lines and code fences between them. A line of prose that starts with `ASK:` is text, so a report
+  about the protocol itself does not park the run. Write nothing after the reporting lines.
 - `ASK: <one-line question>` asks for a free-text answer.
   `ASK: {"title": "<question>", "options": ["works", "broken"], "to": "user"}` offers choices.
   `options` and `to` are optional; `to` defaults to `user`. Invalid JSON after `ASK:` becomes the question.

@@ -349,11 +349,43 @@ function parseAsk(raw: string): Ask | undefined {
   return { title: value, options: [], to: 'user' };
 }
 
+/**
+ * Index of the first line of the message's closing block: the reporting lines at its very end, with
+ * the blank lines, code fences and pretty-printed VARS objects between them. Any other line ends the
+ * block before it, so the block starts after the last line of prose.
+ */
+function closingBlockStart(lines: string[]): number {
+  let start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const m = REPORT_LINE.exec(lines[i]);
+    if (m) {
+      // A pretty-printed VARS object continues on the next lines; they belong to the block.
+      if (m[1] === 'VARS' && !tryParseObject(stripDecoration(m[2])) && stripDecoration(m[2]).startsWith('{')) {
+        let acc = stripDecoration(m[2]);
+        for (let j = i + 1; j < lines.length && !/^\s*`{3,}/.test(lines[j]); j++) {
+          acc += '\n' + lines[j];
+          if (tryParseObject(stripDecoration(acc))) {
+            i = j;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (lines[i].trim() === '' || /^\s*(`{3,}|~{3,})\s*\w*\s*$/.test(lines[i])) continue;
+    start = i + 1;
+  }
+  return start;
+}
+
 function parseReport(output: string | undefined, protocol: Protocol): Report {
   const report: Report = { vars: {} };
   if (!output) return report;
 
   const lines = output.split(/\r?\n/);
+  // An ASK parks the run, so it counts only in the closing block: a line of prose that happens to
+  // start with "ASK:" (a bullet about the ASK protocol, a quoted example) is text, not a question.
+  const closing = closingBlockStart(lines);
   let outcomeLine: string | undefined;
   let varsLine: { index: number; value: string } | undefined;
   let askLine: string | undefined;
@@ -361,8 +393,9 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
     const m = REPORT_LINE.exec(line);
     if (!m) return;
     if (m[1] === 'OUTCOME') outcomeLine = m[2];
-    else if (m[1] === 'ASK') askLine = m[2];
-    else varsLine = { index, value: m[2] };
+    else if (m[1] === 'ASK') {
+      if (index >= closing) askLine = m[2];
+    } else varsLine = { index, value: m[2] };
   });
 
   if (outcomeLine !== undefined) {
