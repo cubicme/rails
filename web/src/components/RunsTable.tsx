@@ -16,7 +16,10 @@ interface Props {
   priceOf: (model: string) => ModelPrice | undefined;
 }
 
-/** The runs, one row each; a click on a row opens the run. Every run can be re-run from its row. */
+/**
+ * The runs, one row each, in the given order, with each run a tool call started indented under its caller,
+ * oldest first. A click on a row opens the run. Every run can be re-run from its row.
+ */
 export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
   return (
     <table className="table">
@@ -34,12 +37,17 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
         </tr>
       </thead>
       <tbody>
-        {runs.map((run) => (
+        {nested(runs).map(({ run, depth }) => (
           <OpenableRow key={run.id} onOpen={() => onOpen(run)}>
             <td>
               <StatusBadge status={run.status} />
             </td>
-            <td>
+            <td style={depth > 0 ? { paddingLeft: `${10 + depth * 18}px` } : undefined}>
+              {depth > 0 && (
+                <span className="muted" title="Called as a tool by the run above">
+                  ↳{' '}
+                </span>
+              )}
               <Link to={`/runs/${run.id}`}>{run.workflowName}</Link>{' '}
               <span className="muted">v{run.workflowVersion}</span>
             </td>
@@ -71,4 +79,22 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
       </tbody>
     </table>
   );
+}
+
+function nested(runs: RunSummary[]): { run: RunSummary; depth: number }[] {
+  const listed = new Set(runs.map((r) => r.id));
+  const childrenOf = new Map<string, RunSummary[]>();
+  for (const run of runs) {
+    if (run.parentRunId && listed.has(run.parentRunId)) {
+      childrenOf.set(run.parentRunId, [...(childrenOf.get(run.parentRunId) ?? []), run]);
+    }
+  }
+  const rows: { run: RunSummary; depth: number }[] = [];
+  const place = (run: RunSummary, depth: number) => {
+    rows.push({ run, depth });
+    const children = [...(childrenOf.get(run.id) ?? [])].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    for (const child of children) place(child, depth + 1);
+  };
+  for (const run of runs) if (!run.parentRunId || !listed.has(run.parentRunId)) place(run, 0);
+  return rows;
 }
