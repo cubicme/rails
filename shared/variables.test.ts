@@ -89,10 +89,9 @@ describe('resolveStep', () => {
     assert.ok(!('effort' in resolved));
   });
 
-  it('keeps personal and needs literal', () => {
-    const step = agentStep({ personal: true, needs: ['interactive'], bindings: { model: 'm' } });
+  it('keeps needs literal', () => {
+    const step = agentStep({ needs: ['interactive'], bindings: { model: 'm' } });
     const resolved = resolveStep(step, { m: 'opus' });
-    assert.equal(resolved.personal, true);
     assert.deepEqual(resolved.needs, ['interactive']);
   });
 

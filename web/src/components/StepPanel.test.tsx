@@ -111,7 +111,7 @@ test('a split or a join shows no model, effort, flag, dispatch or script field, 
   for (const [kind, help] of [['split', /starts every outgoing step at once/], ['join', /waits until every incoming step has arrived/]] as const) {
     const html = render(opusWith({ kind }));
     assert.match(html, help);
-    for (const field of ['Model', 'Effort', 'Personal', 'Interactive', 'Dispatch', 'Script']) {
+    for (const field of ['Model', 'Effort', 'Interactive', 'Dispatch', 'Script']) {
       assert.doesNotMatch(html, new RegExp(`>${field}`), `${kind} has no ${field}`);
     }
     assert.deepEqual(extracted(html), [], `${kind} binds nothing`);
@@ -182,12 +182,12 @@ async function mount(
   };
 }
 
-test('ticking Interactive adds the interactive need; unticking removes it; Personal round-trips', async () => {
+test('ticking Interactive adds the interactive need; unticking removes it; there is no Personal flag', async () => {
+  assert.doesNotMatch(render(opus), />Personal/, "whether a run is personal is its context's");
   // `resume` is a need claude has, so Interactive stays available beside it.
-  const saved = nodeToStep(stepToNode({ ...nodeToStep(opus), personal: true, needs: ['resume'] }));
+  const saved = nodeToStep(stepToNode({ ...nodeToStep(opus), needs: ['resume'] }));
   const panel = await mount(stepToNode(saved));
   try {
-    assert.equal(panel.box('Personal').checked, true, 'a saved personal step shows ticked');
     assert.equal(panel.box('Interactive').checked, false);
 
     await panel.tick('Interactive');
@@ -196,12 +196,6 @@ test('ticking Interactive adds the interactive need; unticking removes it; Perso
 
     await panel.tick('Interactive');
     assert.deepEqual(panel.step().needs, ['resume'], 'other needs stay');
-
-    await panel.tick('Personal');
-    assert.equal(panel.box('Personal').checked, false);
-    assert.equal('personal' in panel.step(), false, 'a work step saves no flag');
-    await panel.tick('Personal');
-    assert.equal(panel.step().personal, true);
   } finally {
     await panel.unmount();
   }

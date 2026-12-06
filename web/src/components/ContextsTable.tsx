@@ -35,6 +35,11 @@ export function ContextsTable({ contexts, editingId, onEdit, onDelete, onDispatc
               <button type="button" className="link-button" onClick={() => onEdit(ctx)}>
                 {ctx.name}
               </button>
+              {ctx.personal && (
+                <span className="badge flag" title="Runs use only personal accounts">
+                  personal
+                </span>
+              )}
             </td>
             <td>
               <code>{ctx.cwd}</code>

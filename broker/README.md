@@ -10,8 +10,8 @@ The broker is a small service of its own. It runs next to rails, on port 3002.
 
 It owns every provider, model, harness and account. Nothing else needs to know about accounts or usage.
 
-A workflow step names only what it needs: a model, an effort and a few flags
-(is it a personal step? does it need the interactive driver?). Rails asks the broker:
+A workflow step names only what it needs: a model, an effort and its needs (does it need the
+interactive driver?). Rails adds whether the run's context is personal. Rails asks the broker:
 "give me a runner for this step". The broker picks the harness and the account, checks what is
 left on each account, and answers with a runner. Rails runs it. When the step ends, rails reports
 what happened.

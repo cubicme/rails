@@ -71,6 +71,9 @@ const catalog: Catalog = {
 
 const MODELS = 'fable, opus, gpt-6-astra, gpt-6-luna';
 
+const workOnly: Catalog = { ...catalog, accounts: catalog.accounts.filter((a) => a.id !== 'claude-personal') };
+const personal = { personal: true };
+
 function agentStep(id: string, name: string, over: Partial<Step> = {}): Step {
   return {
     id,
@@ -107,7 +110,7 @@ function validWorkflow(): WorkflowInput {
   return workflow(
     [
       agentStep('plan', 'Plan', { model: 'fable', effort: 'max', needs: ['interactive'] }),
-      agentStep('impl', 'Implement', { model: 'gpt-6-astra', effort: 'high', personal: true }),
+      agentStep('impl', 'Implement', { model: 'gpt-6-astra', effort: 'high' }),
       agentStep('review', 'Review'),
       scriptStep('notify', 'Notify'),
       scriptStep('cleanup', 'Cleanup'),
@@ -258,24 +261,29 @@ describe('validateWorkflow', () => {
     assert.deepEqual(validateWorkflow(workflow(steps), catalog), []);
   });
 
-  it('a personal step is refused when no personal account can run its model', () => {
-    const steps = [
-      agentStep('a', 'Plan', { model: 'fable', personal: true }),
-      agentStep('b', 'Implement', { model: 'gpt-6-astra', personal: true }),
-      agentStep('c', 'Review', { model: 'opus', personal: false }),
-    ];
-    assert.deepEqual(validateWorkflow(workflow(steps), catalog), []);
-    // Without claude-personal only the work login runs the anthropic models; chatgpt serves
-    // personal but belongs to another provider.
-    const workOnly: Catalog = { ...catalog, accounts: catalog.accounts.filter((a) => a.id !== 'claude-personal') };
-    assert.deepEqual(validateWorkflow(workflow(steps), workOnly), [
-      '"Plan" is personal, but no personal account can run fable.',
+  it('in a personal context, a step is refused when no personal account can run its model; a work context accepts it', () => {
+    const steps = [agentStep('a', 'Plan', { model: 'fable' }), agentStep('b', 'Implement', { model: 'gpt-6-astra' })];
+    assert.deepEqual(validateWorkflow(workflow(steps), catalog, undefined, personal), []);
+    assert.deepEqual(validateWorkflow(workflow(steps), workOnly, undefined, personal), [
+      '"Plan" uses fable, which no personal account can run, and the context is personal.',
     ]);
-    const odd = workflow([agentStep('a', 'Plan', { personal: loose<boolean>('yes') })]);
-    assert.deepEqual(validateWorkflow(odd, catalog), ['"Plan" has a personal flag that is not true or false.']);
+    for (const work of [undefined, {}, { personal: false }]) {
+      assert.deepEqual(validateWorkflow(workflow(steps), workOnly, undefined, work), []);
+    }
   });
 
-  it("a personal interactive step is refused when the personal account's harness cannot run interactive", () => {
+  it('in a personal context, a model bound to a variable that no personal account can run names the variable', () => {
+    const input = workflow([agentStep('impl', 'Implement', { model: '', bindings: { model: 'm' } })], [], {
+      variables: [{ name: 'm', type: 'model', default: 'gpt-6-astra' }],
+    });
+    assert.deepEqual(validateWorkflow(input, workOnly, undefined, personal), []);
+    assert.deepEqual(validateWorkflow(input, workOnly, { m: 'opus' }, personal), [
+      '"Implement" uses opus, which no personal account can run, and the context is personal. (bound to variable "m")',
+    ]);
+    assert.deepEqual(validateWorkflow(input, workOnly, { m: 'opus' }), []);
+  });
+
+  it("in a personal context, an interactive step is refused when the personal account's harness cannot run interactive", () => {
     // The personal login works only with a batch-only harness that runs opus up to medium effort.
     const batchOnly: Catalog = {
       ...catalog,
@@ -294,22 +302,22 @@ describe('validateWorkflow', () => {
       accounts: catalog.accounts.map((a) => (a.id === 'claude-personal' ? { ...a, harnesses: ['claude-batch'] } : a)),
     };
     const refused = workflow([
-      agentStep('a', 'Design', { model: 'fable', personal: true, needs: ['interactive'] }),
-      agentStep('b', 'Plan', { model: 'opus', personal: true, effort: 'max' }),
+      agentStep('a', 'Design', { model: 'fable', needs: ['interactive'] }),
+      agentStep('b', 'Plan', { model: 'opus', effort: 'max' }),
     ]);
-    assert.deepEqual(validateWorkflow(refused, batchOnly), [
-      '"Design" is personal, but no personal account can run fable with what the step needs.',
-      '"Plan" is personal, but no personal account can run opus with what the step needs.',
+    assert.deepEqual(validateWorkflow(refused, batchOnly, undefined, personal), [
+      '"Design" uses fable, which no personal account can run with what the step needs, and the context is personal.',
+      '"Plan" uses opus, which no personal account can run with what the step needs, and the context is personal.',
     ]);
+    assert.deepEqual(validateWorkflow(refused, batchOnly), []);
     const accepted = workflow([
-      agentStep('a', 'Draft', { model: 'fable', personal: true, needs: ['resume'] }),
-      agentStep('b', 'Plan', { model: 'opus', personal: true, effort: 'medium' }),
-      agentStep('c', 'Design', { model: 'fable', personal: false, needs: ['interactive'] }),
+      agentStep('a', 'Draft', { model: 'fable', needs: ['resume'] }),
+      agentStep('b', 'Plan', { model: 'opus', effort: 'medium' }),
     ]);
-    assert.deepEqual(validateWorkflow(accepted, batchOnly), []);
+    assert.deepEqual(validateWorkflow(accepted, batchOnly, undefined, personal), []);
     // No harness fits at all: only the needs problem, not a personal one on top.
-    const split = workflow([agentStep('a', 'Team', { model: 'opus', personal: true, needs: ['interactive', 'skill:advanced-team-skills'] })]);
-    assert.deepEqual(validateWorkflow(split, batchOnly), [
+    const split = workflow([agentStep('a', 'Team', { model: 'opus', needs: ['interactive', 'skill:advanced-team-skills'] })]);
+    assert.deepEqual(validateWorkflow(split, batchOnly, undefined, personal), [
       '"Team" needs "interactive" and "skill:advanced-team-skills", which no single harness running opus offers.',
     ]);
   });
@@ -321,12 +329,14 @@ describe('validateWorkflow', () => {
     assert.deepEqual(validateWorkflow(workflow([scriptStep('a', 'Build', { ask: loose<boolean>('no') })]), catalog), []);
   });
 
-  it("a script step's model, effort and flags are not checked", () => {
+  it("a script step's model, effort and flags are not checked, in a personal context either", () => {
     const input = workflow([
-      scriptStep('a', 'Build', { model: 'gpt-9', effort: loose<Step['effort']>('ultra'), needs: ['skill:none'], personal: true }),
+      scriptStep('a', 'Build', { model: 'gpt-9', effort: loose<Step['effort']>('ultra'), needs: ['skill:none'] }),
       scriptStep('b', 'Lint', { model: loose<string>(undefined), needs: loose<Step['needs']>('odd') }),
+      scriptStep('c', 'Test', { model: 'opus' }),
     ]);
     assert.deepEqual(validateWorkflow(input, { models: [], harnesses: [], accounts: [] }), []);
+    assert.deepEqual(validateWorkflow(input, workOnly, undefined, personal), []);
   });
 
   it('requires a dispatch on agent steps', () => {
@@ -631,9 +641,13 @@ describe('validateWorkflow with given variable values', () => {
 describe('validateStep', () => {
   it('reports the problems of one step as it would be dispatched', () => {
     assert.deepEqual(validateStep(agentStep('a', 'Plan', { effort: 'high' }), catalog), []);
-    assert.deepEqual(validateStep(agentStep('a', 'Plan', { model: 'gpt-6-luna', effort: 'max', personal: true }), catalog), [
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { model: 'gpt-6-luna', effort: 'max' }), catalog, personal), [
       '"Plan" uses effort "max", which gpt-6-luna does not accept (available: low, medium, high).',
     ]);
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { model: 'opus' }), workOnly, personal), [
+      '"Plan" uses opus, which no personal account can run, and the context is personal.',
+    ]);
+    assert.deepEqual(validateStep(agentStep('a', 'Plan', { model: 'opus' }), workOnly), []);
     const { model: _model, ...unset } = agentStep('a', 'Plan');
     assert.deepEqual(validateStep(loose<Step>(unset), catalog), [
       `"Plan" has a blank model; an agent step needs one (available: ${MODELS}).`,

@@ -217,6 +217,9 @@ export interface RunService {
    * 404 when workflow or context is missing; 409 when validateWorkflow reports problems.
    * vars = runVariables(workflow.variables, variables, catalog); 400 with its problems, or with the
    * problems of validateWorkflow(workflow, catalog, vars) (a value makes a bound step invalid).
+   * 409 `workflow <name> cannot run in context <name>: ...` with the problems of
+   * validateWorkflow(workflow, catalog, vars, context): a personal context has an agent step that no
+   * personal account can run.
    * catalog = broker.catalog(); 503 `broker unavailable: ...` when it cannot be read.
    * Snapshots workflow + context, run.request = request, run.variables = vars,
    * current = { vars: { cwd: context.cwd, ...vars }, artifacts: [] },
@@ -303,7 +306,7 @@ export interface RunService {
    *        dispatch starts. Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
    *      step = resolveStep(snapshot step, current.vars), with a continuation's or retry's pinned
-   *        model and effort; fail the run when validateStep(step, catalog) reports problems
+   *        model and effort; fail the run when validateStep(step, catalog, run.context) reports problems
    *        ('step "X" cannot be dispatched with the current variables: ...'), where catalog is
    *        broker.catalog() for an agent step (a script step never asks the broker);
    *        everything below uses this step;
@@ -313,8 +316,8 @@ export interface RunService {
    *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
    *            WF_VAR_<KEY> per var; WF_ASK=0 when protocol.ask is false (the interactive
    *            claude driver reads it), absent otherwise;
-   *      agent step: broker.requestRunner({ key: `<runId>/<index>`, model, effort, personal, needs,
-   *        pin? }) with the step's fields;
+   *      agent step: broker.requestRunner({ key: `<runId>/<index>`, model, effort, needs, personal,
+   *        pin? }) with the step's fields, and personal: true when run.context is personal;
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
    *          an unreachable broker fails the run with the client's error; other runs go on;
    *        `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,
@@ -333,9 +336,9 @@ export interface RunService {
    *
    *  - continuation (entry.answer set) and retry (entry.retry set) are pinned to the earlier
    *      attempt (the asking record, or the failed one): the request takes model and effort from its
-   *      record.runner and pin = { harness, account } of it, while personal and needs stay the
-   *      resolved step's; the broker hands out a fresh runner with current templates and still
-   *      answers none when that account is exhausted. A legacy record without a runner is
+   *      record.runner and pin = { harness, account } of it, while needs stay the resolved step's
+   *      and personal follows run.context; the broker hands out a fresh runner with current
+   *      templates and still answers none when that account is exhausted. A legacy record without a runner is
    *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
    *      session, the new runner has the same harness and account, and cwd equals the earlier cwd;
    *      else a fresh command.

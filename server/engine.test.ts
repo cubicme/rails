@@ -22,7 +22,9 @@ after(async () => {
   await Promise.all(roots.map((r) => rm(r, { recursive: true, force: true })));
 });
 
-async function harness(opts: { maxStepsPerRun?: number; maxParallel?: number; onRequest?: string; now?: () => number } = {}) {
+async function harness(
+  opts: { maxStepsPerRun?: number; maxParallel?: number; onRequest?: string; now?: () => number; personal?: boolean } = {},
+) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
   roots.push(root);
   const projectDir = path.join(root, 'project');
@@ -55,7 +57,15 @@ async function harness(opts: { maxStepsPerRun?: number; maxParallel?: number; on
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
-  const context: Context = { id: 'ctx1', name: 'proj', cwd: projectDir, text: 'A TypeScript project.', createdAt: now, updatedAt: now };
+  const context: Context = {
+    id: 'ctx1',
+    name: 'proj',
+    cwd: projectDir,
+    text: 'A TypeScript project.',
+    ...(opts.personal ? { personal: true } : {}),
+    createdAt: now,
+    updatedAt: now,
+  };
   await store.contexts.put(context);
 
   async function addWorkflow(
@@ -357,9 +367,9 @@ describe('engine start', () => {
 });
 
 describe('engine and the broker', () => {
-  test("an agent step asks the broker with its model, effort, personal flag and needs, and runs the runner's command under the runner's env", async () => {
-    const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a', { effort: 'high', personal: true, needs: ['interactive'] })], []);
+  test("in a personal context, an agent step asks the broker with its model, effort and needs as personal, and runs the runner's command under the runner's env", async () => {
+    const h = await harness({ personal: true });
+    const wf = await h.addWorkflow([agentStep('a', { effort: 'high', needs: ['interactive'] })], []);
     const run = await h.start(wf);
     await h.engine.tick();
 
@@ -410,8 +420,8 @@ describe('engine and the broker', () => {
   });
 
   test("a step record stores the runner's identity but never its env or command templates", async () => {
-    const h = await harness();
-    const wf = await h.addWorkflow([agentStep('a', { effort: 'max', personal: true })], []);
+    const h = await harness({ personal: true });
+    const wf = await h.addWorkflow([agentStep('a', { effort: 'max' })], []);
     const run = await h.start(wf);
     await h.engine.tick();
 
@@ -713,6 +723,136 @@ describe('engine and the broker', () => {
     assert.match(r.error ?? '', /\{model_args\} placeholder/);
     assert.equal(h.executor.steps.length, 0);
     assert.deepEqual(h.broker.reports.map((x) => [x.assignmentId, x.report.status]), [['asg-1', 'failed']]);
+  });
+});
+
+describe('engine in a personal context', () => {
+  function dropPersonalClaude(h: Harness): void {
+    h.broker.catalogValue.accounts = h.broker.catalogValue.accounts.filter((a) => a.id !== 'claude-personal');
+  }
+
+  async function addWorkContext(h: Harness): Promise<string> {
+    const { personal: _personal, ...work } = h.context;
+    await h.store.contexts.put({ ...work, id: 'ctx-work', name: 'work' });
+    return 'ctx-work';
+  }
+
+  test('every request of a personal run asks for personal, its continuation and capacity retry too; the same workflow in a work context does not', async () => {
+    let time = Date.now();
+    const h = await harness({ personal: true, now: () => time });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'done');
+    await h.engine.tick();
+    h.claude.failure = { kind: 'capacity', message: capacityMessage };
+    await h.finishCurrent(run.id, 1);
+    await h.engine.tick();
+    h.claude.failure = undefined;
+    time += 30_000;
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    assert.deepEqual(
+      r.history.map((x) => [x.stepId, x.continues !== undefined, x.retry !== undefined, x.runner?.account]),
+      [
+        ['a', false, false, 'claude-personal'],
+        ['a', true, false, 'claude-personal'],
+        ['b', false, false, 'claude-personal'],
+        ['b', false, true, 'claude-personal'],
+      ],
+    );
+    assert.deepEqual(
+      h.broker.requests.map((x) => [x.key, x.personal, x.pin?.account]),
+      [
+        [`${run.id}/0`, true, undefined],
+        [`${run.id}/1`, true, 'claude-personal'],
+        [`${run.id}/2`, true, undefined],
+        [`${run.id}/3`, true, 'claude-personal'],
+      ],
+    );
+
+    const contextId = await addWorkContext(h);
+    const work = await h.engine.start({ workflowId: wf.id, contextId, request: '' });
+    await h.engine.tick();
+    const asked = h.broker.requests.find((x) => x.key === `${work.id}/0`);
+    assert.ok(asked && !('personal' in asked), JSON.stringify(asked));
+    assert.equal((await h.getRun(work.id)).history[0].runner?.account, 'claude-work');
+  });
+
+  test('start in a personal context refuses with 409 a workflow with an agent step no personal account can run; a work context starts it', async () => {
+    const h = await harness({ personal: true });
+    dropPersonalClaude(h);
+    const wf = await h.addWorkflow([codexStep('plan'), agentStep('review')], [edge('plan', 'review')]);
+    await assert.rejects(h.start(wf), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 409);
+      assert.deepEqual(err.problems, ['"REVIEW" uses opus, which no personal account can run, and the context is personal.']);
+      assert.equal(err.message, `workflow wf cannot run in context proj: ${err.problems[0]}`);
+      return true;
+    });
+    assert.deepEqual(await h.store.runs.list(), []);
+
+    const contextId = await addWorkContext(h);
+    const run = await h.engine.start({ workflowId: wf.id, contextId, request: '' });
+    assert.equal(run.status, 'running');
+  });
+
+  test('start in a personal context refuses with 409 when a model variable value leaves a step without a personal account', async () => {
+    const h = await harness({ personal: true });
+    dropPersonalClaude(h);
+    const wf = await h.addWorkflow([agentStep('a', { model: '', bindings: { model: 'which' } })], [], 'a', [
+      { name: 'which', type: 'model', default: 'gpt-6-astra' },
+    ]);
+    await assert.rejects(h.start(wf, '', { which: 'opus' }), (err: unknown) => {
+      assert.ok(err instanceof EngineError);
+      assert.equal(err.status, 409);
+      assert.deepEqual(err.problems, [
+        '"A" uses opus, which no personal account can run, and the context is personal. (bound to variable "which")',
+      ]);
+      return true;
+    });
+    assert.deepEqual(await h.store.runs.list(), []);
+    assert.equal((await h.start(wf)).status, 'running', 'the default model has a personal account');
+  });
+
+  test('a personal run fails before dispatch when a step sets a model variable no personal account can run, and never asks the broker for it', async () => {
+    const h = await harness({ personal: true });
+    dropPersonalClaude(h);
+    const wf = await h.addWorkflow([codexStep('a'), agentStep('b', { model: '', bindings: { model: 'which' } })], [edge('a', 'b')], 'a', [
+      { name: 'which', type: 'model', default: 'gpt-6-astra' },
+    ]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'VARS: {"which": "opus"}');
+    await quiet(() => h.engine.tick());
+
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(
+      r.error,
+      'step "B" cannot be dispatched with the current variables: "B" uses opus, which no personal account can run, and the context is personal.',
+    );
+    assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`]);
+    assert.equal(h.executor.steps.length, 1);
+  });
+
+  test('a started run keeps its context: made work after start, the next dispatch still asks for personal', async () => {
+    const h = await harness({ personal: true });
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const { personal: _personal, ...work } = h.context;
+    await h.store.contexts.put(work);
+    await h.finishCurrent(run.id, 0, 'done');
+    await h.engine.tick();
+
+    assert.deepEqual(h.broker.requests.map((x) => [x.key, x.personal]), [[`${run.id}/0`, true], [`${run.id}/1`, true]]);
+    assert.equal((await h.getRun(run.id)).history[1].runner?.account, 'claude-personal');
   });
 });
 

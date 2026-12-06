@@ -60,18 +60,22 @@ tmux attach -t wf-<run id>
   with the account's environment and the command templates. Rails renders it and runs it.
 
 A step names a **model**, an **effort** (how hard the model thinks, `low` to `max`; none means the
-harness default) and three flags: **personal**, **interactive** and **ask for feedback**. The broker
-picks the harness and the account; rails alone uses the ask-for-feedback flag (see
+harness default) and two flags: **interactive** and **ask for feedback**. Whether a step is personal is
+not the step's: it comes from the run's context. The broker picks the harness and the account; rails
+alone uses the ask-for-feedback flag (see
 [Inbox and requests](#inbox-and-requests)). See [Models, harnesses and accounts](#models-harnesses-and-accounts).
 
-- **Context**: the stored seed of a run: a working directory and project text.
+- **Context**: the stored seed of a run: a working directory, project text, and whether it is
+  **personal**. Every agent step of a run in a personal context runs only on accounts that serve
+  personal steps, never on a work-only account. Starting a run in a personal context checks that each
+  agent step has such an account for its model and needs, and refuses the run (409) when one has not.
+  A run keeps the context it started with, so changing the flag later does not change a started run.
 - **Step kinds**: an `agent` step hands its dispatch to a model; a `script` step runs bash. A `split` and
   a `join` are **gateways**: they run nothing. See [Parallel steps](#parallel-steps-split-and-join).
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
   non-zero. Saving validates the workflow against the broker's catalog: the model exists, the effort
-  is one the model accepts, one harness that runs the model has every need, and a personal step has
-  an account that serves personal steps for the model's provider.
+  is one the model accepts, and one harness that runs the model has every need.
 - **Run variable**: an input a workflow declares (name, type, default). A step field can be
   bound to one. See [Run variables](#run-variables).
 - **Run**: snapshots of the workflow and context, the request, the variable values it started
@@ -347,8 +351,9 @@ pick a runner, and its HTTP routes.
 
 1. Rails resolves the step's variables and checks the step against the broker's catalog (read at most
    once a minute).
-2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `personal`
-   and `needs`. A continuation or a retry adds a pin (see [Inbox and requests](#inbox-and-requests)).
+2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `needs`,
+   and `personal` when the run's context is personal. A continuation or a retry adds a pin (see
+   [Inbox and requests](#inbox-and-requests)).
    The same key always gets the same answer.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.

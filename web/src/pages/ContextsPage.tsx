@@ -8,13 +8,13 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { dispatchPath } from '../dispatch';
 import { PageSidebar } from '../layout/PageSidebar';
 
-const EMPTY: ContextInput = { name: '', cwd: '', text: '' };
+const EMPTY: Required<ContextInput> = { name: '', cwd: '', text: '', personal: false };
 
 export default function ContextsPage() {
   const navigate = useNavigate();
   const [contexts, setContexts] = useState<Context[]>();
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState<ContextInput>(EMPTY);
+  const [form, setForm] = useState<Required<ContextInput>>(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -30,7 +30,7 @@ export default function ContextsPage() {
 
   const startEdit = (ctx: Context) => {
     setEditingId(ctx.id);
-    setForm({ name: ctx.name, cwd: ctx.cwd, text: ctx.text });
+    setForm({ name: ctx.name, cwd: ctx.cwd, text: ctx.text, personal: ctx.personal === true });
   };
 
   const resetForm = () => {
@@ -40,7 +40,7 @@ export default function ContextsPage() {
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text };
+    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text, personal: form.personal };
     if (!input.name || !input.cwd) {
       setError('Name and working directory are required.');
       return;
@@ -104,6 +104,13 @@ export default function ContextsPage() {
               placeholder="/absolute/path/to/repo"
               onChange={(e) => setForm({ ...form, cwd: e.target.value })}
             />
+          </label>
+          <label className="field check">
+            <span>
+              <input type="checkbox" checked={form.personal} onChange={(e) => setForm({ ...form, personal: e.target.checked })} />
+              Personal
+            </span>
+            <small className="help">Runs in this context use only personal accounts, never a work account.</small>
           </label>
           <label className="field">
             <span>Text</span>

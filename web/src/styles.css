@@ -549,7 +549,6 @@ tr.row-link.row-active > th {
   color: var(--text);
 }
 
-/* A step flag: personal, interactive. */
 .badge.flag {
   background: var(--warn-soft);
   color: var(--warn);
