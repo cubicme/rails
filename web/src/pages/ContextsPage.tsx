@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { ContextInput } from '../../../shared/api';
-import type { Context } from '../../../shared/types';
+import type { Context, Workflow } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { ContextsTable } from '../components/ContextsTable';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { ToolsEditor } from '../components/ToolsEditor';
 import { dispatchPath } from '../dispatch';
+import { useCatalog } from '../hooks/useCatalog';
 import { PageSidebar } from '../layout/PageSidebar';
 
 const EMPTY: Required<ContextInput> = { name: '', cwd: '', text: '', personal: false, tools: [] };
@@ -17,6 +19,8 @@ export default function ContextsPage() {
   const [form, setForm] = useState<Required<ContextInput>>(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const [workflows, setWorkflows] = useState<Workflow[]>();
+  const { catalog } = useCatalog();
 
   const reload = () =>
     api
@@ -26,6 +30,10 @@ export default function ContextsPage() {
 
   useEffect(() => {
     void reload();
+    api
+      .listWorkflows()
+      .then((list) => setWorkflows([...list].sort((a, b) => a.name.localeCompare(b.name))))
+      .catch((err) => setError(`Could not read the workflows for the tools: ${errorMessage(err)}`));
   }, []);
 
   const startEdit = (ctx: Context) => {
@@ -122,6 +130,7 @@ export default function ContextsPage() {
             />
             <small className="help">Prepended to every step prompt of runs using this context.</small>
           </label>
+          <ToolsEditor tools={form.tools} workflows={workflows} catalog={catalog} onChange={(tools) => setForm({ ...form, tools })} />
           <div className="panel-actions">
             <button type="submit" className="primary" disabled={saving}>
               {editingId ? 'Save changes' : 'Create context'}

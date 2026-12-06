@@ -67,6 +67,13 @@ export async function click(element: HTMLElement): Promise<void> {
   await act(async () => element.click());
 }
 
+export async function choose(select: HTMLSelectElement, value: string): Promise<void> {
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 /** Types `value` into a text field the way React notices: through the native setter and an input event. */
 export async function type(element: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')?.set;

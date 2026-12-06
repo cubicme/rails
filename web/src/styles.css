@@ -695,6 +695,38 @@ tr.row-link.row-active > th {
   gap: 6px;
 }
 
+.tool-input {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tool-input-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-check {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.tool-input input[type='checkbox'] {
+  width: auto;
+  margin: 0;
+  align-self: flex-start;
+}
+
+.tool-problems {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+
 .preset-row {
   display: flex;
   gap: 6px;
