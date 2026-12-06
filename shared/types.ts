@@ -24,6 +24,11 @@ export interface Context {
   cwd: string;
   /** Free text about the project, shown to every step. Immutable during a run. */
   text: string;
+  /**
+   * A personal context: every agent step of its runs runs only on accounts that serve personal, never
+   * on a work-only account. Absent means work. Only `true` is stored.
+   */
+  personal?: boolean;
   createdAt: string;
   updatedAt: string;
 }

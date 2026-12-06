@@ -171,12 +171,15 @@ function optionalSetting(raw: Json, key: 'model' | 'effort', at: string, problem
   return trimmed === '' ? undefined : trimmed;
 }
 
-/** Optional personal flag: absent or null is a work step. Only `true` is kept, so a work step never carries the key. */
-function optionalPersonal(raw: Json, at: string, problems: string[]): boolean | undefined {
+/**
+ * Optional personal flag at `path`: absent or null means work. Only `true` is kept, so work never
+ * carries the key.
+ */
+function optionalPersonal(raw: Json, path: string, problems: string[]): true | undefined {
   const value = raw.personal;
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'boolean') {
-    problems.push(`${at}.personal must be true or false`);
+    problems.push(`${path} must be true or false`);
     return undefined;
   }
   return value ? true : undefined;
@@ -261,11 +264,13 @@ function parseContextInput(rawBody: unknown): ContextInput {
   if (typeof body.name !== 'string') problems.push('name must be a string');
   if (typeof body.cwd !== 'string') problems.push('cwd must be a string');
   if (body.text !== undefined && typeof body.text !== 'string') problems.push('text must be a string');
+  const personal = optionalPersonal(body, 'personal', problems);
   failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     cwd: (body.cwd as string).trim(),
     text: (body.text as string | undefined) ?? '',
+    ...(personal && { personal }),
   };
 }
 
@@ -282,7 +287,7 @@ function parseStep(raw: unknown, at: string, problems: string[]): Step | undefin
   if (typeof raw.script !== 'string') problems.push(`${at}.script must be a string`);
   const model = optionalSetting(raw, 'model', at, problems);
   const effort = optionalSetting(raw, 'effort', at, problems);
-  const personal = optionalPersonal(raw, at, problems);
+  const personal = optionalPersonal(raw, `${at}.personal`, problems);
   const ask = optionalAsk(raw, at, problems);
   const needs = optionalNeeds(raw, at, problems);
   const bindings = optionalBindings(raw, at, problems);

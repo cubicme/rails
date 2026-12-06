@@ -42,7 +42,7 @@
 import type { ModelTokens } from './broker';
 import type { Context, Request, Run, RunStatus, Workflow } from './types';
 
-export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text'>;
+export type ContextInput = Pick<Context, 'name' | 'cwd' | 'text' | 'personal'>;
 
 export type WorkflowInput = Pick<Workflow, 'name' | 'initialStepId' | 'steps' | 'edges' | 'variables'>;
 

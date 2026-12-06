@@ -389,6 +389,7 @@ test('contexts: malformed bodies get 400 with an error and no problems', async (
   assertMalformed(await call('POST', '/contexts', { name: 5, cwd: '/tmp' }), /name must be a string/);
   assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', text: 5 }), /text must be a string/);
   assertMalformed(await call('POST', '/contexts', [{ name: 'x', cwd: '/tmp' }]), /JSON object/);
+  assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', personal: 'yes' }), /^personal must be true or false$/);
   assert.equal(store.contexts.items.size, 0);
 });
 
@@ -429,6 +430,26 @@ test('contexts: create, list, update and delete', async (t) => {
   assertError(await call('PUT', '/contexts/nope', { name: 'a', cwd: '/b' }), 404);
   assert.equal((await call('DELETE', `/contexts/${created.body.id}`)).status, 204);
   assertError(await call('DELETE', `/contexts/${created.body.id}`), 404);
+});
+
+test('contexts: only personal: true is stored; false, null or no key is a work context, and a PUT without it makes the context work again', async (t) => {
+  const { call } = await setup(t);
+  const personal = await call<Context>('POST', '/contexts', { name: 'Home', cwd: '/tmp/home', personal: true });
+  assert.equal(personal.status, 201, personal.text);
+  assert.equal(personal.body.personal, true);
+  assert.equal((await call<Context[]>('GET', '/contexts')).body[0].personal, true);
+
+  for (const value of [false, null, undefined]) {
+    const work = await call<Context>('POST', '/contexts', { name: `Work ${value}`, cwd: '/tmp/work', personal: value });
+    assert.equal(work.status, 201, work.text);
+    assert.ok(!('personal' in work.body), `${value}: ${work.text}`);
+  }
+
+  const updated = await call<Context>('PUT', `/contexts/${personal.body.id}`, { name: 'Home', cwd: '/tmp/home' });
+  assert.equal(updated.status, 200, updated.text);
+  assert.ok(!('personal' in updated.body), updated.text);
+  const listed = (await call<Context[]>('GET', '/contexts')).body.find((c) => c.id === personal.body.id)!;
+  assert.ok(!('personal' in listed), JSON.stringify(listed));
 });
 
 // ---------------------------------------------------------------------------
