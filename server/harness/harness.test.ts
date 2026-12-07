@@ -231,7 +231,7 @@ describe('harness adapters', () => {
     const claude = harnesses.get('claude').command(inv, personal);
     assert.equal(
       claude,
-      withClaudeStepEnvironment(`export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal'\nclaude -p --model 'opus' --effort high < "${inv.promptFile}"`),
+      withClaudeStepEnvironment(`export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal'\nclaude -p --model 'opus' --effort high < "${inv.promptFile}"`, 'batch'),
     );
     const lines = claude.split('\n');
     assert.equal(lines[0], '(');
@@ -252,8 +252,26 @@ describe('harness adapters', () => {
     assert.equal(res.stdout, '/Users/me/.claude-personal\n--model\nopus\n--effort\nhigh\nafter=[]\n');
   });
 
+  it("a batch step cannot reach the tmux server its pane lives in; an interactive claude step keeps its pane", () => {
+    // tmux sets both in every pane, and a client that finds TMUX ignores TMUX_TMPDIR: a step that stops
+    // "its own" tmux server would stop the one that holds the run.
+    const inPane = { ...process.env, TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%3' };
+    const show = { run: `printf '%s\\n' "tmux=[$TMUX] pane=[$TMUX_PANE]" {model_args} >/dev/null; echo "tmux=[$TMUX] pane=[$TMUX_PANE]"` };
+    const batch = [
+      harnesses.get('claude').command(inv, claudeRunner({ command: show })),
+      harnesses.get('codex').command(inv, codexRunner({ command: show })),
+    ];
+    for (const command of batch) {
+      const res = runBash(command, '', inPane);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout, 'tmux=[] pane=[]\n');
+    }
+    const interactive = runBash(harnesses.get('claude').command(inv, claudeRunner({ driver: 'interactive', command: show })), '', inPane);
+    assert.equal(interactive.stdout, 'tmux=[/tmp/tmux-501/default,1,0] pane=[%3]\n');
+  });
+
   it('a runner without env gets no export line', () => {
-    assert.equal(harnesses.get('claude').command(inv, claudeRunner()), withClaudeStepEnvironment(`claude -p --model 'opus' --effort high < "${inv.promptFile}"`));
+    assert.equal(harnesses.get('claude').command(inv, claudeRunner()), withClaudeStepEnvironment(`claude -p --model 'opus' --effort high < "${inv.promptFile}"`, 'batch'));
     const codex = harnesses.get('codex').command(inv, codexRunner());
     assert.equal(codex, withCodexStepEnvironment(`codex exec -m 'gpt-6-astra' -c 'model_reasoning_effort="high"' - < "${inv.promptFile}"`));
     assert.doesNotMatch(codex, /^export /m);
@@ -271,6 +289,7 @@ describe('harness adapters', () => {
       claude.resumeCommand(inv, claudeRunner({ env }), 'sess-1_A'),
       withClaudeStepEnvironment(
         `export CLAUDE_CONFIG_DIR='/Users/me/.claude-personal'\nclaude -p --model 'opus' --effort high --resume "sess-1_A" < "${inv.promptFile}"`,
+        'batch',
       ),
     );
     assert.equal(
@@ -424,7 +443,7 @@ describe('the shipped broker.json templates', () => {
     );
     assert.equal(
       claude.command(inv, claudeInteractive),
-      withClaudeStepEnvironment(`claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" --model 'opus' --effort high`),
+      withClaudeStepEnvironment(`claude-step "${inv.promptFile}" "${inv.lastMessageFile}" "${inv.logFile}" --model 'opus' --effort high`, 'interactive'),
     );
     assert.match(
       claude.resumeCommand(inv, claudeInteractive, session) ?? '',

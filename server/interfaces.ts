@@ -404,6 +404,11 @@ export interface AppConfig {
   onRequest?: string;
   /** Deliver user requests to the local Plannotator Inbox and import submitted answers. */
   plannotatorInbox?: boolean;
+  /**
+   * Name of the tmux server (`tmux -L <name>`) that holds every run's session. Absent means
+   * `rails-<port>`: a server of rails' own, never the user's, and a different one per instance.
+   */
+  tmuxSocket?: string;
 }
 
 // ---------------------------------------------------------------------------

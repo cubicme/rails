@@ -112,6 +112,14 @@ describe('loadConfig', () => {
     assert.match(problems({ ...valid(), broker: {} }), /broker\.url is missing \(expected an http or https URL on this machine/);
   });
 
+  it('keeps a tmuxSocket name; without one the instance names its own server; anything but a plain name is refused', () => {
+    assert.equal(loadConfig(write({ ...valid(), tmuxSocket: 'rails-main_2' })).tmuxSocket, 'rails-main_2');
+    assert.ok(!('tmuxSocket' in loadConfig(write(valid()))));
+    for (const bad of ['', 'a b', 'x; rm -rf ~', '../sock', 7]) {
+      assert.match(problems({ ...valid(), tmuxSocket: bad }), /tmuxSocket must be a name of letters, digits, _ and - when given/);
+    }
+  });
+
   it('keeps an onRequest command and rejects a blank one', () => {
     assert.equal(loadConfig(write({ ...valid(), onRequest: 'terminal-notifier -message "$WF_REQUEST_TITLE"' })).onRequest, 'terminal-notifier -message "$WF_REQUEST_TITLE"');
     assert.match(problems({ ...valid(), onRequest: ' ' }), /onRequest must be a non-empty string when given \(got " "\)/);

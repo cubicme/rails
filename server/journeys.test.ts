@@ -269,8 +269,8 @@ function step(id: string, extra: Record<string, unknown> = {}): Step {
   return { id, name: id, kind: 'agent', model: 'opus', dispatch: `Do ${id}.`, script: '', position: { x: 0, y: 0 }, ...extra } as Step;
 }
 
-/** The claude subshell around a rendered command: the two unset lines, then bin/ on PATH. */
-const CLAUDE_SUBSHELL = String.raw`^\(\nunset CLAUDECODE [^\n]+\nunset CLAUDE_CONFIG_DIR [^\n]+\nexport PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\n`;
+/** The claude subshell around a rendered command: the unset lines (a batch step also drops tmux's client variables), then bin/ on PATH. */
+const CLAUDE_SUBSHELL = String.raw`^\(\nunset CLAUDECODE [^\n]+\nunset CLAUDE_CONFIG_DIR [^\n]+\n(?:unset TMUX TMUX_PANE\n)?export PATH='[^']*\/bin':"\$PATH" CLAUDE_STEP_NODE='[^']+'\n`;
 
 function always(id: string, from: string, to: string) {
   return { id, from, to, rule: { kind: 'always' } };

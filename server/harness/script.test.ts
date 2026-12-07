@@ -32,9 +32,16 @@ describe('script runner', () => {
     const runner = createScriptRunner();
     const cmd = await runner.command(inv, 'echo hello');
     const scriptPath = path.join(path.dirname(inv.promptFile), 'script.sh');
-    assert.equal(cmd, `bash "${scriptPath}" 2>&1 | tee "${inv.logFile}"`);
+    assert.equal(cmd, `(\nunset TMUX TMUX_PANE\nbash "${scriptPath}" 2>&1 | tee "${inv.logFile}"\n)`);
     assert.equal(await readFile(scriptPath, 'utf8'), 'echo hello\n');
     assert.equal(statSync(scriptPath).mode & 0o777, 0o755);
+  });
+
+  it("a script cannot reach the tmux server its pane lives in: tmux's client variables are gone", async () => {
+    const cmd = await createScriptRunner().command(inv, 'echo "tmux=[$TMUX] pane=[$TMUX_PANE]"');
+    const res = spawnSync('bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%3' } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout, 'tmux=[] pane=[]\n');
   });
 
   it('overwrites an existing script and keeps it executable', async () => {

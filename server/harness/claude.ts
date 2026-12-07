@@ -8,11 +8,11 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { TokenUsage } from '../../shared/broker';
+import type { Driver, TokenUsage } from '../../shared/broker';
 import { sumTokens } from '../../shared/cost';
 import type { AgentInvocation, HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
-import { inStepSubshell, singleQuote } from './shell';
+import { TMUX_CLIENT_VARIABLES, inStepSubshell, singleQuote } from './shell';
 
 /** The repo's bin/ directory, where claude-step and its Stop hook live. */
 const BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
@@ -47,11 +47,13 @@ export const CLAUDE_ACCOUNT_VARIABLES: readonly string[] = ['CLAUDE_CONFIG_DIR',
  * without a path) and CLAUDE_STEP_NODE set to this server's node (the wrapper runs the Stop hook
  * with it). The runner's env export line comes after both `unset` lines, so the step runs exactly
  * the runner's login: a personal runner sets CLAUDE_CONFIG_DIR again, a work runner has none.
+ * A batch step also loses the tmux client variables (TMUX_CLIENT_VARIABLES). The interactive driver
+ * keeps them: claude-step and its Stop hook address the step's own pane.
  */
-export function withClaudeStepEnvironment(command: string): string {
+export function withClaudeStepEnvironment(command: string, driver: Driver): string {
   return inStepSubshell(
     command,
-    [PARENT_SESSION_VARIABLES, CLAUDE_ACCOUNT_VARIABLES],
+    [PARENT_SESSION_VARIABLES, CLAUDE_ACCOUNT_VARIABLES, ...(driver === 'interactive' ? [] : [TMUX_CLIENT_VARIABLES])],
     [`export PATH=${singleQuote(BIN_DIR)}:"$PATH" CLAUDE_STEP_NODE=${singleQuote(process.execPath)}`],
   );
 }
@@ -204,10 +206,10 @@ export function extractClaudeSessionTokens(log: string): TokenUsage | undefined 
 export function createClaudeAdapter(templates: RunnerTemplates): HarnessAdapter {
   return {
     kind: 'claude',
-    command: (inv, runner) => withClaudeStepEnvironment(templates.command(inv, runner)),
+    command: (inv, runner) => withClaudeStepEnvironment(templates.command(inv, runner), runner.driver),
     resumeCommand(inv, runner, session) {
       const command = templates.resumeCommand(inv, runner, session);
-      return command === undefined ? undefined : withClaudeStepEnvironment(command);
+      return command === undefined ? undefined : withClaudeStepEnvironment(command, runner.driver);
     },
     async readSession(inv) {
       return (await sessionFromStopHook(inv)) ?? (await sessionFromLog(inv));

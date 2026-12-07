@@ -135,6 +135,11 @@ export function loadConfig(path: string): AppConfig {
     if (typeof raw.plannotatorInbox !== 'boolean') problems.push('plannotatorInbox must be a boolean');
     else config.plannotatorInbox = raw.plannotatorInbox;
   }
+  if (raw.tmuxSocket !== undefined) {
+    // A plain name, so it is safe in the attach command the user copies into a shell.
+    if (typeof raw.tmuxSocket === 'string' && /^[A-Za-z0-9_-]+$/.test(raw.tmuxSocket)) config.tmuxSocket = raw.tmuxSocket;
+    else problems.push(`tmuxSocket must be a name of letters, digits, _ and - when given (got ${show(raw.tmuxSocket)})`);
+  }
   if (raw.onRequest !== undefined) {
     if (isNonEmptyString(raw.onRequest)) config.onRequest = raw.onRequest;
     else problems.push(`onRequest must be a non-empty string when given (got ${show(raw.onRequest)})`);

@@ -53,6 +53,8 @@ function runner(extra: Partial<Runner> = {}): Runner {
 
 /** The line that clears every inherited login and credential override. */
 const UNSET_LOGIN = `unset ${CODEX_ACCOUNT_VARIABLES.join(' ')}`;
+/** The line that keeps a bare `tmux` command away from the server the step's pane lives in. */
+const UNSET_TMUX = 'unset TMUX TMUX_PANE';
 
 /** Runs a rendered command as run.sh does, under the login rails was started with, then shows what the rest of run.sh sees. */
 function runUnderInheritedLogin(command: string) {
@@ -65,7 +67,7 @@ function runUnderInheritedLogin(command: string) {
 describe('codex subshell', () => {
   it('a codex runner never inherits the login rails started with', () => {
     const lines = codex.command(inv, runner()).split('\n');
-    assert.deepEqual(lines, ['(', UNSET_LOGIN, "env # -m 'gpt-6-astra'", ')'], 'an empty env exports nothing after the unset');
+    assert.deepEqual(lines, ['(', UNSET_LOGIN, UNSET_TMUX, "env # -m 'gpt-6-astra'", ')'], 'an empty env exports nothing after the unset');
     const res = runUnderInheritedLogin(codex.command(inv, runner()));
     assert.equal(res.status, 0, res.stderr);
     assert.doesNotMatch(res.stdout, /^CODEX_HOME=/m);
@@ -82,7 +84,7 @@ describe('codex subshell', () => {
 
   it('a codex resume never inherits the login rails started with', () => {
     const lines = codex.resumeCommand(inv, runner(), 'thread-1')?.split('\n');
-    assert.deepEqual(lines, ['(', UNSET_LOGIN, `echo "resume thread-1"; env # -m 'gpt-6-astra'`, ')']);
+    assert.deepEqual(lines, ['(', UNSET_LOGIN, UNSET_TMUX, `echo "resume thread-1"; env # -m 'gpt-6-astra'`, ')']);
     const res = runUnderInheritedLogin(codex.resumeCommand(inv, runner(), 'thread-1')!);
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /^resume thread-1$/m);

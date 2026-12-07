@@ -6,6 +6,14 @@ export function singleQuote(value: string): string {
 }
 
 /**
+ * What makes a bare `tmux` command talk to the server the step's pane lives in. tmux sets both in
+ * every pane, and a client that finds TMUX uses that server whatever TMUX_TMPDIR says. Unset for a
+ * step that does not need its pane, so a `tmux kill-server` meant for a server the step started
+ * itself cannot end the run (and every other run on the socket).
+ */
+export const TMUX_CLIENT_VARIABLES: readonly string[] = ['TMUX', 'TMUX_PANE'];
+
+/**
  * Runs a rendered command (the runner's export line included) in a subshell of its own: `(`, one
  * `unset` line per group of names, the kind's own setup lines, the command, `)`. The unsets come
  * before the command's export line, so a login the server inherited never reaches the step and

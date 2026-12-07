@@ -8,7 +8,7 @@ import type { TokenUsage } from '../../shared/broker';
 import type { AgentFailure } from '../../shared/types';
 import type { HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
-import { inStepSubshell } from './shell';
+import { TMUX_CLIENT_VARIABLES, inStepSubshell } from './shell';
 
 /** What picks or overrides codex's login (its home with auth.json, then API keys that win over it); unset so only the runner's env picks the account. */
 export const CODEX_ACCOUNT_VARIABLES: readonly string[] = ['CODEX_HOME', 'OPENAI_API_KEY', 'CODEX_API_KEY'];
@@ -16,10 +16,11 @@ export const CODEX_ACCOUNT_VARIABLES: readonly string[] = ['CODEX_HOME', 'OPENAI
 /**
  * Runs a rendered codex command (run or resume) in the step subshell (see inStepSubshell) with no
  * inherited login or credential override (CODEX_ACCOUNT_VARIABLES). The runner's env export line
- * comes after the `unset`, so the step runs exactly the runner's login.
+ * comes after the `unset`, so the step runs exactly the runner's login. The tmux client variables
+ * (TMUX_CLIENT_VARIABLES) go too: codex has only the batch driver, which never needs its pane.
  */
 export function withCodexStepEnvironment(command: string): string {
-  return inStepSubshell(command, [CODEX_ACCOUNT_VARIABLES]);
+  return inStepSubshell(command, [CODEX_ACCOUNT_VARIABLES, TMUX_CLIENT_VARIABLES]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

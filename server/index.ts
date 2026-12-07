@@ -23,7 +23,12 @@ const store = createStore(dataDir);
 const broker = createBrokerClient(config.broker.url);
 const harnesses = createHarnessAdapters();
 const scripts = createScriptRunner();
-const executor = createExecutor();
+/** PORT in the environment overrides config.json, so a second checkout can run beside the main one. */
+const port = Number(process.env.PORT) || config.port;
+// Runs live on a tmux server of rails' own, never the user's: a step that stops "the" tmux server
+// can then end rails' runs at worst. The default name follows the port, so a second instance gets
+// a server of its own and stays the same across restarts.
+const executor = createExecutor({ socketName: config.tmuxSocket ?? `rails-${port}` });
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
 const runs = createEngine({ reviews, store, broker, harnesses, scripts, executor, fsm, config });
@@ -49,9 +54,6 @@ async function tick(): Promise<void> {
     ticking = false;
   }
 }
-
-/** PORT in the environment overrides config.json, so a second checkout can run beside the main one. */
-const port = Number(process.env.PORT) || config.port;
 
 const server = app.listen(port, () => {
   console.log(`[rails] API listening on http://localhost:${port}/api, data dir ${dataDir}`);

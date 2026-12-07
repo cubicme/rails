@@ -314,7 +314,7 @@ describe('claude-step wrapper', () => {
     viaAdapter = false,
   ) {
     // Through the adapter, the wrapper runs inside withClaudeStepEnvironment, as run.sh runs it.
-    const command = viaAdapter ? withClaudeStepEnvironment(`claude-step ${args.map((a) => JSON.stringify(a)).join(' ')}`) : undefined;
+    const command = viaAdapter ? withClaudeStepEnvironment(`claude-step ${args.map((a) => JSON.stringify(a)).join(' ')}`, 'interactive') : undefined;
     const res = spawnSync(command ? 'bash' : WRAPPER, command ? ['-c', command] : args, {
       env: env({
         TMUX_PANE: '%9',

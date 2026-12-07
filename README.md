@@ -42,8 +42,12 @@ panels and full height.
 Inspect a live run with the attach command shown on the run page:
 
 ```
-tmux attach -t wf-<run id>
+tmux -L rails-3001 attach -t wf-<run id>
 ```
+
+Runs live on a tmux server of rails' own, not on yours: `tmux ls` in your own terminal does not list
+them, and `tmux -L rails-3001 ls` does. The server is named `rails-<port>`, so a second instance on
+another port gets its own. `tmuxSocket` in config.json sets another name.
 
 ## Domain
 
@@ -367,7 +371,7 @@ pick a runner, and its HTTP routes.
 
 - `broker.json`, at the repo root, holds the models, the harnesses (with their drivers and command
   templates) and the accounts. It holds no secrets: logins stay in the keychain and in each CLI's own files.
-- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `maxParallel`, `onRequest`, `plannotatorInbox` and
+- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `maxParallel`, `onRequest`, `plannotatorInbox`, `tmuxSocket` and
   `broker.url` (default `http://127.0.0.1:3002/broker`). The url must point at this machine (`localhost`,
   `127.x.x.x` or `[::1]`): rails sends runner requests only to a local broker. A config.json that still has
   `agents` or `fallback` is refused, with a message that points at broker.json.
@@ -418,6 +422,12 @@ the runner's login, never the one rails was started with:
 - codex: `CODEX_HOME`, `OPENAI_API_KEY`, `CODEX_API_KEY`.
 
 A personal Claude runner sets `CLAUDE_CONFIG_DIR` again; the work runner has none, so claude uses `~/.claude`.
+
+A batch agent step and a script step also lose `TMUX` and `TMUX_PANE`. tmux sets them in every pane, and
+a tmux command that finds `TMUX` talks to that server, whatever `TMUX_TMPDIR` says. Without them, a step
+that starts a tmux server of its own and later stops it (`tmux kill-server`) cannot stop the server that
+holds the run. A step should still name its own server (`tmux -L <name>` or `-S <path>`). The interactive
+claude driver keeps both variables: its wrapper and Stop hook address the step's pane.
 
 ### When the broker has no runner
 
@@ -513,7 +523,7 @@ Requirements and limits:
 - The step's cwd must be under a folder that claude trusts. Otherwise the trust dialog stops the
   step until someone attaches and answers it.
 - Permission prompts stop the step until someone attaches
-  (`tmux attach -t wf-<run id>`, or the attach command in the UI) and answers.
+  (the attach command in the UI) and answers.
 - Cancel kills the tmux session, so the hook does not run and no message is written.
 
 ### Workflows and runs from before round 7
