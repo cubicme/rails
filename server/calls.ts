@@ -1,5 +1,5 @@
 import type { AnswerInput } from '../shared/api';
-import { findTool, lineage, MAX_CALL_DEPTH } from '../shared/calls';
+import { findTool, holdQuestion, lineage, MAX_CALL_DEPTH } from '../shared/calls';
 import type { AnswerLine, Call, CallLine, CallResult, Run, StepRecord, Vars } from '../shared/types';
 import { EngineError } from './errors';
 import { answerFor } from './requests';
@@ -64,7 +64,8 @@ function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; request
   const call = run.calls?.find((c) => c.id === line.call);
   if (!call) return { error: `this run has no call ${line.call}` };
   if (call.status !== 'ready' || call.result?.state !== 'ready') {
-    return { error: `call ${call.id} of tool "${call.tool}" is ${call.status}; only a call whose tool holds can be answered` };
+    const why = call.result?.state === 'failed' ? ` (${call.result.error})` : '';
+    return { error: `call ${call.id} of tool "${call.tool}" is ${call.status}${why}; only a call whose tool holds can be answered` };
   }
   const input: AnswerInput = { ...(line.option !== undefined ? { option: line.option } : {}), text: line.text };
   try {
@@ -103,18 +104,18 @@ function outputsOf(child: Run): Vars {
   return outputs;
 }
 
-function lastMessage(child: Run): string | undefined {
-  for (let i = child.history.length - 1; i >= 0; i--) {
-    const name = child.history[i].messageArtifact;
-    if (name !== undefined) return name;
-  }
-  return undefined;
+function endMessage(child: Run): string | undefined {
+  const said = child.history
+    .filter((r) => r.messageArtifact !== undefined)
+    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''));
+  const failed = child.status === 'failed' ? said.filter((r) => r.status === 'failed') : [];
+  return (failed.at(-1) ?? said.at(-1))?.messageArtifact;
 }
 
 export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {
   if (!child) return { result: failedResult("the tool's run is gone", at) };
   const outputs = outputsOf(child);
-  const message = lastMessage(child);
+  const message = endMessage(child);
   const withMessage = message !== undefined ? { childMessage: message } : {};
   if (child.status === 'done') return { result: { state: 'done', outputs, at }, ...withMessage };
   if (child.status === 'failed') {
@@ -128,15 +129,19 @@ export function childOutcome(child: Run | undefined, call: Call, at: string): Ch
   if (!hold) return undefined;
   const asking = child.history[hold.stepIndex]?.messageArtifact;
   return {
-    result: { state: 'ready', requestId: hold.id, question: { title: hold.title, options: [...hold.options] }, outputs, at },
+    result: { state: 'ready', requestId: hold.id, question: holdQuestion(hold), outputs, at },
     ...(asking !== undefined ? { childMessage: asking } : {}),
   };
+}
+
+export function endHold(call: Call, result: CallResult): void {
+  call.result = result;
+  call.status = result.state;
 }
 
 export function releaseCalls(run: Run): void {
   for (const call of run.calls ?? []) {
     if (call.status !== 'ready' && call.status !== 'working') continue;
-    call.release = call.status === 'ready' ? 'answer' : 'cancel';
     call.status = 'released';
     delete call.waiter;
   }
@@ -159,8 +164,7 @@ export function callerAction(child: Run, parent: Run | undefined): CallerAction 
   const holds = child.requests.filter((r) => r.status === 'open' && r.to === 'caller');
   if (call.status === 'released') {
     const reason = `released: the calling run is ${parent?.status ?? 'gone'}`;
-    if (call.release === 'cancel') return { kind: 'cancel', reason };
-    if (!holds.length) return undefined;
+    if (!holds.length) return child.requests.some((r) => r.to === 'caller') ? undefined : { kind: 'cancel', reason };
     const release = child.workflow.release?.trim();
     if (!release) return { kind: 'cancel', reason: `${reason}, and the tool has no release answer` };
     return { kind: 'answer', answers: holds.map((r) => ({ requestId: r.id, input: releaseInput(release, r.options) })) };

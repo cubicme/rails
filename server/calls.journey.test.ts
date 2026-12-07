@@ -237,7 +237,7 @@ test('a parent cancelled while its child holds: the child gets the release answe
   const { caller, childId } = await holdOpen(h);
   const cancelled = await h.engine.cancel(caller.id);
   assert.equal(cancelled.status, 'cancelled');
-  assert.deepEqual([h.callOf(cancelled).status, h.callOf(cancelled).release], ['released', 'answer']);
+  assert.equal(h.callOf(cancelled).status, 'released');
 
   const child = await h.until(childId, h.running(1), 'the child continues with the release answer');
   assert.deepEqual([child.requests[0].answer?.by, child.requests[0].answer?.option], ['caller', 'stop']);
@@ -246,6 +246,97 @@ test('a parent cancelled while its child holds: the child gets the release answe
   await h.finish(childId, 1, 'stopped: stop');
   await h.until(childId, (r) => r.status === 'done', 'the child ends');
   assert.equal((await h.getRun(caller.id)).status, 'cancelled');
+});
+
+test('a caller cancelled before its tick sees the hold: the child that holds still gets the release answer and ends done', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "hold", "input": {}}');
+  const working = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts');
+  const childId = h.callOf(working).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, HOLD);
+  await h.engine.tick();
+  assert.deepEqual([(await h.getRun(childId)).status, h.callOf(await h.getRun(caller.id)).status], ['waiting', 'working'], 'the child holds; the caller has not seen it');
+
+  await h.engine.cancel(caller.id);
+  const child = await h.until(childId, h.running(1), 'the child continues with the release answer');
+  assert.deepEqual([child.requests[0].answer?.by, child.requests[0].answer?.option], ['caller', 'stop']);
+  await h.finish(childId, 1, 'stopped: stop');
+  await h.until(childId, (r) => r.status === 'done', 'the child ends');
+});
+
+test('a caller cancelled while its child works on the answer it gave: the child is not cancelled, and holds again for the release answer', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${h.callOf(caller).id}", "text": "restart it"}`);
+  await h.until(childId, h.running(1), 'the child takes the answer');
+  await h.engine.cancel(caller.id);
+  await h.engine.tick();
+  assert.equal((await h.getRun(childId)).status, 'running', 'the child is not cancelled');
+  await h.finish(childId, 1, HOLD);
+  const again = await h.until(childId, (r) => r.requests[1]?.status === 'answered', 'the child holds again and takes the release answer');
+  assert.deepEqual([again.requests[0].answer?.text, again.requests[1].answer?.option], ['restart it', 'stop']);
+});
+
+test('a held call whose tool run ends is no longer open: a later step is not offered it, and the call keeps the end', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h, 2);
+  await h.engine.cancel(childId);
+  await h.engine.tick();
+  const ended = await h.getRun(caller.id);
+  assert.deepEqual([h.callOf(ended).status, (h.callOf(ended).result as { error?: string }).error], ['failed', "the tool's run was cancelled"]);
+  await h.finish(caller.id, 1, 'Testing now.');
+  await h.until(caller.id, h.running(2), 'the next step runs');
+  assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON), [], 'no open call is offered');
+  await h.finish(caller.id, 2, `ANSWER: {"call": "${h.callOf(ended).id}", "option": "stop"}`);
+  const refused = await h.until(caller.id, h.running(3), 'the step continues');
+  assert.match(refused.history[2].answered?.error ?? '', /is failed \(the tool's run was cancelled\)/);
+});
+
+test('a grouped ASK to the caller reaches it with every question and its options', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "hold"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  const questions = [{ title: 'Platform?', options: ['iOS', 'Android'] }, { title: 'Build?', options: ['Debug', 'Release'] }];
+  await h.finish(childId, 0, `ASK: ${JSON.stringify({ title: 'Choose settings', questions, to: 'caller' })}`);
+  await h.until(caller.id, h.running(1), 'the caller continues with the hold');
+  const question = { title: 'Choose settings', options: [], questions };
+  assert.deepEqual(JSON.parse(h.env(caller.id, 1).WF_CALL_JSON).result.question, question);
+  assert.deepEqual(JSON.parse(h.env(caller.id, 1).WF_CALLS_JSON)[0].question, question);
+});
+
+test("a failed tool run returns the message of the step that failed, not of a branch that ended before it", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  await h.workflow('tool-echo', 3, {
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('deploy'), script('check')],
+    edges: [
+      { id: 'e1', from: 's1', to: 'deploy', rule: { kind: 'always' } },
+      { id: 'e2', from: 's1', to: 'check', rule: { kind: 'always' } },
+    ],
+  });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  const branches = await h.until(childId, (r) => r.history.filter((rec) => rec.status === 'running').length === 2, 'both branches run');
+  assert.deepEqual(branches.history.map((r) => r.stepId), ['s1', 'deploy', 'check']);
+  await h.finish(childId, 2, 'Configuration valid');
+  await h.engine.tick();
+  await h.finish(childId, 1, 'Deployment failed', 1);
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  const result = h.callOf(continued).result!;
+  assert.equal(result.state, 'failed');
+  assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'Deployment failed');
 });
 
 test('a tool name of any length gives a result file the system can write', async () => {
@@ -269,7 +360,7 @@ test('a caller that ends done with a call still open releases it; a tool with no
   const { caller, childId } = await holdOpen(h);
   await h.finish(caller.id, 1, 'Leaving it.');
   const ended = await h.until(caller.id, (r) => r.status === 'done', 'the caller ends');
-  assert.equal(h.callOf(ended).release, 'answer');
+  assert.equal(h.callOf(ended).status, 'released');
   await h.until(childId, h.running(1), 'the child takes the release answer');
 
   const h2 = await harness([holdTool]);
@@ -290,7 +381,7 @@ test('a caller that ends while its call works cancels the child', async () => {
   const childId = h.callOf(working).childRunId!;
   await h.until(childId, h.running(0), 'the child runs');
   const cancelled = await h.engine.cancel(caller.id);
-  assert.deepEqual([h.callOf(cancelled).status, h.callOf(cancelled).release], ['released', 'cancel']);
+  assert.equal(h.callOf(cancelled).status, 'released');
   const child = await h.until(childId, (r) => r.status === 'cancelled', 'the child is cancelled');
   assert.equal(child.history[0].status, 'failed');
   assert.ok(h.executor.killed.includes(childId), "the child's session is killed");

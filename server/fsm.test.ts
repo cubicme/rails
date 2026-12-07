@@ -907,6 +907,8 @@ describe('tools and calls', () => {
     assert.match(held, /^Question: Stop the app\?$/m);
     assert.match(held, /^Options: `stop`$/m);
     assert.match(held, /The call stays open/);
+    const grouped = render({ ...ready, question: { title: 'Choose settings', options: [], questions: [{ title: 'Platform?', options: ['iOS', 'Android'] }, { title: 'Build?', options: [] }] } });
+    assert.match(grouped, /^Question: Choose settings\nQuestions, answer each one in the text: 1\. Platform\? \(`iOS`, `Android`\) 2\. Build\?$/m);
   });
 
   test('# Your caller says how to ask the calling step', () => {

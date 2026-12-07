@@ -274,7 +274,7 @@ export interface RunService {
    * One pass over all runs with status running or paused, and child runs that wait. A child run
    * first reads its caller from the store (calls.ts callerAction): it takes a step's ANSWER to its
    * request to the caller, takes the workflow's release answer, or ends cancelled (its caller or call
-   * is gone, or the call was released to be cancelled or with no release answer). Then, per run, in
+   * is gone, it was released before it asked its caller, or it has no release answer). Then, per run, in
    * four stages:
    *
    *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),

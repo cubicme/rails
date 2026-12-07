@@ -182,11 +182,23 @@ describe('childOutcome', () => {
     assert.equal(childOutcome(holding, answered, AT), undefined);
     assert.equal(childOutcome(child({ status: 'waiting', requests: [request({ to: 'user' })] }), working, AT), undefined);
     assert.equal(childOutcome(child({ status: 'running' }), working, AT), undefined);
+    const questions = [{ title: 'Platform?', options: ['iOS', 'Android'] }];
+    const grouped = child({ status: 'waiting', requests: [request({ title: 'Choose', options: [], questions })] });
+    assert.deepEqual(childOutcome(grouped, working, AT)?.result, { state: 'ready', requestId: 'q1', question: { title: 'Choose', options: [], questions }, outputs: { url: 'http://x' }, at: AT });
+  });
+
+  test("the message is of the step that ended last; for a failed run, of the step that failed", () => {
+    const later = '2026-12-07T10:00:05.000Z';
+    const history = [record(0, { messageArtifact: '0-split.md' }), record(1, { messageArtifact: '1-deploy.md', status: 'failed', finishedAt: later }), record(2, { messageArtifact: '2-check.md', finishedAt: AT })];
+    assert.equal(childOutcome(child({ status: 'done', history }), working, AT)?.childMessage, '1-deploy.md');
+    const checkLast = history.map((r) => (r.index === 2 ? { ...r, finishedAt: '2026-12-07T10:00:09.000Z' } : r));
+    assert.equal(childOutcome(child({ status: 'done', history: checkLast }), working, AT)?.childMessage, '2-check.md');
+    assert.equal(childOutcome(child({ status: 'failed', history: checkLast }), working, AT)?.childMessage, '1-deploy.md');
   });
 });
 
 describe('releaseCalls', () => {
-  test('a holding call is released with the answer, a working one to be cancelled; ended calls stay', () => {
+  test('a holding call and a working one are released and wait no more; ended calls stay', () => {
     const r = run({
       calls: [
         holdingCall({ id: 'a' }),
@@ -196,11 +208,11 @@ describe('releaseCalls', () => {
       ],
     });
     releaseCalls(r);
-    assert.deepEqual(r.calls!.map((c) => [c.id, c.status, c.release, c.waiter]), [
-      ['a', 'released', 'answer', undefined],
-      ['b', 'released', 'cancel', undefined],
-      ['c', 'done', undefined, undefined],
-      ['d', 'failed', undefined, undefined],
+    assert.deepEqual(r.calls!.map((c) => [c.id, c.status, c.waiter]), [
+      ['a', 'released', undefined],
+      ['b', 'released', undefined],
+      ['c', 'done', undefined],
+      ['d', 'failed', undefined],
     ]);
   });
 });
@@ -210,19 +222,25 @@ describe('callerAction', () => {
   const child = (extra: Partial<Run> = {}) =>
     run({ id: 'child', workflowId: 'wf-hold', workflow: workflow('wf-hold', { release: 'Stop' }), parent: parentRef, status: 'waiting', requests: [request()], ...extra });
 
-  test('the caller or its call gone, or a call released to be cancelled: cancel', () => {
+  test('the caller or its call gone, or released before the child ever asked its caller: cancel', () => {
     assert.equal(callerAction(child(), undefined)?.kind, 'cancel');
     assert.equal(callerAction(child(), run({ calls: [] }))?.kind, 'cancel');
-    const released = run({ status: 'cancelled', calls: [holdingCall({ status: 'released', release: 'cancel' })] });
+    const released = run({ status: 'cancelled', calls: [holdingCall({ status: 'released' })] });
     assert.deepEqual(callerAction(child({ requests: [] }), released), { kind: 'cancel', reason: 'released: the calling run is cancelled' });
+    assert.equal(callerAction(child({ requests: [request({ to: 'user' })] }), released)?.kind, 'cancel', "a person's request is no hold");
   });
 
-  test('released with the answer: each open caller request gets the release answer, as an option when it names one', () => {
-    const released = run({ status: 'done', calls: [holdingCall({ status: 'released', release: 'answer' })] });
-    assert.deepEqual(callerAction(child(), released), { kind: 'answer', answers: [{ requestId: 'q1', input: { option: 'stop', text: '' } }] });
+  test('released: each open caller request gets the release answer, as an option when it names one, whatever the call last saw', () => {
+    for (const saw of ['ready', 'working'] as const) {
+      const released = run({ status: 'done', calls: [holdingCall({ status: 'released', ...(saw === 'working' ? { result: undefined } : {}) })] });
+      assert.deepEqual(callerAction(child(), released), { kind: 'answer', answers: [{ requestId: 'q1', input: { option: 'stop', text: '' } }] }, saw);
+    }
+    const released = run({ status: 'done', calls: [holdingCall({ status: 'released' })] });
     const free = child({ requests: [request({ options: [] })] });
     assert.deepEqual(callerAction(free, released), { kind: 'answer', answers: [{ requestId: 'q1', input: { text: 'Stop' } }] });
-    assert.equal(callerAction(child({ requests: [request({ status: 'answered' })] }), released), undefined, 'it already took the release answer');
+    const answeredNotTaken = run({ status: 'cancelled', calls: [holdingCall({ status: 'released', answers: [{ stepIndex: 1, requestId: 'q1', text: 'restart', at: AT }] })] });
+    assert.deepEqual(callerAction(child(), answeredNotTaken), { kind: 'answer', answers: [{ requestId: 'q1', input: { option: 'stop', text: '' } }] }, 'an answer the child has not taken yields to the release answer');
+    assert.equal(callerAction(child({ requests: [request({ status: 'answered' })] }), released), undefined, 'a child that took an answer from its caller goes on');
     assert.match((callerAction(child({ workflow: workflow('wf-hold') }), released) as { reason: string }).reason, /has no release answer/);
   });
 

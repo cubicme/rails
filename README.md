@@ -407,14 +407,16 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
 
 - `done`: the child ended done. The step gets its declared outputs and its final message, saved in the
   caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed (the tool part is cut
-  to 60 characters).
-- `failed`: the child failed or was cancelled, or the call was refused. A refused call starts no child.
+  to 60 characters). The final message is the message of the child's step that ended last.
+- `failed`: the child failed or was cancelled, or the call was refused. For a failed child, the message is
+  of the step that failed. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
   does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), or a
   tool whose workflow already runs above the caller (it would call itself). A failed result does not fail
   the step: the step continues and decides.
-- `ready`: the child **holds** and asks its caller a question. The step gets the question, its options,
-  the outputs so far and the child's message.
+- `ready`: the child **holds** and asks its caller a question. The step gets the question, its options
+  (or, for an `ASK` with several `questions`, each question with its options), the outputs so far and the
+  child's message.
 
 **Hold and answer.** A step of a child run asks its caller instead of the person with `"to": "caller"`:
 
@@ -430,7 +432,9 @@ rules:
 ANSWER: {"call": "<call id>", "option": "stop", "text": ""}
 ```
 
-The answering step continues when the child ends or asks its caller again. A refused answer (an unknown
+The answering step continues when the child ends or asks its caller again. When the child ends while it
+holds (a person cancels it, or another of its branches fails), the call takes that end and is no longer
+open. A refused answer (an unknown
 call, a call that does not hold, an option it does not offer) leaves the call open, and the step continues
 with a `failed` result. A call can stay open across steps for as long as the calling run lives. In a run
 a person started, `"to": "caller"` goes to the person. A plain `ASK` in a child run goes to the person's
@@ -438,7 +442,9 @@ Inbox as usual, shown under the name of the run the person started.
 
 **Release.** When the calling run ends (done, failed or cancelled) with a call still open, a child that
 holds gets the workflow's release answer, and a child that has not reached its hold is cancelled. A
-workflow without a release answer is cancelled at its hold too.
+workflow without a release answer is cancelled at its hold too. The child decides from its own requests,
+not from what the caller last saw: a child that asked its caller and works on the answer goes on, and
+gets the release answer when it holds again.
 
 **How it is stored.** The calls are stored on the calling run, and a child run names its caller. Each run
 writes only its own record: on every tick the calling run reads its child to get a result, and the child

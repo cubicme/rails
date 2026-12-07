@@ -280,7 +280,7 @@ export interface OpenCallView {
   id: string;
   tool: string;
   input: Vars;
-  question: DecisionQuestion;
+  question: HoldQuestion;
   outputs: Vars;
   messageArtifact?: string;
 }
@@ -304,6 +304,8 @@ export interface Ask extends DecisionQuestion {
   /** Who should answer. Defaults to `user`. */
   to: string;
 }
+
+export type HoldQuestion = Pick<Ask, 'title' | 'options' | 'questions'>;
 
 export type CallLine = { ok: true; tool: string; input: Vars } | { ok: false; tool: string; problem: string };
 
@@ -506,7 +508,7 @@ export interface CallerRef {
 }
 
 export type CallResult =
-  | { state: 'ready'; requestId: string; question: DecisionQuestion; outputs: Vars; messageArtifact?: string; at: string }
+  | { state: 'ready'; requestId: string; question: HoldQuestion; outputs: Vars; messageArtifact?: string; at: string }
   | { state: 'done'; outputs: Vars; messageArtifact?: string; at: string }
   | { state: 'failed'; error: string; outputs: Vars; messageArtifact?: string; at: string };
 
@@ -532,6 +534,5 @@ export interface Call {
   waiter?: number;
   result?: CallResult;
   answers: CallAnswer[];
-  release?: 'answer' | 'cancel';
   createdAt: string;
 }

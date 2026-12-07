@@ -35,7 +35,7 @@ import type {
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { answerCall, callerAction, childOutcome, deliver, failedResult, makeCall, releaseCalls, type ChildOutcome } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, makeCall, releaseCalls, type ChildOutcome } from './calls';
 import {
   attemptCwd,
   commandForSession,
@@ -735,8 +735,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   async function syncCalls(run: Run): Promise<boolean> {
     let changed = false;
-    for (const call of workingCalls(run)) {
+    for (const call of run.calls ?? []) {
       if (TERMINAL.has(run.status)) break;
+      if (call.status === 'ready' && call.childRunId !== undefined) {
+        const outcome = childOutcome(await store.runs.get(call.childRunId), call, nowIso());
+        if (outcome && outcome.result.state !== 'ready') {
+          endHold(call, outcome.result);
+          changed = true;
+        }
+        continue;
+      }
+      if (call.status !== 'working') continue;
       if (call.childRunId === undefined) {
         changed = true;
         const tool = findTool(run.context.tools, call.tool);

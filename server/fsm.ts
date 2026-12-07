@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { REPORT_LINE } from '../shared/decisionBrief';
 import { RESERVED_VARS } from '../shared/types';
-import type { AnswerLine, Artifact, Ask, CallLine, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Vars, Workflow } from '../shared/types';
+import type { AnswerLine, Artifact, Ask, CallLine, Edge, HoldQuestion, Prompt, PromptSection, Protocol, Report, RunContext, Vars, Workflow } from '../shared/types';
 import type { Fsm, PromptInput, Transition } from './interfaces';
 
 const CWD = RESERVED_VARS.cwd;
@@ -210,10 +210,18 @@ function renderTools(s: Extract<PromptSection, { kind: 'tools' }>): string {
   ].join('\n\n');
 }
 
+function groupedQuestions(q: HoldQuestion): string | undefined {
+  if (!q.questions?.length) return undefined;
+  const items = q.questions.map((d, i) => `${i + 1}. ${d.title.trim()}${d.options.length ? ` (${codeList(d.options)})` : ''}`);
+  return `Questions, answer each one in the text: ${items.join(' ')}`;
+}
+
 function renderCalls(s: Extract<PromptSection, { kind: 'calls' }>, artifactsDir: string): string {
   const items = s.calls.map((c) => {
     const parts = [`- Call ${c.id}, tool "${c.tool}", input ${JSON.stringify(c.input)}.`, `Asks: ${c.question.title.trim()}.`];
     if (c.question.options.length) parts.push(`Options: ${codeList(c.question.options)}.`);
+    const grouped = groupedQuestions(c.question);
+    if (grouped) parts.push(`${grouped}.`);
     parts.push(`Outputs: ${pairs(c.outputs)}.`);
     const where = messageWhere(c.messageArtifact, artifactsDir);
     if (where) parts.push(`Message: ${where}.`);
@@ -242,6 +250,8 @@ function renderResult(s: Extract<PromptSection, { kind: 'result' }>, artifactsDi
   if (result.state === 'ready') {
     lines.push(`Question: ${result.question.title.trim()}`);
     if (result.question.options.length) lines.push(`Options: ${codeList(result.question.options)}`);
+    const grouped = groupedQuestions(result.question);
+    if (grouped) lines.push(grouped);
     lines.push('The call stays open: answer it with ANSWER (see Open calls).');
   }
   lines.push('', 'Continue your task from there and finish as usual, or call, answer or ask again.');

@@ -1,4 +1,4 @@
-import type { Call, OpenCallView, Run, Tool, ToolView, Workflow } from './types';
+import type { Call, HoldQuestion, OpenCallView, Run, Tool, ToolView, Workflow } from './types';
 
 export const MAX_CALL_DEPTH = 3;
 
@@ -30,6 +30,11 @@ export function toolView(tool: Tool, workflow: Pick<Workflow, 'description' | 'v
   };
 }
 
+export function holdQuestion(q: HoldQuestion): HoldQuestion {
+  const questions = q.questions?.map((d) => ({ title: d.title, options: [...d.options] }));
+  return { title: q.title, options: [...q.options], ...(questions ? { questions } : {}) };
+}
+
 export function openCalls(run: Pick<Run, 'calls'>): Call[] {
   return (run.calls ?? []).filter((c) => c.status === 'ready');
 }
@@ -46,7 +51,7 @@ export function openCallViews(run: Pick<Run, 'calls'>): OpenCallView[] {
             id: c.id,
             tool: c.tool,
             input: { ...c.input },
-            question: { title: c.result.question.title, options: [...c.result.question.options] },
+            question: holdQuestion(c.result.question),
             outputs: { ...c.result.outputs },
             ...(c.result.messageArtifact !== undefined ? { messageArtifact: c.result.messageArtifact } : {}),
           },
