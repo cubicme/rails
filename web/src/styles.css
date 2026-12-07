@@ -1212,6 +1212,14 @@ tr.row-link.row-active > th {
   }
 }
 
+.history-facts dt.full-width {
+  grid-column: 1;
+}
+
+.history-facts dd.full-width {
+  grid-column: 2 / -1;
+}
+
 .history-item details {
   margin-top: 4px;
 }

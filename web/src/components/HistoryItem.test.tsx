@@ -29,7 +29,7 @@ function render(record: StepRecord, price?: ModelPrice): string {
 
 /** The facts of the attempt, as [term, text] pairs. */
 function facts(html: string): [string, string][] {
-  return [...html.matchAll(/<dt>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
+  return [...html.matchAll(/<dt[^>]*>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
 }
 
 test('an attempt shows which harness, account and model ran it, the reason, and its token counts when present', () => {

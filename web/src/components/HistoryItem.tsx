@@ -220,8 +220,8 @@ function CalledFacts({ id, call }: { id: string; call: Call | undefined }) {
   if (!call) {
     return (
       <>
-        <dt>Called</dt>
-        <dd>
+        <dt className="full-width">Called</dt>
+        <dd className="full-width">
           <code>{id}</code>
         </dd>
       </>
@@ -230,8 +230,8 @@ function CalledFacts({ id, call }: { id: string; call: Call | undefined }) {
   const error = call.status === 'failed' && call.result?.state === 'failed' ? call.result.error : undefined;
   return (
     <>
-      <dt>Called</dt>
-      <dd>
+      <dt className="full-width">Called</dt>
+      <dd className="full-width">
         <code>{call.tool || '(unread)'}</code> <StatusBadge status={call.status} /> <ChildLink call={call} />
         {error && (
           <div className="warn-text">
@@ -239,8 +239,8 @@ function CalledFacts({ id, call }: { id: string; call: Call | undefined }) {
           </div>
         )}
       </dd>
-      <dt>Inputs</dt>
-      <dd>
+      <dt className="full-width">Inputs</dt>
+      <dd className="full-width">
         <VarsTable vars={call.input} empty="None." />
       </dd>
     </>
@@ -251,8 +251,8 @@ function AnsweredFacts({ index, answered, call }: { index: number; answered: Non
   const answer = call?.answers.find((a) => a.stepIndex === index);
   return (
     <>
-      <dt>Answered</dt>
-      <dd>
+      <dt className="full-width">Answered</dt>
+      <dd className="full-width">
         call <code>{call?.tool || answered.call}</code> {call && <ChildLink call={call} />}
         {answered.error ? (
           <div className="warn-text">Refused: {answered.error}</div>
