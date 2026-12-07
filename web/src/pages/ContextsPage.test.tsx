@@ -148,6 +148,21 @@ test('removing the last tool saves the context without tools', async () => {
   assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1'), [{ name: 'home', cwd: '/work/home', text: '', personal: true }]);
 });
 
+test('a fixed value for an input the workflow no longer has shows with its value; unticking Fixed drops it so the context saves', async () => {
+  const api = await openContexts([{ ...home, tools: [{ name: 'echo', workflowId: 'w-echo', fixed: { word: 'x', port: '9000' } }] }]);
+  await click(row('home')!.querySelector('button')!);
+  const echoRow = await waitFor(() => toolRows()[0]?.querySelector('.tool-input') && toolRows()[0], 'the tools');
+  assert.match(echoRow.textContent ?? '', /port.*Fixed to "9000", but the workflow no longer has this input\./);
+  assert.match(document.querySelector('.tool-problems')?.textContent ?? '', /fixes "port", which workflow "tool echo" does not declare/);
+
+  await click(fixedBox(echoRow, 'port'));
+  assert.deepEqual(inputsOf(echoRow), ['word: fixed x', 'loud: left to the caller']);
+  assert.equal(document.querySelector('.tool-problems'), null, 'no warning is left');
+  await click(button('Save changes')!);
+  await waitFor(() => api.bodiesSentTo('PUT /api/contexts/c1').length > 0, 'the update');
+  assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1')[0].tools, [{ name: 'echo', workflowId: 'w-echo', fixed: { word: 'x' } }]);
+});
+
 test('a repeated tool name and a workflow that is gone show as warnings', async () => {
   await openContexts([{ ...home, tools: [{ name: 'echo', workflowId: 'w-echo', fixed: {} }, { name: 'Echo ', workflowId: 'w-gone', fixed: {} }] }]);
   await click(row('home')!.querySelector('button')!);

@@ -95,6 +95,10 @@ function ToolRow({ index, tool, workflows, catalog, onChange, onRemove }: RowPro
           onChange={(value) => setFixed(variable.name, value)}
         />
       ))}
+      {workflow &&
+        Object.keys(tool.fixed)
+          .filter((name) => !workflow.variables.some((v) => v.name === name))
+          .map((name) => <StaleInput key={name} name={name} value={tool.fixed[name]} onClear={() => setFixed(name, undefined)} />)}
       <div className="panel-actions">
         <button type="button" className="small danger" onClick={onRemove}>
           Remove
@@ -107,6 +111,23 @@ function ToolRow({ index, tool, workflows, catalog, onChange, onRemove }: RowPro
 function unmatchedLabel(workflowId: string, workflows: Workflow[] | undefined): string {
   if (!workflowId) return 'Choose a workflow';
   return workflows ? `${workflowId} (not found)` : 'Loading...';
+}
+
+function StaleInput({ name, value, onClear }: { name: string; value: string; onClear: () => void }) {
+  return (
+    <div className="tool-input">
+      <div className="tool-input-head">
+        <code>{name}</code>
+        <label className="inline-check">
+          <input type="checkbox" checked onChange={onClear} />
+          Fixed
+        </label>
+      </div>
+      <small className="warn-text">
+        Fixed to "{value}", but the workflow no longer has this input. Untick Fixed to drop it.
+      </small>
+    </div>
+  );
 }
 
 interface InputProps {
