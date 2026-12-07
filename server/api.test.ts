@@ -257,7 +257,7 @@ async function setup(t: TestContext) {
   app.use('/api', createApi({ store, broker, runs }));
   app.use(apiErrorHandler);
 
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   t.after(() => {
     server.closeAllConnections();
