@@ -520,25 +520,19 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
 
   const lines = output.split(/\r?\n/);
   // ASK, CALL and ANSWER suspend the step, so they count only in the closing block: a line of prose
-  // that happens to start with "ASK:" (a bullet about the protocol, a quoted example) is text. Of the
-  // three, the last one wins (a blank ASK is none). A step that may not ask cannot park the run: its
-  // ASK line is ignored.
+  // that happens to start with "ASK:" (a bullet about the protocol, a quoted example) is text. A step
+  // that may not ask cannot park the run: its ASK line is ignored.
   const closing = closingBlockStart(lines);
   let outcomeLine: string | undefined;
   let varsLine: { index: number; value: string } | undefined;
-  let suspend: Pick<Report, 'ask' | 'call' | 'answer'> = {};
+  const suspendLines: SuspendLines = {};
   lines.forEach((line, index) => {
     const m = REPORT_LINE.exec(line);
     if (!m) return;
     if (m[1] === 'OUTCOME') outcomeLine = m[2];
     else if (m[1] === 'VARS') varsLine = { index, value: m[2] };
     else if (index < closing) return;
-    else if (m[1] === 'CALL') suspend = { call: parseCall(m[2]) };
-    else if (m[1] === 'ANSWER') suspend = { answer: parseAnswer(m[2]) };
-    else if (protocol.ask !== false) {
-      const ask = parseAsk(m[2]);
-      suspend = ask ? { ask } : {};
-    }
+    else if (m[1] !== 'ASK' || protocol.ask !== false) suspendLines[m[1] as keyof SuspendLines] = { index, value: m[2] };
   });
 
   if (outcomeLine !== undefined) {
@@ -550,7 +544,21 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
       report.vars[k] = coerce(v);
     }
   }
-  return { ...report, ...suspend };
+  return { ...report, ...lastNonBlankSuspend(suspendLines) };
+}
+
+type SuspendLines = Partial<Record<'ASK' | 'CALL' | 'ANSWER', { index: number; value: string }>>;
+
+function lastNonBlankSuspend(found: SuspendLines): Pick<Report, 'ask' | 'call' | 'answer'> {
+  const [key, line] = (Object.entries(found) as [keyof SuspendLines, { index: number; value: string }][])
+    .filter(([, l]) => stripDecoration(l.value))
+    .sort(([, a], [, b]) => a.index - b.index)
+    .at(-1) ?? [];
+  if (!line) return {};
+  if (key === 'CALL') return { call: parseCall(line.value) };
+  if (key === 'ANSWER') return { answer: parseAnswer(line.value) };
+  const ask = parseAsk(line.value);
+  return ask ? { ask } : {};
 }
 
 // ---------------------------------------------------------------------------

@@ -353,23 +353,16 @@ export class FakeFsm implements Fsm {
 
   parseReport(output: string | undefined, protocol?: Protocol): Report {
     let outcome: string | undefined;
-    let suspend: Pick<Report, 'ask' | 'call' | 'answer'> = {};
+    const last: Partial<Record<'ASK' | 'CALL' | 'ANSWER', { at: number; value: string }>> = {};
     let vars: Vars = {};
-    for (const raw of (output ?? '').split('\n')) {
+    for (const [at, raw] of (output ?? '').split('\n').entries()) {
       const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
       if (!m) continue;
       const value = m[2].trim();
       if (m[1] === 'OUTCOME') {
         outcome = value.replace(/\.$/, '').trim() || undefined;
-      } else if (m[1] === 'ASK') {
-        if (protocol?.ask !== false) {
-          const ask = parseAsk(value);
-          suspend = ask ? { ask } : {};
-        }
-      } else if (m[1] === 'CALL') {
-        suspend = { call: parseCallLine(value) };
-      } else if (m[1] === 'ANSWER') {
-        suspend = { answer: parseAnswerLine(value) };
+      } else if (m[1] === 'ASK' || m[1] === 'CALL' || m[1] === 'ANSWER') {
+        if (m[1] !== 'ASK' || protocol?.ask !== false) last[m[1]] = { at, value };
       } else {
         vars = {};
         try {
@@ -381,6 +374,14 @@ export class FakeFsm implements Fsm {
           vars = {};
         }
       }
+    }
+    const [key, line] = Object.entries(last).filter(([, l]) => l.value).sort(([, a], [, b]) => a.at - b.at).at(-1) ?? [];
+    let suspend: Pick<Report, 'ask' | 'call' | 'answer'> = {};
+    if (line && key === 'CALL') suspend = { call: parseCallLine(line.value) };
+    else if (line && key === 'ANSWER') suspend = { answer: parseAnswerLine(line.value) };
+    else if (line) {
+      const ask = parseAsk(line.value);
+      if (ask) suspend = { ask };
     }
     return { ...(outcome !== undefined ? { outcome } : {}), vars, ...suspend };
   }

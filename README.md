@@ -113,7 +113,7 @@ ANSWER: {"call": "<id>", "option": "stop"}        # instead of OUTCOME: answer a
 ```
 
 `CALL` and `ANSWER` are in [Tools and calls](#tools-and-calls). Of `ASK`, `CALL` and `ANSWER`, only the
-last one in the closing block counts.
+last one in the closing block counts. A blank one is absent, so it does not cancel the line before it.
 
 `ASK` is only for steps that may ask for feedback (the default). An agent step with the flag off is
 not told about `ASK`, and an `ASK:` line in its message is ignored.

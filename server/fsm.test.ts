@@ -831,6 +831,14 @@ describe('tools and calls', () => {
     assert.deepEqual([r3.ask, r3.answer?.ok], [undefined, true]);
   });
 
+  test('a blank ASK, CALL or ANSWER line is absent: it neither suspends nor drops the line before it', () => {
+    assert.equal(parse('ASK: Should I go on?\nCALL:').ask?.title, 'Should I go on?');
+    assert.equal(parse('ASK: Should I go on?\nANSWER:').ask?.title, 'Should I go on?');
+    assert.deepEqual(parse('CALL: {"tool": "echo", "input": {}}\nASK:').call, { ok: true, tool: 'echo', input: {} });
+    assert.deepEqual(parse('ASK: Ready?\nASK:'), { vars: {} }, 'a repeated line: the last one counts, and blank is absent');
+    assert.deepEqual(parse('CALL:\nANSWER: **'), { vars: {} });
+  });
+
   test('a step that may not ask still calls and answers; its ASK line never wins', () => {
     const p: Protocol = { ...protocol([]), ask: false };
     assert.equal(parse('CALL: {"tool": "echo"}', p).call?.ok, true);
