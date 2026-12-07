@@ -51,7 +51,7 @@ import { EngineError } from './errors';
 import { resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
-import { messageArtifactName, stepLabel } from './names';
+import { callResultName, messageArtifactName } from './names';
 import type {
   AgentInvocation,
   AppConfig,
@@ -724,7 +724,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!outcome.childMessage || !waiter) return outcome.result;
     const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
     const artifactsDir = store.artifactsDir(run.id);
-    const name = `${stepLabel(waiter.index, call.tool)}.result.md`;
+    const name = callResultName(waiter.index, call.tool);
     await mkdir(artifactsDir, { recursive: true });
     await writeFile(path.join(artifactsDir, name), decisionBrief(text));
     const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });

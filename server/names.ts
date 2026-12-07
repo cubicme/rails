@@ -15,3 +15,9 @@ export function stepLabel(index: number, stepName: string): string {
 export function messageArtifactName(index: number, stepName: string): string {
   return `${stepLabel(index, stepName)}.md`;
 }
+
+const MAX_TOOL_SLUG = 60;
+
+export function callResultName(index: number, tool: string): string {
+  return `${index}-${slug(tool).slice(0, MAX_TOOL_SLUG).replace(/-+$/, '')}.result.md`;
+}

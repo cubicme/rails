@@ -248,6 +248,21 @@ test('a parent cancelled while its child holds: the child gets the release answe
   assert.equal((await h.getRun(caller.id)).status, 'cancelled');
 });
 
+test('a tool name of any length gives a result file the system can write', async () => {
+  const name = 'a'.repeat(300);
+  const h = await harness([{ ...echoTool, name }]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, `CALL: {"tool": "${name}"}`);
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).status, 'done');
+  assert.equal(h.callOf(continued).result?.messageArtifact, `0-${'a'.repeat(60)}.result.md`);
+});
+
 test('a caller that ends done with a call still open releases it; a tool with no release answer is cancelled instead', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);

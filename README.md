@@ -406,7 +406,8 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
 `WF_CALL_STATE`, `WF_CALL_JSON` and `WF_CALL_OUT_<NAME>` per output. The result has a state:
 
 - `done`: the child ended done. The step gets its declared outputs and its final message, saved in the
-  caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed.
+  caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed (the tool part is cut
+  to 60 characters).
 - `failed`: the child failed or was cancelled, or the call was refused. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
   does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), or a
