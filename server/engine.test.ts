@@ -3494,6 +3494,37 @@ test('the engine harness refuses an ANSWER whose option is not a string, as prod
   assert.ok(continued && 'call' in continued && continued.result.state === 'failed', 'the step continues with failed');
 });
 
+test('a resumed session shown no Tools section keeps the versions it saw: a call to a tool that changed meanwhile is refused', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const tool: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(tool);
+  h.claude.session = 'sess-1';
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  assert.match(await h.promptOf(run.id, 0), /^# Tools$/m);
+  await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+  await h.engine.tick();
+
+  h.store.workflows.failOn = 'tool-echo';
+  await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+  await quiet(() => h.engine.tick());
+  const resumed = (await h.getRun(run.id)).history[1];
+  assert.ok(resumed.continues && 'request' in resumed.continues && resumed.continues.resumed, 'step 1 resumes the session');
+  assert.doesNotMatch(await h.promptOf(run.id, 1), /^# Tools$/m, 'the tool could not be read: the prompt has no Tools section');
+  assert.deepEqual(resumed.tools, [{ name: 'echo', workflowId: 'tool-echo', version: 1 }], 'the session still holds version 1');
+
+  h.store.workflows.failOn = undefined;
+  await h.store.workflows.put({ ...tool, version: 2 });
+  await h.finishCurrent(run.id, 0, 'CALL: {"tool": "echo"}');
+  await h.engine.tick();
+  const after = await h.getRun(run.id);
+  assert.equal(after.calls![0].status, 'failed');
+  assert.match((after.calls![0].result as { error: string }).error, /its workflow changed after the step was shown it \(version 1, now 2\)/);
+  assert.equal((await h.store.runs.list()).filter((r) => r.parent?.runId === run.id).length, 0, 'no child ran a version the session never saw');
+});
+
 test('a resumed session gets the Tools section again only when the listing changed since it saw it', async () => {
   const h = await harness();
   const now = new Date().toISOString();

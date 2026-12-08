@@ -904,6 +904,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
+    let sessionTools = shown;
     try {
       if (runner === undefined) {
         command = await scripts.command(inv, step.script);
@@ -914,6 +915,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         else command = adapter.command(inv, runner);
         const resumes = continuation !== undefined && !failed && resumed;
         const toolsShown = resumes && sameTools(continuation.asking.tools, shown) ? undefined : tools;
+        const keepsEarlierTools = resumes && !toolsShown?.length;
+        if (keepsEarlierTools) sessionTools = continuation.asking.tools ?? shown;
         prompt = fsm.composePrompt({
           step: failed ? stepForRetry(step, failed) : step,
           project: { text: run.context.text, cwd },
@@ -944,7 +947,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       kind: step.kind,
       ...(runner ? { runner: runnerRecordOf(runner) } : {}),
       ...attempt(resumed),
-      tools: shown,
+      tools: sessionTools,
       context,
       protocol,
       ...(prompt ? { prompt } : {}),

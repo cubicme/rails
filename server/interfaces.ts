@@ -396,7 +396,8 @@ export interface RunService {
    *      session, the new runner has the same harness and account, and cwd equals the directory the
    *      earlier attempt ran in (attemptCwd); else a fresh command.
    *    Continuation: prompt with `answer` (resumed: answer, the tools only when the listing changed since
-   *      the asking record was shown it, open calls + protocol); env + WF_ANSWER,
+   *      the asking record was shown it, open calls + protocol; a resumed prompt with no tools
+   *      section keeps the asking record's tools on the new record); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
    *      Script continuations re-run the script with the extra env.
    *      Continuations count toward maxStepsPerRun.
