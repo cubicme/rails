@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import type { Call, CallResult, Context, Run, Step, Tool, VariableDef, Workflow } from '../shared/types';
 import { toRunSummary } from './api';
+import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import type { AppConfig } from './interfaces';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+
+/** Runs `fn` with console.error silenced: a failed run logs one line. */
+async function quiet<T>(fn: () => Promise<T>): Promise<T> {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.error = original;
+  }
+}
 
 const roots: string[] = [];
 after(async () => {
@@ -21,6 +33,10 @@ function script(id: string): Step {
   return { id, name: id, kind: 'script', model: '', dispatch: '', script: `# ${id}`, position: { x: 0, y: 0 } };
 }
 
+function agent(id: string): Step {
+  return { id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 } };
+}
+
 async function harness(tools: Tool[] = []) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'calls-journey-'));
   roots.push(root);
@@ -28,9 +44,9 @@ async function harness(tools: Tool[] = []) {
   await mkdir(projectDir);
   const store = new MemoryStore(path.join(root, 'data'));
   const executor = new FakeExecutor();
+  const broker = new FakeBrokerClient();
   const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4 };
-  const make = () =>
-    createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config });
+  const make = () => createEngine({ store, broker, harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config });
   let engine = make();
   const context: Context = { id: 'ctx', name: 'tools test', cwd: projectDir, text: '', tools, createdAt: T0, updatedAt: T0 };
   await store.contexts.put(context);
@@ -99,6 +115,7 @@ async function harness(tools: Tool[] = []) {
   return {
     store,
     executor,
+    broker,
     get engine() {
       return engine;
     },
@@ -392,6 +409,28 @@ test("a result file never overwrites a caller's artifact of the same name: it ta
   assert.equal(await h.artifact(caller.id, '0-echo.result-2.md'), 'echoed hi');
   const registered = continued.current.artifacts.map((a) => a.name);
   assert.ok(registered.includes('0-echo.result.md') && registered.includes('0-echo.result-2.md'), registered.join(', '));
+});
+
+test("a tool run the broker refused after a step that succeeded returns failed with no message: no step's end failed it", async () => {
+  const h = await harness([echoTool]);
+  await h.workflow('tool-echo', 2, { steps: [script('setup'), agent('work')], edges: [{ id: 'e0', from: 'setup', to: 'work', rule: { kind: 'always' } }], initialStepId: 'setup' });
+  h.broker.requestRunner = async (request) => {
+    h.broker.requests.push(structuredClone(request));
+    throw new BrokerRequestError('Invalid runner request: account claude-work is disabled', ['account claude-work is disabled']);
+  };
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the setup step runs');
+  await h.finish(childId, 0, 'Setup complete.');
+  const continued = await quiet(() => h.until(caller.id, h.running(1), 'the caller continues'));
+  const result = h.callOf(continued).result as Extract<CallResult, { state: 'failed' }>;
+  assert.equal(result.state, 'failed');
+  assert.match(result.error, /^broker refused step "work": Invalid runner request: account claude-work is disabled/);
+  assert.equal(result.messageArtifact, undefined, 'the setup message is not the failure');
+  assert.equal((await h.getRun(childId)).failedStep, undefined);
+  assert.ok(!(await readdir(h.store.artifactsDir(caller.id))).some((n) => n.includes('.result')), 'no result file is written');
 });
 
 test('a tool name of any length gives a result file the system can write', async () => {

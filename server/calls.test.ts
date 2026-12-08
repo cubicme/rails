@@ -212,13 +212,14 @@ describe('childOutcome', () => {
     assert.deepEqual(childOutcome(grouped, working, AT)?.result, { state: 'ready', requestId: 'q1', question: { title: 'Choose', options: [], questions }, outputs: { url: 'http://x' }, at: AT });
   });
 
-  test("the message is of the step that ended last; for a failed run, of the step that failed", () => {
+  test("the message is of the step that ended last; for a failed run, of the step whose end failed it, else none", () => {
     const later = '2026-12-07T10:00:05.000Z';
     const history = [record(0, { messageArtifact: '0-split.md' }), record(1, { messageArtifact: '1-deploy.md', status: 'failed', finishedAt: later }), record(2, { messageArtifact: '2-check.md', finishedAt: AT })];
     assert.equal(childOutcome(child({ status: 'done', history }), working, AT)?.childMessage, '1-deploy.md');
     const checkLast = history.map((r) => (r.index === 2 ? { ...r, finishedAt: '2026-12-07T10:00:09.000Z' } : r));
     assert.equal(childOutcome(child({ status: 'done', history: checkLast }), working, AT)?.childMessage, '2-check.md');
-    assert.equal(childOutcome(child({ status: 'failed', history: checkLast }), working, AT)?.childMessage, '1-deploy.md');
+    assert.equal(childOutcome(child({ status: 'failed', failedStep: 1, history: checkLast }), working, AT)?.childMessage, '1-deploy.md');
+    assert.equal(childOutcome(child({ status: 'failed', history: checkLast }), working, AT)?.childMessage, undefined, 'no record ended the run: no message');
   });
 });
 

@@ -435,9 +435,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * join arrivals are dropped. One log line says why, how many running records were marked failed
    * and, when the session could not be killed, that their processes may still run.
    */
-  async function failRun(run: Run, reason: string): Promise<void> {
+  async function failRun(run: Run, reason: string, cause?: StepRecord): Promise<void> {
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    if (cause !== undefined) run.failedStep = cause.index;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
@@ -613,7 +614,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   async function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): Promise<void> {
     if (t.kind === 'next') arrive(run, rec, t.targets);
-    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason);
+    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason, rec);
   }
 
   /**
@@ -933,7 +934,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
       await reportAttempt(run, rec, 'failed');
-      await failRun(run, rec.error);
+      await failRun(run, rec.error, rec);
     }
   }
 

@@ -460,6 +460,11 @@ export interface Run {
   parent?: CallerRef;
   calls?: Call[];
   error?: string;
+  /**
+   * Index in history of the record whose end failed the run. Absent when the run did not fail, or when no
+   * record's end failed it: a dispatch error, a broker refusal, the step limit, a decline, a stuck join.
+   */
+  failedStep?: number;
   createdAt: string;
   updatedAt: string;
 }

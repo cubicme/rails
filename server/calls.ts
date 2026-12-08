@@ -108,11 +108,11 @@ function outputsOf(child: Run): Vars {
 }
 
 function endMessage(child: Run): string | undefined {
-  const said = child.history
+  if (child.status === 'failed') return child.failedStep === undefined ? undefined : child.history[child.failedStep]?.messageArtifact;
+  return child.history
     .filter((r) => r.messageArtifact !== undefined)
-    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''));
-  const failed = child.status === 'failed' ? said.filter((r) => r.status === 'failed') : [];
-  return (failed.at(-1) ?? said.at(-1))?.messageArtifact;
+    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''))
+    .at(-1)?.messageArtifact;
 }
 
 export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {

@@ -410,7 +410,8 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
   to 60 characters). When the caller already has a file of that name, the copy takes the next free name,
   `<index>-<tool>.result-2.md` and so on, and the result names it. The final message is the message of the child's step that ended last.
 - `failed`: the child failed or was cancelled, or the call was refused. For a failed child, the message is
-  of the step that failed. A refused call starts no child.
+  of the step whose end failed the run. There is none when no step's end did, for example when the broker
+  refused a step. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
   does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), or a
   tool whose workflow already runs above the caller (it would call itself). A failed result does not fail
