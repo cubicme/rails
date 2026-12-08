@@ -376,6 +376,24 @@ test("the result file leaves out the child's fenced reporting lines, and the out
   assert.equal(await h.artifact(childId, (await h.getRun(childId)).history[0].messageArtifact!), message, "the child's own artifact is untouched");
 });
 
+test("a result file never overwrites a caller's artifact of the same name: it takes the next free suffix", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await writeFile(path.join(h.store.artifactsDir(caller.id), '0-echo.result.md'), 'my notes');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result-2.md');
+  assert.equal(await h.artifact(caller.id, '0-echo.result.md'), 'my notes');
+  assert.equal(await h.artifact(caller.id, '0-echo.result-2.md'), 'echoed hi');
+  const registered = continued.current.artifacts.map((a) => a.name);
+  assert.ok(registered.includes('0-echo.result.md') && registered.includes('0-echo.result-2.md'), registered.join(', '));
+});
+
 test('a tool name of any length gives a result file the system can write', async () => {
   const name = 'a'.repeat(300);
   const h = await harness([{ ...echoTool, name }]);

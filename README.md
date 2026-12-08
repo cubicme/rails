@@ -407,7 +407,8 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
 
 - `done`: the child ended done. The step gets its declared outputs and its final message, saved in the
   caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed (the tool part is cut
-  to 60 characters). The final message is the message of the child's step that ended last.
+  to 60 characters). When the caller already has a file of that name, the copy takes the next free name,
+  `<index>-<tool>.result-2.md` and so on, and the result names it. The final message is the message of the child's step that ended last.
 - `failed`: the child failed or was cancelled, or the call was refused. For a failed child, the message is
   of the step that failed. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow

@@ -723,13 +723,32 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!outcome.childMessage || !waiter) return outcome.result;
     const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
     const artifactsDir = store.artifactsDir(run.id);
-    const name = callResultName(waiter.index, call.tool);
     await mkdir(artifactsDir, { recursive: true });
-    await writeFile(path.join(artifactsDir, name), messageBody(text));
+    const name = await writeNewFile(artifactsDir, (attempt) => callResultName(waiter.index, call.tool, attempt), messageBody(text));
     const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });
     if (!message) return outcome.result;
     run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
     return { ...outcome.result, messageArtifact: name };
+  }
+
+  async function writeNewFile(dir: string, nameOf: (attempt: number) => string, text: string): Promise<string> {
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const name = nameOf(attempt);
+      let file;
+      try {
+        file = await open(path.join(dir, name), 'wx');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw err;
+      }
+      try {
+        await file.writeFile(text);
+      } finally {
+        await file.close();
+      }
+      return name;
+    }
+    throw new Error(`no free file name in ${dir} after 100 attempts at ${nameOf(1)}`);
   }
 
   async function syncCalls(run: Run): Promise<boolean> {
