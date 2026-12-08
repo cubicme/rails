@@ -987,21 +987,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- tick ------------------------------------------------------------------
 
-  /**
-   * One tick of a run: finish every running record whose exit file exists (or whose session is
-   * gone), then act on each in history order, dispatch pending entries, and settle the status.
-   * Returns true if the run changed.
-   */
   async function advance(run: Run): Promise<boolean> {
     const finished = await finishRunning(run);
     for (const rec of finished) {
       if (TERMINAL.has(run.status)) break;
       await afterStep(run, rec);
     }
+    const synced = await syncCaller(run);
     const called = await syncCalls(run);
     const dispatched = await dispatchPending(run);
     const settled = await settle(run);
-    return finished.length > 0 || called || dispatched || settled;
+    return finished.length > 0 || synced || called || dispatched || settled;
   }
 
   /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
@@ -1095,9 +1091,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // Requests are only appended, so the ones past this count were raised in this tick.
     const known = run.requests.length;
     try {
-      const synced = await syncCaller(run);
-      const advanced = TERMINAL.has(run.status) ? false : await advance(run);
-      if (!synced && !advanced) return;
+      if (!(await advance(run))) return;
       await save(run);
     } catch (err) {
       await failFromError(run, err);

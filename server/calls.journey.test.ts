@@ -309,6 +309,21 @@ test('a caller cancelled before its tick sees the hold: the child that holds sti
   await h.until(childId, (r) => r.status === 'done', 'the child ends');
 });
 
+test('a caller cancelled after its child wrote the hold but before the child ticked: the child takes the release answer, not a cancel', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "hold", "input": {}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, HOLD);
+  await h.engine.cancel(caller.id);
+  const child = await h.until(childId, h.running(1), 'the child continues with the release answer');
+  assert.deepEqual([child.requests[0].status, child.requests[0].answer?.by, child.requests[0].answer?.option], ['answered', 'caller', 'stop']);
+  assert.notEqual(child.status, 'cancelled');
+});
+
 test('a caller cancelled while its child works on the answer it gave: the child is not cancelled, and holds again for the release answer', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
