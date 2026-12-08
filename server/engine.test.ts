@@ -3465,3 +3465,31 @@ test('answering in Rails during publication withdraws the Inbox question and que
   assert.deepEqual(withdrawn, [['ask/q1']]);
   assert.equal(saved.requests[0].review?.settled, true);
 });
+
+test('the engine harness refuses an ANSWER whose option is not a string, as production does', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'hold', workflowId: 'tool-hold', fixed: {} }] });
+  const tool = await h.addWorkflow([scriptStep('t1', '# hold')], []);
+  await h.store.workflows.put({ ...tool, id: 'tool-hold', name: 'hold', release: 'stop', createdAt: now });
+  const run = await h.start(await h.addWorkflow([scriptStep('c1', '# call'), scriptStep('c2', '# next')], [edge('c1', 'c2')]));
+  await h.engine.tick();
+  await h.finishCurrent(run.id, 0, 'CALL: {"tool": "hold", "input": {}}');
+  await h.engine.tick();
+  const childId = (await h.getRun(run.id)).calls![0].childRunId!;
+  await h.engine.tick();
+  await h.finishCurrent(childId, 0, 'ASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}');
+  await h.engine.tick();
+  await h.engine.tick();
+  const held = await h.getRun(run.id);
+  const call = held.calls![0];
+  assert.equal(call.status, 'ready');
+  const requestId = (call.result as { requestId: string }).requestId;
+  await h.finishCurrent(run.id, 0, `ANSWER: {"call": "${call.id}", "request": "${requestId}", "option": 3, "text": "x"}`);
+  await h.engine.tick();
+  const after = await h.getRun(run.id);
+  assert.match(after.history[1].answered?.error ?? '', /"option" must be a string/);
+  assert.equal(after.calls![0].status, 'ready', 'the call stays open');
+  const continued = after.history[2]?.continues;
+  assert.ok(continued && 'call' in continued && continued.result.state === 'failed', 'the step continues with failed');
+});
