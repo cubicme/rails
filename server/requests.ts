@@ -10,7 +10,7 @@
 // failing the run on decline, persisting, and announcing a new request.
 
 import type { AnswerInput } from '../shared/api';
-import type { Answer, Ask, DecisionQuestion, Request, Run, StepRecord } from '../shared/types';
+import type { Ask, DecisionQuestion, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 
 export const CALLER = 'caller';
@@ -56,32 +56,26 @@ function openRequest(run: Run, requestId: string, by: string): Request {
   return request;
 }
 
-/**
- * The answer `input` gives to `request`, or 400. With options, a given `option` matches one of them
- * trimmed and ignoring case (the canonical spelling is kept) and the text may be empty; without an
- * option the text is the user's own answer and must be non-blank. Without options, `option` must be
- * absent and the text non-blank. The text is kept as given.
- */
-export function answerFor(request: DecisionQuestion, input: AnswerInput, at: string, by = 'user'): Answer {
-  if (request.options.length && input.option !== undefined) {
+export function answerInputFor(question: DecisionQuestion, input: AnswerInput): AnswerInput {
+  if (question.options.length && input.option !== undefined) {
     const wanted = input.option.trim().toLowerCase();
-    const option = request.options.find((o) => o.toLowerCase() === wanted);
+    const option = question.options.find((o) => o.toLowerCase() === wanted);
     if (!option) {
-      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or answer with text only`);
+      throw new EngineError(400, `answer to "${question.title}" must choose one of: ${question.options.join(', ')}, or answer with text only`);
     }
-    return { option, text: input.text, by, at };
+    return { option, text: input.text };
   }
-  if (request.options.length) {
+  if (question.options.length) {
     if (!input.text.trim()) {
-      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or give its own text`);
+      throw new EngineError(400, `answer to "${question.title}" must choose one of: ${question.options.join(', ')}, or give its own text`);
     }
-    return { text: input.text, by, at };
+    return { text: input.text };
   }
   if (input.option !== undefined) {
-    throw new EngineError(400, `request "${request.title}" has no options; answer with text only`);
+    throw new EngineError(400, `request "${question.title}" has no options; answer with text only`);
   }
-  if (!input.text.trim()) throw new EngineError(400, `answer to "${request.title}" is invalid: the text is blank`);
-  return { text: input.text, by, at };
+  if (!input.text.trim()) throw new EngineError(400, `answer to "${question.title}" is invalid: the text is blank`);
+  return { text: input.text };
 }
 
 /**
@@ -92,7 +86,7 @@ export function answerFor(request: DecisionQuestion, input: AnswerInput, at: str
  */
 export function answerRequest(run: Run, requestId: string, input: AnswerInput, at: string, by = 'user'): Request {
   const request = openRequest(run, requestId, by);
-  const answer = answerFor(request, input, at, by);
+  const answer = { ...answerInputFor(request, input), by, at };
   const asking = run.history[request.stepIndex];
   if (!asking) throw new Error(`request ${request.id} names step ${request.stepIndex}, which the run does not have`);
   request.answer = answer;

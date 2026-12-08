@@ -213,6 +213,20 @@ test('a tool that holds for its caller: the caller answers, the child continues 
   assert.equal((await h.getRun(childId)).status, 'done');
 });
 
+test("an answer's option is stored in its canonical spelling on the call and in the child, each with its own time; the child's answer is by the caller", async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h);
+  const call = h.callOf(caller);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": " STOP "}`);
+  const child = await h.until(childId, h.running(1), 'the child continues with the answer');
+  const taken = h.callOf(await h.getRun(caller.id)).answers[0];
+  const answer = child.requests[0].answer!;
+  assert.deepEqual([taken.option, answer.option, answer.by], ['stop', 'stop', 'caller']);
+  assert.deepEqual(Object.keys(answer).sort(), ['at', 'by', 'option', 'text']);
+  assert.ok(taken.at <= answer.at, 'the child takes the answer after its caller did');
+});
+
 test('a later step answers an open call; the call stays open across steps and its message names the hold', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);

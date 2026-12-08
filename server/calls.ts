@@ -2,7 +2,7 @@ import type { AnswerInput } from '../shared/api';
 import { callableTools, findTool, holdQuestion, nestingProblem } from '../shared/calls';
 import type { AnswerLine, Call, CallLine, CallResult, Run, StepRecord, Vars } from '../shared/types';
 import { EngineError } from './errors';
-import { answerFor } from './requests';
+import { answerInputFor } from './requests';
 
 export function failedResult(error: string, at: string): CallResult {
   return { state: 'failed', error, outputs: {}, at };
@@ -56,7 +56,7 @@ export function makeCall(run: Run, rec: StepRecord, line: CallLine, opts: { id: 
   return call;
 }
 
-function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; requestId: string; input: AnswerInput } | { error: string } {
+function answerOf(run: Run, line: AnswerLine): { call: Call; requestId: string; input: AnswerInput } | { error: string } {
   if (!line.ok) return { error: line.problem };
   const call = run.calls?.find((c) => c.id === line.call);
   if (!call) return { error: `this run has no call ${line.call}` };
@@ -66,8 +66,7 @@ function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; request
   }
   const input: AnswerInput = { ...(line.option !== undefined ? { option: line.option } : {}), text: line.text };
   try {
-    const answer = answerFor(call.result.question, input, at);
-    return { call, requestId: call.result.requestId, input: { ...(answer.option !== undefined ? { option: answer.option } : {}), text: answer.text } };
+    return { call, requestId: call.result.requestId, input: answerInputFor(call.result.question, input) };
   } catch (err) {
     if (err instanceof EngineError) return { error: err.message };
     throw err;
@@ -75,7 +74,7 @@ function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; request
 }
 
 export function answerCall(run: Run, rec: StepRecord, line: AnswerLine, at: string): void {
-  const found = answerOf(run, line, at);
+  const found = answerOf(run, line);
   if ('error' in found) {
     rec.answered = { call: line.call, error: found.error };
     continueWith(run, rec.index, line.call, failedResult(found.error, at));
