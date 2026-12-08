@@ -144,7 +144,11 @@ export interface PromptInput {
     how: 'called' | 'answered';
     askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
   };
-  /** With `answer` or `result`: the agent resumes the earlier session, so the prompt carries only that section, open calls and protocol. */
+  /**
+   * With `answer` or `result`: the agent resumes the earlier session, so the prompt carries only that
+   * section, the tools when given (the engine gives them only when the listing changed since the
+   * session saw it), open calls and protocol.
+   */
   resumed?: boolean;
   tools?: ToolView[];
   /** The directory a tool's run starts in: the run's context directory (run.context.cwd). */
@@ -171,7 +175,8 @@ export interface Fsm {
    * task, previous (omitted for the first step), answer or result (continuations only), tools,
    * calls (each omitted when empty), caller (child runs only), variables (omitted when empty),
    * artifacts (omitted when empty), protocol.
-   * A resumed continuation (answer or result, and resumed) gets only that section, calls and protocol.
+   * A resumed continuation (answer or result, and resumed) gets only that section, tools (when given),
+   * calls and protocol.
    */
   composePrompt(input: PromptInput): Prompt;
   /**

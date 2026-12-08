@@ -63,8 +63,10 @@ function composePrompt(input: PromptInput): Prompt {
   const protocolSection: PromptSection = { kind: 'protocol', protocol: { ...protocol, outcomes: [...protocol.outcomes] } };
   const continued: PromptSection[] = answer ? [answerSection(answer)] : result ? [resultSection(result)] : [];
   const calls: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
-  // A resumed agent already holds the rest of the prompt in its session.
-  if (continued.length && input.resumed) return { sections: [...continued, ...calls, protocolSection] };
+  const tools: PromptSection[] = input.tools?.length
+    ? [{ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) }]
+    : [];
+  if (continued.length && input.resumed) return { sections: [...continued, ...tools, ...calls, protocolSection] };
 
   const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
   if (request.trim()) sections.push({ kind: 'request', text: request });
@@ -78,10 +80,7 @@ function composePrompt(input: PromptInput): Prompt {
     });
   }
   sections.push(...continued);
-  if (input.tools?.length) {
-    sections.push({ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) });
-  }
-  sections.push(...calls);
+  sections.push(...tools, ...calls);
   if (input.caller) sections.push({ kind: 'askCaller' });
   // The reserved cwd is the project section's working directory; list only the other vars.
   const { [CWD]: _cwd, ...vars } = context.vars;

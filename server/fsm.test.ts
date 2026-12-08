@@ -876,9 +876,10 @@ describe('tools and calls', () => {
     assert.deepEqual(kinds(fsm.composePrompt(input({ tools: [], calls: [] }))), ['project', 'task', 'protocol']);
   });
 
-  test('a resumed continuation gets the result or answer, the open calls and how to finish only', () => {
-    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, tools: [tool], calls: [open], caller: true }))), ['result', 'calls', 'protocol']);
-    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered(), resumed: true, tools: [tool], calls: [open] }))), ['answer', 'calls', 'protocol']);
+  test('a resumed continuation gets the result or answer, the tools when given, the open calls and how to finish only', () => {
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, calls: [open], caller: true }))), ['result', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, tools: [tool], calls: [open], caller: true }))), ['result', 'tools', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered(), resumed: true, tools: [tool], calls: [open] }))), ['answer', 'tools', 'calls', 'protocol']);
     assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true }))), ['result', 'protocol']);
   });
 

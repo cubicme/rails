@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { callableTools, findTool, lineage, openCallViews, toolView, workingCalls } from '../shared/calls';
+import { callableTools, findTool, lineage, openCallViews, toolKey, toolView, workingCalls } from '../shared/calls';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -27,6 +27,7 @@ import type {
   Run,
   RunContext,
   RunnerRecord,
+  ShownTool,
   Step,
   StepRecord,
   Tool,
@@ -713,9 +714,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
-  /** The views of the tools `run` may call. A tool whose workflow cannot be read or is gone is left out, with one log line. */
-  async function toolViews(run: Run): Promise<ToolView[]> {
+  async function toolViews(run: Run): Promise<{ views: ToolView[]; shown: ShownTool[] }> {
     const views: ToolView[] = [];
+    const shown: ShownTool[] = [];
     for (const tool of callableTools(run)) {
       const left = `[engine] run ${run.id}: tool "${tool.name}" is left out of the tool list`;
       let workflow: Workflow | undefined;
@@ -725,10 +726,21 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         console.error(`${left}: could not read workflow ${tool.workflowId}: ${errorText(err)}`);
         continue;
       }
-      if (workflow) views.push(toolView(tool, workflow));
-      else console.error(`${left}: its workflow ${tool.workflowId} is gone`);
+      if (!workflow) {
+        console.error(`${left}: its workflow ${tool.workflowId} is gone`);
+        continue;
+      }
+      views.push(toolView(tool, workflow));
+      shown.push({ name: tool.name, workflowId: tool.workflowId, version: workflow.version });
     }
-    return views;
+    return { views, shown };
+  }
+
+  function sameTools(before: ShownTool[] | undefined, shown: ShownTool[]): boolean {
+    if (before === undefined) return false;
+    const key = (t: ShownTool) => JSON.stringify([t.name, t.workflowId, t.version]);
+    const [a, b] = [before.map(key).sort(), shown.map(key).sort()];
+    return a.length === b.length && a.every((k, i) => k === b[i]);
   }
 
   async function withMessage(run: Run, call: Call, childId: string, outcome: ChildOutcome): Promise<CallResult> {
@@ -851,7 +863,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const context: RunContext = structuredClone(run.current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    const tools = await toolViews(run);
+    const { views: tools, shown } = await toolViews(run);
     const calls = openCallViews(run);
     const env = {
       ...buildEnv(run, index, stepDir, cwd, artifactsDir),
@@ -890,6 +902,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         if (failed) ({ command, resumed } = commandForSession(adapter, inv, runner, failed));
         else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
         else command = adapter.command(inv, runner);
+        const resumes = continuation !== undefined && !failed && resumed;
+        const toolsShown = resumes && sameTools(continuation.asking.tools, shown) ? undefined : tools;
         prompt = fsm.composePrompt({
           step: failed ? stepForRetry(step, failed) : step,
           project: { text: run.context.text, cwd },
@@ -899,7 +913,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           previous: previousOf(run, entry, failed),
           // Retry prompts retain full context and any user answer, even when resuming a session.
           ...(continuation ? { ...promptContinuation(continuation), resumed: failed ? false : resumed } : {}),
-          tools,
+          ...(toolsShown !== undefined ? { tools: toolsShown } : {}),
           toolsCwd: run.context.cwd,
           calls,
           caller: run.parent !== undefined && protocol.ask !== false,
@@ -920,6 +934,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       kind: step.kind,
       ...(runner ? { runner: runnerRecordOf(runner) } : {}),
       ...attempt(resumed),
+      tools: shown,
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -1226,6 +1241,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       throw new EngineError(409, `could not read workflow ${tool.workflowId}: ${errorText(err)}`);
     }
     if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
+    const seen = caller.history[call.stepIndex]?.tools?.find((t) => t.workflowId === tool.workflowId && toolKey(t.name) === toolKey(tool.name));
+    if (seen && seen.version !== workflow.version) {
+      throw new EngineError(
+        409,
+        `its workflow changed after the step was shown it (version ${seen.version}, now ${workflow.version}); the step sees the current listing when it continues`,
+      );
+    }
     return createRun(workflow, caller.context, {
       id: call.id,
       request: '',

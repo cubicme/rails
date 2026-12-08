@@ -3493,3 +3493,32 @@ test('the engine harness refuses an ANSWER whose option is not a string, as prod
   const continued = after.history[2]?.continues;
   assert.ok(continued && 'call' in continued && continued.result.state === 'failed', 'the step continues with failed');
 });
+
+test('a resumed session gets the Tools section again only when the listing changed since it saw it', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const tool: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(tool);
+  h.claude.session = 'sess-1';
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  assert.match(await h.promptOf(run.id, 0), /^# Tools$/m);
+
+  const askAndAnswer = async (index: number) => {
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    await h.engine.answer(r.requests.at(-1)!.id, { text: 'yes' });
+    await h.engine.tick();
+    const rec = (await h.getRun(run.id)).history[index];
+    assert.deepEqual(rec.continues && 'request' in rec.continues && rec.continues.resumed, true, `step ${index} resumes`);
+    return h.promptOf(run.id, index);
+  };
+  assert.doesNotMatch(await askAndAnswer(1), /^# Tools$/m, 'the session already holds the same listing');
+  await h.store.workflows.put({ ...tool, version: 2, description: 'Echoes, now with a reply.' });
+  const changed = await askAndAnswer(2);
+  assert.match(changed, /^# Tools$/m, 'the listing changed: the session sees it again');
+  assert.match(changed, /Echoes, now with a reply\./);
+  assert.deepEqual((await h.getRun(run.id)).history[2].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 2 }]);
+});

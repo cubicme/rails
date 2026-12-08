@@ -712,6 +712,30 @@ test('a tool whose workflow cannot be read or is gone is left out and logged; a 
   assert.deepEqual(await h.childrenOf(caller.id), []);
 });
 
+test('a tool whose workflow changed after the step was shown it is refused before its new default applies; the step then sees the new listing', async () => {
+  const target: VariableDef = { name: 'target', type: 'string', default: 'staging' };
+  const h = await harness([echoTool]);
+  const v1 = await h.workflow('tool-echo', 1, { variables: [target] });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  assert.equal(JSON.parse(h.env(caller.id, 0).WF_TOOLS_JSON)[0].inputs[0].default, 'staging');
+  assert.deepEqual((await h.getRun(caller.id)).history[0].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 1 }]);
+  await h.store.workflows.put({ ...v1, version: 2, variables: [{ ...target, default: 'production' }] });
+
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const continued = await h.until(caller.id, h.running(1), 'the step continues');
+  const call = h.callOf(continued);
+  assert.equal(call.status, 'failed');
+  assert.match((call.result as { error: string }).error, /^tool "echo" could not start: its workflow changed after the step was shown it \(version 1, now 2\)/);
+  assert.deepEqual(await h.childrenOf(caller.id), [], 'no child ran with the default the step never saw');
+  assert.equal(JSON.parse(h.env(caller.id, 1).WF_TOOLS_JSON)[0].inputs[0].default, 'production');
+  assert.deepEqual(continued.history[1].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 2 }]);
+
+  await h.finish(caller.id, 1, 'CALL: {"tool": "echo"}');
+  const again = await h.until(caller.id, (r) => r.calls?.[1]?.childRunId !== undefined, 'a call against the shown version starts');
+  assert.equal((await h.getRun(h.callOf(again, 1).childRunId!)).variables.target, 'production');
+});
+
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {
   const h = await harness([echoTool, holdTool]);
   await echoAndHold(h);

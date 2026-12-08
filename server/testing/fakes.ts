@@ -269,18 +269,18 @@ export class FakeFsm implements Fsm {
         ? [{ kind: 'result', ...structuredClone(result) }]
         : [];
     const callsSection: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
+    const toolsSection: PromptSection[] = input.tools?.length
+      ? [{ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) }]
+      : [];
     if (answerSection.length && resumed) {
-      return { sections: [...answerSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+      return { sections: [...answerSection, ...toolsSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
     }
     const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
     if (request.trim()) sections.push({ kind: 'request', text: request });
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
     sections.push(...answerSection);
-    if (input.tools?.length) {
-      sections.push({ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) });
-    }
-    sections.push(...callsSection);
+    sections.push(...toolsSection, ...callsSection);
     if (input.caller) sections.push({ kind: 'askCaller' });
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
     if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });

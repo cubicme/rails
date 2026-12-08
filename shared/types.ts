@@ -278,6 +278,13 @@ export interface ToolView {
   outputs: OutputDef[];
 }
 
+/** A tool as a step was shown it, with the version of the workflow its listing came from. */
+export interface ShownTool {
+  name: string;
+  workflowId: string;
+  version: number;
+}
+
 export interface OpenCallView {
   id: string;
   tool: string;
@@ -415,6 +422,12 @@ export interface StepRecord {
    * this attempt runs here again.
    */
   cwd?: string;
+  /**
+   * The tools the step was shown, in its prompt's Tools section or in WF_TOOLS_JSON, each with the
+   * version of the workflow its listing came from. Set on every record that dispatch launches. A call is
+   * refused when its tool's workflow is no longer at the version shown. Absent on older records.
+   */
+  tools?: ShownTool[];
   /** The run context this step was dispatched with. */
   context: RunContext;
   protocol: Protocol;
