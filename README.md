@@ -397,8 +397,9 @@ CALL: {"tool": "run app", "input": {"platform": "ios"}}
 ```
 
 The engine checks the name and the input and starts a child run of the tool's workflow in the same
-context, through the normal start of a run. The child starts in the context's directory, never in the
-calling step's. It gets only the inputs: no request, no variables, no artifacts of the caller. While only
+context, with the same checks as the normal start of a run. The child starts from the calling run's
+snapshot of the context (its directory, personal flag and tools), so an edit of the context after the
+caller started does not reach it. The child starts in the context's directory, never in the calling step's. It gets only the inputs: no request, no variables, no artifacts of the caller. While only
 the child works, the calling run stays `running`; the runs list shows `in tool: <name>`.
 
 **Result.** The calling step continues, in the same way as after `ASK` (same runner, resumed session when

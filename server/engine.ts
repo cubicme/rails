@@ -18,7 +18,9 @@ import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
   Call,
+  CallerRef,
   CallResult,
+  Context,
   PendingStep,
   Prompt,
   Request,
@@ -27,6 +29,7 @@ import type {
   RunnerRecord,
   Step,
   StepRecord,
+  Tool,
   ToolView,
   Vars,
   Workflow,
@@ -773,13 +776,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           continue;
         }
         try {
-          const child = await start({
-            workflowId: call.workflowId,
-            contextId: run.contextId,
-            request: '',
-            variables: { ...tool.fixed, ...call.input },
-            parent: { runId: run.id, callId: call.id, tool: tool.name, chain: lineage(run) },
-          });
+          const child = await startChild(run, call, tool);
           call.childRunId = child.id;
         } catch (err) {
           if (!(err instanceof EngineError)) throw err;
@@ -1158,17 +1155,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return vars;
   }
 
-  async function start(opts: StartRunOptions): Promise<Run> {
-    const workflow = await store.workflows.get(opts.workflowId);
-    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
-    const context = await store.contexts.get(opts.contextId);
-    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+  async function createRun(
+    workflow: Workflow,
+    context: Context,
+    init: { id: string; request: string; variables: Record<string, string>; parent?: CallerRef },
+  ): Promise<Run> {
     const catalog = needsCatalog(workflow) ? await startCatalog() : NO_CATALOG;
     const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
-    const variables = startVariables(workflow, opts.variables ?? {}, catalog);
+    const variables = startVariables(workflow, init.variables, catalog);
     const contextProblems = validateWorkflow(workflow, catalog, variables, context);
     if (contextProblems.length) {
       throw new EngineError(409, `workflow ${workflow.name} cannot run in context ${context.name}: ${contextProblems.join(' ')}`, contextProblems);
@@ -1177,15 +1174,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
     }
-    const id = randomUUID();
     const now = nowIso();
     const run: Run = {
-      id,
+      id: init.id,
       workflowId: workflow.id,
       workflow: structuredClone(workflow),
       contextId: context.id,
       context: structuredClone(context),
-      request: opts.request ?? '',
+      request: init.request,
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
@@ -1194,12 +1190,35 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       pauseRequested: false,
       history: [],
       requests: [],
-      ...(opts.parent ? { parent: structuredClone(opts.parent) } : {}),
+      ...(init.parent ? { parent: structuredClone(init.parent) } : {}),
       createdAt: now,
       updatedAt: now,
     };
     await store.runs.put(run);
     return run;
+  }
+
+  async function start(opts: StartRunOptions): Promise<Run> {
+    const workflow = await store.workflows.get(opts.workflowId);
+    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
+    const context = await store.contexts.get(opts.contextId);
+    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+    return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} });
+  }
+
+  /**
+   * Starts the child run of `call` from the caller's snapshot of its context (directory, personal flag,
+   * tools), so an edit of the stored context after the caller started never reaches the child.
+   */
+  async function startChild(caller: Run, call: Call, tool: Tool): Promise<Run> {
+    const workflow = await store.workflows.get(tool.workflowId);
+    if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
+    return createRun(workflow, caller.context, {
+      id: randomUUID(),
+      request: '',
+      variables: { ...tool.fixed, ...call.input },
+      parent: { runId: caller.id, callId: call.id, tool: tool.name, chain: lineage(caller) },
+    });
   }
 
   function pause(runId: string): Promise<Run> {

@@ -16,7 +16,6 @@ import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerReq
 import type {
   AgentFailure,
   Answer,
-  CallerRef,
   CallResult,
   Context,
   OpenCallView,
@@ -226,7 +225,6 @@ export interface StartRunOptions {
   request: string;
   /** Values for the workflow's variables by name; missing ones take their default. */
   variables?: Record<string, string>;
-  parent?: CallerRef;
 }
 
 export interface RunService {

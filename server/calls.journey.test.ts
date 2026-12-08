@@ -628,6 +628,29 @@ test('an API restart while a call is open: the same end states, and no second ch
   assert.deepEqual((await h.childrenOf(caller.id)).map((r) => [r.id, r.status]), [[childId, 'done']]);
 });
 
+test("a child starts from its caller's snapshot of the context: a context edit after the caller started does not move it or make it a work run", async () => {
+  const h = await harness([echoTool]);
+  await h.workflow('tool-echo', 1, { steps: [agent('s1')] });
+  const snapshotDir = (await h.store.contexts.get('ctx'))!.cwd;
+  await h.store.contexts.put({ ...(await h.store.contexts.get('ctx'))!, personal: true });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  const elsewhere = path.join(path.dirname(snapshotDir), 'elsewhere');
+  await mkdir(elsewhere);
+  const { personal: _personal, ...edited } = (await h.store.contexts.get('ctx'))!;
+  await h.store.contexts.put({ ...edited, cwd: elsewhere });
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  const child = await h.until(childId, h.running(0), 'the child runs');
+  assert.equal(child.current.vars.cwd, snapshotDir);
+  assert.equal(child.context.cwd, snapshotDir);
+  assert.equal(child.context.personal, true);
+  const asked = h.broker.requests.filter((r) => r.key === `${childId}/0`);
+  assert.ok(asked.length > 0, "the child's agent step asked the broker");
+  assert.ok(asked.every((r) => r.personal === true), JSON.stringify(asked));
+  assert.equal(child.history[0].runner?.account, 'claude-personal');
+});
+
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {
   const h = await harness([echoTool, holdTool]);
   await echoAndHold(h);
@@ -667,12 +690,9 @@ test('a child a crash left behind (its call is missing on the caller) cancels it
   const h = await harness([echoTool]);
   await echoAndHold(h);
   const caller = await h.start(await h.workflow('caller'));
-  const orphan = await h.engine.start({
-    workflowId: 'tool-echo',
-    contextId: 'ctx',
-    request: '',
-    parent: { runId: caller.id, callId: 'never-saved', tool: 'echo', chain: ['caller'] },
-  });
+  const started = await h.engine.start({ workflowId: 'tool-echo', contextId: 'ctx', request: '' });
+  const orphan = { ...started, parent: { runId: caller.id, callId: 'never-saved', tool: 'echo', chain: ['caller'] } };
+  await h.store.runs.put(orphan);
   const child = await h.until(orphan.id, (r) => r.status === 'cancelled', 'the orphan ends');
   assert.match(child.error ?? '', /^released: the calling run or its call is gone/);
 });
