@@ -354,6 +354,20 @@ test('a held call whose tool run ends is no longer open: a later step is not off
   assert.match(refused.history[2].answered?.error ?? '', /is failed \(the tool's run was cancelled\)/);
 });
 
+test("a caller that waits for the person still sees its held call end: a cancelled child's call becomes failed", async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h);
+  await h.finish(caller.id, 1, 'ASK: Did the app start?');
+  const waiting = await h.until(caller.id, (r) => r.status === 'waiting', 'the caller waits for the person');
+  assert.equal(h.callOf(waiting).status, 'ready');
+  await h.engine.cancel(childId);
+  await h.engine.tick();
+  const after = await h.getRun(caller.id);
+  assert.deepEqual([h.callOf(after).status, (h.callOf(after).result as { error?: string }).error], ['failed', "the tool's run was cancelled"]);
+  assert.deepEqual([after.status, after.requests[0].status], ['waiting', 'open']);
+});
+
 test('a grouped ASK to the caller reaches it with every question and its options', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);

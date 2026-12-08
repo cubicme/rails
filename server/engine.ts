@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { callableTools, findTool, lineage, openCallViews, toolKey, toolView, workingCalls } from '../shared/calls';
+import { callableTools, findTool, lineage, openCalls, openCallViews, toolKey, toolView, workingCalls } from '../shared/calls';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -1082,7 +1082,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function ticks(run: Run): boolean {
-    return run.status === 'running' || run.status === 'paused' || (run.status === 'waiting' && run.parent !== undefined);
+    if (run.status === 'running' || run.status === 'paused') return true;
+    return run.status === 'waiting' && (run.parent !== undefined || openCalls(run).length > 0);
   }
 
   async function tickRun(runId: string): Promise<void> {
