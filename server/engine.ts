@@ -14,7 +14,6 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { callableTools, findTool, lineage, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { decisionBrief } from '../shared/decisionBrief';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -48,7 +47,7 @@ import {
   runnerRequest,
 } from './continuation';
 import { EngineError } from './errors';
-import { resolveCwd } from './fsm';
+import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
 import { callResultName, messageArtifactName } from './names';
@@ -726,7 +725,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const artifactsDir = store.artifactsDir(run.id);
     const name = callResultName(waiter.index, call.tool);
     await mkdir(artifactsDir, { recursive: true });
-    await writeFile(path.join(artifactsDir, name), decisionBrief(text));
+    await writeFile(path.join(artifactsDir, name), messageBody(text));
     const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });
     if (!message) return outcome.result;
     run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };

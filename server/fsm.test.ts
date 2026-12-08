@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import type { Answer, Artifact, CallResult, Edge, EdgeRule, OpenCallView, Prompt, Protocol, Report, Request, RunContext, Step, ToolView, Workflow } from '../shared/types';
-import { createFsm } from './fsm';
+import { createFsm, messageBody } from './fsm';
 import type { PromptInput } from './interfaces';
 
 const fsm = createFsm();
@@ -946,5 +946,19 @@ describe('tools and calls', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ caller: true }))), 'Your caller');
     assert.match(text, /"to": "caller"/);
     assert.match(text, /A plain ASK goes to the person's inbox\./);
+  });
+});
+
+describe('messageBody', () => {
+  test('drops the closing block the parser reads, fenced or not, and keeps an example followed by prose', () => {
+    const cases: [string, string][] = [
+      ['echoed hi\nVARS: {"reply": "hi back"}', 'echoed hi'],
+      ['echoed hi\n```\nVARS: {"reply": "hi back"}\n```', 'echoed hi'],
+      ['Example:\n```\nVARS: {"a": "1"}\n```\nThat is all.', 'Example:\n```\nVARS: {"a": "1"}\n```\nThat is all.'],
+      ['Run:\n```bash\nmake\n```\nOUTCOME: done', 'Run:\n```bash\nmake\n```'],
+      ['Done.\nVARS: {\n  "a": "1"\n}\nOUTCOME: ok', 'Done.'],
+      ['Deployment failed', 'Deployment failed'],
+    ];
+    for (const [message, body] of cases) assert.equal(messageBody(message), body, message);
   });
 });

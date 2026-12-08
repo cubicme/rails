@@ -508,6 +508,8 @@ function parseAnswer(raw: string): AnswerLine {
   return { ok: true, call, request, ...(option !== undefined ? { option } : {}), text: (obj.text as string | undefined) ?? '' };
 }
 
+const FENCE = /^\s*(`{3,}|~{3,})\s*\w*\s*$/;
+
 /**
  * Index of the first line of the message's closing block: the reporting lines at its very end, with
  * the blank lines, code fences and pretty-printed VARS objects between them. Any other line ends the
@@ -531,10 +533,18 @@ function closingBlockStart(lines: string[]): number {
       }
       continue;
     }
-    if (lines[i].trim() === '' || /^\s*(`{3,}|~{3,})\s*\w*\s*$/.test(lines[i])) continue;
+    if (lines[i].trim() === '' || FENCE.test(lines[i])) continue;
     start = i + 1;
   }
   return start;
+}
+
+export function messageBody(message: string): string {
+  const lines = message.split(/\r?\n/);
+  const start = closingBlockStart(lines);
+  const insideFence = lines.slice(0, start).filter((line) => FENCE.test(line)).length % 2 === 1;
+  const fenceEnd = insideFence ? lines.findIndex((line, i) => i >= start && FENCE.test(line)) : -1;
+  return lines.slice(0, fenceEnd >= 0 ? fenceEnd + 1 : start).join('\n').trimEnd();
 }
 
 function parseReport(output: string | undefined, protocol: Protocol): Report {
