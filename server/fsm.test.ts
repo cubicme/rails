@@ -962,4 +962,25 @@ describe('messageBody', () => {
     ];
     for (const [message, body] of cases) assert.equal(messageBody(message), body, message);
   });
+
+  test('keeps the closing fence of a code block whose opening line has an info string of any shape, or a nested or mixed fence', () => {
+    const kept = [
+      'The fix:\n\n```c++\nint x = 1;\n```',
+      'Changed lines:\n```12:15:src/a.ts\nconst x = 1;\n```',
+      'Code:\n```ts title="a.ts"\nconst x = 1;\n```',
+      'Doc:\n````md\n```sh\nls\n```\n````',
+      'Example:\n```text\n~~~\ny\n```',
+      '```\nprose\n~~~\n```',
+      '```\nprose\n\n~~~\n```',
+    ];
+    for (const body of kept) {
+      assert.equal(messageBody(body), body, body);
+      assert.equal(messageBody(`${body}\nOUTCOME: done\nVARS: {"a": "1"}`), body, `${body} + footer`);
+    }
+  });
+
+  test('drops reporting lines written inside a code block that ends the message, and keeps the block closed', () => {
+    assert.equal(messageBody('Summary:\n```text\nbuilt ok\nOUTCOME: done\nVARS: {"a": "1"}\n```'), 'Summary:\n```text\nbuilt ok\n```');
+    assert.equal(messageBody('Summary:\n```text\nbuilt ok\nVARS: {\n  "a": "1"\n}\n```'), 'Summary:\n```text\nbuilt ok\n```');
+  });
 });

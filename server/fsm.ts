@@ -538,12 +538,30 @@ function closingBlockStart(lines: string[]): number {
   return start;
 }
 
+const FENCE_MARK = /^\s*(`{3,}|~{3,})(.*)$/;
+
+function fenceAfter(open: string | undefined, line: string): string | undefined {
+  const mark = FENCE_MARK.exec(line);
+  if (!mark) return open;
+  if (open === undefined) return mark[1];
+  return mark[1].startsWith(open) && mark[2].trim() === '' ? undefined : open;
+}
+
+function blankAndFenceLinesUntilClosed(lines: string[], open: string | undefined): string[] {
+  const kept: string[] = [];
+  for (let i = 0; open !== undefined && i < lines.length; i++) {
+    if (lines[i].trim() === '' || FENCE_MARK.test(lines[i])) kept.push(lines[i]);
+    open = fenceAfter(open, lines[i]);
+  }
+  return kept;
+}
+
 export function messageBody(message: string): string {
   const lines = message.split(/\r?\n/);
   const start = closingBlockStart(lines);
-  const insideFence = lines.slice(0, start).filter((line) => FENCE.test(line)).length % 2 === 1;
-  const fenceEnd = insideFence ? lines.findIndex((line, i) => i >= start && FENCE.test(line)) : -1;
-  return lines.slice(0, fenceEnd >= 0 ? fenceEnd + 1 : start).join('\n').trimEnd();
+  const body = lines.slice(0, start);
+  const open = body.reduce(fenceAfter, undefined);
+  return [...body, ...blankAndFenceLinesUntilClosed(lines.slice(start), open)].join('\n').trimEnd();
 }
 
 function parseReport(output: string | undefined, protocol: Protocol): Report {
