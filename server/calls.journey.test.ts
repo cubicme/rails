@@ -8,6 +8,7 @@ import { toRunSummary } from './api';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
+import { createStore } from './store';
 import type { AppConfig } from './interfaces';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
@@ -806,6 +807,35 @@ test("a child's plain ASK goes to the person's inbox under the top run; the pers
   const request = (await h.getRun(holding)).requests[0];
   await assert.rejects(h.engine.answer(request.id, { option: 'stop', text: '' }), (err: unknown) => err instanceof EngineError && err.status === 409);
   await assert.rejects(h.engine.decline(request.id), (err: unknown) => err instanceof EngineError && err.status === 409);
+});
+
+test('an upgrade: an open request to "caller" that a run a person started stored before tools reaches the Inbox and can be answered', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'calls-journey-store-'));
+  roots.push(root);
+  const store = createStore(root);
+  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4 };
+  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor: new FakeExecutor(), fsm: createFsm(), config });
+  const step = script('s1');
+  const workflow = { id: 'solo', name: 'solo', version: 1, initialStepId: 's1', variables: [], steps: [step], edges: [], createdAt: T0, updatedAt: T0 };
+  const context = { id: 'ctx', name: 'old', cwd: root, text: '', createdAt: T0, updatedAt: T0 };
+  const runBeforeTools = {
+    id: 'old-run', workflowId: 'solo', workflow, contextId: 'ctx', context, request: '', variables: {},
+    current: { vars: { cwd: root }, artifacts: [] }, status: 'waiting', pending: [], joins: {}, pauseRequested: false,
+    history: [{
+      index: 0, stepId: 's1', stepName: 's1', kind: 'script', context: { vars: { cwd: root }, artifacts: [] },
+      protocol: { outcomes: [], outcomeRequired: false, artifactsDir: path.join(root, 'runs', 'old-run', 'artifacts') },
+      startedAt: T0, finishedAt: T0, exitCode: 0, status: 'succeeded', report: { vars: {} }, artifactsOut: [], asked: 'q-old',
+    }],
+    requests: [{ id: 'q-old', runId: 'old-run', stepIndex: 0, stepName: 's1', title: 'Stop the app?', options: [], to: 'caller', status: 'open', createdAt: T0 }],
+    createdAt: T0, updatedAt: T0,
+  };
+  await mkdir(path.join(root, 'runs', 'old-run'), { recursive: true });
+  await writeFile(path.join(root, 'runs', 'old-run', 'run.json'), JSON.stringify(runBeforeTools));
+
+  const open = await engine.requests('open');
+  assert.deepEqual(open.map((s) => [s.request.id, s.request.to]), [['q-old', 'user']]);
+  const answered = await engine.answer('q-old', { text: 'yes' });
+  assert.deepEqual([answered.requests[0].status, answered.requests[0].answer?.by, answered.status], ['answered', 'user', 'running']);
 });
 
 test('a "to": "caller" ask in a run a person started goes to the person', async () => {

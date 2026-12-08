@@ -342,6 +342,22 @@ describe('migrateRun', () => {
     assert.equal(await migrateRun(fresh, artifactsDir), fresh);
   });
 
+  it('addresses a run with no parent\'s requests to "caller" to the person; a child run and a current run are untouched', async () => {
+    const current = JSON.parse(JSON.stringify(await migrateRun(v1Run(), path.join(tmp, 'first')))) as Run;
+    const ask = { id: 'q1', runId: current.id, stepIndex: 0, stepName: 'Plan', title: 'Ship it?', options: ['yes'], status: 'open' as const, createdAt: T(9) };
+    const old = { ...current, status: 'waiting' as const, requests: [{ ...ask, to: 'caller' }, { ...ask, id: 'q2', to: 'user' }] };
+    const before = structuredClone(old);
+    const run = await migrateRun(old, artifactsDir);
+    assert.deepEqual(run.requests.map((r) => [r.id, r.to]), [['q1', 'user'], ['q2', 'user']]);
+    assert.deepEqual(old, before, 'input not mutated');
+    assert.equal(await migrateRun(run, artifactsDir), run, 'a migrated run is the same object');
+
+    const child = { ...old, parent: { runId: 'p', callId: 'c', tool: 't', chain: ['wf'] } };
+    assert.equal(await migrateRun(child, artifactsDir), child);
+    const plain = { ...current, requests: [{ ...ask, to: 'user' }] };
+    assert.equal(await migrateRun(plain, artifactsDir), plain);
+  });
+
   it('migrates a new-shape run whose workflow snapshot still has v1 edges', async () => {
     const migrated = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
     const mixed = { ...migrated, workflow: v1Workflow() };
