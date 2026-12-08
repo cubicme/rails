@@ -737,6 +737,38 @@ test('a crash after the child is written and before its caller is saved: the res
   assert.equal(h.callOf(continued).status, 'done');
 });
 
+test('a crash after the child is written: a question a sibling step raised in the same tick is announced once', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const fan = await h.workflow('fan', 3, {
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('s2'), script('s3')],
+    edges: [
+      { id: 'a', from: 's1', to: 's2', rule: { kind: 'always' } },
+      { id: 'b', from: 's1', to: 's3', rule: { kind: 'always' } },
+    ],
+  });
+  const caller = await h.start(fan);
+  await h.until(caller.id, (r) => r.history.filter((rec) => rec.status === 'running').length === 2, 'both branches run');
+  await h.finish(caller.id, 1, 'ASK: {"title": "Approve the deploy?", "options": ["yes"]}');
+  await h.finish(caller.id, 2, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const put = h.store.runs.put.bind(h.store.runs);
+  let childWritten = false;
+  h.store.runs.put = async (run) => {
+    if (childWritten && run.id === caller.id) throw new Error('disk full');
+    if (run.parent?.runId === caller.id) childWritten = true;
+    return put(run);
+  };
+  await quiet(() => h.engine.tick());
+  assert.ok(childWritten, 'the child was written');
+
+  h.restart();
+  h.store.runs.put = put;
+  await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the caller records its child');
+  assert.deepEqual((await h.engine.requests('open')).map((r) => r.request.title), ['Approve the deploy?']);
+  assert.deepEqual(h.hookTitles, ['Approve the deploy?'], 'the person is told about the question once');
+  assert.equal((await h.childrenOf(caller.id)).length, 1);
+});
+
 test('a tool whose workflow cannot be read or is gone is left out and logged; a call to it fails with its own reason, not the caller', async () => {
   const broken: Tool = { name: 'broken', workflowId: 'tool-broken', fixed: {} };
   const gone: Tool = { name: 'gone', workflowId: 'tool-gone', fixed: {} };

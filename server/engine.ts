@@ -254,9 +254,15 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return run;
   }
 
+  const announcedUpTo = new WeakMap<Run, number>();
+
   async function save(run: Run): Promise<void> {
     run.updatedAt = nowIso();
     await store.runs.put(run);
+    const from = announcedUpTo.get(run);
+    if (from === undefined) return;
+    for (const request of run.requests.slice(from)) announce(run, request);
+    announcedUpTo.set(run, run.requests.length);
   }
 
   // ---- helpers ---------------------------------------------------------------
@@ -1089,17 +1095,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run || !ticks(run)) return;
-    // Requests are only appended, so the ones past this count were raised in this tick.
-    const known = run.requests.length;
+    announcedUpTo.set(run, run.requests.length);
     try {
       if (!(await advance(run))) return;
       await save(run);
     } catch (err) {
       await failFromError(run, err);
-      return;
     }
-    // Announce after the save, so a hook that reads GET /requests sees the request.
-    for (const request of run.requests.slice(known)) announce(run, request);
   }
 
   function announce(run: Run, request: Request): void {

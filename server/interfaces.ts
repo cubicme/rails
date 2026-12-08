@@ -316,8 +316,8 @@ export interface RunService {
    *        `failed` when the answer is refused; no transition;
    *      exit 0 and report.ask (an ASK the step may make): requests.ts raiseRequest pushes an open
    *        Request, record.asked; no entry, no transition; the
-   *        siblings go on and any number of requests may be open. After the save, run
-   *        config.onRequest detached once per request raised in this tick and still open (WF_RUN_ID,
+   *        siblings go on and any number of requests may be open. After the first save that stores
+   *        the request, run config.onRequest detached once for it if it is still open (WF_RUN_ID,
    *        WF_REQUEST_ID, WF_REQUEST_TITLE, WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is
    *        logged, never fails the run;
    *      otherwise transition: next -> each target is queued { stepId, from: record.index }; a join
