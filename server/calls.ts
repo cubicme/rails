@@ -64,6 +64,13 @@ function answerOf(run: Run, line: AnswerLine): { call: Call; requestId: string; 
     const why = call.result?.state === 'failed' ? ` (${call.result.error})` : '';
     return { error: `call ${call.id} of tool "${call.tool}" is ${call.status}${why}; only a call whose tool holds can be answered` };
   }
+  if (line.request !== call.result.requestId) {
+    return {
+      error:
+        `call ${call.id} of tool "${call.tool}" now asks request ${call.result.requestId} ("${call.result.question.title}"); ` +
+        `this answer names request ${line.request}, which it no longer asks`,
+    };
+  }
   const input: AnswerInput = { ...(line.option !== undefined ? { option: line.option } : {}), text: line.text };
   try {
     return { call, requestId: call.result.requestId, input: answerInputFor(call.result.question, input) };

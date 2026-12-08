@@ -222,9 +222,10 @@ export interface RunContext {
  *   CALL: {"tool": "<name>", "input": {"k": "v"}}
  *                           calls a tool of the run's context: a child run starts and the step
  *                           continues with the result. Read for every step.
- *   ANSWER: {"call": "<id>", "option": "<option>", "text": "<text>"}
- *                           answers an open call (its child holds); the step continues when the
- *                           child ends or asks again. Read for every step.
+ *   ANSWER: {"call": "<id>", "request": "<request id>", "option": "<option>", "text": "<text>"}
+ *                           answers the question an open call asks now (its child holds), named by
+ *                           its request id; the step continues when the child ends or asks again.
+ *                           Read for every step.
  * ASK, CALL and ANSWER count only in the closing block of the message; the last of them wins.
  * Files written to artifactsDir are registered as artifacts after the step.
  *
@@ -280,6 +281,8 @@ export interface OpenCallView {
   id: string;
   tool: string;
   input: Vars;
+  /** The id of the request the call's tool asks now. An ANSWER names it. */
+  requestId: string;
   question: HoldQuestion;
   outputs: Vars;
   messageArtifact?: string;
@@ -310,7 +313,7 @@ export type HoldQuestion = Pick<Ask, 'title' | 'options' | 'questions'>;
 export type CallLine = { ok: true; tool: string; input: Vars } | { ok: false; tool: string; problem: string };
 
 export type AnswerLine =
-  | { ok: true; call: string; option?: string; text: string }
+  | { ok: true; call: string; request: string; option?: string; text: string }
   | { ok: false; call: string; problem: string };
 
 /** What a step answered, parsed against its Protocol. At most one of ask, call and answer is set. */

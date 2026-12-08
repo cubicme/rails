@@ -56,6 +56,7 @@ export function openCallViews(run: Pick<Run, 'calls'>): OpenCallView[] {
             id: c.id,
             tool: c.tool,
             input: { ...c.input },
+            requestId: c.result.requestId,
             question: holdQuestion(c.result.question),
             outputs: { ...c.result.outputs },
             ...(c.result.messageArtifact !== undefined ? { messageArtifact: c.result.messageArtifact } : {}),

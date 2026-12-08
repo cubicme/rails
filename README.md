@@ -109,7 +109,7 @@ OUTCOME: <label>          # which outcome edge to take; required when a step has
 VARS: {"pr": "431"}       # variables for later steps
 ASK: <question>           # instead of OUTCOME: wait for an answer, then continue this step
 CALL: {"tool": "run app", "input": {}}            # instead of OUTCOME: call a tool, then continue
-ANSWER: {"call": "<id>", "option": "stop"}        # instead of OUTCOME: answer an open call, then continue
+ANSWER: {"call": "<id>", "request": "<id>", "option": "stop"}  # instead of OUTCOME: answer an open call
 ```
 
 `CALL` and `ANSWER` are in [Tools and calls](#tools-and-calls). Of `ASK`, `CALL` and `ANSWER`, only the
@@ -429,13 +429,16 @@ The call is then **open**: every later step of the calling run lists it under `#
 rules:
 
 ```
-ANSWER: {"call": "<call id>", "option": "stop", "text": ""}
+ANSWER: {"call": "<call id>", "request": "<request id>", "option": "stop", "text": ""}
 ```
+
+`request` is the id of the question the answer is for, as `# Open calls`, the `# Call result` of a hold
+and `WF_CALLS_JSON` give it. An answer to a question the tool no longer asks is refused.
 
 The answering step continues when the child ends or asks its caller again. When the child ends while it
 holds (a person cancels it, or another of its branches fails), the call takes that end and is no longer
 open. A refused answer (an unknown
-call, a call that does not hold, an option it does not offer) leaves the call open, and the step continues
+call, a call that does not hold, a request the call no longer asks, an option it does not offer) leaves the call open, and the step continues
 with a `failed` result. A call can stay open across steps for as long as the calling run lives. In a run
 a person started, `"to": "caller"` goes to the person. A plain `ASK` in a child run goes to the person's
 Inbox as usual, shown under the name of the run the person started.

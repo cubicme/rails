@@ -11,7 +11,7 @@ const DIR = '/data/runs/r1/artifacts';
 
 const question = { title: 'Stop the app?', options: ['stop'] };
 const ready: CallResult = { state: 'ready', requestId: 'q9', question, outputs: { url: 'http://localhost:9999' }, messageArtifact: '1-run-app.result.md', at: now };
-const open: OpenCallView = { id: 'c1', tool: 'run app', input: { platform: 'ios' }, question, outputs: { url: 'http://localhost:9999' }, messageArtifact: '1-run-app.result.md' };
+const open: OpenCallView = { id: 'c1', tool: 'run app', input: { platform: 'ios' }, requestId: 'q9', question, outputs: { url: 'http://localhost:9999' }, messageArtifact: '1-run-app.result.md' };
 const asked: Request = { id: 'q1', runId: 'r1', stepIndex: 1, stepName: 'Build', to: 'user', title: 'Does it work?', options: ['works', 'broken'], status: 'answered', createdAt: now };
 const answer = { option: 'works', text: '', by: 'user', at: now };
 const answered: NonNullable<PromptInput['answer']> = { request: { ...asked, answer }, answer, askedAt: { stepIndex: 1, messageArtifact: '1-build.md' } };

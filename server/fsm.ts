@@ -218,7 +218,7 @@ function groupedQuestions(q: HoldQuestion): string | undefined {
 
 function renderCalls(s: Extract<PromptSection, { kind: 'calls' }>, artifactsDir: string): string {
   const items = s.calls.map((c) => {
-    const parts = [`- Call ${c.id}, tool "${c.tool}", input ${JSON.stringify(c.input)}.`, `Asks: ${c.question.title.trim()}.`];
+    const parts = [`- Call ${c.id}, tool "${c.tool}", input ${JSON.stringify(c.input)}.`, `Request ${c.requestId} asks: ${c.question.title.trim()}.`];
     if (c.question.options.length) parts.push(`Options: ${codeList(c.question.options)}.`);
     const grouped = groupedQuestions(c.question);
     if (grouped) parts.push(`${grouped}.`);
@@ -233,8 +233,8 @@ function renderCalls(s: Extract<PromptSection, { kind: 'calls' }>, artifactsDir:
     items.join('\n'),
     [
       'To answer, end your message with this line among the reporting lines:',
-      'ANSWER: {"call": "<call id>", "option": "<one of the options>", "text": "<optional text>"}',
-      'Without options, give the text. You continue when the tool ends or asks again.',
+      'ANSWER: {"call": "<call id>", "request": "<request id>", "option": "<one of the options>", "text": "<optional text>"}',
+      'The request id names the question you answer. Without options, give the text. You continue when the tool ends or asks again.',
     ].join('\n'),
   ].join('\n\n');
 }
@@ -248,11 +248,12 @@ function renderResult(s: Extract<PromptSection, { kind: 'result' }>, artifactsDi
   if (result.state === 'failed') lines.push(`Reason: ${result.error}`);
   if (where) lines.push(`Message: ${where} (the tool's ${result.state === 'ready' ? 'message with its question' : 'final message'})`);
   if (result.state === 'ready') {
+    lines.push(`Request: ${result.requestId}`);
     lines.push(`Question: ${result.question.title.trim()}`);
     if (result.question.options.length) lines.push(`Options: ${codeList(result.question.options)}`);
     const grouped = groupedQuestions(result.question);
     if (grouped) lines.push(grouped);
-    lines.push('The call stays open: answer it with ANSWER (see Open calls).');
+    lines.push(`The call stays open: answer it with ANSWER, naming call ${call.id} and request ${result.requestId} (see Open calls).`);
   }
   lines.push('', 'Continue your task from there and finish as usual, or call, answer or ask again.');
   return lines.join('\n');
@@ -486,13 +487,19 @@ function parseCall(raw: string): CallLine {
 function parseAnswer(raw: string): AnswerLine {
   const value = stripDecoration(raw);
   const obj = value.startsWith('{') ? tryParseObject(value) : undefined;
-  if (!obj) return { ok: false, call: '', problem: 'the ANSWER line is not a one-line JSON object such as {"call": "<id>", "option": "<option>"}' };
+  if (!obj) {
+    return { ok: false, call: '', problem: 'the ANSWER line is not a one-line JSON object such as {"call": "<id>", "request": "<request id>", "option": "<option>"}' };
+  }
   const call = typeof obj.call === 'string' ? obj.call.trim() : '';
   if (!call) return { ok: false, call: '', problem: 'the ANSWER line names no call: "call" must be a non-blank string' };
+  const request = typeof obj.request === 'string' ? obj.request.trim() : '';
+  if (!request) {
+    return { ok: false, call, problem: 'the ANSWER line names no request: "request" must be the request id of the question you answer (see Open calls)' };
+  }
   if (obj.option !== undefined && typeof obj.option !== 'string') return { ok: false, call, problem: 'the ANSWER line\'s "option" must be a string' };
   if (obj.text !== undefined && typeof obj.text !== 'string') return { ok: false, call, problem: 'the ANSWER line\'s "text" must be a string' };
   const option = typeof obj.option === 'string' && obj.option.trim() ? obj.option : undefined;
-  return { ok: true, call, ...(option !== undefined ? { option } : {}), text: (obj.text as string | undefined) ?? '' };
+  return { ok: true, call, request, ...(option !== undefined ? { option } : {}), text: (obj.text as string | undefined) ?? '' };
 }
 
 /**

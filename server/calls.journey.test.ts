@@ -128,6 +128,12 @@ async function echoAndHold(h: Awaited<ReturnType<typeof harness>>, hold: { relea
   await h.workflow('tool-hold', 1, { outputs: [{ name: 'url' }], ...hold });
 }
 
+function requestOf(call: Call): string {
+  const id = (call.result as { requestId?: string } | undefined)?.requestId;
+  assert.ok(id, `call ${call.id} has asked a request`);
+  return id;
+}
+
 const HOLD = 'App is up.\nVARS: {"url": "http://localhost:9999"}\nASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}';
 
 async function holdOpen(h: Awaited<ReturnType<typeof harness>>, callerSteps = 1) {
@@ -194,7 +200,7 @@ test('a tool that holds for its caller: the caller answers, the child continues 
   assert.equal((await h.getRun(childId)).status, 'waiting');
   assert.deepEqual(await h.engine.requests('open'), [], 'a request to the caller never reaches the inbox');
 
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "stop"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "stop"}`);
   const answering = await h.until(caller.id, (r) => r.history[1].status === 'succeeded', 'the answer is taken');
   assert.deepEqual(answering.history[1].answered, { call: call.id });
   assert.equal(h.callOf(answering).status, 'working');
@@ -218,7 +224,7 @@ test("an answer's option is stored in its canonical spelling on the call and in 
   await echoAndHold(h);
   const { caller, childId } = await holdOpen(h);
   const call = h.callOf(caller);
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": " STOP "}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": " STOP "}`);
   const child = await h.until(childId, h.running(1), 'the child continues with the answer');
   const taken = h.callOf(await h.getRun(caller.id)).answers[0];
   const answer = child.requests[0].answer!;
@@ -237,7 +243,7 @@ test('a later step answers an open call; the call stays open across steps and it
   const second = await h.until(caller.id, h.running(2), 'the next step runs');
   assert.equal(second.history[2].stepId, 's2');
   assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON)[0].question.title, 'Stop the app?');
-  await h.finish(caller.id, 2, `Done testing.\nANSWER: {"call": "${call.id}", "text": "all good, stop it"}`);
+  await h.finish(caller.id, 2, `Done testing.\nANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "text": "all good, stop it"}`);
   const child = await h.until(childId, h.running(1), 'the child continues');
   assert.deepEqual(child.requests[0].answer?.text, 'all good, stop it');
   await h.finish(childId, 1, 'stopped');
@@ -286,7 +292,7 @@ test('a caller cancelled while its child works on the answer it gave: the child 
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { caller, childId } = await holdOpen(h);
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${h.callOf(caller).id}", "text": "restart it"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${h.callOf(caller).id}", "request": "${requestOf(h.callOf(caller))}", "text": "restart it"}`);
   await h.until(childId, h.running(1), 'the child takes the answer');
   await h.engine.cancel(caller.id);
   await h.engine.tick();
@@ -307,7 +313,7 @@ test('a held call whose tool run ends is no longer open: a later step is not off
   await h.finish(caller.id, 1, 'Testing now.');
   await h.until(caller.id, h.running(2), 'the next step runs');
   assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON), [], 'no open call is offered');
-  await h.finish(caller.id, 2, `ANSWER: {"call": "${h.callOf(ended).id}", "option": "stop"}`);
+  await h.finish(caller.id, 2, `ANSWER: {"call": "${h.callOf(ended).id}", "request": "${requestOf(h.callOf(caller))}", "option": "stop"}`);
   const refused = await h.until(caller.id, h.running(3), 'the step continues');
   assert.match(refused.history[2].answered?.error ?? '', /is failed \(the tool's run was cancelled\)/);
 });
@@ -426,12 +432,49 @@ test('an unknown tool, an input the workflow does not take and a fixed input are
   }
 });
 
+test('a late answer names a question the tool no longer asks: the step continues with failed and the new question stays open', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h, 2);
+  const call = h.callOf(caller);
+  const first = requestOf(call);
+  assert.equal(JSON.parse(h.env(caller.id, 1).WF_CALLS_JSON)[0].requestId, first, 'the open call names the request it asks');
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${first}", "text": "restart it"}`);
+  await h.until(childId, h.running(1), 'the child takes the first answer');
+  await h.finish(childId, 1, HOLD);
+  const again = await h.until(caller.id, h.running(2), 'the answering step continues with the second question');
+  const second = requestOf(h.callOf(again));
+  assert.notEqual(second, first);
+  assert.equal(second, (await h.getRun(childId)).requests[1].id);
+  assert.equal(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON)[0].requestId, second);
+
+  await h.finish(caller.id, 2, `ANSWER: {"call": "${call.id}", "request": "${first}", "option": "stop"}`);
+  const refused = await h.until(caller.id, h.running(3), 'the late answer is refused and the step continues');
+  assert.match(refused.history[2].answered?.error ?? '', new RegExp(`now asks request ${second} .*names request ${first}, which it no longer asks`));
+  assert.equal(h.env(caller.id, 3).WF_CALL_STATE, 'failed');
+  assert.deepEqual([h.callOf(refused).status, requestOf(h.callOf(refused))], ['ready', second], 'the call still asks the second question');
+  await h.engine.tick();
+  const child = await h.getRun(childId);
+  assert.deepEqual([child.requests[1].status, child.requests[1].answer], ['open', undefined], 'the second question has no answer');
+});
+
+test('an ANSWER whose option is not a string is refused by the production parser', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller } = await holdOpen(h);
+  const call = h.callOf(caller);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": 3, "text": "x"}`);
+  const continued = await h.until(caller.id, h.running(2), 'the step continues');
+  assert.match(continued.history[1].answered?.error ?? '', /"option" must be a string/);
+  assert.deepEqual([h.callOf(continued).status, h.env(caller.id, 2).WF_CALL_STATE], ['ready', 'failed']);
+});
+
 test('a refused answer leaves the call open and the step continues with failed', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { caller } = await holdOpen(h);
   const call = h.callOf(caller);
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "restart"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "restart"}`);
   const continued = await h.until(caller.id, h.running(2), 'the step continues');
   assert.match(continued.history[1].answered?.error ?? '', /must choose one of: stop/);
   assert.equal(h.callOf(continued).status, 'ready');
@@ -497,7 +540,7 @@ test('an API restart while a call is open: the same end states, and no second ch
   const { caller, childId } = await holdOpen(h);
   const call = h.callOf(caller);
   h.restart();
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "stop"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "stop"}`);
   await h.until(caller.id, (r) => r.calls?.[0]?.status === 'working', 'the answer is taken');
   h.restart();
   await h.until(childId, h.running(1), 'the child continues after the restart');

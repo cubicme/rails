@@ -773,6 +773,7 @@ describe('tools and calls', () => {
     id: 'c1',
     tool: 'run app',
     input: { platform: 'ios' },
+    requestId: 'q9',
     question: { title: 'Stop the app?', options: ['stop'] },
     outputs: { url: 'http://localhost:9999' },
     messageArtifact: '0-run.md',
@@ -808,11 +809,25 @@ describe('tools and calls', () => {
     assert.deepEqual(parse('CALL: {"tool": "echo", "input": ["a"]}').call, { ok: false, tool: 'echo', problem: 'the CALL line\'s "input" must be a JSON object' });
   });
 
-  test('ANSWER is read with option and text; a blank option is none and absent text is empty', () => {
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": "stop", "text": "done testing"}').answer, { ok: true, call: 'c1', option: 'stop', text: 'done testing' });
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": " "}').answer, { ok: true, call: 'c1', text: '' });
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": 3}').answer?.ok, false);
+  test('ANSWER is read with its request, option and text; a blank option is none and absent text is empty', () => {
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": " q9 ", "option": "stop", "text": "done testing"}').answer, {
+      ok: true,
+      call: 'c1',
+      request: 'q9',
+      option: 'stop',
+      text: 'done testing',
+    });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": "q9", "option": " "}').answer, { ok: true, call: 'c1', request: 'q9', text: '' });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": "q9", "option": 3}').answer?.ok, false);
     assert.match((parse('ANSWER: {"option": "stop"}').answer as { problem: string }).problem, /names no call/);
+  });
+
+  test('an ANSWER that names no request is not ok: it says to name the request id of the question', () => {
+    for (const line of ['ANSWER: {"call": "c1", "option": "stop"}', 'ANSWER: {"call": "c1", "request": "  ", "option": "stop"}', 'ANSWER: {"call": "c1", "request": 9}']) {
+      const answer = parse(line).answer;
+      assert.deepEqual([answer?.ok, answer?.call], [false, 'c1'], line);
+      assert.match((answer as { problem: string }).problem, /names no request: "request" must be the request id of the question you answer/, line);
+    }
   });
 
   test('CALL and ANSWER count only in the closing block', () => {
@@ -825,9 +840,9 @@ describe('tools and calls', () => {
     const r = parse('ASK: Ready?\nCALL: {"tool": "echo"}');
     assert.equal(r.ask, undefined);
     assert.equal(r.call?.ok, true);
-    const r2 = parse('CALL: {"tool": "echo"}\nANSWER: {"call": "c1", "text": "go"}\nASK: Ready?');
+    const r2 = parse('CALL: {"tool": "echo"}\nANSWER: {"call": "c1", "request": "q9", "text": "go"}\nASK: Ready?');
     assert.deepEqual([r2.call, r2.answer, r2.ask?.title], [undefined, undefined, 'Ready?']);
-    const r3 = parse('ASK: Ready?\nANSWER: {"call": "c1", "text": "go"}');
+    const r3 = parse('ASK: Ready?\nANSWER: {"call": "c1", "request": "q9", "text": "go"}');
     assert.deepEqual([r3.ask, r3.answer?.ok], [undefined, true]);
   });
 
@@ -842,7 +857,7 @@ describe('tools and calls', () => {
   test('a step that may not ask still calls and answers; its ASK line never wins', () => {
     const p: Protocol = { ...protocol([]), ask: false };
     assert.equal(parse('CALL: {"tool": "echo"}', p).call?.ok, true);
-    assert.equal(parse('ANSWER: {"call": "c1", "text": "go"}', p).answer?.ok, true);
+    assert.equal(parse('ANSWER: {"call": "c1", "request": "q9", "text": "go"}', p).answer?.ok, true);
     const r = parse('CALL: {"tool": "echo"}\nASK: Ready?', p);
     assert.deepEqual([r.call?.ok, r.ask], [true, undefined]);
   });
@@ -883,11 +898,11 @@ describe('tools and calls', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ calls: [open] }))), 'Open calls');
     assert.ok(
       text.includes(
-        `- Call c1, tool "run app", input {"platform":"ios"}. Asks: Stop the app?. Options: \`stop\`. Outputs: url=http://localhost:9999. Message: artifact 0-run.md at ${join(DIR, '0-run.md')}.`,
+        `- Call c1, tool "run app", input {"platform":"ios"}. Request q9 asks: Stop the app?. Options: \`stop\`. Outputs: url=http://localhost:9999. Message: artifact 0-run.md at ${join(DIR, '0-run.md')}.`,
       ),
       text,
     );
-    assert.match(text, /^ANSWER: \{"call": "<call id>", "option": "<one of the options>", "text": "<optional text>"\}$/m);
+    assert.match(text, /^ANSWER: \{"call": "<call id>", "request": "<request id>", "option": "<one of the options>", "text": "<optional text>"\}$/m);
   });
 
   test('# Call result for each state', () => {
@@ -904,7 +919,8 @@ describe('tools and calls', () => {
     assert.match(failed, /^Reason: no tool is called "nope"$/m);
     const held = render(ready, 'answered');
     assert.match(held, /which answered call c1 of tool "run app"\./);
-    assert.match(held, /^Question: Stop the app\?$/m);
+    assert.match(held, /^Request: q9\nQuestion: Stop the app\?$/m);
+    assert.match(held, /answer it with ANSWER, naming call c1 and request q9/);
     assert.match(held, /^Options: `stop`$/m);
     assert.match(held, /The call stays open/);
     const grouped = render({ ...ready, question: { title: 'Choose settings', options: [], questions: [{ title: 'Platform?', options: ['iOS', 'Android'] }, { title: 'Build?', options: [] }] } });

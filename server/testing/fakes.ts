@@ -227,7 +227,7 @@ function renderSection(s: PromptSection): string {
     case 'tools':
       return s.tools.map((t) => `- ${t.name}: ${t.description} (inputs: ${t.inputs.map((v) => v.name).join(', ') || 'none'})`).join('\n');
     case 'calls':
-      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}": ${c.question.title}`).join('\n');
+      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}", request ${c.requestId}: ${c.question.title}`).join('\n');
     case 'askCaller':
       return 'Add "to": "caller" to an ASK to ask the calling step.';
     case 'variables':

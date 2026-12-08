@@ -134,7 +134,7 @@ describe('makeCall', () => {
 describe('answerCall', () => {
   test('an answer to a holding call is logged for the child, the call works again and the record waits', () => {
     const r = run({ calls: [holdingCall()] });
-    answerCall(r, r.history[1], { ok: true, call: 'c1', option: 'STOP', text: '' }, AT);
+    answerCall(r, r.history[1], { ok: true, call: 'c1', request: 'q1', option: 'STOP', text: '' }, AT);
     const call = r.calls![0];
     assert.deepEqual(call.answers, [{ stepIndex: 1, requestId: 'q1', option: 'stop', text: '', at: AT }]);
     assert.equal(call.status, 'working');
@@ -146,10 +146,16 @@ describe('answerCall', () => {
   test('each refusal leaves the call as it was and continues the step at once with the reason', () => {
     const cases: [string, Call[], Parameters<typeof answerCall>[2], RegExp][] = [
       ['unread line', [holdingCall()], { ok: false, call: '', problem: 'the ANSWER line names no call' }, /^the ANSWER line names no call$/],
-      ['unknown call', [holdingCall()], { ok: true, call: 'c9', text: 'go' }, /^this run has no call c9$/],
-      ['not ready', [holdingCall({ status: 'working', waiter: 0 })], { ok: true, call: 'c1', option: 'stop', text: '' }, /is working; only a call whose tool holds can be answered/],
-      ['bad option', [holdingCall()], { ok: true, call: 'c1', option: 'restart', text: '' }, /must choose one of: stop/],
-      ['blank text', [holdingCall()], { ok: true, call: 'c1', text: '  ' }, /must choose one of: stop, or give its own text/],
+      ['unknown call', [holdingCall()], { ok: true, call: 'c9', request: 'q1', text: 'go' }, /^this run has no call c9$/],
+      ['not ready', [holdingCall({ status: 'working', waiter: 0 })], { ok: true, call: 'c1', request: 'q1', option: 'stop', text: '' }, /is working; only a call whose tool holds can be answered/],
+      [
+        'an earlier question',
+        [holdingCall()],
+        { ok: true, call: 'c1', request: 'q0', option: 'stop', text: '' },
+        /^call c1 of tool "hold" now asks request q1 \("Stop the app\?"\); this answer names request q0, which it no longer asks$/,
+      ],
+      ['bad option', [holdingCall()], { ok: true, call: 'c1', request: 'q1', option: 'restart', text: '' }, /must choose one of: stop/],
+      ['blank text', [holdingCall()], { ok: true, call: 'c1', request: 'q1', text: '  ' }, /must choose one of: stop, or give its own text/],
     ];
     for (const [label, calls, line, reason] of cases) {
       const r = run({ calls: structuredClone(calls) });
