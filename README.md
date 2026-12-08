@@ -455,7 +455,8 @@ gets the release answer when it holds again.
 **How it is stored.** The calls are stored on the calling run, and a child run names its caller. Each run
 writes only its own record: on every tick the calling run reads its child to get a result, and the child
 reads its caller to get an answer or its release. So an open call survives a restart of the API, and no
-lock spans two runs. A child's tokens are not added to its caller's total.
+lock spans two runs. A child run's id is its call's id, and the calling run is saved with the call before
+the child starts, so a restart never starts a second child for one call. A child's tokens are not added to its caller's total.
 
 ## Models, harnesses and accounts
 

@@ -1206,15 +1206,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} });
   }
 
-  /**
-   * Starts the child run of `call` from the caller's snapshot of its context (directory, personal flag,
-   * tools), so an edit of the stored context after the caller started never reaches the child.
-   */
   async function startChild(caller: Run, call: Call, tool: Tool): Promise<Run> {
+    await save(caller);
+    const existing = await store.runs.get(call.id);
+    if (existing) return existing;
     const workflow = await store.workflows.get(tool.workflowId);
     if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
     return createRun(workflow, caller.context, {
-      id: randomUUID(),
+      id: call.id,
       request: '',
       variables: { ...tool.fixed, ...call.input },
       parent: { runId: caller.id, callId: call.id, tool: tool.name, chain: lineage(caller) },

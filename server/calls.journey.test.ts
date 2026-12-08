@@ -651,6 +651,37 @@ test("a child starts from its caller's snapshot of the context: a context edit a
   assert.equal(child.history[0].runner?.account, 'claude-personal');
 });
 
+test('a crash after the child is written and before its caller is saved: the restart finds that child, and there is only one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  const put = h.store.runs.put.bind(h.store.runs);
+  let childWritten = false;
+  h.store.runs.put = async (run) => {
+    if (childWritten && run.id === caller.id) throw new Error('disk full');
+    if (run.parent?.runId === caller.id) childWritten = true;
+    return put(run);
+  };
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  await quiet(() => h.engine.tick());
+  assert.ok(childWritten, 'the child was written');
+  assert.equal(h.callOf(await h.getRun(caller.id)).childRunId, undefined, 'the caller was not saved with its child');
+
+  h.restart();
+  h.store.runs.put = put;
+  const started = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the caller records its child');
+  const call = h.callOf(started);
+  const children = await h.childrenOf(caller.id);
+  assert.deepEqual(children.map((c) => c.id), [call.id]);
+  assert.equal(call.childRunId, call.id);
+  assert.equal(started.calls?.length, 1, 'the step called once');
+  await h.until(call.id, h.running(0), 'the child runs');
+  await h.finish(call.id, 0, 'echoed hi\nVARS: {"reply": "hi back"}');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).status, 'done');
+});
+
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {
   const h = await harness([echoTool, holdTool]);
   await echoAndHold(h);
