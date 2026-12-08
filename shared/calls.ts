@@ -15,10 +15,15 @@ export function lineage(run: Pick<Run, 'parent' | 'workflowId'>): string[] {
   return [...(run.parent?.chain ?? []), run.workflowId];
 }
 
-export function callableTools(run: Pick<Run, 'parent' | 'workflowId' | 'context'>): Tool[] {
+export function nestingProblem(run: Pick<Run, 'parent' | 'workflowId'>, tool: Pick<Tool, 'name' | 'workflowId'>): string | undefined {
   const chain = lineage(run);
-  if (chain.length >= MAX_CALL_DEPTH) return [];
-  return (run.context.tools ?? []).filter((t) => !chain.includes(t.workflowId));
+  if (chain.length >= MAX_CALL_DEPTH) return `calls nest at most ${MAX_CALL_DEPTH} levels, and this run is level ${chain.length}`;
+  if (chain.includes(tool.workflowId)) return `tool "${tool.name}" would call itself through the chain`;
+  return undefined;
+}
+
+export function callableTools(run: Pick<Run, 'parent' | 'workflowId' | 'context'>): Tool[] {
+  return (run.context.tools ?? []).filter((t) => nestingProblem(run, t) === undefined);
 }
 
 export function toolView(tool: Tool, workflow: Pick<Workflow, 'description' | 'variables' | 'outputs'>): ToolView {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Call, CallResult, Context, Request, Run, StepRecord, Workflow } from '../shared/types';
+import { callableTools } from '../shared/calls';
 import { answerCall, callerAction, childOutcome, deliver, makeCall, releaseCalls } from './calls';
 
 const AT = '2026-12-07T10:00:00.000Z';
@@ -84,7 +85,13 @@ describe('makeCall', () => {
   test('each refusal stores the call failed and continues the step at once with the reason', () => {
     const cases: [string, Run, Parameters<typeof makeCall>[2], RegExp][] = [
       ['unread line', run(), { ok: false, tool: '', problem: 'the CALL line names no tool' }, /^the CALL line names no tool$/],
-      ['unknown tool', run(), { ok: true, tool: 'nope', input: {} }, /^no tool is called "nope" in this run's context \(tools: "echo", "echo-fixed", "self"\)$/],
+      ['unknown tool', run(), { ok: true, tool: 'nope', input: {} }, /^no tool is called "nope" in this run's context \(tools: "echo", "echo-fixed"\)$/],
+      [
+        'unknown tool at the deepest level',
+        run({ workflowId: 'wf-3', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-1', 'wf-2'] } }),
+        { ok: true, tool: 'nope', input: {} },
+        /^no tool is called "nope" in this run's context \(tools: none\)$/,
+      ],
       ['fixed input', run(), { ok: true, tool: 'echo-fixed', input: { word: 'y' } }, /^tool "echo-fixed" fixes "word"; a caller may not set it$/],
       [
         'fourth level',
@@ -108,6 +115,18 @@ describe('makeCall', () => {
       assert.equal(call.result?.state, 'failed', label);
       assert.match((call.result as { error: string }).error, reason, label);
       assert.deepEqual(r.pending, [{ stepId: 's1', from: 1, call: { id: 'c1', result: call.result } }], label);
+    }
+  });
+
+  test('the refusal and the tool listing agree: a tool is refused for nesting exactly when it is not listed', () => {
+    const levels = [run(), run({ workflowId: 'wf-2', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-echo'] } }), run({ workflowId: 'wf-3', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-1', 'wf-2'] } })];
+    for (const r of levels) {
+      const listed = callableTools(r).map((t) => t.name);
+      for (const tool of r.context.tools!) {
+        const copy = structuredClone(r);
+        const call = makeCall(copy, copy.history[1], { ok: true, tool: tool.name, input: {} }, { id: 'c1', at: AT });
+        assert.equal(call.status !== 'failed', listed.includes(tool.name), `${tool.name} at level ${r.workflowId}`);
+      }
     }
   });
 });

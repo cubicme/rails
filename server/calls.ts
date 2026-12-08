@@ -1,5 +1,5 @@
 import type { AnswerInput } from '../shared/api';
-import { findTool, holdQuestion, lineage, MAX_CALL_DEPTH } from '../shared/calls';
+import { callableTools, findTool, holdQuestion, nestingProblem } from '../shared/calls';
 import type { AnswerLine, Call, CallLine, CallResult, Run, StepRecord, Vars } from '../shared/types';
 import { EngineError } from './errors';
 import { answerFor } from './requests';
@@ -12,15 +12,12 @@ function refusal(run: Run, line: CallLine): string | undefined {
   if (!line.ok) return line.problem;
   const tool = findTool(run.context.tools, line.tool);
   if (!tool) {
-    const names = (run.context.tools ?? []).map((t) => `"${t.name}"`);
+    const names = callableTools(run).map((t) => `"${t.name}"`);
     return `no tool is called "${line.tool}" in this run's context (tools: ${names.length ? names.join(', ') : 'none'})`;
   }
   const fixed = Object.keys(line.input).filter((k) => Object.hasOwn(tool.fixed, k));
   if (fixed.length) return `tool "${tool.name}" fixes ${fixed.map((k) => `"${k}"`).join(', ')}; a caller may not set ${fixed.length > 1 ? 'them' : 'it'}`;
-  const chain = lineage(run);
-  if (chain.length >= MAX_CALL_DEPTH) return `calls nest at most ${MAX_CALL_DEPTH} levels, and this run is level ${chain.length}`;
-  if (chain.includes(tool.workflowId)) return `tool "${tool.name}" would call itself through the chain`;
-  return undefined;
+  return nestingProblem(run, tool);
 }
 
 function continueWith(run: Run, index: number, callId: string, result: CallResult): void {
