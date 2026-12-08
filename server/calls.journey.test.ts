@@ -431,6 +431,26 @@ test("a failed tool run returns the message of the step that failed, not of a br
   assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'Deployment failed');
 });
 
+test('a tool run that failed before the upgrade, stored without failedStep, still returns the message of its failed step', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'Formatter could not read the document.', 1);
+  const { failedStep, ...stored } = await h.until(childId, (r) => r.status === 'failed', 'the child fails');
+  assert.equal(failedStep, 0);
+  assert.equal(h.callOf(await h.getRun(caller.id)).status, 'working', 'the caller has not read the end yet');
+  await h.store.runs.put(stored);
+
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  const result = h.callOf(continued).result!;
+  assert.equal(result.state, 'failed');
+  assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'Formatter could not read the document.');
+});
+
 test("the result file leaves out the child's fenced reporting lines, and the outputs still apply", async () => {
   const h = await harness([echoTool]);
   await echoAndHold(h);
@@ -535,7 +555,7 @@ test("a tool run the broker refused after a step that succeeded returns failed w
   assert.equal(result.state, 'failed');
   assert.match(result.error, /^broker refused step "work": Invalid runner request: account claude-work is disabled/);
   assert.equal(result.messageArtifact, undefined, 'the setup message is not the failure');
-  assert.equal((await h.getRun(childId)).failedStep, undefined);
+  assert.equal((await h.getRun(childId)).failedStep, null);
   assert.ok(!(await readdir(h.store.artifactsDir(caller.id))).some((n) => n.includes('.result')), 'no result file is written');
 });
 

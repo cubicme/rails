@@ -107,12 +107,17 @@ function outputsOf(child: Run): Vars {
   return outputs;
 }
 
-function endMessage(child: Run): string | undefined {
-  if (child.status === 'failed') return child.failedStep === undefined ? undefined : child.history[child.failedStep]?.messageArtifact;
-  return child.history
+function lastMessage(records: StepRecord[]): string | undefined {
+  return records
     .filter((r) => r.messageArtifact !== undefined)
     .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''))
     .at(-1)?.messageArtifact;
+}
+
+function endMessage(child: Run): string | undefined {
+  if (child.status !== 'failed') return lastMessage(child.history);
+  if (child.failedStep === undefined) return lastMessage(child.history.filter((r) => r.status === 'failed'));
+  return child.failedStep === null ? undefined : child.history[child.failedStep]?.messageArtifact;
 }
 
 export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {

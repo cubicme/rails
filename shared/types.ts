@@ -474,10 +474,11 @@ export interface Run {
   calls?: Call[];
   error?: string;
   /**
-   * Index in history of the record whose end failed the run. Absent when the run did not fail, or when no
-   * record's end failed it: a dispatch error, a broker refusal, the step limit, a decline, a stuck join.
+   * Index in history of the record whose end failed the run. Null when no record's end failed it: a
+   * dispatch error, a broker refusal, the step limit, a decline, a stuck join. Absent when the run did not
+   * fail, or failed before this field was kept.
    */
-  failedStep?: number;
+  failedStep?: number | null;
   createdAt: string;
   updatedAt: string;
 }

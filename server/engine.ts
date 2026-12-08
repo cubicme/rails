@@ -448,7 +448,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function failRun(run: Run, reason: string, cause?: StepRecord): Promise<void> {
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
-    if (cause !== undefined) run.failedStep = cause.index;
+    run.failedStep = cause !== undefined ? cause.index : null;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);

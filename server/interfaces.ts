@@ -418,7 +418,7 @@ export interface RunService {
    *     mark every running record failed with 'run failed: <reason>' and report it to the broker as
    *     cancelled; cancel every open request; clear pending and joins; status failed, error
    *     <reason>; failedStep = the index of the record whose end failed the run (a transition's fail,
-   *     a step that could not start), absent otherwise; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
+   *     a step that could not start), null otherwise; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text.
