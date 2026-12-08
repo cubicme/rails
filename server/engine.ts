@@ -713,11 +713,20 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
+  /** The views of the tools `run` may call. A tool whose workflow cannot be read or is gone is left out, with one log line. */
   async function toolViews(run: Run): Promise<ToolView[]> {
     const views: ToolView[] = [];
     for (const tool of callableTools(run)) {
-      const workflow = await store.workflows.get(tool.workflowId).catch(() => undefined);
+      const left = `[engine] run ${run.id}: tool "${tool.name}" is left out of the tool list`;
+      let workflow: Workflow | undefined;
+      try {
+        workflow = await store.workflows.get(tool.workflowId);
+      } catch (err) {
+        console.error(`${left}: could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+        continue;
+      }
       if (workflow) views.push(toolView(tool, workflow));
+      else console.error(`${left}: its workflow ${tool.workflowId} is gone`);
     }
     return views;
   }
@@ -1210,7 +1219,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await save(caller);
     const existing = await store.runs.get(call.id);
     if (existing) return existing;
-    const workflow = await store.workflows.get(tool.workflowId);
+    let workflow: Workflow | undefined;
+    try {
+      workflow = await store.workflows.get(tool.workflowId);
+    } catch (err) {
+      throw new EngineError(409, `could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+    }
     if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
     return createRun(workflow, caller.context, {
       id: call.id,

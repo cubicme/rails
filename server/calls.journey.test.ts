@@ -11,15 +11,19 @@ import { createFsm } from './fsm';
 import type { AppConfig } from './interfaces';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
-/** Runs `fn` with console.error silenced: a failed run logs one line. */
-async function quiet<T>(fn: () => Promise<T>): Promise<T> {
+async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
+  const logged: string[] = [];
   const original = console.error;
-  console.error = () => {};
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
   try {
-    return await fn();
+    return { logged, value: await fn() };
   } finally {
     console.error = original;
   }
+}
+
+async function quiet<T>(fn: () => Promise<T>): Promise<T> {
+  return (await capture(fn)).value;
 }
 
 const roots: string[] = [];
@@ -680,6 +684,32 @@ test('a crash after the child is written and before its caller is saved: the res
   await h.finish(call.id, 0, 'echoed hi\nVARS: {"reply": "hi back"}');
   const continued = await h.until(caller.id, h.running(1), 'the caller continues');
   assert.equal(h.callOf(continued).status, 'done');
+});
+
+test('a tool whose workflow cannot be read or is gone is left out and logged; a call to it fails with its own reason, not the caller', async () => {
+  const broken: Tool = { name: 'broken', workflowId: 'tool-broken', fixed: {} };
+  const gone: Tool = { name: 'gone', workflowId: 'tool-gone', fixed: {} };
+  const h = await harness([echoTool, broken, gone]);
+  await echoAndHold(h);
+  const get = h.store.workflows.get.bind(h.store.workflows);
+  h.store.workflows.get = async (id) => {
+    if (id === 'tool-broken') throw new SyntaxError('Unexpected token } in JSON at position 12');
+    return get(id);
+  };
+  const caller = await h.start(await h.workflow('caller'));
+  const { logged } = await capture(() => h.until(caller.id, h.running(0), 'the caller runs'));
+  assert.deepEqual(JSON.parse(h.env(caller.id, 0).WF_TOOLS_JSON).map((t: { name: string }) => t.name), ['echo']);
+  assert.ok(logged.some((l) => l.includes('tool "broken" is left out of the tool list: could not read workflow tool-broken: Unexpected token')), logged.join('\n'));
+  assert.ok(logged.some((l) => l.includes('tool "gone" is left out of the tool list: its workflow tool-gone is gone')), logged.join('\n'));
+
+  await h.finish(caller.id, 0, 'CALL: {"tool": "broken"}');
+  let run = await quiet(() => h.until(caller.id, h.running(1), 'the caller continues after the broken tool'));
+  assert.match((h.callOf(run, 0).result as { error: string }).error, /^tool "broken" could not start: could not read workflow tool-broken: Unexpected token/);
+  await h.finish(caller.id, 1, 'CALL: {"tool": "gone"}');
+  run = await quiet(() => h.until(caller.id, h.running(2), 'the caller continues after the gone tool'));
+  assert.match((h.callOf(run, 1).result as { error: string }).error, /^tool "gone" could not start: workflow tool-gone not found/);
+  assert.equal(run.status, 'running', 'the caller does not fail');
+  assert.deepEqual(await h.childrenOf(caller.id), []);
 });
 
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {

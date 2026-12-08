@@ -414,8 +414,9 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
   of the step whose end failed the run. There is none when no step's end did, for example when the broker
   refused a step. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
-  does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), or a
-  tool whose workflow already runs above the caller (it would call itself). A failed result does not fail
+  does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), a
+  tool whose workflow already runs above the caller (it would call itself), or a tool whose workflow is
+  gone or cannot be read. Such a workflow is also left out of the tool list, with a line in the log. A failed result does not fail
   the step: the step continues and decides.
 - `ready`: the child **holds** and asks its caller a question. The step gets the question, its options
   (or, for an `ASK` with several `questions`, each question with its options), the outputs so far and the
