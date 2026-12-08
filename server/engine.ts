@@ -13,21 +13,24 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { callableTools, findTool, lineage, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { decisionBrief } from '../shared/decisionBrief';
+import { callableTools, findTool, lineage, openCalls, openCallViews, toolKey, toolView, workingCalls } from '../shared/calls';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
   Call,
+  CallerRef,
   CallResult,
+  Context,
   PendingStep,
   Prompt,
   Request,
   Run,
   RunContext,
   RunnerRecord,
+  ShownTool,
   Step,
   StepRecord,
+  Tool,
   ToolView,
   Vars,
   Workflow,
@@ -48,7 +51,7 @@ import {
   runnerRequest,
 } from './continuation';
 import { EngineError } from './errors';
-import { resolveCwd } from './fsm';
+import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
 import { callResultName, messageArtifactName } from './names';
@@ -251,9 +254,15 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return run;
   }
 
+  const announcedUpTo = new WeakMap<Run, number>();
+
   async function save(run: Run): Promise<void> {
     run.updatedAt = nowIso();
     await store.runs.put(run);
+    const from = announcedUpTo.get(run);
+    if (from === undefined) return;
+    for (const request of run.requests.slice(from)) announce(run, request);
+    announcedUpTo.set(run, run.requests.length);
   }
 
   // ---- helpers ---------------------------------------------------------------
@@ -436,9 +445,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * join arrivals are dropped. One log line says why, how many running records were marked failed
    * and, when the session could not be killed, that their processes may still run.
    */
-  async function failRun(run: Run, reason: string): Promise<void> {
+  async function failRun(run: Run, reason: string, cause?: StepRecord): Promise<void> {
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    run.failedStep = cause !== undefined ? cause.index : null;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
@@ -614,7 +624,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   async function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): Promise<void> {
     if (t.kind === 'next') arrive(run, rec, t.targets);
-    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason);
+    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason, rec);
   }
 
   /**
@@ -710,13 +720,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
-  async function toolViews(run: Run): Promise<ToolView[]> {
+  async function toolViews(run: Run): Promise<{ views: ToolView[]; shown: ShownTool[] }> {
     const views: ToolView[] = [];
+    const shown: ShownTool[] = [];
     for (const tool of callableTools(run)) {
-      const workflow = await store.workflows.get(tool.workflowId).catch(() => undefined);
-      if (workflow) views.push(toolView(tool, workflow));
+      const left = `[engine] run ${run.id}: tool "${tool.name}" is left out of the tool list`;
+      let workflow: Workflow | undefined;
+      try {
+        workflow = await store.workflows.get(tool.workflowId);
+      } catch (err) {
+        console.error(`${left}: could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+        continue;
+      }
+      if (!workflow) {
+        console.error(`${left}: its workflow ${tool.workflowId} is gone`);
+        continue;
+      }
+      views.push(toolView(tool, workflow));
+      shown.push({ name: tool.name, workflowId: tool.workflowId, version: workflow.version });
     }
-    return views;
+    return { views, shown };
+  }
+
+  function sameTools(before: ShownTool[] | undefined, shown: ShownTool[]): boolean {
+    if (before === undefined) return false;
+    const key = (t: ShownTool) => JSON.stringify([t.name, t.workflowId, t.version]);
+    const [a, b] = [before.map(key).sort(), shown.map(key).sort()];
+    return a.length === b.length && a.every((k, i) => k === b[i]);
   }
 
   async function withMessage(run: Run, call: Call, childId: string, outcome: ChildOutcome): Promise<CallResult> {
@@ -724,13 +754,35 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!outcome.childMessage || !waiter) return outcome.result;
     const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
     const artifactsDir = store.artifactsDir(run.id);
-    const name = callResultName(waiter.index, call.tool);
     await mkdir(artifactsDir, { recursive: true });
-    await writeFile(path.join(artifactsDir, name), decisionBrief(text));
+    const registered = new Set(run.current.artifacts.map((a) => a.name));
+    const name = await writeNewFile(artifactsDir, (attempt) => callResultName(waiter.index, call.tool, attempt), messageBody(text), registered);
     const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });
     if (!message) return outcome.result;
     run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
     return { ...outcome.result, messageArtifact: name };
+  }
+
+  async function writeNewFile(dir: string, nameOf: (attempt: number) => string, text: string, registered: ReadonlySet<string>): Promise<string> {
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const name = nameOf(attempt);
+      let file;
+      try {
+        file = await open(path.join(dir, name), 'wx');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        const leftByCrashedTick = !registered.has(name) && (await readOrEmpty(path.join(dir, name))) === text;
+        if (leftByCrashedTick) return name;
+        continue;
+      }
+      try {
+        await file.writeFile(text);
+      } finally {
+        await file.close();
+      }
+      return name;
+    }
+    throw new Error(`no free file name in ${dir} after 100 attempts at ${nameOf(1)}`);
   }
 
   async function syncCalls(run: Run): Promise<boolean> {
@@ -747,6 +799,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       }
       if (call.status !== 'working') continue;
       if (call.childRunId === undefined) {
+        if (run.pauseRequested) continue;
         changed = true;
         const tool = findTool(run.context.tools, call.tool);
         if (!tool || call.workflowId === undefined) {
@@ -754,13 +807,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           continue;
         }
         try {
-          const child = await start({
-            workflowId: call.workflowId,
-            contextId: run.contextId,
-            request: '',
-            variables: { ...tool.fixed, ...call.input },
-            parent: { runId: run.id, callId: call.id, tool: tool.name, chain: lineage(run) },
-          });
+          const child = await startChild(run, call, tool);
           call.childRunId = child.id;
         } catch (err) {
           if (!(err instanceof EngineError)) throw err;
@@ -826,7 +873,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const context: RunContext = structuredClone(run.current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
-    const tools = await toolViews(run);
+    const { views: tools, shown } = await toolViews(run);
     const calls = openCallViews(run);
     const env = {
       ...buildEnv(run, index, stepDir, cwd, artifactsDir),
@@ -857,6 +904,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
+    let sessionTools = shown;
     try {
       if (runner === undefined) {
         command = await scripts.command(inv, step.script);
@@ -865,6 +913,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         if (failed) ({ command, resumed } = commandForSession(adapter, inv, runner, failed));
         else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
         else command = adapter.command(inv, runner);
+        const resumes = continuation !== undefined && !failed && resumed;
+        const toolsShown = resumes && sameTools(continuation.asking.tools, shown) ? undefined : tools;
+        const keepsEarlierTools = resumes && !toolsShown?.length;
+        if (keepsEarlierTools) sessionTools = continuation.asking.tools ?? shown;
         prompt = fsm.composePrompt({
           step: failed ? stepForRetry(step, failed) : step,
           project: { text: run.context.text, cwd },
@@ -874,7 +926,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           previous: previousOf(run, entry, failed),
           // Retry prompts retain full context and any user answer, even when resuming a session.
           ...(continuation ? { ...promptContinuation(continuation), resumed: failed ? false : resumed } : {}),
-          tools,
+          ...(toolsShown !== undefined ? { tools: toolsShown } : {}),
+          toolsCwd: run.context.cwd,
           calls,
           caller: run.parent !== undefined && protocol.ask !== false,
         });
@@ -894,6 +947,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       kind: step.kind,
       ...(runner ? { runner: runnerRecordOf(runner) } : {}),
       ...attempt(resumed),
+      tools: sessionTools,
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -914,7 +968,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
       await reportAttempt(run, rec, 'failed');
-      await failRun(run, rec.error);
+      await failRun(run, rec.error, rec);
     }
   }
 
@@ -945,21 +999,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- tick ------------------------------------------------------------------
 
-  /**
-   * One tick of a run: finish every running record whose exit file exists (or whose session is
-   * gone), then act on each in history order, dispatch pending entries, and settle the status.
-   * Returns true if the run changed.
-   */
   async function advance(run: Run): Promise<boolean> {
     const finished = await finishRunning(run);
     for (const rec of finished) {
       if (TERMINAL.has(run.status)) break;
       await afterStep(run, rec);
     }
+    const synced = await syncCaller(run);
     const called = await syncCalls(run);
     const dispatched = await dispatchPending(run);
     const settled = await settle(run);
-    return finished.length > 0 || called || dispatched || settled;
+    return finished.length > 0 || synced || called || dispatched || settled;
   }
 
   /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
@@ -1007,17 +1057,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return changed;
   }
 
-  /**
-   * The run's status from what is left: running while anything runs, a call works or anything waits
-   * for dispatch (paused when a pause is requested and nothing runs or works), waiting while only
-   * requests are open, done when nothing is left (an open call is released then), failed when a join
-   * still waits for a branch that will never come.
-   */
   async function settle(run: Run): Promise<boolean> {
     if (TERMINAL.has(run.status)) return false;
     const before = run.status;
-    if (running(run).length > 0 || workingCalls(run).length > 0) run.status = 'running';
-    else if (run.pending.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
+    const working = workingCalls(run);
+    if (running(run).length > 0 || working.some((c) => c.childRunId !== undefined)) run.status = 'running';
+    else if (run.pending.length > 0 || working.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
     else if (openRequestOf(run)) run.status = 'waiting';
     else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
     else await failRun(run, stuckReason(run));
@@ -1049,30 +1094,24 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function ticks(run: Run): boolean {
-    return run.status === 'running' || run.status === 'paused' || (run.status === 'waiting' && run.parent !== undefined);
+    if (run.status === 'running' || run.status === 'paused') return true;
+    return run.status === 'waiting' && (run.parent !== undefined || openCalls(run).length > 0);
   }
 
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run || !ticks(run)) return;
-    // Requests are only appended, so the ones past this count were raised in this tick.
-    const known = run.requests.length;
+    announcedUpTo.set(run, run.requests.length);
     try {
-      const synced = await syncCaller(run);
-      const advanced = TERMINAL.has(run.status) ? false : await advance(run);
-      if (!synced && !advanced) return;
+      if (!(await advance(run))) return;
       await save(run);
     } catch (err) {
       await failFromError(run, err);
-      return;
     }
-    // Announce after the save, so a hook that reads GET /requests sees the request.
-    for (const request of run.requests.slice(known)) announce(run, request);
   }
 
-  /** Runs config.onRequest for a request a step raised in this tick, unless it is the caller's. Never fails the run. */
   function announce(run: Run, request: Request): void {
-    if (!config.onRequest || request.to === CALLER) return;
+    if (!config.onRequest || request.to === CALLER || request.status !== 'open') return;
     try {
       notify(config.onRequest, {
         WF_RUN_ID: run.id,
@@ -1138,17 +1177,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return vars;
   }
 
-  async function start(opts: StartRunOptions): Promise<Run> {
-    const workflow = await store.workflows.get(opts.workflowId);
-    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
-    const context = await store.contexts.get(opts.contextId);
-    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+  async function createRun(
+    workflow: Workflow,
+    context: Context,
+    init: { id: string; request: string; variables: Record<string, string>; parent?: CallerRef },
+  ): Promise<Run> {
     const catalog = needsCatalog(workflow) ? await startCatalog() : NO_CATALOG;
     const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
-    const variables = startVariables(workflow, opts.variables ?? {}, catalog);
+    const variables = startVariables(workflow, init.variables, catalog);
     const contextProblems = validateWorkflow(workflow, catalog, variables, context);
     if (contextProblems.length) {
       throw new EngineError(409, `workflow ${workflow.name} cannot run in context ${context.name}: ${contextProblems.join(' ')}`, contextProblems);
@@ -1157,15 +1196,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
     }
-    const id = randomUUID();
     const now = nowIso();
     const run: Run = {
-      id,
+      id: init.id,
       workflowId: workflow.id,
       workflow: structuredClone(workflow),
       contextId: context.id,
       context: structuredClone(context),
-      request: opts.request ?? '',
+      request: init.request,
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
@@ -1174,12 +1212,46 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       pauseRequested: false,
       history: [],
       requests: [],
-      ...(opts.parent ? { parent: structuredClone(opts.parent) } : {}),
+      ...(init.parent ? { parent: structuredClone(init.parent) } : {}),
       createdAt: now,
       updatedAt: now,
     };
     await store.runs.put(run);
     return run;
+  }
+
+  async function start(opts: StartRunOptions): Promise<Run> {
+    const workflow = await store.workflows.get(opts.workflowId);
+    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
+    const context = await store.contexts.get(opts.contextId);
+    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+    return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} });
+  }
+
+  async function startChild(caller: Run, call: Call, tool: Tool): Promise<Run> {
+    await save(caller);
+    const existing = await store.runs.get(call.id);
+    if (existing) return existing;
+    let workflow: Workflow | undefined;
+    try {
+      workflow = await store.workflows.get(tool.workflowId);
+    } catch (err) {
+      throw new EngineError(409, `could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+    }
+    if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
+    const seen = caller.history[call.stepIndex]?.tools?.find((t) => t.workflowId === tool.workflowId && toolKey(t.name) === toolKey(tool.name));
+    if (seen && seen.version !== workflow.version) {
+      throw new EngineError(
+        409,
+        `its workflow changed after the step was shown it (version ${seen.version}, now ${workflow.version}); the step sees the current listing when it continues`,
+      );
+    }
+    return createRun(workflow, caller.context, {
+      id: call.id,
+      request: '',
+      variables: { ...tool.fixed, ...call.input },
+      parent: { runId: caller.id, callId: call.id, tool: tool.name, chain: lineage(caller) },
+    });
   }
 
   function pause(runId: string): Promise<Run> {

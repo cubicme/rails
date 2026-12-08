@@ -109,11 +109,14 @@ OUTCOME: <label>          # which outcome edge to take; required when a step has
 VARS: {"pr": "431"}       # variables for later steps
 ASK: <question>           # instead of OUTCOME: wait for an answer, then continue this step
 CALL: {"tool": "run app", "input": {}}            # instead of OUTCOME: call a tool, then continue
-ANSWER: {"call": "<id>", "option": "stop"}        # instead of OUTCOME: answer an open call, then continue
+ANSWER: {"call": "<id>", "request": "<id>", "option": "stop"}  # instead of OUTCOME: answer an open call
 ```
 
 `CALL` and `ANSWER` are in [Tools and calls](#tools-and-calls). Of `ASK`, `CALL` and `ANSWER`, only the
 last one in the closing block counts. A blank one is absent, so it does not cancel the line before it.
+Before upgrading to a version with tools, check stored scripts and dispatch texts for a closing `CALL:` or
+`ANSWER:` line: every step reads these lines now, so a step that ends with `ANSWER: 42` gets a `failed`
+result and runs again instead of taking its outcome edge.
 
 `ASK` is only for steps that may ask for feedback (the default). An agent step with the flag off is
 not told about `ASK`, and an `ASK:` line in its message is ignored.
@@ -136,7 +139,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary: nothing more starts, and the run is paused once no step
-  runs. Cancel kills the tmux session and cancels every open request.
+  runs. A tool's run that a step called and that has not started does not start until Resume; one that
+  already runs goes on. Cancel kills the tmux session and cancels every open request.
 - A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
   output stays in its log (the Log button). A run that ends done keeps its session.
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
@@ -366,9 +370,10 @@ the original output, including the reporting lines.
 
 **Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
 answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
-`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with `WF_RUN_ID`,
-`WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the run is
-saved, so it can read the request through the API. A failing hook is logged and never fails the run.
+`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with
+`WF_RUN_ID`, `WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the
+run is saved, so it can read the request through the API, and not for a request that is no longer open by
+then. A failing hook is logged and never fails the run.
 
 ```json
 "onRequest": "terminal-notifier -title \"$WF_WORKFLOW_NAME\" -message \"$WF_REQUEST_TITLE\" -open http://localhost:5173/inbox"
@@ -383,7 +388,8 @@ A **tool** is a workflow that a context offers to every step of its runs. A gene
 the context ignoring case), a workflow, and for each of the workflow's variables either a fixed value or
 "left to the caller". In the workflow editor, the "Used as a tool" panel holds what a caller sees: a
 description (what it does, when to use it, when not), the **outputs** (the variables a run of it returns)
-and the **release answer** (the answer a holding run gets when its caller ends).
+and the **release answer** (the answer a holding run gets when its caller ends). A save from an older
+editor that does not send these fields keeps them; an empty value clears one.
 
 **What a step sees.** Every agent step of a run gets a `# Tools` section in its prompt: each tool's name,
 description, the inputs it may set (type, options, default, description; fixed inputs are left out) and
@@ -397,8 +403,9 @@ CALL: {"tool": "run app", "input": {"platform": "ios"}}
 ```
 
 The engine checks the name and the input and starts a child run of the tool's workflow in the same
-context, through the normal start of a run. The child starts in the context's directory, never in the
-calling step's. It gets only the inputs: no request, no variables, no artifacts of the caller. While only
+context, with the same checks as the normal start of a run. The child starts from the calling run's
+snapshot of the context (its directory, personal flag and tools), so an edit of the context after the
+caller started does not reach it. The child starts in the context's directory, never in the calling step's. It gets only the inputs: no request, no variables, no artifacts of the caller. While only
 the child works, the calling run stays `running`; the runs list shows `in tool: <name>`.
 
 **Result.** The calling step continues, in the same way as after `ASK` (same runner, resumed session when
@@ -407,12 +414,17 @@ it can), with a `# Call result` section. A script step runs again with `WF_CALL_
 
 - `done`: the child ended done. The step gets its declared outputs and its final message, saved in the
   caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed (the tool part is cut
-  to 60 characters). The final message is the message of the child's step that ended last.
+  to 60 characters). When the caller already has a file of that name, the copy takes the next free name,
+  `<index>-<tool>.result-2.md` and so on, and the result names it. The final message is the message of the child's step that ended last.
 - `failed`: the child failed or was cancelled, or the call was refused. For a failed child, the message is
-  of the step that failed. A refused call starts no child.
+  of the step whose end failed the run. There is none when no step's end did, for example when the broker
+  refused a step. A refused call starts no child.
   It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
-  does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), or a
-  tool whose workflow already runs above the caller (it would call itself). A failed result does not fail
+  does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), a
+  tool whose workflow already runs above the caller (it would call itself), a tool whose workflow is
+  gone or cannot be read (such a tool is also left out of the tool list, with a line in the log), or a
+  tool whose workflow changed after the step was shown it. The step then continues with the current
+  listing: a resumed session gets the Tools section again whenever the listing changed since it saw it. A failed result does not fail
   the step: the step continues and decides.
 - `ready`: the child **holds** and asks its caller a question. The step gets the question, its options
   (or, for an `ASK` with several `questions`, each question with its options), the outputs so far and the
@@ -429,13 +441,16 @@ The call is then **open**: every later step of the calling run lists it under `#
 rules:
 
 ```
-ANSWER: {"call": "<call id>", "option": "stop", "text": ""}
+ANSWER: {"call": "<call id>", "request": "<request id>", "option": "stop", "text": ""}
 ```
+
+`request` is the id of the question the answer is for, as `# Open calls`, the `# Call result` of a hold
+and `WF_CALLS_JSON` give it. An answer to a question the tool no longer asks is refused.
 
 The answering step continues when the child ends or asks its caller again. When the child ends while it
 holds (a person cancels it, or another of its branches fails), the call takes that end and is no longer
 open. A refused answer (an unknown
-call, a call that does not hold, an option it does not offer) leaves the call open, and the step continues
+call, a call that does not hold, a request the call no longer asks, an option it does not offer) leaves the call open, and the step continues
 with a `failed` result. A call can stay open across steps for as long as the calling run lives. In a run
 a person started, `"to": "caller"` goes to the person. A plain `ASK` in a child run goes to the person's
 Inbox as usual, shown under the name of the run the person started.
@@ -449,7 +464,8 @@ gets the release answer when it holds again.
 **How it is stored.** The calls are stored on the calling run, and a child run names its caller. Each run
 writes only its own record: on every tick the calling run reads its child to get a result, and the child
 reads its caller to get an answer or its release. So an open call survives a restart of the API, and no
-lock spans two runs. A child's tokens are not added to its caller's total.
+lock spans two runs. A child run's id is its call's id, and the calling run is saved with the call before
+the child starts, so a restart never starts a second child for one call. A child's tokens are not added to its caller's total.
 
 ## Models, harnesses and accounts
 

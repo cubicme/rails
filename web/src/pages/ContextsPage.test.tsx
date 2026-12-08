@@ -51,7 +51,7 @@ test('ticking Personal on a new context saves it as personal', async () => {
   await click(personalBox());
   await click(button('Create context')!);
   await waitFor(() => api.bodiesSentTo('POST /api/contexts').length > 0, 'the create');
-  assert.deepEqual(api.bodiesSentTo('POST /api/contexts'), [{ name: 'side project', cwd: '/work/side', text: '', personal: true }]);
+  assert.deepEqual(api.bodiesSentTo('POST /api/contexts'), [{ name: 'side project', cwd: '/work/side', text: '', personal: true, tools: [] }]);
 });
 
 test('editing a personal context shows Personal ticked; unticking it saves a work context', async () => {
@@ -62,7 +62,7 @@ test('editing a personal context shows Personal ticked; unticking it saves a wor
   await click(personalBox());
   await click(button('Save changes')!);
   await waitFor(() => api.bodiesSentTo('PUT /api/contexts/c1').length > 0, 'the update');
-  assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1'), [{ name: 'home', cwd: '/work/home', text: '', personal: false }]);
+  assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1'), [{ name: 'home', cwd: '/work/home', text: '', personal: false, tools: [] }]);
 });
 
 const toolRows = () => [...document.querySelectorAll<HTMLElement>('.tool-row')];
@@ -138,14 +138,14 @@ test('picking another workflow starts its fixed inputs afresh', async () => {
   assert.deepEqual(inputsOf(echoRow), ['word: left to the caller', 'loud: left to the caller']);
 });
 
-test('removing the last tool saves the context without tools', async () => {
+test('removing the last tool sends an empty tool list, so the save clears the tools', async () => {
   const api = await openContexts([{ ...home, tools: [{ name: 'hold', workflowId: 'w-hold', fixed: {} }] }]);
   await click(row('home')!.querySelector('button')!);
   await waitFor(() => toolRows().length === 1, 'the tool');
   await click(button('Remove', toolRows()[0])!);
   await click(button('Save changes')!);
   await waitFor(() => api.bodiesSentTo('PUT /api/contexts/c1').length > 0, 'the update');
-  assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1'), [{ name: 'home', cwd: '/work/home', text: '', personal: true }]);
+  assert.deepEqual(api.bodiesSentTo('PUT /api/contexts/c1'), [{ name: 'home', cwd: '/work/home', text: '', personal: true, tools: [] }]);
 });
 
 test('a fixed value for an input the workflow no longer has shows with its value; unticking Fixed drops it so the context saves', async () => {

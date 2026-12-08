@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import type { Answer, Artifact, CallResult, Edge, EdgeRule, OpenCallView, Prompt, Protocol, Report, Request, RunContext, Step, ToolView, Workflow } from '../shared/types';
-import { createFsm } from './fsm';
+import { createFsm, messageBody } from './fsm';
 import type { PromptInput } from './interfaces';
 
 const fsm = createFsm();
@@ -773,6 +773,7 @@ describe('tools and calls', () => {
     id: 'c1',
     tool: 'run app',
     input: { platform: 'ios' },
+    requestId: 'q9',
     question: { title: 'Stop the app?', options: ['stop'] },
     outputs: { url: 'http://localhost:9999' },
     messageArtifact: '0-run.md',
@@ -808,11 +809,25 @@ describe('tools and calls', () => {
     assert.deepEqual(parse('CALL: {"tool": "echo", "input": ["a"]}').call, { ok: false, tool: 'echo', problem: 'the CALL line\'s "input" must be a JSON object' });
   });
 
-  test('ANSWER is read with option and text; a blank option is none and absent text is empty', () => {
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": "stop", "text": "done testing"}').answer, { ok: true, call: 'c1', option: 'stop', text: 'done testing' });
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": " "}').answer, { ok: true, call: 'c1', text: '' });
-    assert.deepEqual(parse('ANSWER: {"call": "c1", "option": 3}').answer?.ok, false);
+  test('ANSWER is read with its request, option and text; a blank option is none and absent text is empty', () => {
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": " q9 ", "option": "stop", "text": "done testing"}').answer, {
+      ok: true,
+      call: 'c1',
+      request: 'q9',
+      option: 'stop',
+      text: 'done testing',
+    });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": "q9", "option": " "}').answer, { ok: true, call: 'c1', request: 'q9', text: '' });
+    assert.deepEqual(parse('ANSWER: {"call": "c1", "request": "q9", "option": 3}').answer?.ok, false);
     assert.match((parse('ANSWER: {"option": "stop"}').answer as { problem: string }).problem, /names no call/);
+  });
+
+  test('an ANSWER that names no request is not ok: it says to name the request id of the question', () => {
+    for (const line of ['ANSWER: {"call": "c1", "option": "stop"}', 'ANSWER: {"call": "c1", "request": "  ", "option": "stop"}', 'ANSWER: {"call": "c1", "request": 9}']) {
+      const answer = parse(line).answer;
+      assert.deepEqual([answer?.ok, answer?.call], [false, 'c1'], line);
+      assert.match((answer as { problem: string }).problem, /names no request: "request" must be the request id of the question you answer/, line);
+    }
   });
 
   test('CALL and ANSWER count only in the closing block', () => {
@@ -825,9 +840,9 @@ describe('tools and calls', () => {
     const r = parse('ASK: Ready?\nCALL: {"tool": "echo"}');
     assert.equal(r.ask, undefined);
     assert.equal(r.call?.ok, true);
-    const r2 = parse('CALL: {"tool": "echo"}\nANSWER: {"call": "c1", "text": "go"}\nASK: Ready?');
+    const r2 = parse('CALL: {"tool": "echo"}\nANSWER: {"call": "c1", "request": "q9", "text": "go"}\nASK: Ready?');
     assert.deepEqual([r2.call, r2.answer, r2.ask?.title], [undefined, undefined, 'Ready?']);
-    const r3 = parse('ASK: Ready?\nANSWER: {"call": "c1", "text": "go"}');
+    const r3 = parse('ASK: Ready?\nANSWER: {"call": "c1", "request": "q9", "text": "go"}');
     assert.deepEqual([r3.ask, r3.answer?.ok], [undefined, true]);
   });
 
@@ -842,7 +857,7 @@ describe('tools and calls', () => {
   test('a step that may not ask still calls and answers; its ASK line never wins', () => {
     const p: Protocol = { ...protocol([]), ask: false };
     assert.equal(parse('CALL: {"tool": "echo"}', p).call?.ok, true);
-    assert.equal(parse('ANSWER: {"call": "c1", "text": "go"}', p).answer?.ok, true);
+    assert.equal(parse('ANSWER: {"call": "c1", "request": "q9", "text": "go"}', p).answer?.ok, true);
     const r = parse('CALL: {"tool": "echo"}\nASK: Ready?', p);
     assert.deepEqual([r.call?.ok, r.ask], [true, undefined]);
   });
@@ -861,9 +876,10 @@ describe('tools and calls', () => {
     assert.deepEqual(kinds(fsm.composePrompt(input({ tools: [], calls: [] }))), ['project', 'task', 'protocol']);
   });
 
-  test('a resumed continuation gets the result or answer, the open calls and how to finish only', () => {
-    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, tools: [tool], calls: [open], caller: true }))), ['result', 'calls', 'protocol']);
-    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered(), resumed: true, tools: [tool], calls: [open] }))), ['answer', 'calls', 'protocol']);
+  test('a resumed continuation gets the result or answer, the tools when given, the open calls and how to finish only', () => {
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, calls: [open], caller: true }))), ['result', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true, tools: [tool], calls: [open], caller: true }))), ['result', 'tools', 'calls', 'protocol']);
+    assert.deepEqual(kinds(fsm.composePrompt(input({ answer: answered(), resumed: true, tools: [tool], calls: [open] }))), ['answer', 'tools', 'calls', 'protocol']);
     assert.deepEqual(kinds(fsm.composePrompt(input({ result: result(ready), resumed: true }))), ['result', 'protocol']);
   });
 
@@ -879,15 +895,30 @@ describe('tools and calls', () => {
     assert.match(text, /- ready: the tool holds and asks you a question/);
   });
 
+  test('# Tools promises only that the step continues with the result, not the same session', () => {
+    const text = section(fsm.renderPrompt(fsm.composePrompt(input({ tools: [tool] }))), 'Tools');
+    assert.match(text, /your step continues with the result when the tool ends or holds\./);
+    assert.doesNotMatch(text, /same session/);
+  });
+
+  test("# Tools names the directory a tool's run starts in: the project's, not the step's own", () => {
+    const prompt = fsm.composePrompt(input({ project: { text: '', cwd: '/repo/.worktrees/feature' }, tools: [tool], toolsCwd: '/repo' }));
+    assert.deepEqual(prompt.sections.find((s) => s.kind === 'tools'), { kind: 'tools', tools: [tool], cwd: '/repo' });
+    const text = section(fsm.renderPrompt(prompt), 'Tools');
+    assert.match(text, /A tool's run starts in \/repo, the project's directory, whatever directory you work in\./);
+    assert.doesNotMatch(text, /\.worktrees/);
+    assert.doesNotMatch(section(fsm.renderPrompt(fsm.composePrompt(input({ tools: [tool] }))), 'Tools'), /starts in/, 'a prompt stored without the directory says nothing about it');
+  });
+
   test('# Open calls names each call, its question, options, outputs and message, and how to answer', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ calls: [open] }))), 'Open calls');
     assert.ok(
       text.includes(
-        `- Call c1, tool "run app", input {"platform":"ios"}. Asks: Stop the app?. Options: \`stop\`. Outputs: url=http://localhost:9999. Message: artifact 0-run.md at ${join(DIR, '0-run.md')}.`,
+        `- Call c1, tool "run app", input {"platform":"ios"}. Request q9 asks: Stop the app?. Options: \`stop\`. Outputs: url=http://localhost:9999. Message: artifact 0-run.md at ${join(DIR, '0-run.md')}.`,
       ),
       text,
     );
-    assert.match(text, /^ANSWER: \{"call": "<call id>", "option": "<one of the options>", "text": "<optional text>"\}$/m);
+    assert.match(text, /^ANSWER: \{"call": "<call id>", "request": "<request id>", "option": "<one of the options>", "text": "<optional text>"\}$/m);
   });
 
   test('# Call result for each state', () => {
@@ -904,7 +935,8 @@ describe('tools and calls', () => {
     assert.match(failed, /^Reason: no tool is called "nope"$/m);
     const held = render(ready, 'answered');
     assert.match(held, /which answered call c1 of tool "run app"\./);
-    assert.match(held, /^Question: Stop the app\?$/m);
+    assert.match(held, /^Request: q9\nQuestion: Stop the app\?$/m);
+    assert.match(held, /answer it with ANSWER, naming call c1 and request q9/);
     assert.match(held, /^Options: `stop`$/m);
     assert.match(held, /The call stays open/);
     const grouped = render({ ...ready, question: { title: 'Choose settings', options: [], questions: [{ title: 'Platform?', options: ['iOS', 'Android'] }, { title: 'Build?', options: [] }] } });
@@ -915,5 +947,40 @@ describe('tools and calls', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ caller: true }))), 'Your caller');
     assert.match(text, /"to": "caller"/);
     assert.match(text, /A plain ASK goes to the person's inbox\./);
+  });
+});
+
+describe('messageBody', () => {
+  test('drops the closing block the parser reads, fenced or not, and keeps an example followed by prose', () => {
+    const cases: [string, string][] = [
+      ['echoed hi\nVARS: {"reply": "hi back"}', 'echoed hi'],
+      ['echoed hi\n```\nVARS: {"reply": "hi back"}\n```', 'echoed hi'],
+      ['Example:\n```\nVARS: {"a": "1"}\n```\nThat is all.', 'Example:\n```\nVARS: {"a": "1"}\n```\nThat is all.'],
+      ['Run:\n```bash\nmake\n```\nOUTCOME: done', 'Run:\n```bash\nmake\n```'],
+      ['Done.\nVARS: {\n  "a": "1"\n}\nOUTCOME: ok', 'Done.'],
+      ['Deployment failed', 'Deployment failed'],
+    ];
+    for (const [message, body] of cases) assert.equal(messageBody(message), body, message);
+  });
+
+  test('keeps the closing fence of a code block whose opening line has an info string of any shape, or a nested or mixed fence', () => {
+    const kept = [
+      'The fix:\n\n```c++\nint x = 1;\n```',
+      'Changed lines:\n```12:15:src/a.ts\nconst x = 1;\n```',
+      'Code:\n```ts title="a.ts"\nconst x = 1;\n```',
+      'Doc:\n````md\n```sh\nls\n```\n````',
+      'Example:\n```text\n~~~\ny\n```',
+      '```\nprose\n~~~\n```',
+      '```\nprose\n\n~~~\n```',
+    ];
+    for (const body of kept) {
+      assert.equal(messageBody(body), body, body);
+      assert.equal(messageBody(`${body}\nOUTCOME: done\nVARS: {"a": "1"}`), body, `${body} + footer`);
+    }
+  });
+
+  test('drops reporting lines written inside a code block that ends the message, and keeps the block closed', () => {
+    assert.equal(messageBody('Summary:\n```text\nbuilt ok\nOUTCOME: done\nVARS: {"a": "1"}\n```'), 'Summary:\n```text\nbuilt ok\n```');
+    assert.equal(messageBody('Summary:\n```text\nbuilt ok\nVARS: {\n  "a": "1"\n}\n```'), 'Summary:\n```text\nbuilt ok\n```');
   });
 });

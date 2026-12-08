@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import type { Ask, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 import { continuationOf } from './continuation';
-import { answerRequest, cancelOpenRequests, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { answerInputFor, answerRequest, cancelOpenRequests, declineRequest, openRequestOf, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -153,6 +153,20 @@ describe('answerRequest', () => {
       assert.equal(r.status, status);
       assert.deepEqual(r.pending, [{ stepId: 's0', from: 0, answer: 'q1' }]);
     }
+  });
+});
+
+describe('answerInputFor', () => {
+  test('returns the normalized input only: the canonical option, the text as given, no author and no time', () => {
+    const question = { title: 'Stop the app?', options: ['stop', 'Keep'] };
+    assert.deepEqual(answerInputFor(question, { option: ' STOP ', text: '' }), { option: 'stop', text: '' });
+    assert.deepEqual(answerInputFor(question, { option: 'keep', text: ' why ' }), { option: 'Keep', text: ' why ' });
+    assert.deepEqual(answerInputFor(question, { text: 'later' }), { text: 'later' });
+    assert.deepEqual(answerInputFor({ title: 'Port?', options: [] }, { text: '8080' }), { text: '8080' });
+    for (const input of [{ option: 'restart', text: '' }, { text: ' ' }]) {
+      assert.throws(() => answerInputFor(question, input), (err: unknown) => err instanceof EngineError && err.status === 400);
+    }
+    assert.throws(() => answerInputFor({ title: 'Port?', options: [] }, { option: 'x', text: '1' }), (err: unknown) => err instanceof EngineError && err.status === 400);
   });
 });
 

@@ -71,6 +71,16 @@ test('the description, the outputs and the release answer are saved with the wor
   await waitFor(() => document.querySelector('.notice')?.textContent === 'Saved version 2', 'the saved notice');
 });
 
+test('an emptied tool panel is saved as explicit empty values, so the save clears them', async () => {
+  const { api, panel } = await openEditor(echo);
+  await type(field<HTMLTextAreaElement>('Description', panel)!, '');
+  await click(button('Remove', outputRows(panel)[0])!);
+  await click(button('Save')!);
+  await waitFor(() => api.bodiesSentTo('PUT /api/workflows/w1').length > 0, 'the save');
+  const [sent] = api.bodiesSentTo('PUT /api/workflows/w1') as WorkflowInput[];
+  assert.deepEqual([sent.description, sent.outputs, sent.release], ['', [], '']);
+});
+
 test('an output with a reserved name shows as a warning', async () => {
   const { panel } = await openEditor(echo);
   await type(field<HTMLInputElement>('Name', outputRows(panel)[0])!, 'cwd');

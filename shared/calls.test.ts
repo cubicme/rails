@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { callableTools, findTool, lineage, MAX_CALL_DEPTH, openCalls, toolView, workingCalls } from './calls';
+import { callableTools, findTool, lineage, MAX_CALL_DEPTH, nestingProblem, openCalls, toolView, workingCalls } from './calls';
 import type { Call, Context, Tool } from './types';
 
 const T0 = '2026-12-07T00:00:00.000Z';
@@ -30,6 +30,16 @@ test('callable tools: none at the deepest level, never a workflow already in the
   assert.equal(deep.chain.length + 1, MAX_CALL_DEPTH);
   assert.deepEqual(callableTools({ workflowId: 'wf-y', parent: deep, context }), []);
   assert.deepEqual(callableTools({ workflowId: 'wf-top', context: { ...context, tools: undefined } }), []);
+});
+
+test('one nesting rule: a tool is callable exactly when it has no nesting problem, at the depth limit and on a cycle', () => {
+  const deep = { workflowId: 'wf-y', parent: { runId: 'r', callId: 'k', tool: 't', chain: ['wf-top', 'wf-x'] }, context };
+  assert.equal(nestingProblem(deep, hold), `calls nest at most ${MAX_CALL_DEPTH} levels, and this run is level ${MAX_CALL_DEPTH}`);
+  assert.deepEqual(callableTools(deep), []);
+  const looping = { workflowId: 'wf-hold', context };
+  assert.equal(nestingProblem(looping, hold), 'tool "hold" would call itself through the chain');
+  assert.equal(nestingProblem(looping, echo), undefined);
+  assert.deepEqual(callableTools(looping), [echo]);
 });
 
 test('a tool view leaves out the fixed inputs and carries the description and outputs', () => {

@@ -26,9 +26,6 @@ import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
 import type {
   AgentFailure,
-  AnswerLine,
-  Ask,
-  CallLine,
   Context,
   Prompt,
   PromptSection,
@@ -185,11 +182,6 @@ export class FakeExecutor implements Executor {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Fsm: a small, pure implementation of the contract in server/interfaces.ts, so
-// engine tests do not depend on server/fsm.ts. Records composePrompt inputs.
-// ---------------------------------------------------------------------------
-
 const HEADINGS: Record<PromptSection['kind'], string> = {
   project: 'Project context',
   request: 'Request',
@@ -235,7 +227,7 @@ function renderSection(s: PromptSection): string {
     case 'tools':
       return s.tools.map((t) => `- ${t.name}: ${t.description} (inputs: ${t.inputs.map((v) => v.name).join(', ') || 'none'})`).join('\n');
     case 'calls':
-      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}": ${c.question.title}`).join('\n');
+      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}", request ${c.requestId}: ${c.question.title}`).join('\n');
     case 'askCaller':
       return 'Add "to": "caller" to an ASK to ask the calling step.';
     case 'variables':
@@ -253,59 +245,6 @@ function renderSection(s: PromptSection): string {
       return lines.join('\n');
     }
   }
-}
-
-const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS|ASK|CALL|ANSWER)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
-
-function jsonObject(value: string): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function parseCallLine(value: string): CallLine {
-  const obj = jsonObject(value);
-  const tool = typeof obj?.tool === 'string' ? obj.tool.trim() : '';
-  if (!obj || !tool) return { ok: false, tool, problem: 'unreadable CALL line' };
-  if (obj.input !== undefined && (obj.input === null || typeof obj.input !== 'object' || Array.isArray(obj.input))) {
-    return { ok: false, tool, problem: 'input must be an object' };
-  }
-  const input: Vars = {};
-  for (const [k, v] of Object.entries((obj.input ?? {}) as Record<string, unknown>)) input[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
-  return { ok: true, tool, input };
-}
-
-function parseAnswerLine(value: string): AnswerLine {
-  const obj = jsonObject(value);
-  const call = typeof obj?.call === 'string' ? obj.call.trim() : '';
-  if (!obj || !call) return { ok: false, call, problem: 'unreadable ANSWER line' };
-  const option = typeof obj.option === 'string' && obj.option.trim() ? obj.option : undefined;
-  return { ok: true, call, ...(option !== undefined ? { option } : {}), text: typeof obj.text === 'string' ? obj.text : '' };
-}
-
-/** ASK value -> Ask: a JSON object with a non-blank title, else the whole value as a plain title; blank -> none. */
-function parseAsk(value: string): Ask | undefined {
-  if (!value) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const { title, options, to } = parsed as Record<string, unknown>;
-      if (typeof title === 'string' && title.trim()) {
-        const opts: string[] = [];
-        for (const o of Array.isArray(options) ? options : []) {
-          const t = typeof o === 'string' ? o.trim() : '';
-          if (t && !opts.some((x) => x.toLowerCase() === t.toLowerCase())) opts.push(t);
-        }
-        return { title: title.trim(), options: opts, to: typeof to === 'string' && to.trim() ? to.trim() : 'user' };
-      }
-    }
-  } catch {
-    // not JSON: a plain title
-  }
-  return { title: value, options: [], to: 'user' };
 }
 
 const realFsm = createFsm();
@@ -330,16 +269,18 @@ export class FakeFsm implements Fsm {
         ? [{ kind: 'result', ...structuredClone(result) }]
         : [];
     const callsSection: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
+    const toolsSection: PromptSection[] = input.tools?.length
+      ? [{ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) }]
+      : [];
     if (answerSection.length && resumed) {
-      return { sections: [...answerSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+      return { sections: [...answerSection, ...toolsSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
     }
     const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
     if (request.trim()) sections.push({ kind: 'request', text: request });
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
     sections.push(...answerSection);
-    if (input.tools?.length) sections.push({ kind: 'tools', tools: structuredClone(input.tools) });
-    sections.push(...callsSection);
+    sections.push(...toolsSection, ...callsSection);
     if (input.caller) sections.push({ kind: 'askCaller' });
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
     if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });
@@ -352,38 +293,7 @@ export class FakeFsm implements Fsm {
   }
 
   parseReport(output: string | undefined, protocol?: Protocol): Report {
-    let outcome: string | undefined;
-    const last: Partial<Record<'ASK' | 'CALL' | 'ANSWER', { at: number; value: string }>> = {};
-    let vars: Vars = {};
-    for (const [at, raw] of (output ?? '').split('\n').entries()) {
-      const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
-      if (!m) continue;
-      const value = m[2].trim();
-      if (m[1] === 'OUTCOME') {
-        outcome = value.replace(/\.$/, '').trim() || undefined;
-      } else if (m[1] === 'ASK' || m[1] === 'CALL' || m[1] === 'ANSWER') {
-        if (m[1] !== 'ASK' || protocol?.ask !== false) last[m[1]] = { at, value };
-      } else {
-        vars = {};
-        try {
-          const parsed: unknown = JSON.parse(value);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            for (const [k, v] of Object.entries(parsed)) vars[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
-          }
-        } catch {
-          vars = {};
-        }
-      }
-    }
-    const [key, line] = Object.entries(last).filter(([, l]) => l.value).sort(([, a], [, b]) => a.at - b.at).at(-1) ?? [];
-    let suspend: Pick<Report, 'ask' | 'call' | 'answer'> = {};
-    if (line && key === 'CALL') suspend = { call: parseCallLine(line.value) };
-    else if (line && key === 'ANSWER') suspend = { answer: parseAnswerLine(line.value) };
-    else if (line) {
-      const ask = parseAsk(line.value);
-      if (ask) suspend = { ask };
-    }
-    return { ...(outcome !== undefined ? { outcome } : {}), vars, ...suspend };
+    return realFsm.parseReport(output, protocol ?? { outcomes: [], outcomeRequired: false, artifactsDir: '' });
   }
 
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {

@@ -452,6 +452,25 @@ test('contexts: tools are stored with their fixed inputs; [] or no key stores no
   assert.equal(store.contexts.items.size, 1);
 });
 
+test('a save that leaves the tool fields out keeps them; given empty, they are cleared', async (t) => {
+  const { call, store } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo' }));
+  const ctx = await call<Context>('POST', '/contexts', { name: 'Repo', cwd: '/tmp/repo', tools: [{ name: 'echo', workflowId: 'wf-echo' }] });
+  const legacyContext = await call<Context>('PUT', `/contexts/${ctx.body.id}`, { name: 'Repo 2', cwd: '/tmp/repo', text: 'notes' });
+  assert.equal(legacyContext.status, 200, legacyContext.text);
+  assert.deepEqual([legacyContext.body.name, legacyContext.body.tools], ['Repo 2', [{ name: 'echo', workflowId: 'wf-echo', fixed: {} }]]);
+  const clearedContext = await call<Context>('PUT', `/contexts/${ctx.body.id}`, { name: 'Repo 2', cwd: '/tmp/repo', tools: [] });
+  assert.equal('tools' in clearedContext.body, false);
+
+  const fields = { description: 'Runs the app.', outputs: [{ name: 'url' }], release: 'stop' };
+  const wf = await call<Workflow>('POST', '/workflows', { ...validWorkflowInput(), ...fields });
+  const legacyWorkflow = await call<Workflow>('PUT', `/workflows/${wf.body.id}`, { ...validWorkflowInput(), name: 'renamed' });
+  assert.equal(legacyWorkflow.status, 200, legacyWorkflow.text);
+  assert.deepEqual([legacyWorkflow.body.name, legacyWorkflow.body.description, legacyWorkflow.body.outputs, legacyWorkflow.body.release], ['renamed', ...Object.values(fields)]);
+  const clearedWorkflow = await call<Workflow>('PUT', `/workflows/${wf.body.id}`, { ...validWorkflowInput(), description: '', outputs: [], release: '' });
+  assert.deepEqual(['description' in clearedWorkflow.body, 'outputs' in clearedWorkflow.body, 'release' in clearedWorkflow.body], [false, false, false]);
+});
+
 test('workflows: description, outputs and release are stored trimmed, dropped when blank, checked, and kept by duplicate', async (t) => {
   const { call } = await setup(t);
   const created = await call<Workflow>('POST', '/workflows', {

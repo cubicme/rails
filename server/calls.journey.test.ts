@@ -1,14 +1,31 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import type { Call, CallResult, Context, Run, Step, Tool, VariableDef, Workflow } from '../shared/types';
 import { toRunSummary } from './api';
+import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
+import { createStore } from './store';
 import type { AppConfig } from './interfaces';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+
+async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
+  try {
+    return { logged, value: await fn() };
+  } finally {
+    console.error = original;
+  }
+}
+
+async function quiet<T>(fn: () => Promise<T>): Promise<T> {
+  return (await capture(fn)).value;
+}
 
 const roots: string[] = [];
 after(async () => {
@@ -21,6 +38,10 @@ function script(id: string): Step {
   return { id, name: id, kind: 'script', model: '', dispatch: '', script: `# ${id}`, position: { x: 0, y: 0 } };
 }
 
+function agent(id: string): Step {
+  return { id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 } };
+}
+
 async function harness(tools: Tool[] = []) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'calls-journey-'));
   roots.push(root);
@@ -28,9 +49,11 @@ async function harness(tools: Tool[] = []) {
   await mkdir(projectDir);
   const store = new MemoryStore(path.join(root, 'data'));
   const executor = new FakeExecutor();
-  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4 };
-  const make = () =>
-    createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config });
+  const broker = new FakeBrokerClient();
+  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4, onRequest: 'notify' };
+  const hookTitles: string[] = [];
+  const notify = (_command: string, env: Record<string, string>) => void hookTitles.push(env.WF_REQUEST_TITLE);
+  const make = () => createEngine({ store, broker, harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config, notify });
   let engine = make();
   const context: Context = { id: 'ctx', name: 'tools test', cwd: projectDir, text: '', tools, createdAt: T0, updatedAt: T0 };
   await store.contexts.put(context);
@@ -99,6 +122,8 @@ async function harness(tools: Tool[] = []) {
   return {
     store,
     executor,
+    broker,
+    hookTitles,
     get engine() {
       return engine;
     },
@@ -126,6 +151,12 @@ const echoVariables: VariableDef[] = [{ name: 'word', type: 'string', default: '
 async function echoAndHold(h: Awaited<ReturnType<typeof harness>>, hold: { release?: string } = { release: 'stop' }) {
   await h.workflow('tool-echo', 1, { variables: echoVariables, description: 'Echoes a word back.', outputs: [{ name: 'reply' }] });
   await h.workflow('tool-hold', 1, { outputs: [{ name: 'url' }], ...hold });
+}
+
+function requestOf(call: Call): string {
+  const id = (call.result as { requestId?: string } | undefined)?.requestId;
+  assert.ok(id, `call ${call.id} has asked a request`);
+  return id;
 }
 
 const HOLD = 'App is up.\nVARS: {"url": "http://localhost:9999"}\nASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}';
@@ -194,7 +225,7 @@ test('a tool that holds for its caller: the caller answers, the child continues 
   assert.equal((await h.getRun(childId)).status, 'waiting');
   assert.deepEqual(await h.engine.requests('open'), [], 'a request to the caller never reaches the inbox');
 
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "stop"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "stop"}`);
   const answering = await h.until(caller.id, (r) => r.history[1].status === 'succeeded', 'the answer is taken');
   assert.deepEqual(answering.history[1].answered, { call: call.id });
   assert.equal(h.callOf(answering).status, 'working');
@@ -213,6 +244,20 @@ test('a tool that holds for its caller: the caller answers, the child continues 
   assert.equal((await h.getRun(childId)).status, 'done');
 });
 
+test("an answer's option is stored in its canonical spelling on the call and in the child, each with its own time; the child's answer is by the caller", async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h);
+  const call = h.callOf(caller);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": " STOP "}`);
+  const child = await h.until(childId, h.running(1), 'the child continues with the answer');
+  const taken = h.callOf(await h.getRun(caller.id)).answers[0];
+  const answer = child.requests[0].answer!;
+  assert.deepEqual([taken.option, answer.option, answer.by], ['stop', 'stop', 'caller']);
+  assert.deepEqual(Object.keys(answer).sort(), ['at', 'by', 'option', 'text']);
+  assert.ok(taken.at <= answer.at, 'the child takes the answer after its caller did');
+});
+
 test('a later step answers an open call; the call stays open across steps and its message names the hold', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
@@ -223,7 +268,7 @@ test('a later step answers an open call; the call stays open across steps and it
   const second = await h.until(caller.id, h.running(2), 'the next step runs');
   assert.equal(second.history[2].stepId, 's2');
   assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON)[0].question.title, 'Stop the app?');
-  await h.finish(caller.id, 2, `Done testing.\nANSWER: {"call": "${call.id}", "text": "all good, stop it"}`);
+  await h.finish(caller.id, 2, `Done testing.\nANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "text": "all good, stop it"}`);
   const child = await h.until(childId, h.running(1), 'the child continues');
   assert.deepEqual(child.requests[0].answer?.text, 'all good, stop it');
   await h.finish(childId, 1, 'stopped');
@@ -268,11 +313,44 @@ test('a caller cancelled before its tick sees the hold: the child that holds sti
   await h.until(childId, (r) => r.status === 'done', 'the child ends');
 });
 
+test('a caller cancelled after its child wrote the hold but before the child ticked: the child takes the release answer, not a cancel', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "hold", "input": {}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, HOLD);
+  await h.engine.cancel(caller.id);
+  const child = await h.until(childId, h.running(1), 'the child continues with the release answer');
+  assert.deepEqual([child.requests[0].status, child.requests[0].answer?.by, child.requests[0].answer?.option], ['answered', 'caller', 'stop']);
+  assert.notEqual(child.status, 'cancelled');
+});
+
+test('a child that asks the person in the tick its caller is cancelled: the question is cancelled, and no one is told about it', async () => {
+  const h = await harness([{ name: 'ask', workflowId: 'tool-ask', fixed: {} }]);
+  await h.workflow('tool-ask', 2);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "ask", "input": {}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'ASK: {"title": "Need a person?"}');
+  await h.engine.cancel(caller.id);
+  await h.engine.tick();
+  const child = await h.getRun(childId);
+  assert.equal(child.status, 'cancelled');
+  assert.deepEqual(child.requests.map((r) => [r.title, r.status]), [['Need a person?', 'cancelled']]);
+  assert.deepEqual(await h.engine.requests('open'), []);
+  assert.deepEqual(h.hookTitles, [], 'no one is told about a question that is already cancelled');
+});
+
 test('a caller cancelled while its child works on the answer it gave: the child is not cancelled, and holds again for the release answer', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { caller, childId } = await holdOpen(h);
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${h.callOf(caller).id}", "text": "restart it"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${h.callOf(caller).id}", "request": "${requestOf(h.callOf(caller))}", "text": "restart it"}`);
   await h.until(childId, h.running(1), 'the child takes the answer');
   await h.engine.cancel(caller.id);
   await h.engine.tick();
@@ -293,9 +371,23 @@ test('a held call whose tool run ends is no longer open: a later step is not off
   await h.finish(caller.id, 1, 'Testing now.');
   await h.until(caller.id, h.running(2), 'the next step runs');
   assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON), [], 'no open call is offered');
-  await h.finish(caller.id, 2, `ANSWER: {"call": "${h.callOf(ended).id}", "option": "stop"}`);
+  await h.finish(caller.id, 2, `ANSWER: {"call": "${h.callOf(ended).id}", "request": "${requestOf(h.callOf(caller))}", "option": "stop"}`);
   const refused = await h.until(caller.id, h.running(3), 'the step continues');
   assert.match(refused.history[2].answered?.error ?? '', /is failed \(the tool's run was cancelled\)/);
+});
+
+test("a caller that waits for the person still sees its held call end: a cancelled child's call becomes failed", async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h);
+  await h.finish(caller.id, 1, 'ASK: Did the app start?');
+  const waiting = await h.until(caller.id, (r) => r.status === 'waiting', 'the caller waits for the person');
+  assert.equal(h.callOf(waiting).status, 'ready');
+  await h.engine.cancel(childId);
+  await h.engine.tick();
+  const after = await h.getRun(caller.id);
+  assert.deepEqual([h.callOf(after).status, (h.callOf(after).result as { error?: string }).error], ['failed', "the tool's run was cancelled"]);
+  assert.deepEqual([after.status, after.requests[0].status], ['waiting', 'open']);
 });
 
 test('a grouped ASK to the caller reaches it with every question and its options', async () => {
@@ -337,6 +429,134 @@ test("a failed tool run returns the message of the step that failed, not of a br
   const result = h.callOf(continued).result!;
   assert.equal(result.state, 'failed');
   assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'Deployment failed');
+});
+
+test('a tool run that failed before the upgrade, stored without failedStep, still returns the message of its failed step', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'Formatter could not read the document.', 1);
+  const { failedStep, ...stored } = await h.until(childId, (r) => r.status === 'failed', 'the child fails');
+  assert.equal(failedStep, 0);
+  assert.equal(h.callOf(await h.getRun(caller.id)).status, 'working', 'the caller has not read the end yet');
+  await h.store.runs.put(stored);
+
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  const result = h.callOf(continued).result!;
+  assert.equal(result.state, 'failed');
+  assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'Formatter could not read the document.');
+});
+
+test("the result file leaves out the child's fenced reporting lines, and the outputs still apply", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  const message = 'echoed hi\n```\nVARS: {"reply": "hi back"}\n```';
+  await h.finish(childId, 0, message);
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  const result = h.callOf(continued).result!;
+  assert.deepEqual(result.outputs, { reply: 'hi back' });
+  assert.equal(await h.artifact(caller.id, result.messageArtifact!), 'echoed hi');
+  assert.equal(await h.artifact(childId, (await h.getRun(childId)).history[0].messageArtifact!), message, "the child's own artifact is untouched");
+});
+
+test("a result file never overwrites a caller's artifact of the same name: it takes the next free suffix", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await writeFile(path.join(h.store.artifactsDir(caller.id), '0-echo.result.md'), 'my notes');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result-2.md');
+  assert.equal(await h.artifact(caller.id, '0-echo.result.md'), 'my notes');
+  assert.equal(await h.artifact(caller.id, '0-echo.result-2.md'), 'echoed hi');
+  const registered = continued.current.artifacts.map((a) => a.name);
+  assert.ok(registered.includes('0-echo.result.md') && registered.includes('0-echo.result-2.md'), registered.join(', '));
+});
+
+test('a crash after the result file is written and before the caller is saved: the restart takes that file, and there is one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi\nVARS: {"reply": "hi back"}');
+  await h.until(childId, (r) => r.status === 'done', 'the child ends');
+  const put = h.store.runs.put.bind(h.store.runs);
+  h.store.runs.put = async (run) => {
+    if (run.id === caller.id) throw new Error('disk full');
+    return put(run);
+  };
+  await quiet(() => h.engine.tick());
+  assert.deepEqual(await readdir(h.store.artifactsDir(caller.id)), ['0-echo.result.md', '0-s1.md'], 'the crash left the result file');
+  assert.equal(h.callOf(await h.getRun(caller.id)).status, 'working', 'the caller was not saved with the result');
+
+  h.restart();
+  h.store.runs.put = put;
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues after the restart');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result.md');
+  await h.finish(caller.id, 1, 'used the result');
+  const done = await h.until(caller.id, (r) => r.status === 'done', 'the caller ends');
+  assert.deepEqual((await readdir(h.store.artifactsDir(caller.id))).filter((n) => n.includes('.result')), ['0-echo.result.md']);
+  assert.deepEqual(
+    done.current.artifacts.filter((a) => a.name.includes('.result')).map((a) => [a.name, a.producedBy.stepIndex]),
+    [['0-echo.result.md', 0]],
+    'the result belongs to the calling step',
+  );
+});
+
+test("a caller's own artifact is never taken as the result file, even when it holds the same text", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await writeFile(path.join(h.store.artifactsDir(caller.id), '0-echo.result.md'), 'echoed hi');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result-2.md');
+  assert.deepEqual(continued.current.artifacts.filter((a) => a.name.includes('.result')).map((a) => [a.name, a.producedBy.stepIndex]), [
+    ['0-echo.result.md', 0],
+    ['0-echo.result-2.md', 0],
+  ]);
+});
+
+test("a tool run the broker refused after a step that succeeded returns failed with no message: no step's end failed it", async () => {
+  const h = await harness([echoTool]);
+  await h.workflow('tool-echo', 2, { steps: [script('setup'), agent('work')], edges: [{ id: 'e0', from: 'setup', to: 'work', rule: { kind: 'always' } }], initialStepId: 'setup' });
+  h.broker.requestRunner = async (request) => {
+    h.broker.requests.push(structuredClone(request));
+    throw new BrokerRequestError('Invalid runner request: account claude-work is disabled', ['account claude-work is disabled']);
+  };
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the setup step runs');
+  await h.finish(childId, 0, 'Setup complete.');
+  const continued = await quiet(() => h.until(caller.id, h.running(1), 'the caller continues'));
+  const result = h.callOf(continued).result as Extract<CallResult, { state: 'failed' }>;
+  assert.equal(result.state, 'failed');
+  assert.match(result.error, /^broker refused step "work": Invalid runner request: account claude-work is disabled/);
+  assert.equal(result.messageArtifact, undefined, 'the setup message is not the failure');
+  assert.equal((await h.getRun(childId)).failedStep, null);
+  assert.ok(!(await readdir(h.store.artifactsDir(caller.id))).some((n) => n.includes('.result')), 'no result file is written');
 });
 
 test('a tool name of any length gives a result file the system can write', async () => {
@@ -412,12 +632,49 @@ test('an unknown tool, an input the workflow does not take and a fixed input are
   }
 });
 
+test('a late answer names a question the tool no longer asks: the step continues with failed and the new question stays open', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller, childId } = await holdOpen(h, 2);
+  const call = h.callOf(caller);
+  const first = requestOf(call);
+  assert.equal(JSON.parse(h.env(caller.id, 1).WF_CALLS_JSON)[0].requestId, first, 'the open call names the request it asks');
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${first}", "text": "restart it"}`);
+  await h.until(childId, h.running(1), 'the child takes the first answer');
+  await h.finish(childId, 1, HOLD);
+  const again = await h.until(caller.id, h.running(2), 'the answering step continues with the second question');
+  const second = requestOf(h.callOf(again));
+  assert.notEqual(second, first);
+  assert.equal(second, (await h.getRun(childId)).requests[1].id);
+  assert.equal(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON)[0].requestId, second);
+
+  await h.finish(caller.id, 2, `ANSWER: {"call": "${call.id}", "request": "${first}", "option": "stop"}`);
+  const refused = await h.until(caller.id, h.running(3), 'the late answer is refused and the step continues');
+  assert.match(refused.history[2].answered?.error ?? '', new RegExp(`now asks request ${second} .*names request ${first}, which it no longer asks`));
+  assert.equal(h.env(caller.id, 3).WF_CALL_STATE, 'failed');
+  assert.deepEqual([h.callOf(refused).status, requestOf(h.callOf(refused))], ['ready', second], 'the call still asks the second question');
+  await h.engine.tick();
+  const child = await h.getRun(childId);
+  assert.deepEqual([child.requests[1].status, child.requests[1].answer], ['open', undefined], 'the second question has no answer');
+});
+
+test('an ANSWER whose option is not a string is refused by the production parser', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller } = await holdOpen(h);
+  const call = h.callOf(caller);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": 3, "text": "x"}`);
+  const continued = await h.until(caller.id, h.running(2), 'the step continues');
+  assert.match(continued.history[1].answered?.error ?? '', /"option" must be a string/);
+  assert.deepEqual([h.callOf(continued).status, h.env(caller.id, 2).WF_CALL_STATE], ['ready', 'failed']);
+});
+
 test('a refused answer leaves the call open and the step continues with failed', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { caller } = await holdOpen(h);
   const call = h.callOf(caller);
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "restart"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "restart"}`);
   const continued = await h.until(caller.id, h.running(2), 'the step continues');
   assert.match(continued.history[1].answered?.error ?? '', /must choose one of: stop/);
   assert.equal(h.callOf(continued).status, 'ready');
@@ -475,6 +732,8 @@ test('agent prompts: every level lists its tools, only a child run has "Your cal
     ['# Tools', '## L3', '# Your caller'],
     ['# Your caller'],
   ]);
+  const top = (await h.runs()).find((r) => r.workflowId === 'L1')!;
+  assert.ok((await prompt(top.id)).includes(`A tool's run starts in ${top.context.cwd}, the project's directory`), "the Tools section names the context's directory");
 });
 
 test('an API restart while a call is open: the same end states, and no second child', async () => {
@@ -483,7 +742,7 @@ test('an API restart while a call is open: the same end states, and no second ch
   const { caller, childId } = await holdOpen(h);
   const call = h.callOf(caller);
   h.restart();
-  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "option": "stop"}`);
+  await h.finish(caller.id, 1, `ANSWER: {"call": "${call.id}", "request": "${requestOf(call)}", "option": "stop"}`);
   await h.until(caller.id, (r) => r.calls?.[0]?.status === 'working', 'the answer is taken');
   h.restart();
   await h.until(childId, h.running(1), 'the child continues after the restart');
@@ -493,6 +752,162 @@ test('an API restart while a call is open: the same end states, and no second ch
   await h.finish(caller.id, 2, 'final=done');
   await h.until(caller.id, (r) => r.status === 'done', 'the caller ends');
   assert.deepEqual((await h.childrenOf(caller.id)).map((r) => [r.id, r.status]), [[childId, 'done']]);
+});
+
+test("a child starts from its caller's snapshot of the context: a context edit after the caller started does not move it or make it a work run", async () => {
+  const h = await harness([echoTool]);
+  await h.workflow('tool-echo', 1, { steps: [agent('s1')] });
+  const snapshotDir = (await h.store.contexts.get('ctx'))!.cwd;
+  await h.store.contexts.put({ ...(await h.store.contexts.get('ctx'))!, personal: true });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  const elsewhere = path.join(path.dirname(snapshotDir), 'elsewhere');
+  await mkdir(elsewhere);
+  const { personal: _personal, ...edited } = (await h.store.contexts.get('ctx'))!;
+  await h.store.contexts.put({ ...edited, cwd: elsewhere });
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  const child = await h.until(childId, h.running(0), 'the child runs');
+  assert.equal(child.current.vars.cwd, snapshotDir);
+  assert.equal(child.context.cwd, snapshotDir);
+  assert.equal(child.context.personal, true);
+  const asked = h.broker.requests.filter((r) => r.key === `${childId}/0`);
+  assert.ok(asked.length > 0, "the child's agent step asked the broker");
+  assert.ok(asked.every((r) => r.personal === true), JSON.stringify(asked));
+  assert.equal(child.history[0].runner?.account, 'claude-personal');
+});
+
+test('a crash after the child is written and before its caller is saved: the restart finds that child, and there is only one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  const put = h.store.runs.put.bind(h.store.runs);
+  let childWritten = false;
+  h.store.runs.put = async (run) => {
+    if (childWritten && run.id === caller.id) throw new Error('disk full');
+    if (run.parent?.runId === caller.id) childWritten = true;
+    return put(run);
+  };
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  await quiet(() => h.engine.tick());
+  assert.ok(childWritten, 'the child was written');
+  assert.equal(h.callOf(await h.getRun(caller.id)).childRunId, undefined, 'the caller was not saved with its child');
+
+  h.restart();
+  h.store.runs.put = put;
+  const started = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the caller records its child');
+  const call = h.callOf(started);
+  const children = await h.childrenOf(caller.id);
+  assert.deepEqual(children.map((c) => c.id), [call.id]);
+  assert.equal(call.childRunId, call.id);
+  assert.equal(started.calls?.length, 1, 'the step called once');
+  await h.until(call.id, h.running(0), 'the child runs');
+  await h.finish(call.id, 0, 'echoed hi\nVARS: {"reply": "hi back"}');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).status, 'done');
+});
+
+test('a crash after the child is written: a question a sibling step raised in the same tick is announced once', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const fan = await h.workflow('fan', 3, {
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('s2'), script('s3')],
+    edges: [
+      { id: 'a', from: 's1', to: 's2', rule: { kind: 'always' } },
+      { id: 'b', from: 's1', to: 's3', rule: { kind: 'always' } },
+    ],
+  });
+  const caller = await h.start(fan);
+  await h.until(caller.id, (r) => r.history.filter((rec) => rec.status === 'running').length === 2, 'both branches run');
+  await h.finish(caller.id, 1, 'ASK: {"title": "Approve the deploy?", "options": ["yes"]}');
+  await h.finish(caller.id, 2, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const put = h.store.runs.put.bind(h.store.runs);
+  let childWritten = false;
+  h.store.runs.put = async (run) => {
+    if (childWritten && run.id === caller.id) throw new Error('disk full');
+    if (run.parent?.runId === caller.id) childWritten = true;
+    return put(run);
+  };
+  await quiet(() => h.engine.tick());
+  assert.ok(childWritten, 'the child was written');
+
+  h.restart();
+  h.store.runs.put = put;
+  await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the caller records its child');
+  assert.deepEqual((await h.engine.requests('open')).map((r) => r.request.title), ['Approve the deploy?']);
+  assert.deepEqual(h.hookTitles, ['Approve the deploy?'], 'the person is told about the question once');
+  assert.equal((await h.childrenOf(caller.id)).length, 1);
+});
+
+test('a tool whose workflow cannot be read or is gone is left out and logged; a call to it fails with its own reason, not the caller', async () => {
+  const broken: Tool = { name: 'broken', workflowId: 'tool-broken', fixed: {} };
+  const gone: Tool = { name: 'gone', workflowId: 'tool-gone', fixed: {} };
+  const h = await harness([echoTool, broken, gone]);
+  await echoAndHold(h);
+  const get = h.store.workflows.get.bind(h.store.workflows);
+  h.store.workflows.get = async (id) => {
+    if (id === 'tool-broken') throw new SyntaxError('Unexpected token } in JSON at position 12');
+    return get(id);
+  };
+  const caller = await h.start(await h.workflow('caller'));
+  const { logged } = await capture(() => h.until(caller.id, h.running(0), 'the caller runs'));
+  assert.deepEqual(JSON.parse(h.env(caller.id, 0).WF_TOOLS_JSON).map((t: { name: string }) => t.name), ['echo']);
+  assert.ok(logged.some((l) => l.includes('tool "broken" is left out of the tool list: could not read workflow tool-broken: Unexpected token')), logged.join('\n'));
+  assert.ok(logged.some((l) => l.includes('tool "gone" is left out of the tool list: its workflow tool-gone is gone')), logged.join('\n'));
+
+  await h.finish(caller.id, 0, 'CALL: {"tool": "broken"}');
+  let run = await quiet(() => h.until(caller.id, h.running(1), 'the caller continues after the broken tool'));
+  assert.match((h.callOf(run, 0).result as { error: string }).error, /^tool "broken" could not start: could not read workflow tool-broken: Unexpected token/);
+  await h.finish(caller.id, 1, 'CALL: {"tool": "gone"}');
+  run = await quiet(() => h.until(caller.id, h.running(2), 'the caller continues after the gone tool'));
+  assert.match((h.callOf(run, 1).result as { error: string }).error, /^tool "gone" could not start: workflow tool-gone not found/);
+  assert.equal(run.status, 'running', 'the caller does not fail');
+  assert.deepEqual(await h.childrenOf(caller.id), []);
+});
+
+test('a tool whose workflow changed after the step was shown it is refused before its new default applies; the step then sees the new listing', async () => {
+  const target: VariableDef = { name: 'target', type: 'string', default: 'staging' };
+  const h = await harness([echoTool]);
+  const v1 = await h.workflow('tool-echo', 1, { variables: [target] });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  assert.equal(JSON.parse(h.env(caller.id, 0).WF_TOOLS_JSON)[0].inputs[0].default, 'staging');
+  assert.deepEqual((await h.getRun(caller.id)).history[0].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 1 }]);
+  await h.store.workflows.put({ ...v1, version: 2, variables: [{ ...target, default: 'production' }] });
+
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo"}');
+  const continued = await h.until(caller.id, h.running(1), 'the step continues');
+  const call = h.callOf(continued);
+  assert.equal(call.status, 'failed');
+  assert.match((call.result as { error: string }).error, /^tool "echo" could not start: its workflow changed after the step was shown it \(version 1, now 2\)/);
+  assert.deepEqual(await h.childrenOf(caller.id), [], 'no child ran with the default the step never saw');
+  assert.equal(JSON.parse(h.env(caller.id, 1).WF_TOOLS_JSON)[0].inputs[0].default, 'production');
+  assert.deepEqual(continued.history[1].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 2 }]);
+
+  await h.finish(caller.id, 1, 'CALL: {"tool": "echo"}');
+  const again = await h.until(caller.id, (r) => r.calls?.[1]?.childRunId !== undefined, 'a call against the shown version starts');
+  assert.equal((await h.getRun(h.callOf(again, 1).childRunId!)).variables.target, 'production');
+});
+
+test('a step that calls while a pause is requested starts no child until Resume, and then exactly one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.engine.pause(caller.id);
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  for (let i = 0; i < 4; i++) await h.engine.tick();
+  const paused = await h.getRun(caller.id);
+  assert.equal(paused.status, 'paused');
+  assert.deepEqual([h.callOf(paused).status, h.callOf(paused).childRunId], ['working', undefined]);
+  assert.deepEqual(await h.childrenOf(caller.id), []);
+
+  await h.engine.resume(caller.id);
+  for (let i = 0; i < 3; i++) await h.engine.tick();
+  const resumed = await h.getRun(caller.id);
+  assert.equal(resumed.status, 'running');
+  assert.deepEqual((await h.childrenOf(caller.id)).map((c) => c.id), [h.callOf(resumed).id]);
 });
 
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {
@@ -518,6 +933,35 @@ test("a child's plain ASK goes to the person's inbox under the top run; the pers
   await assert.rejects(h.engine.decline(request.id), (err: unknown) => err instanceof EngineError && err.status === 409);
 });
 
+test('an upgrade: an open request to "caller" that a run a person started stored before tools reaches the Inbox and can be answered', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'calls-journey-store-'));
+  roots.push(root);
+  const store = createStore(root);
+  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4 };
+  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor: new FakeExecutor(), fsm: createFsm(), config });
+  const step = script('s1');
+  const workflow = { id: 'solo', name: 'solo', version: 1, initialStepId: 's1', variables: [], steps: [step], edges: [], createdAt: T0, updatedAt: T0 };
+  const context = { id: 'ctx', name: 'old', cwd: root, text: '', createdAt: T0, updatedAt: T0 };
+  const runBeforeTools = {
+    id: 'old-run', workflowId: 'solo', workflow, contextId: 'ctx', context, request: '', variables: {},
+    current: { vars: { cwd: root }, artifacts: [] }, status: 'waiting', pending: [], joins: {}, pauseRequested: false,
+    history: [{
+      index: 0, stepId: 's1', stepName: 's1', kind: 'script', context: { vars: { cwd: root }, artifacts: [] },
+      protocol: { outcomes: [], outcomeRequired: false, artifactsDir: path.join(root, 'runs', 'old-run', 'artifacts') },
+      startedAt: T0, finishedAt: T0, exitCode: 0, status: 'succeeded', report: { vars: {} }, artifactsOut: [], asked: 'q-old',
+    }],
+    requests: [{ id: 'q-old', runId: 'old-run', stepIndex: 0, stepName: 's1', title: 'Stop the app?', options: [], to: 'caller', status: 'open', createdAt: T0 }],
+    createdAt: T0, updatedAt: T0,
+  };
+  await mkdir(path.join(root, 'runs', 'old-run'), { recursive: true });
+  await writeFile(path.join(root, 'runs', 'old-run', 'run.json'), JSON.stringify(runBeforeTools));
+
+  const open = await engine.requests('open');
+  assert.deepEqual(open.map((s) => [s.request.id, s.request.to]), [['q-old', 'user']]);
+  const answered = await engine.answer('q-old', { text: 'yes' });
+  assert.deepEqual([answered.requests[0].status, answered.requests[0].answer?.by, answered.status], ['answered', 'user', 'running']);
+});
+
 test('a "to": "caller" ask in a run a person started goes to the person', async () => {
   const h = await harness();
   const run = await h.start(await h.workflow('solo'));
@@ -534,12 +978,9 @@ test('a child a crash left behind (its call is missing on the caller) cancels it
   const h = await harness([echoTool]);
   await echoAndHold(h);
   const caller = await h.start(await h.workflow('caller'));
-  const orphan = await h.engine.start({
-    workflowId: 'tool-echo',
-    contextId: 'ctx',
-    request: '',
-    parent: { runId: caller.id, callId: 'never-saved', tool: 'echo', chain: ['caller'] },
-  });
+  const started = await h.engine.start({ workflowId: 'tool-echo', contextId: 'ctx', request: '' });
+  const orphan = { ...started, parent: { runId: caller.id, callId: 'never-saved', tool: 'echo', chain: ['caller'] } };
+  await h.store.runs.put(orphan);
   const child = await h.until(orphan.id, (r) => r.status === 'cancelled', 'the orphan ends');
   assert.match(child.error ?? '', /^released: the calling run or its call is gone/);
 });

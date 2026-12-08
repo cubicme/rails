@@ -222,9 +222,10 @@ export interface RunContext {
  *   CALL: {"tool": "<name>", "input": {"k": "v"}}
  *                           calls a tool of the run's context: a child run starts and the step
  *                           continues with the result. Read for every step.
- *   ANSWER: {"call": "<id>", "option": "<option>", "text": "<text>"}
- *                           answers an open call (its child holds); the step continues when the
- *                           child ends or asks again. Read for every step.
+ *   ANSWER: {"call": "<id>", "request": "<request id>", "option": "<option>", "text": "<text>"}
+ *                           answers the question an open call asks now (its child holds), named by
+ *                           its request id; the step continues when the child ends or asks again.
+ *                           Read for every step.
  * ASK, CALL and ANSWER count only in the closing block of the message; the last of them wins.
  * Files written to artifactsDir are registered as artifacts after the step.
  *
@@ -262,7 +263,8 @@ export type PromptSection =
       how: 'called' | 'answered';
       askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
     }
-  | { kind: 'tools'; tools: ToolView[] }
+  /** `cwd`: the directory a tool's run starts in, the context's. Absent on prompts stored before it. */
+  | { kind: 'tools'; tools: ToolView[]; cwd?: string }
   | { kind: 'calls'; calls: OpenCallView[] }
   | { kind: 'askCaller' }
   | { kind: 'variables'; vars: Vars }
@@ -276,10 +278,19 @@ export interface ToolView {
   outputs: OutputDef[];
 }
 
+/** A tool as a step was shown it, with the version of the workflow its listing came from. */
+export interface ShownTool {
+  name: string;
+  workflowId: string;
+  version: number;
+}
+
 export interface OpenCallView {
   id: string;
   tool: string;
   input: Vars;
+  /** The id of the request the call's tool asks now. An ANSWER names it. */
+  requestId: string;
   question: HoldQuestion;
   outputs: Vars;
   messageArtifact?: string;
@@ -310,7 +321,7 @@ export type HoldQuestion = Pick<Ask, 'title' | 'options' | 'questions'>;
 export type CallLine = { ok: true; tool: string; input: Vars } | { ok: false; tool: string; problem: string };
 
 export type AnswerLine =
-  | { ok: true; call: string; option?: string; text: string }
+  | { ok: true; call: string; request: string; option?: string; text: string }
   | { ok: false; call: string; problem: string };
 
 /** What a step answered, parsed against its Protocol. At most one of ask, call and answer is set. */
@@ -411,6 +422,13 @@ export interface StepRecord {
    * this attempt runs here again.
    */
   cwd?: string;
+  /**
+   * The tools the step was shown, in its prompt's Tools section or in WF_TOOLS_JSON, each with the
+   * version of the workflow its listing came from. A resumed session whose prompt has no Tools section
+   * keeps the listing it was shown before. Set on every record that dispatch launches. A call is
+   * refused when its tool's workflow is no longer at the version shown. Absent on older records.
+   */
+  tools?: ShownTool[];
   /** The run context this step was dispatched with. */
   context: RunContext;
   protocol: Protocol;
@@ -456,6 +474,12 @@ export interface Run {
   parent?: CallerRef;
   calls?: Call[];
   error?: string;
+  /**
+   * Index in history of the record whose end failed the run. Null when no record's end failed it: a
+   * dispatch error, a broker refusal, the step limit, a decline, a stuck join. Absent when the run did not
+   * fail, or failed before this field was kept.
+   */
+  failedStep?: number | null;
   createdAt: string;
   updatedAt: string;
 }

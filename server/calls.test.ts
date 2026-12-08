@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Call, CallResult, Context, Request, Run, StepRecord, Workflow } from '../shared/types';
+import { callableTools } from '../shared/calls';
 import { answerCall, callerAction, childOutcome, deliver, makeCall, releaseCalls } from './calls';
 
 const AT = '2026-12-07T10:00:00.000Z';
@@ -84,7 +85,13 @@ describe('makeCall', () => {
   test('each refusal stores the call failed and continues the step at once with the reason', () => {
     const cases: [string, Run, Parameters<typeof makeCall>[2], RegExp][] = [
       ['unread line', run(), { ok: false, tool: '', problem: 'the CALL line names no tool' }, /^the CALL line names no tool$/],
-      ['unknown tool', run(), { ok: true, tool: 'nope', input: {} }, /^no tool is called "nope" in this run's context \(tools: "echo", "echo-fixed", "self"\)$/],
+      ['unknown tool', run(), { ok: true, tool: 'nope', input: {} }, /^no tool is called "nope" in this run's context \(tools: "echo", "echo-fixed"\)$/],
+      [
+        'unknown tool at the deepest level',
+        run({ workflowId: 'wf-3', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-1', 'wf-2'] } }),
+        { ok: true, tool: 'nope', input: {} },
+        /^no tool is called "nope" in this run's context \(tools: none\)$/,
+      ],
       ['fixed input', run(), { ok: true, tool: 'echo-fixed', input: { word: 'y' } }, /^tool "echo-fixed" fixes "word"; a caller may not set it$/],
       [
         'fourth level',
@@ -110,12 +117,24 @@ describe('makeCall', () => {
       assert.deepEqual(r.pending, [{ stepId: 's1', from: 1, call: { id: 'c1', result: call.result } }], label);
     }
   });
+
+  test('the refusal and the tool listing agree: a tool is refused for nesting exactly when it is not listed', () => {
+    const levels = [run(), run({ workflowId: 'wf-2', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-echo'] } }), run({ workflowId: 'wf-3', parent: { runId: 'p', callId: 'k', tool: 't', chain: ['wf-1', 'wf-2'] } })];
+    for (const r of levels) {
+      const listed = callableTools(r).map((t) => t.name);
+      for (const tool of r.context.tools!) {
+        const copy = structuredClone(r);
+        const call = makeCall(copy, copy.history[1], { ok: true, tool: tool.name, input: {} }, { id: 'c1', at: AT });
+        assert.equal(call.status !== 'failed', listed.includes(tool.name), `${tool.name} at level ${r.workflowId}`);
+      }
+    }
+  });
 });
 
 describe('answerCall', () => {
   test('an answer to a holding call is logged for the child, the call works again and the record waits', () => {
     const r = run({ calls: [holdingCall()] });
-    answerCall(r, r.history[1], { ok: true, call: 'c1', option: 'STOP', text: '' }, AT);
+    answerCall(r, r.history[1], { ok: true, call: 'c1', request: 'q1', option: 'STOP', text: '' }, AT);
     const call = r.calls![0];
     assert.deepEqual(call.answers, [{ stepIndex: 1, requestId: 'q1', option: 'stop', text: '', at: AT }]);
     assert.equal(call.status, 'working');
@@ -127,10 +146,16 @@ describe('answerCall', () => {
   test('each refusal leaves the call as it was and continues the step at once with the reason', () => {
     const cases: [string, Call[], Parameters<typeof answerCall>[2], RegExp][] = [
       ['unread line', [holdingCall()], { ok: false, call: '', problem: 'the ANSWER line names no call' }, /^the ANSWER line names no call$/],
-      ['unknown call', [holdingCall()], { ok: true, call: 'c9', text: 'go' }, /^this run has no call c9$/],
-      ['not ready', [holdingCall({ status: 'working', waiter: 0 })], { ok: true, call: 'c1', option: 'stop', text: '' }, /is working; only a call whose tool holds can be answered/],
-      ['bad option', [holdingCall()], { ok: true, call: 'c1', option: 'restart', text: '' }, /must choose one of: stop/],
-      ['blank text', [holdingCall()], { ok: true, call: 'c1', text: '  ' }, /must choose one of: stop, or give its own text/],
+      ['unknown call', [holdingCall()], { ok: true, call: 'c9', request: 'q1', text: 'go' }, /^this run has no call c9$/],
+      ['not ready', [holdingCall({ status: 'working', waiter: 0 })], { ok: true, call: 'c1', request: 'q1', option: 'stop', text: '' }, /is working; only a call whose tool holds can be answered/],
+      [
+        'an earlier question',
+        [holdingCall()],
+        { ok: true, call: 'c1', request: 'q0', option: 'stop', text: '' },
+        /^call c1 of tool "hold" now asks request q1 \("Stop the app\?"\); this answer names request q0, which it no longer asks$/,
+      ],
+      ['bad option', [holdingCall()], { ok: true, call: 'c1', request: 'q1', option: 'restart', text: '' }, /must choose one of: stop/],
+      ['blank text', [holdingCall()], { ok: true, call: 'c1', request: 'q1', text: '  ' }, /must choose one of: stop, or give its own text/],
     ];
     for (const [label, calls, line, reason] of cases) {
       const r = run({ calls: structuredClone(calls) });
@@ -187,13 +212,17 @@ describe('childOutcome', () => {
     assert.deepEqual(childOutcome(grouped, working, AT)?.result, { state: 'ready', requestId: 'q1', question: { title: 'Choose', options: [], questions }, outputs: { url: 'http://x' }, at: AT });
   });
 
-  test("the message is of the step that ended last; for a failed run, of the step that failed", () => {
+  test("the message is of the step that ended last; for a failed run, of the step whose end failed it, else none; for an older failed run, of its last failed step", () => {
     const later = '2026-12-07T10:00:05.000Z';
     const history = [record(0, { messageArtifact: '0-split.md' }), record(1, { messageArtifact: '1-deploy.md', status: 'failed', finishedAt: later }), record(2, { messageArtifact: '2-check.md', finishedAt: AT })];
     assert.equal(childOutcome(child({ status: 'done', history }), working, AT)?.childMessage, '1-deploy.md');
     const checkLast = history.map((r) => (r.index === 2 ? { ...r, finishedAt: '2026-12-07T10:00:09.000Z' } : r));
     assert.equal(childOutcome(child({ status: 'done', history: checkLast }), working, AT)?.childMessage, '2-check.md');
-    assert.equal(childOutcome(child({ status: 'failed', history: checkLast }), working, AT)?.childMessage, '1-deploy.md');
+    assert.equal(childOutcome(child({ status: 'failed', failedStep: 1, history: checkLast }), working, AT)?.childMessage, '1-deploy.md');
+    assert.equal(childOutcome(child({ status: 'failed', failedStep: null, history: checkLast }), working, AT)?.childMessage, undefined, 'no record ended the run: no message');
+    assert.equal(childOutcome(child({ status: 'failed', history: checkLast }), working, AT)?.childMessage, '1-deploy.md', 'stored before failedStep');
+    const noneFailed = checkLast.map((r) => ({ ...r, status: 'succeeded' as const }));
+    assert.equal(childOutcome(child({ status: 'failed', history: noneFailed }), working, AT)?.childMessage, undefined, 'stored before failedStep, no failed step');
   });
 });
 

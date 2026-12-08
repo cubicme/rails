@@ -602,6 +602,13 @@ function migrateValues(
   return out ?? vars;
 }
 
+function topLevelRequestsToUser(run: Obj): Obj {
+  if (run.parent !== undefined || !Array.isArray(run.requests)) return run;
+  const toCaller = (r: unknown) => isObject(r) && r.to === 'caller';
+  if (!run.requests.some(toCaller)) return run;
+  return { ...run, requests: run.requests.map((r) => (toCaller(r) ? { ...(r as Obj), to: 'user' } : r)) };
+}
+
 /**
  * v1 run -> v2 run: the workflow snapshot's edges get rules; initialDispatch becomes `request`;
  * a missing `variables` becomes {}; a missing `requests` becomes [];
@@ -616,7 +623,7 @@ function migrateValues(
  * `artifactsDir` is created only when a message is written. Throws when `raw` is not a JSON object.
  */
 export async function migrateRun(raw: unknown, artifactsDir: string): Promise<Run> {
-  const run = expectObject(raw, 'run');
+  const run = topLevelRequestsToUser(expectObject(raw, 'run'));
   // The live values shape the snapshot: they are what the run's next steps resolve with.
   const live = isObject(run.current) && isObject(run.current.vars) ? run.current.vars : undefined;
   const start = isObject(run.variables) ? run.variables : undefined;

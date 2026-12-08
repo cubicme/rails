@@ -1,8 +1,8 @@
 import type { AnswerInput } from '../shared/api';
-import { findTool, holdQuestion, lineage, MAX_CALL_DEPTH } from '../shared/calls';
+import { callableTools, findTool, holdQuestion, nestingProblem } from '../shared/calls';
 import type { AnswerLine, Call, CallLine, CallResult, Run, StepRecord, Vars } from '../shared/types';
 import { EngineError } from './errors';
-import { answerFor } from './requests';
+import { answerInputFor } from './requests';
 
 export function failedResult(error: string, at: string): CallResult {
   return { state: 'failed', error, outputs: {}, at };
@@ -12,15 +12,12 @@ function refusal(run: Run, line: CallLine): string | undefined {
   if (!line.ok) return line.problem;
   const tool = findTool(run.context.tools, line.tool);
   if (!tool) {
-    const names = (run.context.tools ?? []).map((t) => `"${t.name}"`);
+    const names = callableTools(run).map((t) => `"${t.name}"`);
     return `no tool is called "${line.tool}" in this run's context (tools: ${names.length ? names.join(', ') : 'none'})`;
   }
   const fixed = Object.keys(line.input).filter((k) => Object.hasOwn(tool.fixed, k));
   if (fixed.length) return `tool "${tool.name}" fixes ${fixed.map((k) => `"${k}"`).join(', ')}; a caller may not set ${fixed.length > 1 ? 'them' : 'it'}`;
-  const chain = lineage(run);
-  if (chain.length >= MAX_CALL_DEPTH) return `calls nest at most ${MAX_CALL_DEPTH} levels, and this run is level ${chain.length}`;
-  if (chain.includes(tool.workflowId)) return `tool "${tool.name}" would call itself through the chain`;
-  return undefined;
+  return nestingProblem(run, tool);
 }
 
 function continueWith(run: Run, index: number, callId: string, result: CallResult): void {
@@ -59,7 +56,7 @@ export function makeCall(run: Run, rec: StepRecord, line: CallLine, opts: { id: 
   return call;
 }
 
-function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; requestId: string; input: AnswerInput } | { error: string } {
+function answerOf(run: Run, line: AnswerLine): { call: Call; requestId: string; input: AnswerInput } | { error: string } {
   if (!line.ok) return { error: line.problem };
   const call = run.calls?.find((c) => c.id === line.call);
   if (!call) return { error: `this run has no call ${line.call}` };
@@ -67,10 +64,16 @@ function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; request
     const why = call.result?.state === 'failed' ? ` (${call.result.error})` : '';
     return { error: `call ${call.id} of tool "${call.tool}" is ${call.status}${why}; only a call whose tool holds can be answered` };
   }
+  if (line.request !== call.result.requestId) {
+    return {
+      error:
+        `call ${call.id} of tool "${call.tool}" now asks request ${call.result.requestId} ("${call.result.question.title}"); ` +
+        `this answer names request ${line.request}, which it no longer asks`,
+    };
+  }
   const input: AnswerInput = { ...(line.option !== undefined ? { option: line.option } : {}), text: line.text };
   try {
-    const answer = answerFor(call.result.question, input, at);
-    return { call, requestId: call.result.requestId, input: { ...(answer.option !== undefined ? { option: answer.option } : {}), text: answer.text } };
+    return { call, requestId: call.result.requestId, input: answerInputFor(call.result.question, input) };
   } catch (err) {
     if (err instanceof EngineError) return { error: err.message };
     throw err;
@@ -78,7 +81,7 @@ function answerOf(run: Run, line: AnswerLine, at: string): { call: Call; request
 }
 
 export function answerCall(run: Run, rec: StepRecord, line: AnswerLine, at: string): void {
-  const found = answerOf(run, line, at);
+  const found = answerOf(run, line);
   if ('error' in found) {
     rec.answered = { call: line.call, error: found.error };
     continueWith(run, rec.index, line.call, failedResult(found.error, at));
@@ -104,12 +107,17 @@ function outputsOf(child: Run): Vars {
   return outputs;
 }
 
-function endMessage(child: Run): string | undefined {
-  const said = child.history
+function lastMessage(records: StepRecord[]): string | undefined {
+  return records
     .filter((r) => r.messageArtifact !== undefined)
-    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''));
-  const failed = child.status === 'failed' ? said.filter((r) => r.status === 'failed') : [];
-  return (failed.at(-1) ?? said.at(-1))?.messageArtifact;
+    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''))
+    .at(-1)?.messageArtifact;
+}
+
+function endMessage(child: Run): string | undefined {
+  if (child.status !== 'failed') return lastMessage(child.history);
+  if (child.failedStep === undefined) return lastMessage(child.history.filter((r) => r.status === 'failed'));
+  return child.failedStep === null ? undefined : child.history[child.failedStep]?.messageArtifact;
 }
 
 export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {

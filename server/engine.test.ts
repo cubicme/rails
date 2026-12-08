@@ -3465,3 +3465,91 @@ test('answering in Rails during publication withdraws the Inbox question and que
   assert.deepEqual(withdrawn, [['ask/q1']]);
   assert.equal(saved.requests[0].review?.settled, true);
 });
+
+test('the engine harness refuses an ANSWER whose option is not a string, as production does', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'hold', workflowId: 'tool-hold', fixed: {} }] });
+  const tool = await h.addWorkflow([scriptStep('t1', '# hold')], []);
+  await h.store.workflows.put({ ...tool, id: 'tool-hold', name: 'hold', release: 'stop', createdAt: now });
+  const run = await h.start(await h.addWorkflow([scriptStep('c1', '# call'), scriptStep('c2', '# next')], [edge('c1', 'c2')]));
+  await h.engine.tick();
+  await h.finishCurrent(run.id, 0, 'CALL: {"tool": "hold", "input": {}}');
+  await h.engine.tick();
+  const childId = (await h.getRun(run.id)).calls![0].childRunId!;
+  await h.engine.tick();
+  await h.finishCurrent(childId, 0, 'ASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}');
+  await h.engine.tick();
+  await h.engine.tick();
+  const held = await h.getRun(run.id);
+  const call = held.calls![0];
+  assert.equal(call.status, 'ready');
+  const requestId = (call.result as { requestId: string }).requestId;
+  await h.finishCurrent(run.id, 0, `ANSWER: {"call": "${call.id}", "request": "${requestId}", "option": 3, "text": "x"}`);
+  await h.engine.tick();
+  const after = await h.getRun(run.id);
+  assert.match(after.history[1].answered?.error ?? '', /"option" must be a string/);
+  assert.equal(after.calls![0].status, 'ready', 'the call stays open');
+  const continued = after.history[2]?.continues;
+  assert.ok(continued && 'call' in continued && continued.result.state === 'failed', 'the step continues with failed');
+});
+
+test('a resumed session shown no Tools section keeps the versions it saw: a call to a tool that changed meanwhile is refused', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const tool: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(tool);
+  h.claude.session = 'sess-1';
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  assert.match(await h.promptOf(run.id, 0), /^# Tools$/m);
+  await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+  await h.engine.tick();
+
+  h.store.workflows.failOn = 'tool-echo';
+  await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+  await quiet(() => h.engine.tick());
+  const resumed = (await h.getRun(run.id)).history[1];
+  assert.ok(resumed.continues && 'request' in resumed.continues && resumed.continues.resumed, 'step 1 resumes the session');
+  assert.doesNotMatch(await h.promptOf(run.id, 1), /^# Tools$/m, 'the tool could not be read: the prompt has no Tools section');
+  assert.deepEqual(resumed.tools, [{ name: 'echo', workflowId: 'tool-echo', version: 1 }], 'the session still holds version 1');
+
+  h.store.workflows.failOn = undefined;
+  await h.store.workflows.put({ ...tool, version: 2 });
+  await h.finishCurrent(run.id, 0, 'CALL: {"tool": "echo"}');
+  await h.engine.tick();
+  const after = await h.getRun(run.id);
+  assert.equal(after.calls![0].status, 'failed');
+  assert.match((after.calls![0].result as { error: string }).error, /its workflow changed after the step was shown it \(version 1, now 2\)/);
+  assert.equal((await h.store.runs.list()).filter((r) => r.parent?.runId === run.id).length, 0, 'no child ran a version the session never saw');
+});
+
+test('a resumed session gets the Tools section again only when the listing changed since it saw it', async () => {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const tool: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(tool);
+  h.claude.session = 'sess-1';
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  assert.match(await h.promptOf(run.id, 0), /^# Tools$/m);
+
+  const askAndAnswer = async (index: number) => {
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    await h.engine.answer(r.requests.at(-1)!.id, { text: 'yes' });
+    await h.engine.tick();
+    const rec = (await h.getRun(run.id)).history[index];
+    assert.deepEqual(rec.continues && 'request' in rec.continues && rec.continues.resumed, true, `step ${index} resumes`);
+    return h.promptOf(run.id, index);
+  };
+  assert.doesNotMatch(await askAndAnswer(1), /^# Tools$/m, 'the session already holds the same listing');
+  await h.store.workflows.put({ ...tool, version: 2, description: 'Echoes, now with a reply.' });
+  const changed = await askAndAnswer(2);
+  assert.match(changed, /^# Tools$/m, 'the listing changed: the session sees it again');
+  assert.match(changed, /Echoes, now with a reply\./);
+  assert.deepEqual((await h.getRun(run.id)).history[2].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 2 }]);
+});
