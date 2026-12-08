@@ -78,7 +78,9 @@ function composePrompt(input: PromptInput): Prompt {
     });
   }
   sections.push(...continued);
-  if (input.tools?.length) sections.push({ kind: 'tools', tools: structuredClone(input.tools) });
+  if (input.tools?.length) {
+    sections.push({ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) });
+  }
   sections.push(...calls);
   if (input.caller) sections.push({ kind: 'askCaller' });
   // The reserved cwd is the project section's working directory; list only the other vars.
@@ -192,10 +194,14 @@ function renderTools(s: Extract<PromptSection, { kind: 'tools' }>): string {
     lines.push(`Returns: ${outputs.length ? outputs.join(', ') : 'nothing'}`);
     return lines.join('\n');
   });
+  const where = s.cwd
+    ? ` A tool's run starts in ${s.cwd}, the project's directory, whatever directory you work in. ` +
+      'To point a tool elsewhere, pass the directory as an input when the tool takes one.'
+    : '';
   return [
     '# Tools',
     'Workflows this project provides. Call one when your task needs what it does. A call starts a run of the ' +
-      "tool's workflow; you continue in this same session when it ends or holds.",
+      `tool's workflow; your step continues with the result when the tool ends or holds.${where}`,
     ...tools,
     [
       'To call a tool, end your message with this line among the reporting lines:',

@@ -263,7 +263,8 @@ export type PromptSection =
       how: 'called' | 'answered';
       askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
     }
-  | { kind: 'tools'; tools: ToolView[] }
+  /** `cwd`: the directory a tool's run starts in, the context's. Absent on prompts stored before it. */
+  | { kind: 'tools'; tools: ToolView[]; cwd?: string }
   | { kind: 'calls'; calls: OpenCallView[] }
   | { kind: 'askCaller' }
   | { kind: 'variables'; vars: Vars }

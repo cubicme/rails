@@ -277,7 +277,9 @@ export class FakeFsm implements Fsm {
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
     sections.push(...answerSection);
-    if (input.tools?.length) sections.push({ kind: 'tools', tools: structuredClone(input.tools) });
+    if (input.tools?.length) {
+      sections.push({ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) });
+    }
     sections.push(...callsSection);
     if (input.caller) sections.push({ kind: 'askCaller' });
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });

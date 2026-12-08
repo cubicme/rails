@@ -875,6 +875,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           // Retry prompts retain full context and any user answer, even when resuming a session.
           ...(continuation ? { ...promptContinuation(continuation), resumed: failed ? false : resumed } : {}),
           tools,
+          toolsCwd: run.context.cwd,
           calls,
           caller: run.parent !== undefined && protocol.ask !== false,
         });

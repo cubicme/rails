@@ -148,6 +148,8 @@ export interface PromptInput {
   /** With `answer` or `result`: the agent resumes the earlier session, so the prompt carries only that section, open calls and protocol. */
   resumed?: boolean;
   tools?: ToolView[];
+  /** The directory a tool's run starts in: the run's context directory (run.context.cwd). */
+  toolsCwd?: string;
   calls?: OpenCallView[];
   caller?: boolean;
 }

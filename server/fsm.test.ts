@@ -894,6 +894,21 @@ describe('tools and calls', () => {
     assert.match(text, /- ready: the tool holds and asks you a question/);
   });
 
+  test('# Tools promises only that the step continues with the result, not the same session', () => {
+    const text = section(fsm.renderPrompt(fsm.composePrompt(input({ tools: [tool] }))), 'Tools');
+    assert.match(text, /your step continues with the result when the tool ends or holds\./);
+    assert.doesNotMatch(text, /same session/);
+  });
+
+  test("# Tools names the directory a tool's run starts in: the project's, not the step's own", () => {
+    const prompt = fsm.composePrompt(input({ project: { text: '', cwd: '/repo/.worktrees/feature' }, tools: [tool], toolsCwd: '/repo' }));
+    assert.deepEqual(prompt.sections.find((s) => s.kind === 'tools'), { kind: 'tools', tools: [tool], cwd: '/repo' });
+    const text = section(fsm.renderPrompt(prompt), 'Tools');
+    assert.match(text, /A tool's run starts in \/repo, the project's directory, whatever directory you work in\./);
+    assert.doesNotMatch(text, /\.worktrees/);
+    assert.doesNotMatch(section(fsm.renderPrompt(fsm.composePrompt(input({ tools: [tool] }))), 'Tools'), /starts in/, 'a prompt stored without the directory says nothing about it');
+  });
+
   test('# Open calls names each call, its question, options, outputs and message, and how to answer', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ calls: [open] }))), 'Open calls');
     assert.ok(

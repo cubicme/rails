@@ -532,6 +532,8 @@ test('agent prompts: every level lists its tools, only a child run has "Your cal
     ['# Tools', '## L3', '# Your caller'],
     ['# Your caller'],
   ]);
+  const top = (await h.runs()).find((r) => r.workflowId === 'L1')!;
+  assert.ok((await prompt(top.id)).includes(`A tool's run starts in ${top.context.cwd}, the project's directory`), "the Tools section names the context's directory");
 });
 
 test('an API restart while a call is open: the same end states, and no second child', async () => {
