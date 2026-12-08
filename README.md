@@ -114,6 +114,9 @@ ANSWER: {"call": "<id>", "request": "<id>", "option": "stop"}  # instead of OUTC
 
 `CALL` and `ANSWER` are in [Tools and calls](#tools-and-calls). Of `ASK`, `CALL` and `ANSWER`, only the
 last one in the closing block counts. A blank one is absent, so it does not cancel the line before it.
+Before upgrading to a version with tools, check stored scripts and dispatch texts for a closing `CALL:` or
+`ANSWER:` line: every step reads these lines now, so a step that ends with `ANSWER: 42` gets a `failed`
+result and runs again instead of taking its outcome edge.
 
 `ASK` is only for steps that may ask for feedback (the default). An agent step with the flag off is
 not told about `ASK`, and an `ASK:` line in its message is ignored.
