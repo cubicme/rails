@@ -384,7 +384,8 @@ A **tool** is a workflow that a context offers to every step of its runs. A gene
 the context ignoring case), a workflow, and for each of the workflow's variables either a fixed value or
 "left to the caller". In the workflow editor, the "Used as a tool" panel holds what a caller sees: a
 description (what it does, when to use it, when not), the **outputs** (the variables a run of it returns)
-and the **release answer** (the answer a holding run gets when its caller ends).
+and the **release answer** (the answer a holding run gets when its caller ends). A save from an older
+editor that does not send these fields keeps them; an empty value clears one.
 
 **What a step sees.** Every agent step of a run gets a `# Tools` section in its prompt: each tool's name,
 description, the inputs it may set (type, options, default, description; fixed inputs are left out) and

@@ -48,7 +48,7 @@ export default function ContextsPage() {
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text, personal: form.personal, ...(form.tools.length > 0 && { tools: form.tools }) };
+    const input: ContextInput = { name: form.name.trim(), cwd: form.cwd.trim(), text: form.text, personal: form.personal, tools: form.tools };
     if (!input.name || !input.cwd) {
       setError('Name and working directory are required.');
       return;
