@@ -50,8 +50,10 @@ async function harness(tools: Tool[] = []) {
   const store = new MemoryStore(path.join(root, 'data'));
   const executor = new FakeExecutor();
   const broker = new FakeBrokerClient();
-  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4 };
-  const make = () => createEngine({ store, broker, harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config });
+  const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4, onRequest: 'notify' };
+  const hookTitles: string[] = [];
+  const notify = (_command: string, env: Record<string, string>) => void hookTitles.push(env.WF_REQUEST_TITLE);
+  const make = () => createEngine({ store, broker, harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config, notify });
   let engine = make();
   const context: Context = { id: 'ctx', name: 'tools test', cwd: projectDir, text: '', tools, createdAt: T0, updatedAt: T0 };
   await store.contexts.put(context);
@@ -121,6 +123,7 @@ async function harness(tools: Tool[] = []) {
     store,
     executor,
     broker,
+    hookTitles,
     get engine() {
       return engine;
     },
@@ -323,6 +326,24 @@ test('a caller cancelled after its child wrote the hold but before the child tic
   const child = await h.until(childId, h.running(1), 'the child continues with the release answer');
   assert.deepEqual([child.requests[0].status, child.requests[0].answer?.by, child.requests[0].answer?.option], ['answered', 'caller', 'stop']);
   assert.notEqual(child.status, 'cancelled');
+});
+
+test('a child that asks the person in the tick its caller is cancelled: the question is cancelled, and no one is told about it', async () => {
+  const h = await harness([{ name: 'ask', workflowId: 'tool-ask', fixed: {} }]);
+  await h.workflow('tool-ask', 2);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "ask", "input": {}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'ASK: {"title": "Need a person?"}');
+  await h.engine.cancel(caller.id);
+  await h.engine.tick();
+  const child = await h.getRun(childId);
+  assert.equal(child.status, 'cancelled');
+  assert.deepEqual(child.requests.map((r) => [r.title, r.status]), [['Need a person?', 'cancelled']]);
+  assert.deepEqual(await h.engine.requests('open'), []);
+  assert.deepEqual(h.hookTitles, [], 'no one is told about a question that is already cancelled');
 });
 
 test('a caller cancelled while its child works on the answer it gave: the child is not cancelled, and holds again for the release answer', async () => {

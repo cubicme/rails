@@ -370,9 +370,10 @@ the original output, including the reporting lines.
 
 **Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
 answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
-`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with `WF_RUN_ID`,
-`WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the run is
-saved, so it can read the request through the API. A failing hook is logged and never fails the run.
+`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with
+`WF_RUN_ID`, `WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the
+run is saved, so it can read the request through the API, and not for a request that is no longer open by
+then. A failing hook is logged and never fails the run.
 
 ```json
 "onRequest": "terminal-notifier -title \"$WF_WORKFLOW_NAME\" -message \"$WF_REQUEST_TITLE\" -open http://localhost:5173/inbox"

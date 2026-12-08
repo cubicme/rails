@@ -1102,9 +1102,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     for (const request of run.requests.slice(known)) announce(run, request);
   }
 
-  /** Runs config.onRequest for a request a step raised in this tick, unless it is the caller's. Never fails the run. */
   function announce(run: Run, request: Request): void {
-    if (!config.onRequest || request.to === CALLER) return;
+    if (!config.onRequest || request.to === CALLER || request.status !== 'open') return;
     try {
       notify(config.onRequest, {
         WF_RUN_ID: run.id,
