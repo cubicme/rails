@@ -136,7 +136,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary: nothing more starts, and the run is paused once no step
-  runs. Cancel kills the tmux session and cancels every open request.
+  runs. A tool's run that a step called and that has not started does not start until Resume; one that
+  already runs goes on. Cancel kills the tmux session and cancels every open request.
 - A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
   output stays in its log (the Log button). A run that ends done keeps its session.
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has

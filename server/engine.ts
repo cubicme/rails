@@ -790,6 +790,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       }
       if (call.status !== 'working') continue;
       if (call.childRunId === undefined) {
+        if (run.pauseRequested) continue;
         changed = true;
         const tool = findTool(run.context.tools, call.tool);
         if (!tool || call.workflowId === undefined) {
@@ -1048,17 +1049,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return changed;
   }
 
-  /**
-   * The run's status from what is left: running while anything runs, a call works or anything waits
-   * for dispatch (paused when a pause is requested and nothing runs or works), waiting while only
-   * requests are open, done when nothing is left (an open call is released then), failed when a join
-   * still waits for a branch that will never come.
-   */
   async function settle(run: Run): Promise<boolean> {
     if (TERMINAL.has(run.status)) return false;
     const before = run.status;
-    if (running(run).length > 0 || workingCalls(run).length > 0) run.status = 'running';
-    else if (run.pending.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
+    const working = workingCalls(run);
+    if (running(run).length > 0 || working.some((c) => c.childRunId !== undefined)) run.status = 'running';
+    else if (run.pending.length > 0 || working.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
     else if (openRequestOf(run)) run.status = 'waiting';
     else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
     else await failRun(run, stuckReason(run));

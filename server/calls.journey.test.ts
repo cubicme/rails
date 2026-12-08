@@ -736,6 +736,26 @@ test('a tool whose workflow changed after the step was shown it is refused befor
   assert.equal((await h.getRun(h.callOf(again, 1).childRunId!)).variables.target, 'production');
 });
 
+test('a step that calls while a pause is requested starts no child until Resume, and then exactly one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.engine.pause(caller.id);
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  for (let i = 0; i < 4; i++) await h.engine.tick();
+  const paused = await h.getRun(caller.id);
+  assert.equal(paused.status, 'paused');
+  assert.deepEqual([h.callOf(paused).status, h.callOf(paused).childRunId], ['working', undefined]);
+  assert.deepEqual(await h.childrenOf(caller.id), []);
+
+  await h.engine.resume(caller.id);
+  for (let i = 0; i < 3; i++) await h.engine.tick();
+  const resumed = await h.getRun(caller.id);
+  assert.equal(resumed.status, 'running');
+  assert.deepEqual((await h.childrenOf(caller.id)).map((c) => c.id), [h.callOf(resumed).id]);
+});
+
 test("a child's plain ASK goes to the person's inbox under the top run; the person cannot answer a request to the caller", async () => {
   const h = await harness([echoTool, holdTool]);
   await echoAndHold(h);
