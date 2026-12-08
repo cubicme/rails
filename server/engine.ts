@@ -755,22 +755,25 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
     const artifactsDir = store.artifactsDir(run.id);
     await mkdir(artifactsDir, { recursive: true });
-    const name = await writeNewFile(artifactsDir, (attempt) => callResultName(waiter.index, call.tool, attempt), messageBody(text));
+    const registered = new Set(run.current.artifacts.map((a) => a.name));
+    const name = await writeNewFile(artifactsDir, (attempt) => callResultName(waiter.index, call.tool, attempt), messageBody(text), registered);
     const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });
     if (!message) return outcome.result;
     run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
     return { ...outcome.result, messageArtifact: name };
   }
 
-  async function writeNewFile(dir: string, nameOf: (attempt: number) => string, text: string): Promise<string> {
+  async function writeNewFile(dir: string, nameOf: (attempt: number) => string, text: string, registered: ReadonlySet<string>): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
       const name = nameOf(attempt);
       let file;
       try {
         file = await open(path.join(dir, name), 'wx');
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
-        throw err;
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        const leftByCrashedTick = !registered.has(name) && (await readOrEmpty(path.join(dir, name))) === text;
+        if (leftByCrashedTick) return name;
+        continue;
       }
       try {
         await file.writeFile(text);

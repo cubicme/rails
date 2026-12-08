@@ -466,6 +466,57 @@ test("a result file never overwrites a caller's artifact of the same name: it ta
   assert.ok(registered.includes('0-echo.result.md') && registered.includes('0-echo.result-2.md'), registered.join(', '));
 });
 
+test('a crash after the result file is written and before the caller is saved: the restart takes that file, and there is one', async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi\nVARS: {"reply": "hi back"}');
+  await h.until(childId, (r) => r.status === 'done', 'the child ends');
+  const put = h.store.runs.put.bind(h.store.runs);
+  h.store.runs.put = async (run) => {
+    if (run.id === caller.id) throw new Error('disk full');
+    return put(run);
+  };
+  await quiet(() => h.engine.tick());
+  assert.deepEqual(await readdir(h.store.artifactsDir(caller.id)), ['0-echo.result.md', '0-s1.md'], 'the crash left the result file');
+  assert.equal(h.callOf(await h.getRun(caller.id)).status, 'working', 'the caller was not saved with the result');
+
+  h.restart();
+  h.store.runs.put = put;
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues after the restart');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result.md');
+  await h.finish(caller.id, 1, 'used the result');
+  const done = await h.until(caller.id, (r) => r.status === 'done', 'the caller ends');
+  assert.deepEqual((await readdir(h.store.artifactsDir(caller.id))).filter((n) => n.includes('.result')), ['0-echo.result.md']);
+  assert.deepEqual(
+    done.current.artifacts.filter((a) => a.name.includes('.result')).map((a) => [a.name, a.producedBy.stepIndex]),
+    [['0-echo.result.md', 0]],
+    'the result belongs to the calling step',
+  );
+});
+
+test("a caller's own artifact is never taken as the result file, even when it holds the same text", async () => {
+  const h = await harness([echoTool]);
+  await echoAndHold(h);
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await writeFile(path.join(h.store.artifactsDir(caller.id), '0-echo.result.md'), 'echoed hi');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "echo", "input": {"word": "hi"}}');
+  const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.until(childId, h.running(0), 'the child runs');
+  await h.finish(childId, 0, 'echoed hi');
+  const continued = await h.until(caller.id, h.running(1), 'the caller continues');
+  assert.equal(h.callOf(continued).result?.messageArtifact, '0-echo.result-2.md');
+  assert.deepEqual(continued.current.artifacts.filter((a) => a.name.includes('.result')).map((a) => [a.name, a.producedBy.stepIndex]), [
+    ['0-echo.result.md', 0],
+    ['0-echo.result-2.md', 0],
+  ]);
+});
+
 test("a tool run the broker refused after a step that succeeded returns failed with no message: no step's end failed it", async () => {
   const h = await harness([echoTool]);
   await h.workflow('tool-echo', 2, { steps: [script('setup'), agent('work')], edges: [{ id: 'e0', from: 'setup', to: 'work', rule: { kind: 'always' } }], initialStepId: 'setup' });
