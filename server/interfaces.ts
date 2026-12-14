@@ -231,8 +231,16 @@ export interface RunService {
    * entries stay). 409 if not running ("answer the open request" when waiting).
    */
   pause(runId: string): Promise<Run>;
-  /** Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting. */
-  resume(runId: string): Promise<Run>;
+  /**
+   * Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting.
+   * A failed run is resumed in place when shared/recovery.ts resumePlan finds what to restore, its step limit is
+   * not spent and its session is gone (else 409 with the reason): its saved work, joins and the questions its
+   * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
+   * questions remain; nothing dispatches before the next tick. An older failure of a Claude step is classified
+   * from its log first, so a usage limit asks or switches as a new one would. Done and cancelled runs: 409.
+   * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.
+   */
+  resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**
    * Kills the session, marks every running record failed ('cancelled'), cancels every open request,
    * clears pending and joins, status cancelled. 409 if finished.

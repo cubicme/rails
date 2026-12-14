@@ -206,6 +206,21 @@ const on = (label: string): EdgeRule => ({ kind: 'outcome', label });
 const onError: EdgeRule = { kind: 'error' };
 const fallback: EdgeRule = { kind: 'fallback' };
 
+function holdKill(h: { executor: FakeExecutor }) {
+  const kill = h.executor.killSession.bind(h.executor);
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  h.executor.killSession = async (id) => {
+    h.executor.killSession = kill;
+    enter();
+    await gate;
+    await kill(id);
+  };
+  return { entered, release };
+}
+
 async function rejectsWithStatus(p: Promise<unknown>, status: number) {
   await assert.rejects(p, (err: unknown) => {
     assert.ok(err instanceof EngineError);
@@ -4949,22 +4964,6 @@ describe('engine quota questions (unit 3)', () => {
     }
   });
 
-  /** Holds the next session kill until `release`. `entered` resolves once a call reaches it, inside the run's lock. */
-  function holdKill(h: AskHarness) {
-    const kill = h.executor.killSession.bind(h.executor);
-    let enter!: () => void;
-    let release!: () => void;
-    const entered = new Promise<void>((resolve) => { enter = resolve; });
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    h.executor.killSession = async (id) => {
-      h.executor.killSession = kill;
-      enter();
-      await gate;
-      await kill(id);
-    };
-    return { entered, release };
-  }
-
   test('Q6.W: Cancel racing Stop has one terminal effect, whichever takes the lock first', async () => {
     const h = await askHarness();
     for (const first of ['stop', 'cancel'] as const) {
@@ -5211,5 +5210,654 @@ describe('engine quota questions (unit 3)', () => {
     const r = await h.getRun(run.id);
     assert.deepEqual(quotaOf(r), [asked]);
     assert.deepEqual([r.pending, r.history.length], [[], 1]);
+  });
+});
+
+describe('engine resume after a failure (unit 4)', () => {
+  const START = Date.parse('2026-12-15T09:00:00.000Z');
+
+  async function clocked(opts: Parameters<typeof harness>[0] = {}) {
+    let time = START;
+    const h = await harness({ ...opts, now: () => time });
+    return { ...h, advance: (ms: number) => { time += ms; }, iso: (ms = 0) => new Date(time + ms).toISOString() };
+  }
+  type Clocked = Awaited<ReturnType<typeof clocked>>;
+
+  const freshOf = (stepIndex: number) => ({ kind: 'fresh' as const, stepIndex });
+
+  async function branches(h: Clocked, ids: string[], opts: { codex?: string[]; join?: boolean } = {}) {
+    const join = opts.join ?? true;
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), ...ids.map((id) => (opts.codex?.includes(id) ? codexStep(id) : agentStep(id))),
+        ...(join ? [gateway('join', 'join'), agentStep('solve')] : [])],
+      [...ids.map((id) => edge('split', id)), ...(join ? [...ids.map((id) => edge(id, 'join')), edge('join', 'solve')] : [])],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    return run;
+  }
+
+  async function line(h: Clocked, extra: { steps?: Step[]; edges?: Edge[] } = {}) {
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('c'), ...(extra.steps ?? [])], [edge('a', 'b'), edge('b', 'c'), ...(extra.edges ?? [])]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'A.\nVARS: {"tries":"1"}');
+    await h.engine.tick();
+    return run;
+  }
+
+  async function resumed(h: Clocked, runId: string, engine = h.engine) {
+    const back = await engine.resume(runId);
+    assert.deepEqual([back.status, back.error, back.resumePoint, back.pauseRequested], ['running', undefined, undefined, false]);
+    return h.getRun(runId);
+  }
+
+  test('U4.2, F1.D, F2.D: an unhandled exit keeps its inputs and counters; Resume queues one fresh attempt; failing again saves a new point', async () => {
+    const h = await clocked();
+    const run = await line(h);
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.pending, r.joins], ['failed', 'step exited 1', [], {}]);
+    assert.deepEqual(r.resumePoint, { pending: [{ stepId: 'b', from: 0, retry: freshOf(1) }], joins: {}, reopen: [] });
+
+    const launches = h.executor.steps.length;
+    r = await resumed(h, run.id);
+    assert.deepEqual(r.pending, [{ stepId: 'b', from: 0, retry: freshOf(1) }]);
+    assert.equal(h.executor.steps.length, launches, 'Resume itself launches nothing');
+    assert.deepEqual([r.history.length, r.current.vars.tries], [2, '1'], 'the history and the counters stay');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[2].stepId, r.history[2].retry, r.history[2].from, r.history[2].status], ['b', { kind: 'fresh', of: 1, resumed: false }, 0, 'running']);
+    assert.equal(h.fsm.composed.at(-1)?.previous?.stepName, 'A');
+
+    await h.finishAt(run.id, 2, 1, 'Broke again.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint, { pending: [{ stepId: 'b', from: 0, retry: freshOf(2) }], joins: {}, reopen: [] });
+    await resumed(h, run.id);
+  });
+
+  test('U4.2: a recorded launch failure, a permanent refusal, an unmatched success and a failed continuation each save their source', async () => {
+    let h = await clocked();
+    let run = await line(h);
+    await h.finishAt(run.id, 1, 0, 'B.');
+    h.executor.failRunStep = 'tmux is gone';
+    await quiet(() => h.engine.tick());
+    h.executor.failRunStep = undefined;
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.history[2].error], ['failed', 'could not start step: tmux is gone', 'could not start step: tmux is gone']);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'c', from: 1, retry: freshOf(2) }]);
+    await resumed(h, run.id);
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history[3].retry, { kind: 'fresh', of: 2, resumed: false });
+
+    h = await clocked();
+    run = await line(h);
+    h.broker.answers.set(`${run.id}/2`, { kind: 'none', reason: 'no room' });
+    await h.finishAt(run.id, 1, 0, 'B.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.error, r.history[2].runner, r.resumePoint?.pending], ['no runner: no room', undefined, [{ stepId: 'c', from: 1, retry: freshOf(2) }]]);
+    await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[3].status, r.history[3].runner?.account, h.broker.requests.at(-1)?.key], ['running', 'claude-work', `${run.id}/3`]);
+
+    h = await clocked();
+    run = await h.start(await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('c'), agentStep('d')], [edge('a', 'b'), edge('b', 'c', on('yes')), edge('b', 'd', on('no'))]));
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'A.');
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'B.\nOUTCOME: maybe');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.error, r.history[1].status, r.resumePoint?.pending], ['no edge for outcome maybe', 'succeeded', [{ stepId: 'b', from: 0, retry: freshOf(1) }]]);
+    await resumed(h, run.id);
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history[2].retry, { kind: 'fresh', of: 1, resumed: false });
+
+    h = await clocked();
+    run = await h.start(await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]));
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'ASK: Size?');
+    await h.engine.tick();
+    const asked = (await h.getRun(run.id)).requests[0];
+    await h.engine.answer(asked.id, { text: '20' });
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, answer: asked.id, retry: freshOf(1) }]);
+    await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[2].continues?.request, r.history[2].retry], [asked.id, { kind: 'fresh', of: 1, resumed: false }]);
+    assert.equal(h.fsm.composed.at(-1)?.answer?.answer.text, '20', 'the fresh attempt carries the answer');
+  });
+
+  test('U4.2, F1.P, F5.S: handled errors, a decline, an error outside a step, a bad point, a failed kill, a live session, a spent budget and ended runs never resume', async () => {
+    let h = await clocked();
+    let run = await line(h, { steps: [scriptStep('rescue', 'true')], edges: [edge('b', 'rescue', onError)] });
+    await h.finishAt(run.id, 1, 1);
+    await h.engine.tick();
+    assert.deepEqual([(await h.getRun(run.id)).status, (await h.getRun(run.id)).history[2].stepId], ['running', 'rescue']);
+
+    h = await clocked();
+    run = await h.start(await h.addWorkflow([agentStep('a')], []));
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'ASK: Go?');
+    await h.engine.tick();
+    const declined = (await h.getRun(run.id)).requests[0].id;
+    await quiet(() => h.engine.decline(declined));
+    assert.equal((await h.getRun(run.id)).resumePoint, null);
+    await rejectsWithStatus(h.engine.resume(run.id), 409);
+
+    h = await clocked();
+    run = await line(h);
+    h.answer(`${run.id}/2`, { model: 'opus' }, (a) => { a.runner.effort = 'max'; });
+    await h.finishAt(run.id, 1, 0, 'B.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.match(r.error ?? '', /does not fit its request/);
+    assert.equal(r.resumePoint, null);
+    await assert.rejects(h.engine.resume(run.id), /cannot resume this failed run: its failure is not safe to resume: broker gave step "C"/);
+
+    h = await clocked({ maxStepsPerRun: 2 });
+    run = await line(h);
+    await h.finishAt(run.id, 1, 1);
+    await quiet(() => h.engine.tick());
+    const failed = await h.getRun(run.id);
+    await assert.rejects(h.engine.resume(run.id), /cannot resume this failed run: it has used its 2 steps/);
+    h.config.maxStepsPerRun = 30;
+    h.executor.sessions.add(run.id);
+    await assert.rejects(h.engine.resume(run.id), /its session is still alive/);
+    h.executor.sessions.delete(run.id);
+    const bad = structuredClone(failed);
+    bad.resumePoint!.pending[0].stepId = 'gone';
+    await h.store.runs.put(bad);
+    await assert.rejects(h.engine.resume(run.id), /its saved recovery point queues step "gone"/);
+    assert.deepEqual(await h.getRun(run.id), bad, 'a refusal changes nothing');
+    await h.store.runs.put(failed);
+    await resumed(h, run.id);
+
+    h = await clocked();
+    run = await line(h);
+    h.executor.killSession = async () => { throw new Error('tmux is gone'); };
+    await h.finishAt(run.id, 1, 1);
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.error, r.resumePoint], ["step exited 1 (could not kill the run's session: tmux is gone)", null]);
+    await rejectsWithStatus(h.engine.resume(run.id), 409);
+
+    h = await clocked({ maxStepsPerRun: 1 });
+    run = await line(h);
+    assert.deepEqual([(await h.getRun(run.id)).error, (await h.getRun(run.id)).resumePoint], ['step limit reached', null]);
+    h = await clocked();
+    run = await line(h);
+    await h.engine.cancel(run.id);
+    await assert.rejects(h.engine.resume(run.id), /cannot resume a cancelled run/);
+    const done = await h.start(await h.addWorkflow([scriptStep('only', 'true')], []));
+    await h.engine.tick();
+    await h.finishCurrent(done.id, 0);
+    await h.engine.tick();
+    await assert.rejects(h.engine.resume(done.id), /cannot resume a done run/);
+  });
+
+  test('U4.3, F2.T, F2.W, F3.W, F4.D, F5.T, F6.C: siblings of a failure apply once, the point keeps each, and a reloaded Resume restores them for the next tick', async () => {
+    const h = await clocked({ maxParallel: 5 });
+    const run = await branches(h, ['e', 'f', 'l', 'k', 'q', 'w', 'u'], { codex: ['w'] });
+    await h.finishAt(run.id, 1, 0, 'Early.');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => x.stepId), ['split', 'e', 'f', 'l', 'k', 'q', 'w']);
+
+    h.advance(60_000);
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await h.finishAt(run.id, 3, 0, 'Late.');
+    await h.finishAt(run.id, 5, 0, 'Pick.\nASK: Which one?');
+    h.codex.failure = { kind: 'capacity', message: capacityMessage };
+    await h.finishAt(run.id, 6, 1);
+    const { logged } = await capture(() => h.engine.tick());
+    h.codex.failure = undefined;
+    r = await h.getRun(run.id);
+    const [question] = r.requests;
+    assert.deepEqual([r.status, r.error, r.pending, r.joins, question.status], ['failed', 'step exited 1', [], {}, 'cancelled']);
+    assert.deepEqual([r.history[4].status, r.history[4].error], ['failed', 'run failed: step exited 1'], 'k was stopped');
+    assert.deepEqual(logged, [`[engine] run ${run.id}: run failed: step exited 1; marked 1 running step(s) failed`]);
+    assert.deepEqual(h.notified, [], 'a question closed in the same tick is never announced');
+    const point = {
+      pending: [
+        { stepId: 'f', from: 0, retry: freshOf(2) },
+        { stepId: 'k', from: 0, retry: freshOf(4) },
+        { stepId: 'u', from: 0 },
+        { stepId: 'w', from: 0, retry: { stepIndex: 6, attempt: 1, maxAttempts: 3, notBefore: h.iso(30_000) } },
+      ],
+      joins: { join: { 'e->join:always': 1, 'l->join:always': 3 } },
+      reopen: [question.id],
+    };
+    assert.deepEqual(r.resumePoint, point);
+
+    const launches = h.executor.steps.length;
+    const restarted = createEngine(h.deps);
+    r = await resumed(h, run.id, restarted);
+    assert.deepEqual([r.pending, r.joins], [point.pending, point.joins]);
+    const reissued = r.requests[1];
+    assert.deepEqual([r.requests.length, reissued.status, reissued.title, reissued.stepIndex, reissued.answer, reissued.purpose], [2, 'open', question.title, 5, undefined, undefined]);
+    assert.notEqual(reissued.id, question.id);
+    assert.deepEqual([r.history[5].asked, r.requests[0].status], [reissued.id, 'cancelled']);
+    assert.equal(h.executor.steps.length, launches, 'nothing launches before a tick');
+    await assert.rejects(restarted.answer(question.id, { text: 'old' }), /is cancelled/);
+
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(7).map((x) => [x.stepId, x.retry, x.from]), [
+      ['f', { kind: 'fresh', of: 2, resumed: false }, 0], ['k', { kind: 'fresh', of: 4, resumed: false }, 0], ['u', undefined, 0],
+    ]);
+    assert.deepEqual([r.status, r.pending.map((p) => p.stepId)], ['running', ['w']], 'the delayed retry keeps the run running');
+    h.advance(30_000);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[10].stepId, capacityLink(r.history[10].retry)?.of], ['w', 6]);
+    for (const index of [7, 8, 9, 10]) await h.finishAt(run.id, index, 0, `${r.history[index].stepName} done.`);
+    await restarted.answer(reissued.id, { text: 'the first' });
+    await restarted.tick();
+    await h.finishAt(run.id, 11, 0, 'Q done.');
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.filter((x) => x.stepId === 'q').map((x) => [x.index, x.continues?.request]), [[5, undefined], [11, reissued.id]], 'the asking step never runs again');
+    const joins = r.history.filter((x) => x.stepId === 'join');
+    assert.equal(joins.length, 1, 'the join fires once');
+    assert.deepEqual(joins[0].joined, [1, 7, 3, 8, 11, 10, 9]);
+    const message = await readFile(path.join(h.store.artifactsDir(run.id), joins[0].messageArtifact!), 'utf8');
+    assert.deepEqual(message.split('\n').filter((l) => l.startsWith('## ')), [
+      '## E (#1, outcome none)', '## F (#7, outcome none)', '## L (#3, outcome none)', '## K (#8, outcome none)',
+      '## Q (#11, outcome none)', '## W (#10, outcome none)', '## U (#9, outcome none)',
+    ]);
+    assert.equal(r.history.at(-1)?.stepId, 'solve');
+  });
+
+  test('F1.T: the first failure in history order names the run, whatever its siblings did later', async () => {
+    const h = await clocked();
+    const run = await branches(h, ['a', 'b', 'c'], { join: false });
+    await h.finishAt(run.id, 3, 0, 'C.');
+    await h.finishAt(run.id, 2, 2, 'B broke.');
+    await h.finishAt(run.id, 1, 3, 'A broke.');
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.equal(r.error, 'step exited 3');
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }]);
+  });
+
+  test('F1.C: Rails dies before it saves the failure; the restart reads the exits again and saves the point', async () => {
+    const h = await clocked();
+    const run = await branches(h, ['a', 'b'], { join: false });
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('rails died'); };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint, r.history.map((x) => x.status)], ['running', undefined, ['succeeded', 'running', 'running']]);
+    await quiet(() => createEngine(h.deps).tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.history[2].error], ['failed', 'step exited 1', 'session ended before the step wrote an exit code']);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }]);
+  });
+
+  test('F1.W: a failure and a Cancel take the lock in turn; each order ends in one terminal state', async () => {
+    for (const first of ['failure', 'cancel'] as const) {
+      const h = await clocked();
+      const run = await branches(h, ['a', 'b'], { join: false });
+      await h.finishAt(run.id, 1, 1, 'Broke.');
+      const hold = holdKill(h);
+      const winner = first === 'failure' ? quiet(() => h.engine.tick()) : h.engine.cancel(run.id);
+      await hold.entered;
+      const loser = first === 'failure' ? h.engine.cancel(run.id) : quiet(() => h.engine.tick());
+      hold.release();
+      const [won, lost] = await Promise.allSettled([winner, loser]);
+      assert.equal(won.status, 'fulfilled', first);
+      const r = await h.getRun(run.id);
+      if (first === 'failure') {
+        assert.equal(lost.status === 'rejected' && (lost.reason as EngineError).status, 409);
+        assert.deepEqual([r.status, r.resumePoint?.pending.length], ['failed', 2]);
+      } else {
+        assert.deepEqual([r.status, r.resumePoint, r.history[1].status, r.history[1].exitCode], ['cancelled', undefined, 'failed', undefined]);
+        await assert.rejects(h.engine.resume(run.id), /cannot resume a cancelled run/);
+      }
+    }
+  });
+
+  test('F2.P, F2.S: a paused run keeps its queue through a failure; Cancel cannot take it; workflow edits never retarget it', async () => {
+    const h = await clocked({ maxParallel: 2 });
+    const run = await branches(h, ['a', 'b', 'c'], { join: false });
+    await h.engine.pause(run.id);
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.pauseRequested], ['failed', false]);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }, { stepId: 'c', from: 0 }]);
+    await rejectsWithStatus(h.engine.cancel(run.id), 409);
+
+    const saved = await h.store.workflows.get(r.workflowId);
+    await h.store.workflows.put({ ...saved!, steps: saved!.steps.map((s) => ({ ...s, dispatch: 'edited' })), version: 2 });
+    r = await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(3).map((x) => x.stepId), ['a', 'b']);
+    assert.ok(h.fsm.composed.slice(-2).every((c) => c.step.dispatch.startsWith(`do ${c.step.id}\n`)), 'the snapshot dispatch, with the retry note');
+  });
+
+  test('F2.C: a lookup saved before a crash is kept by the point and sent first, unchanged, after Resume', async () => {
+    const h = await clocked();
+    const wf = await h.addWorkflow([gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split');
+    const run = await h.start(wf);
+    let saved: Run | undefined;
+    h.broker.afterDecide = (request) => {
+      if (request.key !== `${run.id}/2`) return;
+      saved = structuredClone(h.store.runs.items.get(run.id));
+      h.broker.afterDecide = undefined;
+      throw new Error('connection reset');
+    };
+    await quiet(() => h.engine.tick());
+    assert.ok(saved?.pending[0]?.selection?.kind === 'asking');
+    const reserved = saved.pending[0].selection.request;
+    h.store.runs.items.set(run.id, saved);
+    h.executor.sessions.add(run.id);
+
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, selection: { kind: 'asking', request: reserved } }]);
+    await resumed(h, run.id, restarted);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.slice(-2).map((q) => q.key), [reserved.key, `${run.id}/3`], 'the saved lookup goes first, then the fresh attempt');
+    assert.deepEqual(r.history.slice(2).map((x) => [x.index, x.stepId]), [[2, 'b'], [3, 'a']]);
+    assert.deepEqual(r.history[2].runner?.model, reserved.model);
+  });
+
+  test('F3.C, F3.D, F5.W: a complete join restores once; a lost tick rewrites its file at the same index; a second Resume restores nothing', async () => {
+    const h = await clocked();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), agentStep('c'), gateway('join', 'join'), agentStep('solve')],
+      [edge('split', 'a'), edge('split', 'b'), edge('split', 'c'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'Idea A.');
+    await h.finishAt(run.id, 2, 0, 'Idea B.');
+    await h.finishAt(run.id, 3, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint, { pending: [{ stepId: 'c', from: 0, retry: freshOf(3) }, { stepId: 'join', from: 2, joined: [1, 2] }], joins: {}, reopen: [] });
+    const failedAt = r.updatedAt;
+
+    const [first, second] = await Promise.allSettled([h.engine.resume(run.id, { expectedUpdatedAt: failedAt }), h.engine.resume(run.id, { expectedUpdatedAt: failedAt })]);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.status === 'rejected' && (second.reason as EngineError).status, 409);
+    assert.equal((await h.engine.resume(run.id)).status, 'running', 'a bodyless Resume of a running run does nothing');
+    r = await h.getRun(run.id);
+    assert.equal(r.pending.filter((p) => p.stepId === 'join').length, 1);
+
+    const before = structuredClone(h.store.runs.items.get(run.id)!);
+    await h.engine.tick();
+    h.store.runs.items.set(run.id, before);
+    const file = path.join(h.store.artifactsDir(run.id), '5-join.md');
+    await writeFile(file, 'stale');
+    await createEngine(h.deps).tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.filter((x) => x.stepId === 'join').map((x) => [x.index, x.joined]), [[5, [1, 2]]]);
+    assert.equal(await readFile(file, 'utf8'), '## A (#1, outcome none)\n\nIdea A.\n\n## B (#2, outcome none)\n\nIdea B.\n');
+  });
+
+  test('F3.S: a join visited again restores only the arrivals of its current visit', async () => {
+    const h = await clocked();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('check'), scriptStep('finish', 'true')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'check'), edge('check', 'split', on('again')), edge('check', 'finish', on('done'))],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'A1.');
+    await h.finishAt(run.id, 2, 0, 'B1.');
+    await h.engine.tick();
+    await h.finishAt(run.id, 4, 0, 'OUTCOME: again');
+    await h.engine.tick();
+    await h.finishAt(run.id, 6, 0, 'A2.');
+    await h.finishAt(run.id, 7, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint?.joins, { join: { 'a->join:always': 6 } });
+    await resumed(h, run.id);
+    await h.engine.tick();
+    await h.finishAt(run.id, 8, 0, 'B2.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history.filter((x) => x.stepId === 'join').map((x) => x.joined), [[1, 2], [6, 8]]);
+  });
+
+  test('F3.T: in both completion orders the join keeps edge order, with edges named like Object properties, across a reload', async () => {
+    for (const late of ['x', 'y'] as const) {
+      const h = await clocked();
+      const wf = await h.addWorkflow(
+        [gateway('split', 'split'), agentStep('x'), agentStep('y'), gateway('j', 'join'), scriptStep('after', 'true')],
+        [edge('split', 'x'), edge('split', 'y'), { ...edge('x', 'j'), id: '__proto__' }, { ...edge('y', 'j'), id: 'constructor' }, edge('j', 'after')],
+        'split',
+      );
+      const run = await h.start(wf);
+      await h.engine.tick();
+      const [ok, broke] = late === 'x' ? [2, 1] : [1, 2];
+      await h.finishAt(run.id, ok, 0, `${ok === 1 ? 'X' : 'Y'} ok.`);
+      await h.engine.tick();
+      await h.finishAt(run.id, broke, 1, 'Broke.');
+      await quiet(() => h.engine.tick());
+      const saved = JSON.parse(JSON.stringify(await h.getRun(run.id))) as Run;
+      h.store.runs.items.set(run.id, saved);
+      const arrival = late === 'x' ? 'constructor' : '__proto__';
+      assert.ok(Object.hasOwn(saved.resumePoint!.joins.j, arrival), `${late}: ${arrival} is an own key`);
+      assert.equal(saved.resumePoint!.joins.j[arrival], ok);
+      await resumed(h, run.id, createEngine(h.deps));
+      await h.engine.tick();
+      await h.finishAt(run.id, 3, 0, 'Again ok.');
+      await h.engine.tick();
+      const r = await h.getRun(run.id);
+      const join = r.history.find((x) => x.stepId === 'j')!;
+      assert.deepEqual(join.joined, late === 'x' ? [3, 2] : [1, 3], late);
+      const message = await readFile(path.join(h.store.artifactsDir(run.id), join.messageArtifact!), 'utf8');
+      assert.deepEqual(message.split('\n').filter((l) => l.startsWith('## ')).map((l) => l.slice(3, 4)), ['X', 'Y'], late);
+    }
+  });
+
+  test('F4.C, F5.C: Rails dies while it saves a Resume; the run stays failed with its point, and the next Resume issues one set of new IDs', async () => {
+    const h = await clocked();
+    const run = await branches(h, ['a', 'b'], { join: false });
+    await h.finishAt(run.id, 1, 0, 'ASK: Go?');
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    const failed = await h.getRun(run.id);
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('rails died'); };
+    await assert.rejects(h.engine.resume(run.id), /rails died/);
+    assert.deepEqual(await h.getRun(run.id), failed, 'the old failed file, never a half restored one');
+    const writes: Run[] = [];
+    h.store.runs.put = async (saved: Run) => { writes.push(structuredClone(saved)); return put(saved); };
+    const r = await resumed(h, run.id, createEngine(h.deps));
+    h.store.runs.put = put;
+    assert.deepEqual(writes.map((w) => [w.status, w.resumePoint, w.requests.length, w.pending.length]), [['running', undefined, 2, 1]]);
+    assert.deepEqual(r.requests.map((q) => q.status), ['cancelled', 'open']);
+    assert.equal(r.history[1].asked, r.requests[1].id);
+  });
+
+  test('F4.P, F1.D: a second failure reopens only the questions it closed; questions an earlier failure closed stay closed', async () => {
+    const h = await clocked();
+    const run = await branches(h, ['a', 'b'], { join: false });
+    await h.finishAt(run.id, 1, 0, 'ASK: Go?');
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await resumed(h, run.id);
+    const [first, second] = r.requests;
+    await h.engine.tick();
+    await h.finishAt(run.id, 3, 1, 'Broke again.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint, { pending: [{ stepId: 'b', from: 0, retry: freshOf(3) }], joins: {}, reopen: [second.id] });
+    r = await resumed(h, run.id);
+    assert.deepEqual(r.requests.map((q) => [q.id === first.id, q.id === second.id, q.status]), [[true, false, 'cancelled'], [false, true, 'cancelled'], [false, false, 'open']]);
+  });
+
+  test('F4.T, F4.D: an ordinary and a quota question restore apart; a script that asked never runs again; each answer acts as before', async () => {
+    const h = await clocked({ quotaAskAfterMs: 0, onRequest: 'notify' });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('s', 'ask'), agentStep('b'), scriptStep('c', 'exit 1')],
+      [edge('split', 's'), edge('split', 'b'), edge('split', 'c')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'ASK: {"title":"Size?","options":["10","20"]}');
+    h.claude.failure = { kind: 'usage_limit', message: usageMessage, resetAt: h.iso(3_600_000) };
+    await h.finishAt(run.id, 2, 1);
+    await h.finishAt(run.id, 3, 1);
+    await quiet(() => h.engine.tick());
+    h.claude.failure = undefined;
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.requests.map((q) => [q.stepIndex, q.purpose, q.status]), [[1, undefined, 'cancelled'], [2, 'quota', 'cancelled']]);
+    const scripts = h.scripts.calls.length;
+    r = await resumed(h, run.id);
+    const [plain, quota] = r.requests.slice(2);
+    assert.deepEqual([plain.stepIndex, plain.purpose, plain.options, plain.title], [1, undefined, ['10', '20'], 'Size?']);
+    assert.deepEqual([quota.stepIndex, quota.purpose, quota.options, quota.title], [2, 'quota', ['Wait', 'Switch now', 'Stop'], r.requests[1].title]);
+    assert.deepEqual(h.notified.map((n) => [n.env.WF_REQUEST_ID, n.stored?.status]), [[plain.id, 'running'], [quota.id, 'running']], 'announced once each, after the save');
+    await h.engine.answer(quota.id, { option: 'Switch now', text: '' });
+    await h.engine.answer(plain.id, { option: '20', text: '' });
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, p.retry, p.answer]), [
+      ['c', freshOf(3), undefined], ['b', freshOf(2), undefined], ['s', undefined, plain.id],
+    ]);
+    await h.engine.tick();
+    assert.equal(h.scripts.calls.length, scripts + 2, 'c and the continuation of s run; s itself never runs again');
+  });
+
+  function heldInbox(h: Clocked) {
+    const inbox = { published: [] as string[], withdrawn: [] as string[][], messages: [] as Awaited<ReturnType<ReviewInbox['read']>>, hold: undefined as Promise<void> | undefined, entered: () => {} };
+    const reviews: ReviewInbox = {
+      async publish(_run, request) {
+        inbox.published.push(request.id);
+        inbox.entered();
+        await inbox.hold;
+        return { threadId: 'thread', messageId: `ask-${request.id}` };
+      },
+      async read() { return inbox.messages; },
+      async withdraw(_request, keys) { inbox.withdrawn.push(keys); },
+      async url() { return 'http://localhost:9999/#thread=thread'; },
+    };
+    h.engine = createEngine({ ...h.deps, reviews });
+    return inbox;
+  }
+
+  test('F4.W, F4.S: a publication in flight lands on the old ID only; a reply on the old thread never answers the new question', async () => {
+    const h = await clocked();
+    const inbox = heldInbox(h);
+    const run = await branches(h, ['a', 'b'], { join: false });
+    await h.finishAt(run.id, 1, 0, 'ASK: {"title":"Go?","options":["yes","no"]}');
+    await h.engine.tick();
+    const old = (await h.getRun(run.id)).requests[0];
+
+    let release!: () => void;
+    inbox.hold = new Promise((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { inbox.entered = resolve; });
+    const sync = h.engine.syncReviews();
+    await entered;
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    let r = await resumed(h, run.id);
+    const fresh = r.requests[1];
+    release();
+    await sync;
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].review?.messageId, r.requests[0].status], [`ask-${old.id}`, 'cancelled']);
+    assert.deepEqual([fresh.review, r.requests[1].review], [{}, {}], 'no thread existed when it was asked again, and the old delivery never reaches it');
+
+    inbox.hold = undefined;
+    inbox.messages = [
+      { id: `ask-${old.id}`, author: { kind: 'agent' }, reply_to: null, body: '', questions: [{ state: 'sent', kind: 'single', key: 'q1', choices: [{ label: 'yes' }, { label: 'no' }], answer: { selected: ['yes'] }, sent_reply_id: 'reply-old' }] },
+      { id: 'reply-old', author: { kind: 'person' }, reply_to: `ask-${old.id}`, body: 'yes' },
+    ];
+    await h.engine.syncReviews();
+    r = await h.getRun(run.id);
+    assert.deepEqual(inbox.published, [old.id, fresh.id]);
+    assert.deepEqual([r.requests[0].status, r.requests[1].status, r.requests[1].review?.messageId], ['cancelled', 'open', `ask-${fresh.id}`]);
+    assert.deepEqual(r.pending.map((p) => p.stepId), ['b'], 'no continuation was queued');
+  });
+
+  test('F5.L: an older Claude failure is classified from its own log on Resume only, without a new report', async () => {
+    const h = await clocked();
+    const realClaude = createHarnessAdapters().get('claude');
+    const run = await line(h);
+    h.advance(4 * 60_000);
+    const resetsAt = Math.floor((START + 3_600_000) / 1000);
+    await writeFile(path.join(h.store.stepDir(run.id, 1), 'log.txt'), claudeLog('b-session', { limit: { resetsAt } }));
+    await h.finishAt(run.id, 1, 1);
+    await quiet(() => h.engine.tick());
+    const older = await h.getRun(run.id);
+    delete older.resumePoint;
+    assert.equal(older.history[1].failure, undefined);
+    await h.store.runs.put(older);
+    h.claude.readFailure = realClaude.readFailure!;
+    assert.deepEqual(await h.getRun(run.id), older, 'reading the run classifies nothing');
+    const reports = h.broker.reports.length;
+
+    const r = await resumed(h, run.id);
+    assert.deepEqual(r.history[1].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: new Date(resetsAt * 1000).toISOString() });
+    assert.deepEqual([r.history[1].error, r.history[1].report, r.current.vars.tries], [older.history[1].error, older.history[1].report, '1']);
+    assert.deepEqual(r.pending, [{ stepId: 'b', from: 0, retry: freshOf(1) }]);
+    assert.equal(h.broker.reports.length, reports, 'the old attempt is not reported again');
+    await h.engine.tick();
+    const lookup = h.broker.requests.at(-1)!;
+    assert.deepEqual([lookup.blocked?.map((b) => b.account), (await h.getRun(run.id)).history[2].runner?.account], [['claude-work'], 'claude-personal']);
+  });
+
+  test('F6.W, F6.S, F6.P: Resume checks the version it was given inside the lock; an older one changes nothing', async () => {
+    const h = await clocked();
+    const run = await line(h);
+    await h.engine.pause(run.id);
+    const shownPaused = (await h.getRun(run.id)).updatedAt;
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    const hold = holdKill(h);
+    const failing = quiet(() => h.engine.tick());
+    await hold.entered;
+    const resume = h.engine.resume(run.id, { expectedUpdatedAt: shownPaused });
+    hold.release();
+    await failing;
+    await rejectsWithStatus(resume, 409);
+    const failed = await h.getRun(run.id);
+    assert.equal(failed.status, 'failed');
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: shownPaused }), /changed since the version you saw/);
+    assert.deepEqual(await h.getRun(run.id), failed, 'nothing changed');
+    await resumed(h, run.id);
+  });
+
+  test('F6.D, F6.T: a duplicate confirmation conflicts even after the next attempt fails at once; saves in one millisecond are new versions', async () => {
+    const h = await clocked();
+    const run = await line(h);
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    const shown = (await h.getRun(run.id)).updatedAt;
+    h.broker.answers.set(`${run.id}/2`, { kind: 'none', reason: 'no room' });
+    const back = await h.engine.resume(run.id, { expectedUpdatedAt: shown });
+    await quiet(() => h.engine.tick());
+    const again = await h.getRun(run.id);
+    assert.deepEqual([again.status, again.error, again.resumePoint?.pending], ['failed', 'no runner: no room', [{ stepId: 'b', from: 0, retry: freshOf(2) }]]);
+    assert.ok(Date.parse(shown) < Date.parse(back.updatedAt) && Date.parse(back.updatedAt) < Date.parse(again.updatedAt), `${shown} < ${back.updatedAt} < ${again.updatedAt}`);
+    assert.equal(Date.parse(back.updatedAt) - Date.parse(shown), 1, 'one millisecond past the last version');
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: shown }), /changed since the version you saw/);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: back.updatedAt }), /changed since the version you saw/);
+    assert.deepEqual(await h.getRun(run.id), again);
+    await h.engine.resume(run.id, { expectedUpdatedAt: again.updatedAt });
   });
 });

@@ -12,9 +12,9 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { isQuotaStop } from '../shared/recovery';
+import { isQuotaStop, resumePlan } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Ask, PendingStep, Prompt, Request, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, Ask, PendingStep, Prompt, Request, ResumePoint, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
@@ -40,7 +40,7 @@ import type {
   Transition,
 } from './interfaces';
 import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, quotaAsk, raiseRequest, type Continuation } from './requests';
-import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, stepForRetry } from './retries';
+import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, restartEntry, stepForRetry } from './retries';
 
 export interface EngineDeps {
   store: Store;
@@ -235,7 +235,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   async function save(run: Run): Promise<void> {
-    run.updatedAt = nowIso();
+    const before = Date.parse(run.updatedAt);
+    run.updatedAt = now() > before ? nowIso() : new Date(before + 1).toISOString();
     await store.runs.put(run);
   }
 
@@ -422,12 +423,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /**
    * Fails the run at once, as cancel does with another reason: the session is killed, every running
    * record fails with `run failed: <reason>`, every open request is cancelled, pending entries and
-   * join arrivals are dropped. One log line says why, how many running records were marked failed
-   * and, when the session could not be killed, that their processes may still run.
+   * join arrivals are dropped. `point` is what Resume may restore (pointOf, taken before this cleanup);
+   * without one, or when the session could not be killed, the run saves null: it is not resumable.
+   * One log line says why, how many running records were marked failed and, when the session could not
+   * be killed, that their processes may still run.
    */
-  async function failRun(run: Run, reason: string): Promise<void> {
+  async function failRun(run: Run, reason: string, point?: ResumePoint): Promise<void> {
+    fatal.delete(run);
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    run.resumePoint = point !== undefined && killError === undefined ? point : null;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
@@ -595,11 +600,35 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   /**
    * Applies `rec`'s transition: next queues its targets (arrive), done ends only the branch, fail
-   * fails the run with `failReason`, or the transition's own reason.
+   * fails the run with `failReason`, or the transition's own reason (failAt).
    */
   async function follow(run: Run, rec: StepRecord, t: Transition, failReason?: string): Promise<void> {
     if (t.kind === 'next') arrive(run, rec, t.targets);
-    else if (t.kind === 'fail') await failRun(run, failReason ?? t.reason);
+    else if (t.kind === 'fail') await failAt(run, rec, failReason ?? t.reason);
+  }
+
+  const fatal = new WeakMap<Run, { reason: string; sources: StepRecord[] }>();
+
+  async function failAt(run: Run, rec: StepRecord, reason: string): Promise<void> {
+    if (rec.kind !== 'agent' && rec.kind !== 'script') return failRun(run, reason);
+    const found = fatal.get(run);
+    if (found) found.sources.push(rec);
+    else fatal.set(run, { reason, sources: [rec] });
+  }
+
+  async function failAtPoint(run: Run): Promise<void> {
+    const found = fatal.get(run);
+    if (found === undefined || TERMINAL.has(run.status)) return;
+    await failRun(run, found.reason, pointOf(run, found.sources));
+  }
+
+  function pointOf(run: Run, sources: StepRecord[]): ResumePoint {
+    const again = [...new Set([...sources, ...running(run)])].sort((a, b) => a.index - b.index);
+    return structuredClone({
+      pending: [...again.map((rec) => restartEntry(rec, 'fresh')), ...run.pending],
+      joins: run.joins,
+      reopen: run.requests.filter((request) => request.status === 'open').map((request) => request.id),
+    });
   }
 
   /**
@@ -864,7 +893,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.finishedAt = nowIso();
       rec.error = `could not start step: ${errorText(err)}`;
       await reportAttempt(run, rec, 'failed');
-      await failRun(run, rec.error);
+      await failAt(run, rec, rec.error);
     }
   }
 
@@ -907,6 +936,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await afterStep(run, rec);
     }
     const dispatched = await dispatchPending(run);
+    await failAtPoint(run);
     const settled = await settle(run);
     return finished.length > 0 || dispatched || settled;
   }
@@ -945,7 +975,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   async function dispatchPending(run: Run): Promise<boolean> {
     const tried = new Set<PendingStep>();
-    const open = () => !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < config.maxParallel;
+    const open = () => !TERMINAL.has(run.status) && !fatal.has(run) && !run.pauseRequested && running(run).length < config.maxParallel;
     const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
     if (reserved && open()) {
       tried.add(reserved);
@@ -1151,10 +1181,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  function resume(runId: string): Promise<Run> {
+  function resume(runId: string, opts: { expectedUpdatedAt?: string } = {}): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      if (opts.expectedUpdatedAt !== undefined && opts.expectedUpdatedAt !== run.updatedAt) {
+        throw new EngineError(409, `run ${runId} changed since the version you saw (${opts.expectedUpdatedAt}, now ${run.updatedAt}): look at it again`);
+      }
       await finishStop(run);
+      if (run.status === 'failed') return recover(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
       if (run.status === 'running' && !run.pauseRequested) return run;
@@ -1163,6 +1197,52 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await save(run);
       return run;
     });
+  }
+
+  async function recover(run: Run): Promise<Run> {
+    const refuse = (why: string) => new EngineError(409, `cannot resume this failed run: ${why}`);
+    const plan = resumePlan(run);
+    if (!plan.ok) throw refuse(plan.reason);
+    if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
+    if (await executor.isSessionAlive(run.id)) throw refuse('its session is still alive, so a step may still run');
+    let { pending } = plan;
+    let question: Ask | undefined;
+    const tail = run.history.at(-1)!;
+    const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
+    if (limit) {
+      tail.failure = limit;
+      const next = planRetry(run, tail, config, now());
+      if (next.kind === 'ask') [pending, question] = [[], quotaAsk(tail, next.workedMs)];
+      else if (next.kind === 'queue') pending = [next.entry];
+    }
+    const before = run.requests.length;
+    for (const id of plan.reopen) await reissue(run, id);
+    if (question) await raise(run, tail, question, 'quota');
+    run.pending = pending;
+    run.joins = plan.joins;
+    run.pauseRequested = false;
+    run.status = pending.length > 0 ? 'running' : 'waiting';
+    delete run.error;
+    delete run.resumePoint;
+    await save(run);
+    for (const request of run.requests.slice(before)) announce(run, request);
+    return run;
+  }
+
+  async function unclassifiedLimit(run: Run, rec: StepRecord): Promise<StepRecord['failure']> {
+    if (rec.failure !== undefined || rec.exitCode === undefined || rec.exitCode === 0 || rec.exitCode === LOST_SESSION_EXIT_CODE) return undefined;
+    try {
+      const failure = await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
+      return failure?.kind === 'usage_limit' ? failure : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function reissue(run: Run, id: string): Promise<void> {
+    const { title, options, questions, document, to, purpose, stepIndex } = run.requests.find((r) => r.id === id)!;
+    const ask: Ask = { title, options: [...options], to, ...(questions ? { questions: structuredClone(questions) } : {}), ...(document !== undefined ? { document } : {}) };
+    await raise(run, run.history[stepIndex], ask, purpose);
   }
 
   function cancel(runId: string): Promise<Run> {
