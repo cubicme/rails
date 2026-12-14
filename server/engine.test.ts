@@ -24,7 +24,7 @@ after(async () => {
 });
 
 async function harness(
-  opts: { maxStepsPerRun?: number; maxParallel?: number; onRequest?: string; now?: () => number; personal?: boolean } = {},
+  opts: { maxStepsPerRun?: number; maxParallel?: number; onRequest?: string; now?: () => number; personal?: boolean; quotaAskAfterMs?: number } = {},
 ) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'engine-test-'));
   roots.push(root);
@@ -42,6 +42,7 @@ async function harness(
     broker: { url: 'http://127.0.0.1:3002/broker' },
     maxStepsPerRun: opts.maxStepsPerRun ?? 30,
     maxParallel: opts.maxParallel ?? 4,
+    quotaAskAfterMs: opts.quotaAskAfterMs ?? 600_000,
     ...(opts.onRequest !== undefined ? { onRequest: opts.onRequest } : {}),
   };
   /** onRequest calls, with the run as stored at the moment of the call. */

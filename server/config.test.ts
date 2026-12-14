@@ -33,7 +33,7 @@ function problems(raw: unknown): string {
 describe('loadConfig', () => {
   it('loads the shipped config.json', () => {
     const config = loadConfig(fileURLToPath(new URL('../config.json', import.meta.url)));
-    assert.deepEqual(config, { plannotatorInbox: true, port: 3001, tickMs: 2000, maxStepsPerRun: 200, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
+    assert.deepEqual(config, { plannotatorInbox: true, port: 3001, tickMs: 2000, maxStepsPerRun: 200, maxParallel: 4, quotaAskAfterMs: 600000, broker: { url: 'http://127.0.0.1:3002/broker' } });
   });
 
   it('config.json with agents or fallback is refused with a pointer to broker.json', () => {
@@ -126,9 +126,23 @@ describe('loadConfig', () => {
     assert.match(problems({ ...valid(), onRequest: 3 }), /onRequest must be a non-empty string when given/);
   });
 
-  it('defaults port, tickMs, maxStepsPerRun, maxParallel and the broker', () => {
+  it('defaults port, tickMs, maxStepsPerRun, maxParallel, quotaAskAfterMs and the broker', () => {
     const config = loadConfig(write({}));
-    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, broker: { url: 'http://127.0.0.1:3002/broker' } });
+    assert.deepEqual(config, { port: 3001, tickMs: 2000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600000, broker: { url: 'http://127.0.0.1:3002/broker' } });
+  });
+
+  it('Q1.L, Q1.D: an omitted quotaAskAfterMs is ten minutes; an explicit value, zero included, is kept on every load', () => {
+    assert.equal(loadConfig(write(valid())).quotaAskAfterMs, 600_000);
+    const zero = write({ ...valid(), quotaAskAfterMs: 0 });
+    assert.equal(loadConfig(zero).quotaAskAfterMs, 0);
+    assert.equal(loadConfig(zero).quotaAskAfterMs, 0, 'a reload keeps zero, which always asks');
+    assert.equal(loadConfig(write({ ...valid(), quotaAskAfterMs: 1 })).quotaAskAfterMs, 1);
+  });
+
+  it('Q1.C: an invalid quotaAskAfterMs stops startup with the rule it breaks', () => {
+    for (const bad of [-1, 1.5, '600000', null, true]) {
+      assert.match(problems({ ...valid(), quotaAskAfterMs: bad }), /quotaAskAfterMs must be an integer >= 0 \(got /, JSON.stringify(bad));
+    }
   });
 
   it('rejects port, tickMs and maxStepsPerRun out of range', () => {

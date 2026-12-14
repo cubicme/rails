@@ -414,6 +414,12 @@ export interface AppConfig {
   maxStepsPerRun: number;
   /** Steps of one run that may run at the same time. Pending entries wait their turn. Default 4. */
   maxParallel: number;
+  /**
+   * After a usage limit, a session that worked this long or longer in the run (the summed duration of its
+   * attempts, waits between them excluded) asks the owner to Wait, Switch now or Stop; a shorter one switches
+   * to a fresh attempt by itself. 0 always asks. Default 600000 (ten minutes).
+   */
+  quotaAskAfterMs: number;
   /** Where the model broker listens. Loopback only: rails never asks a broker on another machine. Default http://127.0.0.1:3002/broker. */
   broker: { url: string };
   /**

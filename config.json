@@ -4,5 +4,6 @@
   "maxStepsPerRun": 200,
   "plannotatorInbox": true,
   "maxParallel": 4,
+  "quotaAskAfterMs": 600000,
   "broker": { "url": "http://127.0.0.1:3002/broker" }
 }
