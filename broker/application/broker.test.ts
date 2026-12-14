@@ -341,6 +341,69 @@ test('the request is kept as asked, with only the fields the contract knows', as
   });
 });
 
+test('blocked accounts are kept with only their account and until, the time in UTC, and an account that left broker.json is fine', async () => {
+  const { store, broker } = setup();
+  const request = {
+    key: 'run-1/0',
+    model: 'opus',
+    blocked: [
+      { account: 'claude-work', until: '2026-11-02T13:45:00+04:00', why: 'session limit' },
+      { account: 'claude-retired', until: '2026-11-02T10:00:00Z' },
+    ],
+  } as unknown as RunnerRequest;
+
+  await broker.requestRunner(request);
+
+  assert.deepEqual(store.records[0].request, {
+    key: 'run-1/0',
+    model: 'opus',
+    blocked: [
+      { account: 'claude-work', until: '2026-11-02T09:45:00.000Z' },
+      { account: 'claude-retired', until: '2026-11-02T10:00:00.000Z' },
+    ],
+  });
+});
+
+test('malformed blocked accounts, a repeated one and blocked accounts with a pin are refused with every problem at once', async () => {
+  const { usage, store, broker } = setup();
+  const refused = async (blocked: unknown, extra: Partial<RunnerRequest> = {}) => {
+    let problems: string[] = [];
+    await assert.rejects(broker.requestRunner({ key: 'run-1/0', model: 'opus', ...extra, blocked } as RunnerRequest), (err: unknown) => {
+      assert.ok(err instanceof InvalidRequest);
+      problems = err.problems;
+      return true;
+    });
+    return problems;
+  };
+
+  assert.deepEqual(await refused('claude-work'), ['blocked must be a list of { account, until }']);
+  assert.deepEqual(
+    await refused([
+      'claude-work',
+      { account: ' ', until: '2026-11-02T10:00:00.000Z' },
+      { account: 'claude-work', until: 'tomorrow' },
+      { account: 'claude-personal', until: '2026-11-02T10:00:00' },
+      { account: 'chatgpt', until: '2026-02-30T10:00:00Z' },
+      { account: 'claude-work', until: '2026-11-02T11:00:00.000Z' },
+    ]),
+    [
+      'blocked[0] must be { account, until }',
+      'blocked[1].account must be a non-blank account id',
+      'blocked[2].until must be an ISO date and time, such as 2026-11-02T09:30:00.000Z',
+      'blocked[3].until must be an ISO date and time, such as 2026-11-02T09:30:00.000Z',
+      'blocked[4].until must be an ISO date and time, such as 2026-11-02T09:30:00.000Z',
+      'blocked lists account "claude-work" more than once',
+    ],
+  );
+  assert.deepEqual(
+    await refused([{ account: 'claude-personal', until: '2026-11-02T10:00:00.000Z' }], { pin: { harness: 'claude', account: 'claude-work' } }),
+    ['blocked accounts cannot go with a pin: a pinned attempt keeps its account'],
+  );
+
+  assert.equal(usage.reads, 0);
+  assert.equal(store.records.length, 0);
+});
+
 test('the catalog from the service never contains command templates, env values, emails or tokens', () => {
   const { config, broker } = setup();
 

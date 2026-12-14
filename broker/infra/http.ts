@@ -15,6 +15,7 @@
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response, Router } from 'express';
 import type { AccountAvailability, AttemptReport, RunnerRequest, TokenUsage, UsageWindow } from '../../shared/broker';
+import { ISO_HINT, isoTimeOf } from '../application/isoTime';
 import { InvalidRequest } from '../application/ports';
 import type { BrokerService } from '../application/ports';
 
@@ -110,9 +111,6 @@ type FailureKind = NonNullable<AttemptReport['failure']>['kind'];
 const FAILURE_KINDS: FailureKind[] = ['capacity', 'usage_limit', 'auth', 'other'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
-/** An ISO 8601 date and time with a zone, as `Date.toISOString()` writes it. */
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
-const ISO_HINT = 'an ISO date and time, such as 2026-11-02T09:30:00.000Z';
 
 function isObject(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -124,18 +122,6 @@ function oneOf<T extends string>(list: readonly T[], value: unknown): value is T
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
-
-/** An ISO time in `toISOString()` form, the one form the broker keeps; undefined when it is not one. */
-function isoTimeOf(value: unknown): string | undefined {
-  if (typeof value !== 'string' || !ISO_TIME.test(value) || !isCalendarDay(value)) return undefined;
-  const time = Date.parse(value);
-  return Number.isNaN(time) ? undefined : new Date(time).toISOString();
-}
-
-/** The day exists in its month. Date rolls 2026-02-30 over to March 2, so the day no longer matches. */
-function isCalendarDay(value: string): boolean {
-  return new Date(value.slice(0, 10)).getUTCDate() === Number(value.slice(8, 10));
 }
 
 function requireObjectBody(body: unknown): Json {

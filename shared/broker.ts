@@ -177,6 +177,12 @@ export interface RunnerRequest {
    * fixed, so a session can be resumed. The broker still refuses when that account is exhausted.
    */
   pin?: { harness: string; account: string };
+  /**
+   * Accounts that refused an earlier attempt of the step, each until an ISO time. The broker treats
+   * each as exhausted until then, whatever its usage says. Only without a pin. Each account at most
+   * once; an id that is no longer in broker.json matches nobody.
+   */
+  blocked?: { account: string; until: string }[];
 }
 
 export interface Runner {

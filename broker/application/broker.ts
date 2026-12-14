@@ -13,6 +13,7 @@ import { costLines } from '../domain/costs';
 import type { RunnerDecided } from '../domain/events';
 import { decideRunner } from '../domain/selection';
 import { modelArgs } from './commands';
+import { ISO_HINT, isoTimeOf } from './isoTime';
 import { InvalidRequest } from './ports';
 import type { AssignmentStore, BrokerService, Clock, Ids, UsageReader } from './ports';
 
@@ -148,7 +149,7 @@ function isKey(value: unknown): value is string {
 function problemsOf(request: unknown, config: BrokerConfig, catalog: Catalog): string[] {
   if (!isObject(request)) return ['the request must be an object'];
   const problems: string[] = [];
-  const { key, model, effort, personal, needs, pin } = request;
+  const { key, model, effort, personal, needs, pin, blocked } = request;
 
   if (!isKey(key)) problems.push('key must be a non-blank string');
 
@@ -178,6 +179,27 @@ function problemsOf(request: unknown, config: BrokerConfig, catalog: Catalog): s
       if (!config.accounts.some((a) => a.id === pin.account)) problems.push(`unknown pinned account ${JSON.stringify(pin.account)}`);
     }
   }
+
+  if (blocked !== undefined) problems.push(...blockedProblems(blocked, pin !== undefined));
+  return problems;
+}
+
+function blockedProblems(blocked: unknown, pinned: boolean): string[] {
+  if (!Array.isArray(blocked)) return ['blocked must be a list of { account, until }'];
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  blocked.forEach((entry: unknown, i) => {
+    if (!isObject(entry)) {
+      problems.push(`blocked[${i}] must be { account, until }`);
+      return;
+    }
+    const { account, until } = entry;
+    if (!isKey(account)) problems.push(`blocked[${i}].account must be a non-blank account id`);
+    else if (seen.has(account)) problems.push(`blocked lists account ${JSON.stringify(account)} more than once`);
+    else seen.add(account);
+    if (isoTimeOf(until) === undefined) problems.push(`blocked[${i}].until must be ${ISO_HINT}`);
+  });
+  if (pinned && blocked.length > 0) problems.push('blocked accounts cannot go with a pin: a pinned attempt keeps its account');
   return problems;
 }
 
@@ -190,5 +212,8 @@ function contractFields(request: RunnerRequest): RunnerRequest {
     ...(request.personal !== undefined ? { personal: request.personal } : {}),
     ...(request.needs !== undefined ? { needs: [...request.needs] } : {}),
     ...(request.pin !== undefined ? { pin: { harness: request.pin.harness, account: request.pin.account } } : {}),
+    ...(request.blocked !== undefined
+      ? { blocked: request.blocked.map((b) => ({ account: b.account, until: isoTimeOf(b.until) as string })) }
+      : {}),
   };
 }
