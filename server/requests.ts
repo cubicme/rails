@@ -99,11 +99,6 @@ function quotaSource(run: Run, request: Request): StepRecord {
   return source;
 }
 
-/** Whether `request` is an answered quota question whose answer is Stop: its run must end cancelled. */
-export function isQuotaStop(request: Request): boolean {
-  return request.purpose === 'quota' && request.status === 'answered' && request.answer?.option === 'Stop';
-}
-
 /**
  * Answers the open request `requestId` of `run`. A step's request queues a pending entry { asking step,
  * from: the asking record, answer: requestId }. A quota question queues another attempt of its usage-limit

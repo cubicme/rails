@@ -12,6 +12,7 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
+import { isQuotaStop } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type { Artifact, Ask, PendingStep, Prompt, Request, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
@@ -38,7 +39,7 @@ import type {
   Store,
   Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, isQuotaStop, openRequestOf, quotaAsk, raiseRequest, type Continuation } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, quotaAsk, raiseRequest, type Continuation } from './requests';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {

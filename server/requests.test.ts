@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Ask, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, isQuotaStop, openRequestOf, QUOTA_OPTIONS, quotaAsk, raiseRequest } from './requests';
+import { isQuotaStop } from '../shared/recovery';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, QUOTA_OPTIONS, quotaAsk, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 

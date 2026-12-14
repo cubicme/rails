@@ -14,6 +14,7 @@
 // or longer (sessionWorkMs) queues nothing: the engine asks the owner, whose Wait or Switch now queues it.
 
 import type { RunnerRequest } from '../shared/broker';
+import { againOf } from '../shared/recovery';
 import type { PendingRestart, PendingRetry, PendingStep, RetryLink, Run, Step, StepRecord } from '../shared/types';
 
 export const CAPACITY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const;
@@ -77,15 +78,6 @@ export function planRetry(run: Run, rec: StepRecord, policy: { maxStepsPerRun: n
     default:
       return { kind: 'follow' };
   }
-}
-
-/** The step, previous record and workflow answer another attempt of `rec` keeps. */
-function againOf(rec: StepRecord): PendingStep {
-  return {
-    stepId: rec.stepId,
-    ...(rec.from !== undefined ? { from: rec.from } : {}),
-    ...(rec.continues ? { answer: rec.continues.request } : {}),
-  };
 }
 
 export function restartEntry(source: StepRecord, kind: PendingRestart['kind']): PendingStep {

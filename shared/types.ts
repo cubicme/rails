@@ -391,6 +391,18 @@ export interface StepRecord {
   error?: string;
 }
 
+/**
+ * What a failed run had not finished when it failed, saved apart from its live queues, which a failure
+ * empties: `pending` is a fresh attempt of each record that failed the run or was stopped with it (in
+ * history order), then the entries that were waiting; `joins` the arrivals of joins that had not fired;
+ * `reopen` the IDs of the questions the failure closed. Resume restores it (shared/recovery.ts).
+ */
+export interface ResumePoint {
+  pending: PendingStep[];
+  joins: Run['joins'];
+  reopen: string[];
+}
+
 export interface Run {
   id: string;
   workflowId: string;
@@ -416,7 +428,15 @@ export interface Run {
   /** Every request raised in this run, oldest first. Any number may be open: a step that asks stops only its branch. */
   requests: Request[];
   error?: string;
+  /**
+   * Set when the run fails. A point: what Resume restores. null: the failure is not safe to resume (a
+   * session that could not be killed, a decline, an error outside a step, a stuck join, the step limit).
+   * Absent on a run that failed before points were saved: Resume then checks its last step alone.
+   * Resume consumes it.
+   */
+  resumePoint?: ResumePoint | null;
   createdAt: string;
+  /** Advances on every save, also within one millisecond, so a client can name the version it showed. */
   updatedAt: string;
 }
 
