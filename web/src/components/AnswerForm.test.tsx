@@ -25,3 +25,13 @@ test('a free-text request asks for the answer in the text area', () => {
   assert.match(html, /placeholder="Your answer."/);
   assert.match(html, /Write an answer\./);
 });
+
+test('a quota question offers its three choices and a note, and cannot be declined', () => {
+  const quota: Request = { ...request, title: 'Notify used 33 minutes on fable with claude-work. Wait, switch now or stop?', options: ['Wait', 'Switch now', 'Stop'], purpose: 'quota' };
+  const html = renderToStaticMarkup(<AnswerForm request={quota} />);
+  const buttons = [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(buttons, ['Wait', 'Switch now', 'Stop', 'Answer']);
+  assert.match(html, /placeholder="Optional note, kept with your choice."/);
+  assert.match(html, /<button type="submit" class="primary" disabled=""/, 'no default choice');
+  assert.match(html, /Choose one of: Wait, Switch now, Stop\./);
+});

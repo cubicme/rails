@@ -37,3 +37,14 @@ test("a run's open requests are every open one on run.requests, oldest first, wh
   assert.deepEqual(openRequests(run).map((r) => r.id), ['b', 'd']);
   assert.deepEqual(openRequests({ requests: [] }), []);
 });
+
+test('a quota question needs exactly one of its options; text alone, even an option name, is no answer', () => {
+  const quota = { options: ['Wait', 'Switch now', 'Stop'], purpose: 'quota' as const };
+  const choose = 'Choose one of: Wait, Switch now, Stop.';
+  assert.equal(answerProblem(quota, undefined, ''), choose);
+  assert.equal(answerProblem(quota, undefined, 'Stop'), choose);
+  assert.equal(answerProblem(quota, 'later', ''), choose);
+  assert.equal(answerProblem(quota, 'Wait', ''), undefined);
+  assert.equal(answerProblem(quota, 'switch now', 'on the personal login'), undefined);
+  assert.deepEqual(answerInput(quota, 'Stop', 'not today'), { option: 'Stop', text: 'not today' });
+});

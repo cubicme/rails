@@ -8,10 +8,11 @@ interface Props {
   messageArtifact?: string;
   bytes?: number;
   onDone?: (run: Run) => void;
+  onError?: () => void;
 }
 
 /** The local reply stays available when the person needs it or Plannotator is unavailable. */
-export function RequestBody({ request, messageArtifact, bytes, onDone }: Props) {
+export function RequestBody({ request, messageArtifact, bytes, onDone, onError }: Props) {
   const [answeringHere, setAnsweringHere] = useState(false);
   const isOpen = request.status === 'open';
   const hasReview = isOpen && !!request.review?.threadId && !request.review.error;
@@ -27,7 +28,7 @@ export function RequestBody({ request, messageArtifact, bytes, onDone }: Props) 
         {showLocal && messageArtifact && (
           <StepMessage runId={request.runId} name={messageArtifact} bytes={bytes} initiallyOpen={isOpen} />
         )}
-        {isOpen && <AnswerForm request={request} onDone={onDone} />}
+        {isOpen && <AnswerForm request={request} onDone={onDone} onError={onError} />}
       </div>
     </>
   );

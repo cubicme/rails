@@ -38,7 +38,12 @@ export default function InboxPage() {
               {open.map((summary) => (
                 <li key={summary.request.id} className="request card">
                   <RequestHead summary={summary} />
-                  <RequestBody request={summary.request} messageArtifact={summary.messageArtifact} onDone={poll.refresh} />
+                  <RequestBody
+                    request={summary.request}
+                    messageArtifact={summary.messageArtifact}
+                    onDone={poll.refresh}
+                    onError={poll.refresh}
+                  />
                 </li>
               ))}
             </ul>

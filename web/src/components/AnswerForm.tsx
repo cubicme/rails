@@ -8,20 +8,23 @@ interface Props {
   request: Request;
   /** The run after the answer or the decline. */
   onDone?: (run: Run) => void;
+  onError?: () => void;
 }
 
 /**
  * Answers an open request: option buttons and an optional note (or, with no option chosen, the
  * user's own answer), or a required text answer.
- * Declining fails the run.
+ * Declining fails the run. A quota question takes exactly one of its options, with an optional note,
+ * and cannot be declined.
  */
-export function AnswerForm({ request, onDone }: Props) {
+export function AnswerForm({ request, onDone, onError }: Props) {
   const [option, setOption] = useState<string>();
   const [text, setText] = useState('');
   const [decisions, setDecisions] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const hasOptions = request.options.length > 0;
+  const quota = request.purpose === 'quota';
   const answers = request.questions?.map((question, i) => decisions[i]?.trim() && `${question.title}\n${decisions[i]}`);
   const reply = [...(answers ?? []), text].filter(Boolean).join('\n\n');
   const problem = answers?.some((value) => !value)
@@ -36,6 +39,7 @@ export function AnswerForm({ request, onDone }: Props) {
       onDone?.(run);
     } catch (err) {
       setError(errorMessage(err));
+      onError?.();
     } finally {
       setBusy(false);
     }
@@ -51,7 +55,7 @@ export function AnswerForm({ request, onDone }: Props) {
       className="answer-form"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!problem) void answer();
+        if (!problem && !busy) void answer();
       }}
     >
       {request.questions && (
@@ -95,16 +99,26 @@ export function AnswerForm({ request, onDone }: Props) {
         value={text}
         disabled={busy}
         onChange={(e) => setText(e.target.value)}
-        placeholder={hasOptions ? 'Optional note, or your own answer instead of an option.' : answers ? 'Optional note for the step.' : 'Your answer.'}
+        placeholder={
+          quota
+            ? 'Optional note, kept with your choice.'
+            : hasOptions
+              ? 'Optional note, or your own answer instead of an option.'
+              : answers
+                ? 'Optional note for the step.'
+                : 'Your answer.'
+        }
       />
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
       <div className="panel-actions">
         <button type="submit" className="primary" disabled={busy || !!problem} title={problem}>
           Answer
         </button>
-        <button type="button" className="danger" disabled={busy} onClick={decline}>
-          Decline
-        </button>
+        {!quota && (
+          <button type="button" className="danger" disabled={busy} onClick={decline}>
+            Decline
+          </button>
+        )}
         {problem && <span className="muted">{problem}</span>}
       </div>
     </form>

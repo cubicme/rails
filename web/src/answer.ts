@@ -12,10 +12,11 @@ function matchOption(options: string[], option: string | undefined): string | un
 /**
  * Why the form cannot send this answer, or undefined when it can. With options, a chosen option makes
  * the text optional; with none chosen the text is the user's own answer and must be non-blank.
- * Without options the text must be non-blank.
+ * Without options the text must be non-blank. A quota question needs one of its options: its text is a note.
  */
-export function answerProblem(request: Pick<Request, 'options'>, option: string | undefined, text: string): string | undefined {
+export function answerProblem(request: Pick<Request, 'options' | 'purpose'>, option: string | undefined, text: string): string | undefined {
   const { options } = request;
+  if (request.purpose === 'quota') return matchOption(options, option) ? undefined : `Choose one of: ${options.join(', ')}.`;
   if (options.length > 0) {
     if (!option?.trim()) return text.trim() ? undefined : `Choose one of: ${options.join(', ')}, or write your own answer.`;
     if (!matchOption(options, option)) return `"${option.trim()}" is not one of: ${options.join(', ')}.`;
