@@ -2267,6 +2267,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('c')], [edge('a', 'b', on('PASS')), edge('a', 'c', on('FAIL'))]);
     const run = await h.start(wf);
     await h.engine.tick();
+    h.claude.session = 'a-session';
     await quiet(async () => {
       await h.finishCurrent(run.id, 0, 'OUTCOME: MAYBE');
       await h.engine.tick();
@@ -2279,6 +2280,8 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     await h.engine.tick();
     const again = (await h.getRun(run.id)).history[1];
     assert.deepEqual([again.stepId, again.status, again.retry], ['a', 'running', { kind: 'fresh', of: 0, resumed: false }]);
+    assert.equal(again.runner?.account, r.history[0].runner?.account, 'the same login, with nothing blocked');
+    assert.equal(h.claude.resumes.length, 0, 'a fresh attempt never resumes, even on the same login');
     assert.match(await h.promptOf(run.id, 1), /The previous attempt \(step 0\) did not finish\./);
   });
 
@@ -2429,6 +2432,31 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     r = await h.getRun(run.id);
     assert.match(h.broker.requests[1].key, new RegExp(`^${run.id}/0/[0-9a-f-]{36}$`));
     assert.deepEqual([r.history.length, r.history[0].status, r.history[0].runner?.account, r.pending], [1, 'running', 'claude-work', []]);
+  });
+
+  test('R3.S: a saved lookup whose kept answer is a refusal that has passed waits in place and asks under a new key on the next tick', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'claude-work is out', retryAt: h.at(60_000) });
+    let saved: Run | undefined;
+    h.broker.afterDecide = () => {
+      h.broker.afterDecide = undefined;
+      saved = structuredClone(h.store.runs.items.get(run.id));
+      throw new Error('rails died before it read the answer');
+    };
+    await quiet(() => h.engine.tick());
+    h.store.runs.items.set(run.id, saved!);
+    h.advance(120_000);
+    const restarted = createEngine(h.deps);
+    await restarted.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`, `${run.id}/0`], 'the replay only, in this tick');
+    assert.deepEqual([r.history.length, r.pending[0].selection?.kind], [0, 'waiting']);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.match(h.broker.requests[2].key, new RegExp(`^${run.id}/0/[0-9a-f-]{36}$`));
+    assert.equal(r.history[0].status, 'running');
   });
 
   test('R3.D: a timed refusal that keeps coming back spends no step, report or slot, and asks once per tick when due', async () => {
