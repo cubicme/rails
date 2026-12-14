@@ -21,6 +21,7 @@ import type { BrokerConfig } from '../broker/config.types';
 import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog } from './testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, Workflow } from '../shared/types';
@@ -83,15 +84,15 @@ async function serve(t: TestContext, app: express.Express): Promise<string> {
 
 /**
  * The real broker on the shipped broker.json (changed by `brokerConfig` when a journey needs it),
- * with an in-memory assignment store and usage the test sets.
+ * with an in-memory assignment store, usage the test sets and the clock `now`.
  */
-async function startBroker(t: TestContext, brokerConfig: (config: BrokerConfig) => void = () => {}) {
+async function startBroker(t: TestContext, brokerConfig: (config: BrokerConfig) => void = () => {}, now: () => number = Date.now) {
   const config = loadBrokerConfig(BROKER_JSON);
   brokerConfig(config);
   const usage = new FakeUsageReader(config.accounts.map((a) => a.id));
   const assignments = createAssignmentStore(':memory:');
   let ids = 0;
-  const service = createBroker({ config, usage, assignments, clock: { now: () => new Date() }, ids: { next: () => `asg-${++ids}` } });
+  const service = createBroker({ config, usage, assignments, clock: { now: () => new Date(now()) }, ids: { next: () => `asg-${++ids}` } });
   const url = `${await serve(t, express().use(express.json()).use('/broker', createBrokerRouter(service)).use(brokerErrorHandler))}/broker`;
   return { config, usage, url };
 }
@@ -106,7 +107,7 @@ async function app(
   await mkdir(projectDir);
   const dataDir = path.join(root, 'data');
 
-  const broker = await startBroker(t, opts.brokerConfig);
+  const broker = await startBroker(t, opts.brokerConfig, opts.now);
   const config: AppConfig = { ...journeyConfig, broker: { url: broker.url } };
   const client = createBrokerClient(config.broker.url);
   const store = createStore(dataDir);
@@ -1392,4 +1393,61 @@ test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel ->
   await scriptFinishes(run.id, 6, 'All green.');
   const done = await settle(run.id, ended, 'the run ends');
   assert.equal(done.status, 'done', done.error);
+});
+
+test('journey (unit 3): Claude runs out on a long Settle design, which asks over HTTP; Wait resumes its session on the same login at the reset; a short Review switches by itself', async (t) => {
+  const start = Date.parse('2026-12-14T16:26:08.477Z');
+  const reset = '2026-12-14T20:30:00.000Z';
+  let time = start;
+  const h = await app(t, { now: () => time });
+  const context = await h.createProject();
+  const settleWf = await h.saveWorkflow({
+    name: 'Feature', initialStepId: 'settle', steps: [step('settle', { name: 'Settle design', model: 'fable', effort: 'xhigh' })], edges: [],
+  });
+  const run = await h.startRun(settleWf, context);
+  await h.settle(run.id, h.dispatched(0), 'Settle design starts');
+  time += 33 * 60_000 + 2_137;
+  h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: reset }));
+  const first = h.launch(run.id, 0);
+  await writeFile(/ \| tee "([^"]+)"/.exec(first.command)![1], claudeLog('settle-design-0001', { limit: { resetsAt: 1797280200 } }));
+  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  let r = await h.settle(run.id, h.waiting, 'the run waits for the owner');
+  assert.deepEqual([r.history[0].failure, r.history[0].runner?.model, r.history[0].runner?.account, r.history[0].report], [
+    { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: reset }, 'fable', 'claude-work', { vars: {} },
+  ]);
+  const open = (await h.call<RequestSummary[]>('GET', '/requests?status=open')).body;
+  assert.equal(open.length, 1);
+  const question = open[0].request;
+  assert.deepEqual([question.purpose, question.options, question.title], ['quota', ['Wait', 'Switch now', 'Stop'],
+    'Settle design used 33 minutes on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?']);
+  assert.deepEqual((await h.reported(1)).map((x) => [x.report?.status, x.report?.failure?.kind]), [['failed', 'usage_limit']]);
+
+  assert.equal((await h.call('POST', `/requests/${question.id}/answer`, { text: 'wait please' })).status, 400);
+  assert.equal((await h.call('POST', `/requests/${question.id}/decline`)).status, 409);
+  const answered = await h.call<Run>('POST', `/requests/${question.id}/answer`, { option: 'Wait', text: '' });
+  assert.equal(answered.status, 200, answered.text);
+  await h.tick();
+  r = await h.getRun(run.id);
+  assert.deepEqual([r.history.length, r.pending[0]?.selection?.kind === 'waiting' && r.pending[0].selection.notBefore], [1, reset], 'nothing runs before the reset');
+  time = Date.parse(reset);
+  h.broker.usage.set('claude-work');
+  r = await h.settle(run.id, h.dispatched(1), 'the wait attempt starts at the reset');
+  assert.deepEqual([r.history[1].retry, r.history[1].runner?.account, r.history[1].runner?.model], [{ kind: 'wait', of: 0, resumed: true }, 'claude-work', 'fable']);
+  assert.match(h.launch(run.id, 1).command, /--resume "settle-design-0001"/);
+  await h.agentFinishes(run.id, 1, 'Settled.', 'settle-design-0001');
+  assert.equal((await h.settle(run.id, h.ended, 'the run ends')).status, 'done');
+
+  const reviewWf = await h.saveWorkflow({ name: 'Review', initialStepId: 'review', steps: [step('review', { name: 'Review', effort: 'xhigh' })], edges: [] });
+  const review = await h.startRun(reviewWf, context);
+  await h.settle(review.id, h.dispatched(0), 'Review starts');
+  time += 3 * 60_000 + 46_281;
+  h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: new Date(time + 3_600_000).toISOString() }));
+  const launched = h.launch(review.id, 0);
+  await writeFile(/ \| tee "([^"]+)"/.exec(launched.command)![1], claudeLog('review-0002', { limit: { resetsAt: Math.floor(time / 1000) + 3_600 } }));
+  await writeFile(path.join(launched.stepDir, 'exit'), '1\n');
+  r = await h.settle(review.id, h.dispatched(1), 'the fresh attempt starts');
+  assert.deepEqual([r.requests.length, r.history[1].retry, r.history[1].runner?.model, r.history[1].runner?.account], [
+    0, { kind: 'fresh', of: 0, resumed: false }, 'opus', 'claude-personal',
+  ]);
+  assert.doesNotMatch(h.launch(review.id, 1).command, /--resume/);
 });
