@@ -52,7 +52,7 @@ export interface EngineDeps {
   /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
   reviews?: ReviewInbox;
   notify?: (command: string, env: Record<string, string>) => void;
-  /** Clock for retry deadlines. Tests advance it without sleeping. */
+  /** The clock for every time the engine writes or compares: attempt times and deadlines. Tests advance it without sleeping. */
   now?: () => number;
 }
 
@@ -82,10 +82,6 @@ export function needsCatalog(workflow: Pick<Workflow, 'steps' | 'variables'>): b
 /** WF_VAR_<KEY>: key upper-cased, anything outside [A-Z0-9] replaced by `_`. */
 export function varEnvName(key: string): string {
   return `WF_VAR_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
 }
 
 function errorText(err: unknown): string {
@@ -211,6 +207,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   const { store, broker, harnesses, scripts, executor, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
   const now = deps.now ?? Date.now;
+  const nowIso = (): string => new Date(now()).toISOString();
 
   // ---- per-run serialization ------------------------------------------------
 
@@ -1111,7 +1108,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
     }
     const id = randomUUID();
-    const now = nowIso();
+    const at = nowIso();
     const run: Run = {
       id,
       workflowId: workflow.id,
@@ -1127,8 +1124,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       pauseRequested: false,
       history: [],
       requests: [],
-      createdAt: now,
-      updatedAt: now,
+      createdAt: at,
+      updatedAt: at,
     };
     await store.runs.put(run);
     return run;
