@@ -22,14 +22,14 @@ import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
-import type { AssignmentRecord, CostReport, TokenUsage } from '../shared/broker';
+import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
-import type { AppConfig, Executor, RunStepOptions } from './interfaces';
+import type { AppConfig, BrokerClient, Executor, RunStepOptions, Store } from './interfaces';
 import { createStore } from './store';
 
 const BROKER_JSON = fileURLToPath(new URL('../broker.json', import.meta.url));
@@ -111,18 +111,52 @@ async function app(
   const client = createBrokerClient(config.broker.url);
   const store = createStore(dataDir);
   const executor = new RecordingExecutor();
-  const engine = createEngine({
-    store,
-    broker: client,
-    harnesses: createHarnessAdapters(),
-    scripts: createScriptRunner(),
-    executor,
-    fsm: createFsm(),
-    config,
-    now: opts.now ?? Date.now,
-  });
 
-  const base = `${await serve(t, express().use(express.json()).use('/api', createApi({ store, broker: client, runs: engine })).use(apiErrorHandler))}/api`;
+  const crash: { after?: (request: RunnerRequest) => boolean; dead: boolean } = { dead: false };
+  function engineOver(dir: string) {
+    const real = createStore(dir);
+    const runs: Store['runs'] = {
+      list: () => real.runs.list(),
+      get: (id) => real.runs.get(id),
+      put: async (run) => {
+        if (crash.dead) throw new Error('rails died');
+        await real.runs.put(run);
+      },
+      remove: (id) => real.runs.remove(id),
+    };
+    const http = createBrokerClient(config.broker.url);
+    const lossy: BrokerClient = {
+      catalog: () => http.catalog(),
+      report: (id, report) => http.report(id, report),
+      async requestRunner(request) {
+        const answer = await http.requestRunner(request);
+        if (crash.after?.(request)) {
+          crash.after = undefined;
+          crash.dead = true;
+          throw new Error('rails died before it read the answer');
+        }
+        return answer;
+      },
+    };
+    return createEngine({
+      store: { ...real, runs },
+      broker: lossy,
+      harnesses: createHarnessAdapters(),
+      scripts: createScriptRunner(),
+      executor,
+      fsm: createFsm(),
+      config,
+      now: opts.now ?? Date.now,
+    });
+  }
+  let engine = engineOver(dataDir);
+  function restart(): void {
+    crash.dead = false;
+    engine = engineOver(dataDir);
+  }
+
+  const runs = new Proxy({} as ReturnType<typeof createEngine>, { get: (_target, name) => Reflect.get(engine, name) });
+  const base = `${await serve(t, express().use(express.json()).use('/api', createApi({ store, broker: client, runs })).use(apiErrorHandler))}/api`;
 
   /** The broker's assignments, oldest first, once `count` of them carry a report (reports are sent without waiting). */
   async function reported(count: number): Promise<AssignmentRecord[]> {
@@ -248,6 +282,9 @@ async function app(
 
   return {
     broker,
+    crash,
+    restart,
+    tick: () => engine.tick(),
     reported,
     call,
     getRun,
@@ -625,6 +662,80 @@ test('journey: the shipped broker answers a step whose logins of both models are
   const check = unknown.kind === 'none' && unknown.retryAt ? Date.parse(unknown.retryAt) : Number.NaN;
   assert.ok(check >= before + 300_000 && check <= after + 300_000, `a check five minutes on, got ${String(unknown.kind === 'none' && unknown.retryAt)}`);
   assert.match(unknown.kind === 'none' ? unknown.reason : '', /no reset time is known, so check again at /);
+});
+
+test('journey: a step no login can run for now waits for the opening the broker names, spends no step, then asks under a new key and runs', async (t) => {
+  let time = Date.now();
+  const h = await app(t, { now: () => time });
+  const opens = new Date(time + 3_600_000).toISOString();
+  h.broker.usage
+    .exhaust('claude-work', exhaustedWindow({ resetsAt: opens }))
+    .exhaust('claude-personal', exhaustedWindow({ resetsAt: opens }))
+    .exhaust('chatgpt', exhaustedWindow({ kind: 'weekly', label: 'Week', resetsAt: opens }));
+  const context = await h.createProject();
+  const workflow = await h.saveWorkflow({ name: 'Review', initialStepId: 'review', steps: [step('review', { effort: 'high' })], edges: [] });
+  const run = await h.startRun(workflow, context);
+  await h.tick();
+  await h.tick();
+  let r = await h.getRun(run.id);
+  assert.deepEqual([r.status, r.history.length, r.pending.length], ['running', 0, 1]);
+  const selection = r.pending[0].selection;
+  assert.equal(selection?.kind === 'waiting' && selection.notBefore, opens);
+  assert.match(selection?.kind === 'waiting' ? selection.reason : '', /^no account can run opus now .*; fallback to gpt-6\.3-astra: /);
+  assert.deepEqual((await h.reported(0)).map((x) => [x.key, x.assignment.kind]), [[`${run.id}/0`, 'none']], 'a tick before the opening asks nothing');
+
+  h.broker.usage.set('claude-work').set('claude-personal').set('chatgpt');
+  time = Date.parse(opens);
+  r = await h.settle(run.id, h.dispatched(0), 'the step starts at the opening');
+  const records = await h.reported(0);
+  assert.equal(records.length, 2);
+  assert.match(records[1].key, new RegExp(`^${run.id}/0/[0-9a-f-]{36}$`));
+  assert.deepEqual([r.history[0].runner?.assignmentId, r.history[0].runner?.account, r.pending], [
+    records[1].assignment.kind === 'runner' && records[1].assignment.runner.assignmentId, 'claude-work', [],
+  ]);
+});
+
+test('journey: Rails dies after the broker kept the answer to a lookup it saved; after a restart that lookup goes first, before a sibling whose wait ended, and each step starts once', async (t) => {
+  let time = Date.now();
+  const h = await app(t, { now: () => time });
+  const opens = new Date(time + 600_000).toISOString();
+  h.broker.usage.exhaust('chatgpt', exhaustedWindow({ kind: 'weekly', label: 'Week', resetsAt: opens }));
+  const context = await h.createProject();
+  const gateway = (id: string, kind: 'split' | 'join') => step(id, { name: id, kind, model: '', dispatch: '' });
+  const workflow = await h.saveWorkflow({
+    name: 'Pair', initialStepId: 'split',
+    steps: [gateway('split', 'split'), step('a', { model: 'gpt-6.2-sol' }), step('b'), gateway('join', 'join'), step('done')],
+    edges: [always('s-a', 'split', 'a'), always('s-b', 'split', 'b'), always('a-j', 'a', 'join'), always('b-j', 'b', 'join'), always('j-d', 'join', 'done')],
+  });
+  const run = await h.startRun(workflow, context);
+  h.crash.after = (request) => request.key.startsWith(`${run.id}/1/`);
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    await h.tick();
+  } finally {
+    console.error = logged;
+  }
+  assert.ok(h.crash.dead, 'B reached the broker, then Rails died');
+  const saved = await h.getRun(run.id);
+  assert.deepEqual([saved.status, saved.history.map((x) => x.stepId)], ['running', ['split']]);
+  assert.deepEqual(saved.pending.map((p) => [p.stepId, p.selection?.kind]), [['a', 'waiting'], ['b', 'asking']]);
+  const reserved = saved.pending[1].selection?.kind === 'asking' ? saved.pending[1].selection.request : undefined;
+  assert.ok(reserved);
+  const kept = (await h.reported(0)).find((x) => x.key === reserved.key);
+  assert.ok(kept?.assignment.kind === 'runner', 'the broker kept its answer for B');
+
+  h.restart();
+  h.broker.usage.set('chatgpt');
+  time = Date.parse(opens);
+  const r = await h.settle(run.id, (x) => h.dispatched(1)(x) && h.dispatched(2)(x), 'both branches start after the restart');
+  assert.deepEqual(r.history.map((x) => [x.stepId, x.index]), [['split', 0], ['b', 1], ['a', 2]]);
+  assert.equal(r.history[1].runner?.assignmentId, kept.assignment.runner.assignmentId, 'B runs the runner the broker kept');
+  const records = await h.reported(0);
+  assert.deepEqual(records.map((x) => x.key).slice(0, 2), [`${run.id}/1`, reserved.key], 'one row per key: the saved lookup was answered from the store');
+  assert.equal(records.length, 3);
+  assert.match(records[2].key, new RegExp(`^${run.id}/2/[0-9a-f-]{36}$`), 'A asks again under a new key');
+  assert.deepEqual([h.launch(run.id, 1).stepName, h.launch(run.id, 2).stepName], ['b', 'a']);
 });
 
 /** Whether step `index` of the run was launched, without failing when it was not. */
