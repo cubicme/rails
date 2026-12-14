@@ -11,6 +11,7 @@ import { fakeBroker } from './fakeBroker';
 export interface MountedApp {
   /** The current path and query, like `/runs?context=c1`. */
   location(): string;
+  navigate(path: string): Promise<void>;
   unmount(): void;
 }
 
@@ -29,6 +30,7 @@ export async function mountApp(path: string, { broker = fakeBroker() }: { broker
   );
   return {
     location: () => router.state.location.pathname + router.state.location.search,
+    navigate: (path) => act(async () => router.navigate(path)),
     unmount: () => act(() => root.unmount()),
   };
 }
