@@ -5,6 +5,7 @@ import type {
   PromptText,
   RequestStatusFilter,
   RequestSummary,
+  ResumeInput,
   RunSummary,
   StartRunInput,
   StepLog,
@@ -109,7 +110,7 @@ export const api = {
   getRun: (id: string) => request<Run>('GET', `/runs/${enc(id)}`),
   startRun: (input: StartRunInput) => request<Run>('POST', '/runs', input),
   pauseRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/pause`),
-  resumeRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/resume`),
+  resumeRun: (id: string, input: ResumeInput) => request<Run>('POST', `/runs/${enc(id)}/resume`, input),
   cancelRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/cancel`),
   stepLog: (id: string, index: number, tailBytes?: number) =>
     request<StepLog>('GET', `/runs/${enc(id)}/steps/${index}/log${tail(tailBytes)}`),
@@ -123,6 +124,6 @@ export const api = {
   listRequests: (status: RequestStatusFilter) => request<RequestSummary[]>('GET', `/requests?status=${status}`),
   /** Answers the request; its run continues the asking step. */
   answerRequest: (id: string, input: AnswerInput) => request<Run>('POST', `/requests/${enc(id)}/answer`, input),
-  /** Declines the request, which fails its run. */
+  /** Declines the request, which fails its run. A quota question cannot be declined (409). */
   declineRequest: (id: string) => request<Run>('POST', `/requests/${enc(id)}/decline`),
 };

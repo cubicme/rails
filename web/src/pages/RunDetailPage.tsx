@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
-import type { Run } from '../../../shared/types';
+import { resumePlan } from '../../../shared/recovery';
+import type { PendingStep, Run } from '../../../shared/types';
 import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
 import { ArtifactContent } from '../components/ArtifactContent';
 import { ReviewLink } from '../components/ReviewLink';
 import { RequestBody } from '../components/RequestBody';
+import { ResumeConfirm } from '../components/ResumeConfirm';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
 import { CopyText } from '../components/CopyText';
@@ -23,10 +25,15 @@ import { canRerun, rerunPath } from '../rerun';
 
 export default function RunDetailPage() {
   const { id = '' } = useParams();
+  return <RunDetail key={id} id={id} />;
+}
+
+function RunDetail({ id }: { id: string }) {
   const navigate = useNavigate();
   const poll = usePoll(() => api.getRun(id), 2000, [id]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
+  const [confirmingVersion, setConfirmingVersion] = useState<string>();
   const [attach, setAttach] = useState<{ runId: string; command: string }>();
   const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
   const [viewing, setViewing] = useState<{ runId: string; name: string }>();
@@ -72,6 +79,7 @@ export default function RunDetailPage() {
       poll.setData(await action(run.id));
     } catch (err) {
       setActionError(errorMessage(err));
+      poll.refresh();
     } finally {
       setBusy(false);
     }
@@ -80,7 +88,18 @@ export default function RunDetailPage() {
   const { status, pauseRequested } = run;
   // A waiting run can only be answered (below) or cancelled.
   const canPause = status === 'running' && !pauseRequested;
-  const canResume = status === 'paused' || (status === 'running' && pauseRequested);
+  const canUnpause = status === 'paused' || (status === 'running' && pauseRequested);
+  const plan = status === 'failed' ? resumePlan(run) : undefined;
+  const confirmOpen = plan?.ok && confirmingVersion === run.updatedAt;
+  const confirmChanged = plan?.ok && confirmingVersion !== undefined && confirmingVersion !== run.updatedAt;
+  const resume = () => {
+    if (plan) setConfirmingVersion(run.updatedAt);
+    else void act((runId) => api.resumeRun(runId, { expectedUpdatedAt: run.updatedAt }));
+  };
+  const confirmResume = async (version: string) => {
+    await act((runId) => api.resumeRun(runId, { expectedUpdatedAt: version }));
+    setConfirmingVersion(undefined);
+  };
   const canCancel = status === 'running' || status === 'paused' || status === 'waiting';
   const waitingOn = openRequests(run);
   const current = currentSteps(run);
@@ -107,7 +126,12 @@ export default function RunDetailPage() {
           <button type="button" disabled={busy || !canPause} onClick={() => act(api.pauseRun)}>
             Pause
           </button>
-          <button type="button" disabled={busy || !canResume} onClick={() => act(api.resumeRun)}>
+          <button
+            type="button"
+            disabled={busy || !(canUnpause || plan?.ok)}
+            title={plan && !plan.ok ? `Resume is not possible: ${plan.reason}` : undefined}
+            onClick={resume}
+          >
             Resume
           </button>
           <button
@@ -183,16 +207,29 @@ export default function RunDetailPage() {
           <strong>Run error:</strong> {run.error}
         </div>
       )}
-      {run.pending.map(
-        ({ stepId, retry }, i) =>
-          retry && !('kind' in retry) && (
-            <div key={`retry-${i}`} className="waiting-banner card" role="status">
-              <strong>Model at capacity.</strong> {stepNameOf(run, stepId)}: retry {retry.attempt} of {retry.maxAttempts}{' '}
-              {status === 'paused' || pauseRequested ? 'is paused.' : 'is scheduled.'} Earliest start:{' '}
-              {formatDateTime(retry.notBefore)}.
-            </div>
-          ),
+      {plan && !plan.ok && (
+        <p className="resume-refused help" role="status">
+          Resume is not possible: {plan.reason}. Re-run starts the workflow again with the same inputs.
+        </p>
       )}
+      {confirmChanged && (
+        <p className="resume-changed help" role="status">
+          The run changed while you were looking. Press Resume to see what it would restore now.
+        </p>
+      )}
+      {confirmOpen && (
+        <ResumeConfirm
+          run={run}
+          plan={plan}
+          busy={busy}
+          onConfirm={() => void confirmResume(run.updatedAt)}
+          onDismiss={() => setConfirmingVersion(undefined)}
+        />
+      )}
+      {!ENDED.has(status) &&
+        run.pending.map((entry, i) => (
+          <PendingWait key={`wait-${i}`} run={run} entry={entry} paused={status === 'paused' || pauseRequested} />
+        ))}
       {waitingOn.map((request) => (
         <div key={request.id} className="waiting-banner card" role="status">
           <div className="request-title">
@@ -208,6 +245,7 @@ export default function RunDetailPage() {
             messageArtifact={run.history[request.stepIndex]?.messageArtifact}
             bytes={run.current.artifacts.find((a) => a.name === run.history[request.stepIndex]?.messageArtifact)?.bytes}
             onDone={poll.setData}
+            onError={poll.refresh}
           />
         </div>
       ))}
@@ -268,6 +306,32 @@ export default function RunDetailPage() {
           )}
         </section>
       </div>
+    </div>
+  );
+}
+
+const ENDED = new Set<Run['status']>(['done', 'failed', 'cancelled']);
+
+function PendingWait({ run, entry, paused }: { run: Run; entry: PendingStep; paused: boolean }) {
+  const { retry, selection } = entry;
+  const name = stepNameOf(run, entry.stepId);
+  if (retry && !('kind' in retry)) {
+    return (
+      <div className="waiting-banner card" role="status">
+        <strong>Model at capacity.</strong> {name}: retry {retry.attempt} of {retry.maxAttempts}{' '}
+        {paused ? 'is paused.' : 'is scheduled.'} Earliest start: {formatDateTime(retry.notBefore)}.
+      </div>
+    );
+  }
+  if (selection?.kind !== 'waiting') return null;
+  const estimate = selection.reason.includes('no reset time is known');
+  const when = formatDateTime(selection.notBefore);
+  return (
+    <div className="waiting-banner card" role="status">
+      <strong>Waiting for a runner.</strong> {name}
+      {retry && ` (another attempt of #${retry.stepIndex})`}: {selection.reason}.{' '}
+      {estimate ? `Checks again at about ${when}: no reset time is known.` : `Tries again at ${when}, when the login resets.`}
+      {paused && ' Paused: nothing starts until you resume the run.'}
     </div>
   );
 }

@@ -1,0 +1,82 @@
+import type { ResumePlan } from '../../../shared/recovery';
+import type { PendingStep, Run } from '../../../shared/types';
+import { formatDateTime } from '../format';
+
+interface Props {
+  run: Run;
+  plan: Extract<ResumePlan, { ok: true }>;
+  busy: boolean;
+  onConfirm: () => void;
+  onDismiss: () => void;
+}
+
+export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) {
+  const named = (index: number) => `#${index} ${run.history[index]?.stepName ?? '?'}`;
+  const stepName = (stepId: string) => run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
+  const again = plan.pending.filter((entry) => entry.retry !== undefined).map((entry) => againLine(run, entry));
+  const waiting = plan.pending.filter((entry) => entry.retry === undefined).map((entry) => {
+    if (entry.joined) return `${stepName(entry.stepId)}, with ${entry.joined.map(named).join(', ')}`;
+    return entry.from === undefined ? stepName(entry.stepId) : `${stepName(entry.stepId)}, after ${named(entry.from)}`;
+  });
+  const joins = Object.entries(plan.joins).map(([joinId, arrivals]) => `${stepName(joinId)}: ${Object.values(arrivals).map(named).join(', ')}`);
+  const questions = plan.reopen.map((id) => {
+    const request = run.requests.find((r) => r.id === id);
+    return request ? `${request.title} (asked by ${named(request.stepIndex)})` : id;
+  });
+
+  return (
+    <section className="resume-confirm waiting-banner card" aria-label="Resume this run">
+      <p>
+        <strong>Resume this failed run?</strong> It goes on in place from where it failed. Re-run starts a new run instead.
+      </p>
+      <List heading="Runs again" items={again} />
+      <List heading="Not started yet" items={waiting} />
+      <List heading="Join inputs kept" items={joins} />
+      <List heading="Asked again" items={questions} />
+      {plan.legacy && (
+        <p>
+          This run failed before Rails saved recovery points, so only its last step runs again. If that step stopped on a
+          usage limit, Rails may ask you how to go on instead.
+        </p>
+      )}
+      <p className="warn-text">
+        A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
+        push or a message.
+      </p>
+      <div className="panel-actions">
+        <button type="button" className="primary" disabled={busy} onClick={onConfirm}>
+          Resume run
+        </button>
+        <button type="button" disabled={busy} onClick={onDismiss}>
+          Not now
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function List({ heading, items }: { heading: string; items: string[] }) {
+  if (items.length === 0) return null;
+  return (
+    <>
+      <h3>{heading}</h3>
+      <ul>
+        {items.map((item, i) => (
+          <li key={i}>{item}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function againLine(run: Run, entry: PendingStep): string {
+  const retry = entry.retry!;
+  const source = run.history[retry.stepIndex];
+  const why = source?.error?.startsWith('run failed: ') ? 'stopped when the run failed' : 'failed';
+  let how: string;
+  if (!('kind' in retry)) how = `capacity retry ${retry.attempt} of ${retry.maxAttempts}, not before ${formatDateTime(retry.notBefore)}`;
+  else if (source?.kind === 'script') how = 'the script runs again';
+  else if (retry.kind === 'wait') how = `waits for ${source?.runner?.account ?? 'its login'}, then resumes its session`;
+  else how = 'a fresh session';
+  return `#${retry.stepIndex} ${source?.stepName ?? entry.stepId} (${why}): ${how}`;
+}
