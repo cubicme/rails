@@ -2477,6 +2477,41 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.deepEqual(c.executor.steps, []);
   });
 
+  test('R2.D: a saved lookup replays with the model it asked for after a sibling rebinds that model to one the catalog lacks', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('tweak', 'true'), agentStep('review', { bindings: { model: 'reviewer' } }), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'tweak'), edge('split', 'review'), edge('tweak', 'join'), edge('review', 'join'), edge('join', 'done')],
+      'split',
+      [{ name: 'reviewer', type: 'model', default: 'opus' }],
+    );
+    const run = await h.start(wf);
+    let saved: Run | undefined;
+    h.broker.afterDecide = () => {
+      saved = structuredClone(h.store.runs.items.get(run.id));
+      h.broker.afterDecide = undefined;
+      throw new Error('connection reset');
+    };
+    await quiet(() => h.engine.tick());
+    assert.ok(saved, 'the lookup was saved before it was sent');
+    assert.deepEqual(saved.history.map((x) => [x.stepId, x.status]), [['split', 'succeeded'], ['tweak', 'running']]);
+    const entry = saved.pending.find((p) => p.stepId === 'review');
+    assert.ok(entry?.selection?.kind === 'asking');
+    const reserved = entry.selection.request;
+    assert.equal(reserved.model, 'opus');
+
+    h.store.runs.items.set(run.id, saved);
+    await h.finishAt(run.id, 1, 0, 'VARS: {"reviewer":"no-such-model"}');
+    const asked = h.broker.requests.length;
+    await createEngine(h.deps).tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'running', r.error);
+    assert.equal(r.current.vars.reviewer, 'no-such-model', 'the sibling did rebind it');
+    assert.deepEqual(h.broker.requests.slice(asked), [reserved]);
+    assert.deepEqual(r.history.slice(2).map((x) => [x.stepId, x.status, x.runner?.model]), [['review', 'running', 'opus']]);
+    assert.deepEqual(h.executor.steps.map((s) => s.stepIndex), [1, 2], 'each starts once');
+  });
+
   test('R2.L, R3.S: a first lookup asks under its index key; a past timed refusal waits in place and asks under a new key on the next tick', async () => {
     const h = await quotaHarness();
     const wf = await h.addWorkflow([agentStep('review')], []);
