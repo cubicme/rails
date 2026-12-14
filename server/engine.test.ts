@@ -5173,6 +5173,31 @@ describe('engine quota questions (unit 3)', () => {
     assert.equal((await h.getRun(run.id)).history.length, 4);
   });
 
+  test('Q6.S: an Inbox reply to another question of a run with an unfinished Stop ends the Stop first; nothing is queued', async () => {
+    const h = await askHarness();
+    withInbox(h);
+    const wf = await h.addWorkflow([gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split');
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.advance(12 * MIN);
+    for (const [index, session] of [[1, 'a-s'], [2, 'b-s']] as const) {
+      await writeFile(path.join(h.store.stepDir(run.id, index), 'log.txt'), claudeLog(session, { limit: { resetsAt: RESETS_AT } }));
+      await h.finishAt(run.id, index, 1);
+    }
+    await h.engine.tick();
+    await h.engine.syncReviews();
+    const [qa, qb] = quotaOf(await h.getRun(run.id));
+    await interruptedStop(h, qb.id);
+    const inbox = withInbox(h);
+    inbox.messages = picked(qa, 'Switch now');
+    await h.engine.syncReviews();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.status, r.requests.map((q) => [q.status, q.answer?.option]), r.pending],
+      ['cancelled', [['cancelled', undefined], ['answered', 'Stop']], []],
+    );
+  });
+
   test('Q1.S, Q1.D: zero always asks, and a saved question stays as asked when the threshold changes', async () => {
     const h = await askHarness({ quotaAskAfterMs: 0 });
     const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
