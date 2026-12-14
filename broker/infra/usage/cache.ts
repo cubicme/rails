@@ -1,6 +1,7 @@
 // The usage of every account, read through a per-account cache. A read is reused while it is
-// younger than the TTL and no exhausted window in it has reset since; `refresh` reads again. Accounts are read in parallel, each under its own
-// timeout, and at most one read per account is in flight: a second caller waits for the same one.
+// younger than the TTL and no exhausted window in it has reset since; `refresh` reads again.
+// Accounts are read in parallel, each under its own timeout, and at most one read per account is
+// in flight: a second caller waits for the same one.
 // A failed or timed-out read is cached like any other, so a dead source is not hit on every call.
 
 import type { AccountAvailability } from '../../../shared/broker';

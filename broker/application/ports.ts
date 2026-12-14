@@ -35,7 +35,8 @@ export interface BrokerService {
   availability(options?: { refresh?: boolean }): Promise<AccountAvailability[]>;
   /**
    * Validates the request (400 problems: unknown model, effort the model has no harness for,
-   * malformed needs or pin) then decides with the current availability. Stores and returns the
+   * malformed needs, pin or blocked, blocked with a pin) then decides with the current availability
+   * and, when no account can run the model, its fallback model. Stores and returns the
    * assignment. The same key returns the stored assignment without deciding again.
    */
   requestRunner(request: RunnerRequest): Promise<Assignment>;

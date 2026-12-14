@@ -78,13 +78,13 @@ This is the real file:
   "usageTtlMs": 300000,
   "usageTimeoutMs": 5000,
   "models": [
-    { "id": "fable", "provider": "anthropic", "label": "Fable",
+    { "id": "fable", "provider": "anthropic", "label": "Fable", "fallback": "gpt-6.3-astra",
       "price": { "input": 10, "cached": 0.25, "cacheWrite": 20, "output": 50 } },
-    { "id": "opus", "provider": "anthropic", "label": "Opus",
+    { "id": "opus", "provider": "anthropic", "label": "Opus", "fallback": "gpt-6.3-astra",
       "price": { "input": 4, "cached": 0.2, "cacheWrite": 8, "output": 20 } },
     { "id": "sonnet", "provider": "anthropic", "label": "Sonnet",
       "price": { "input": 2, "cached": 0.1, "cacheWrite": 4, "output": 10 } },
-    { "id": "gpt-6.3-astra", "provider": "openai", "label": "GPT-6.3 Astra",
+    { "id": "gpt-6.3-astra", "provider": "openai", "label": "GPT-6.3 Astra", "fallback": "opus",
       "price": { "input": 8, "cached": 0.4, "cacheWrite": 0, "output": 40 } },
     { "id": "gpt-6.2-astra", "provider": "openai", "label": "GPT-6.2 Astra",
       "price": { "input": 8, "cached": 0.4, "cacheWrite": 0, "output": 40 } },
@@ -184,6 +184,8 @@ What each part means:
 - `usageTtlMs`: how long a usage read is reused before the broker asks the provider again. Default 300000 (5 minutes).
   The web asks for the usage every 120 s while a page shows it, so most of its asks are served from this cache.
   The broker never reads the providers on a schedule, only when asked and its answer is older than this.
+  An account's read also ends early once an exhausted window in it has reset, so a login with room again is seen
+  at once. A new read that still says exhausted with that same passed time is kept for the full TTL.
 - `usageTimeoutMs`: the longest one usage read may take, keychain included. Default 5000.
 - `dataDir`: where the database lives. Default `data/broker` next to `broker.json`. A relative path is taken from
   the folder of `broker.json`.
@@ -192,6 +194,9 @@ What each part means:
   - `price`: optional. What a million tokens cost at the list price, in USD: `input` (fresh input), `cached`
     (cache reads), `cacheWrite` (cache writes) and `output`. Four numbers, each 0 or more. Without it the model's
     cost is unknown. See [Prices and costs](#prices-and-costs).
+  - `fallback`: optional. Another model in `models`, tried once when no account can run this one. It is never
+    followed further, so `opus` and `gpt-6.3-astra` may name each other. It must not name the model itself or a model
+    the file does not list. Clients never see it: the catalog leaves it out.
 - `harnesses`: one entry per harness, keyed by its id. The order is the order of preference.
   - `kind`: which family of code rails uses to run it and read its logs: `claude`, `codex` or `pi`.
   - `drivers`: the command templates per driver. `command` starts a step. `resume` continues a session and must
@@ -259,12 +264,25 @@ reason, and that reason ends up in the runner's `reason` or in the "none" answer
      later harness beats a personal account on an earlier one. The reason then says
      `work accounts exhausted; using personal account <id>`.
    - A pin keeps only the pinned account.
-3. **Pick.** Skip the accounts that are exhausted for the model. The first one left gives the runner. The driver
-   is `interactive` when the step needs it, otherwise the harness's default driver.
-4. **None.** If nothing is left, the answer is "none". It lists each account and why it was skipped. `retryAt` is the
-   earliest time some account has room again: an account blocked by several windows has room when the last of them
-   resets, and an account blocked by a window without a reset time, or by an unavailable model, gives no time.
-   Rails then fails the step. There is no fallback to another model.
+3. **Pick.** Skip the accounts that are exhausted for the model, and the accounts the request lists in `blocked`
+   until their time. A block counts even when the usage shows room or could not be read; it ends at its time
+   exactly. The first account left gives the runner. The driver is `interactive` when the step needs it, otherwise
+   the harness's default driver.
+4. **Fallback.** If no account can run the model, the request has no pin, and `broker.json` gives the model a
+   `fallback`, steps 1 to 3 run once more for that model, on the same usage read, with the same effort, needs and
+   personal rule. So another login for the same model always wins over another model. The runner is built from the
+   model that runs: its harness, templates, flags and price. Its reason starts with `fallback to <model>:` and ends
+   with why the first model could not run.
+5. **None.** If nothing is left, the answer is "none". It lists each account and why it was skipped, for both models.
+   `retryAt` says when to try again:
+   - An account that is out for now (an exhausted window or a block) has room again when the last of them ends.
+     That time is unknown when a window has no reset time, or has one that already passed while the provider still
+     says exhausted.
+   - `retryAt` is the earliest known time over every such account, of either model.
+   - When accounts are out for now but none has a known time, `retryAt` is a check 5 minutes on, and the reason
+     ends with `no reset time is known, so check again at <time>`. It is a time to look again, not a promise.
+   - A model the provider calls unavailable, a personal rule or a missing harness promise nothing, so on their own
+     they give no `retryAt`.
 
 Also:
 
@@ -273,7 +291,14 @@ Also:
 - **One at a time.** Requests are handled in one queue, so they are answered in order and a key is never stored
   twice. The broker has no local quota: two steps may land on the same account, and the provider's usage decides.
 - **Pins.** A continuation or a retry pins the harness and the account of the earlier attempt, so the session
-  can be resumed. The broker still refuses when that account is exhausted.
+  can be resumed. The broker still refuses when that account is exhausted. A pinned request never falls back to
+  another model, and it cannot carry `blocked`.
+- **Blocked accounts.** A request may list accounts that refused an earlier attempt of the step, each with the
+  time until which it is out: `blocked: [{ account, until }]`. Each account at most once, and `until` an ISO time;
+  the broker keeps it in UTC. An id that is no longer in `broker.json` matches nobody. Blocks belong to their
+  request: they never block another request, and the broker keeps no list of its own.
+- **Reports.** A failed attempt says why with `failure.kind`: `capacity`, `usage_limit` (the provider refused
+  the login for its usage), `auth` or `other`, and a `message`. Only succeeded attempts count in the costs.
 - **Resume.** `resume` means every driver of the harness can continue a session.
 
 ## Prices and costs
@@ -350,16 +375,17 @@ broker/index.ts                   composition root: broker.json -> modules -> HT
 broker/config.ts                  loads and validates broker.json; every problem reported at once
 broker/domain/catalog.ts          builds the Catalog from config; which harness runs which model with which needs
 broker/domain/availability.ts     windows -> is this account exhausted for this model?
-broker/domain/selection.ts        the policy: request + catalog + availability -> decision (pure)
+broker/domain/selection.ts        the policy: request + catalog + availability + fallback + time -> decision (pure)
 broker/domain/events.ts           RunnerDecided | NoRunnerAvailable (what selection returns)
 broker/application/ports.ts       BrokerService (input), UsageSource, AssignmentStore, Clock, Ids (output)
 broker/application/broker.ts      BrokerService: validate, serialize, decide, attach command + env, store
 broker/application/commands.ts    per HarnessKind: model and effort flags for {model_args} (pure)
+broker/application/isoTime.ts     the one time form the broker keeps (toISOString) and its parser
 broker/infra/usage/claudeOauth.ts GET api.anthropic.com/api/oauth/usage with the keychain token -> windows
 broker/infra/usage/codex.ts       GET chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json -> windows
 broker/infra/usage/keychain.ts    `security find-generic-password -s <service> -w` under a timeout; service name
                                   for a CLAUDE_CONFIG_DIR login = "Claude Code-credentials-" + sha256(dir)[0:8]
-broker/infra/usage/cache.ts       per-account TTL cache; one refresh in flight per account
+broker/infra/usage/cache.ts       per-account TTL cache, ended early by a reset; one refresh in flight per account
 broker/infra/assignments.ts       sqlite (node:sqlite) at data/broker/broker.sqlite; one table of assignments
 broker/config.types.ts            the loaded shape of broker.json
 broker/infra/http.ts              express router for the contract in shared/broker.ts

@@ -191,7 +191,7 @@ export interface Runner {
   harness: string;
   kind: HarnessKind;
   account: string;
-  /** Canonical model id. */
+  /** Canonical model id of the model that runs: the request's, or its fallback in broker.json. */
   model: string;
   /** The id the harness CLI wants, already in `modelArgs`; kept for records and the UI. */
   harnessModel: string;
@@ -210,14 +210,18 @@ export interface Runner {
   command: { run: string; resume?: string };
   /** The model and effort flags for {model_args}, already quoted for bash. Empty when none. */
   modelArgs: string;
-  /** Why this harness and account: preference, a fallback to a personal account, a pin. */
+  /** Why this harness and account: preference, a fallback to a personal account, a pin, or a fallback model. */
   reason: string;
   assignedAt: string;
 }
 
 export type Assignment =
   | { kind: 'runner'; runner: Runner }
-  /** No harness and account can run the request now. Rails fails the step with `reason`. */
+  /**
+   * No harness and account can run the request, nor its fallback model. `retryAt`, when present, is the
+   * earliest time an account that is out for now has room again, or a check when none says until when
+   * (the reason then says so). Absent: nothing to wait for.
+   */
   | { kind: 'none'; reason: string; retryAt?: string };
 
 // ---------------------------------------------------------------------------

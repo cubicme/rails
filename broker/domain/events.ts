@@ -11,7 +11,7 @@ export interface RunnerDecided {
   model: Model;
   driver: Driver;
   effort?: Effort;
-  /** Which rule picked it: preferred, a fallback to a personal account, or a pin. */
+  /** Which rule picked it: preferred, a fallback to a personal account, a pin, or a fallback model. */
   reason: string;
 }
 
@@ -20,7 +20,7 @@ export interface NoRunnerAvailable {
   kind: 'none';
   /** Each harness or account that was skipped, and why. */
   reason: string;
-  /** When the first blocked account is expected to have room again, when known. */
+  /** When to try again: the earliest known opening of an account that is out for now, or a check. */
   retryAt?: string;
 }
 
