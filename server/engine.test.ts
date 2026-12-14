@@ -2419,6 +2419,57 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [1, true, []]);
   });
 
+  test('R2.P: after a restart, Pause holds a saved lookup unsent and Resume sends it first, unchanged; Cancel discards it', async () => {
+    async function savedLookup(h: QuotaHarness): Promise<{ run: Run; reserved: RunnerRequest }> {
+      const wf = await h.addWorkflow([agentStep('review')], []);
+      const started = await h.start(wf);
+      let saved: Run | undefined;
+      h.broker.afterDecide = () => {
+        saved = structuredClone(h.store.runs.items.get(started.id));
+        h.broker.afterDecide = undefined;
+        throw new Error('connection reset');
+      };
+      await quiet(() => h.engine.tick());
+      assert.ok(saved, 'the lookup was saved before it was sent');
+      const [entry] = saved.pending;
+      assert.ok(entry?.selection?.kind === 'asking');
+      h.store.runs.items.set(started.id, saved);
+      return { run: saved, reserved: entry.selection.request };
+    }
+
+    const h = await quotaHarness();
+    const { run, reserved } = await savedLookup(h);
+    const asked = h.broker.requests.length;
+    const restarted = createEngine(h.deps);
+    await restarted.pause(run.id);
+    await restarted.tick();
+    await restarted.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(h.broker.requests.length, asked, 'no lookup while paused');
+    assert.deepEqual([r.status, r.history, h.executor.steps], ['paused', [], []]);
+    assert.deepEqual(r.pending.map((p) => p.selection), [{ kind: 'asking', request: reserved }], 'the saved lookup is kept as it was');
+
+    await restarted.resume(run.id);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.slice(asked), [reserved], 'the saved lookup goes first, with its key and body');
+    assert.deepEqual(h.broker.answeredKeys, [reserved.key], 'decided once');
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status, x.runner?.assignmentId]), [['review', 'running', 'asg-1']], 'one record, on the kept runner');
+    assert.deepEqual(h.executor.steps.map((s) => s.stepIndex), [0], 'one launch');
+    assert.deepEqual(r.pending, []);
+
+    const c = await quotaHarness();
+    const cancelled = await savedLookup(c);
+    const before = c.broker.requests.length;
+    const again = createEngine(c.deps);
+    await again.cancel(cancelled.run.id);
+    await again.tick();
+    const rc = await c.getRun(cancelled.run.id);
+    assert.deepEqual([rc.status, rc.pending, rc.history], ['cancelled', [], []]);
+    assert.equal(c.broker.requests.length, before, 'no lookup after Cancel');
+    assert.deepEqual(c.executor.steps, []);
+  });
+
   test('R2.L, R3.S: a first lookup asks under its index key; a past timed refusal waits in place and asks under a new key on the next tick', async () => {
     const h = await quotaHarness();
     const wf = await h.addWorkflow([agentStep('review')], []);
