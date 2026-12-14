@@ -180,6 +180,7 @@ export function reviewResponse(request: Request, messages: InboxMessage[]): Answ
     const expectedBody = bare?.split('\n').map((line) => `> ${line}`).join('\n');
     return { text: onlyAnswer && bare && parts[3].endsWith('\n' + expectedBody) ? bare : text };
   }
+  if (request.purpose === 'quota') return quotaResponse(request, q, text, parts, onlyAnswer);
   const selected = answer.selected[0];
   const unique = q.choices.filter((c) => c.label === selected).length === 1;
   let index = unique && q.choices.length === request.options.length ? q.choices.findIndex((c) => c.label === selected) : -1;
@@ -189,15 +190,29 @@ export function reviewResponse(request: Request, messages: InboxMessage[]): Answ
   if (index < 0 || !request.options[index]) {
     throw new Error('This question requires one of the offered choices. Answer it in Rails to continue.');
   }
-  const bare = onlyAnswer && parts[3].split('\n').length === 2 && parts[3].endsWith(`\nAnswer: ${selected}`);
-  return { option: request.options[index], text: bare ? '' : text };
+  return { option: request.options[index], text: isStockReply(parts, onlyAnswer, selected) ? '' : text };
+}
+
+function isStockReply(parts: string[], onlyAnswer: boolean, label: string): boolean {
+  return onlyAnswer && parts[3].split('\n').length === 2 && parts[3].endsWith(`\nAnswer: ${label}`);
+}
+
+function quotaResponse(request: Request, q: InboxQuestion, text: string, parts: string[], onlyAnswer: boolean): AnswerInput {
+  const { selected, other } = q.answer!;
+  const labels = q.choices.map((c) => c.label);
+  const offered = labels.length === request.options.length && labels.every((label, i) => label === request.options[i]);
+  if (!offered || selected.length !== 1 || !labels.includes(selected[0]) || other?.trim()) {
+    throw new Error(`Choose exactly one of ${request.options.join(', ')}. Answer it in Rails to continue.`);
+  }
+  return { option: selected[0], text: isStockReply(parts, onlyAnswer, selected[0]) ? '' : text };
 }
 
 export async function syncReview(run: Run, request: Request, store: Store, inbox: ReviewInbox): Promise<AnswerInput | undefined> {
   const review = request.review ??= {};
   if (!review.messageId) {
     if (request.status !== 'open') { review.settled = true; return; }
-    Object.assign(review, await inbox.publish(run, request, await snapshotReview(run, request, store)));
+    const files = request.purpose === 'quota' ? [] : await snapshotReview(run, request, store);
+    Object.assign(review, await inbox.publish(run, request, files));
     return;
   }
   const messages = await inbox.read(request);

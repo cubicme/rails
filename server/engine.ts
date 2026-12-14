@@ -13,7 +13,7 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, PendingStep, Prompt, Request, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, Ask, PendingStep, Prompt, Request, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
@@ -38,7 +38,7 @@ import type {
   Store,
   Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest, type Continuation } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, isQuotaStop, openRequestOf, quotaAsk, raiseRequest, type Continuation } from './requests';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -562,26 +562,34 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       pushPending(run, plan.entry);
       return;
     }
+    if (plan.kind === 'ask') {
+      await raise(run, rec, quotaAsk(rec, plan.workedMs), 'quota');
+      return;
+    }
     if (plan.note) rec.error += plan.note;
 
     const exitCode = rec.exitCode ?? 1;
     const report = rec.report ?? { vars: {} };
     // A step that asks ends its turn without an outcome: its branch waits for the answer, its siblings go on.
     if (exitCode === 0 && report.ask) {
-      const request = raiseRequest(run, rec, report.ask, { id: randomUUID(), at: nowIso() });
-      if (deps.reviews && request.to === 'user') {
-        const previous = run.requests.find((r) => r.review?.threadId)?.review?.threadId;
-        request.review = previous ? { replyTo: previous } : {};
-        try {
-          await snapshotReview(run, request, store);
-        } catch (err) {
-          request.review.error = errorText(err);
-        }
-      }
+      await raise(run, rec, report.ask);
       return;
     }
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
     await follow(run, rec, t, t.kind === 'fail' && rec.failure ? `${t.reason}: ${rec.error}` : undefined);
+  }
+
+  async function raise(run: Run, rec: StepRecord, ask: Ask, purpose?: 'quota'): Promise<void> {
+    const request = raiseRequest(run, rec, ask, { id: randomUUID(), at: nowIso(), purpose });
+    if (!deps.reviews || request.to !== 'user') return;
+    const previous = run.requests.find((r) => r.review?.threadId)?.review?.threadId;
+    request.review = previous ? { replyTo: previous } : {};
+    if (purpose === 'quota') return;
+    try {
+      await snapshotReview(run, request, store);
+    } catch (err) {
+      request.review.error = errorText(err);
+    }
   }
 
   /**
@@ -999,13 +1007,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   const announced = new WeakMap<Run, number>();
 
-  /**
-   * Saves a run in a tick, then announces the requests raised since its last save in the tick: after
-   * the save, so a hook that reads GET /requests sees the request.
-   */
   async function saveInTick(run: Run): Promise<void> {
     await save(run);
-    for (const request of run.requests.slice(announced.get(run) ?? run.requests.length)) announce(run, request);
+    for (const request of run.requests.slice(announced.get(run) ?? run.requests.length)) if (request.status === 'open') announce(run, request);
     announced.set(run, run.requests.length);
   }
 
@@ -1014,6 +1018,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
     announced.set(run, run.requests.length);
     try {
+      if (await finishStop(run)) return;
       if (await advance(run)) await saveInTick(run);
     } catch (err) {
       await failFromError(run, err);
@@ -1134,6 +1139,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function pause(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      await finishStop(run);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot pause a waiting run: answer the open request');
       if (run.status !== 'running') throw new EngineError(409, `cannot pause a ${run.status} run`);
       if (!run.pauseRequested) {
@@ -1147,6 +1153,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function resume(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      await finishStop(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
       if (run.status === 'running' && !run.pauseRequested) return run;
@@ -1161,11 +1168,30 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
-      const { killError } = await stopRun(run, 'cancelled');
-      endRun(run, 'cancelled', killError);
-      await save(run);
+      await cancelRun(run);
       return run;
     });
+  }
+
+  async function cancelRun(run: Run): Promise<void> {
+    const { killError } = await stopRun(run, 'cancelled');
+    endRun(run, 'cancelled', killError);
+    await save(run);
+  }
+
+  async function finishStop(run: Run): Promise<boolean> {
+    if (TERMINAL.has(run.status) || !run.requests.some(isQuotaStop)) return false;
+    await cancelRun(run);
+    return true;
+  }
+
+  async function decide(run: Run, requestId: string, input: AnswerInput): Promise<void> {
+    const request = answerRequest(run, requestId, input, nowIso());
+    if (!isQuotaStop(request)) return;
+    run.status = 'running';
+    run.pauseRequested = true;
+    await save(run);
+    await cancelRun(run);
   }
 
   // ---- requests ----------------------------------------------------------------
@@ -1176,6 +1202,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!holder) throw new EngineError(404, `request ${requestId} not found`);
     return withLock(holder.id, async () => {
       const run = await loadRun(holder.id);
+      await finishStop(run);
       await fn(run);
       await save(run);
       return run;
@@ -1198,11 +1225,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       // The CLI runs outside the lock. A direct Rails answer or cancellation can win meanwhile.
       await withLock(run.id, async () => {
         const live = await loadRun(run.id);
+        await finishStop(live);
         const target = live.requests.find((r) => r.id === request.id)!;
         target.review = request.review;
         if (input && target.status === 'open') {
-          answerRequest(live, target.id, input, nowIso());
           target.review!.settled = true;
+          await decide(live, target.id, input);
         }
         await save(live);
       });
@@ -1227,9 +1255,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function answer(requestId: string, input: AnswerInput): Promise<Run> {
-    return withRequestRun(requestId, (run) => {
-      answerRequest(run, requestId, input, nowIso());
-    });
+    return withRequestRun(requestId, (run) => decide(run, requestId, input));
   }
 
   function decline(requestId: string): Promise<Run> {

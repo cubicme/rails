@@ -40,14 +40,25 @@ export function nextCapacityRetry(record: StepRecord, now: number): PendingRetry
   };
 }
 
-/** What a finished record leads to: another attempt to queue, or its normal transition with `note` added to its error. */
-export type RetryPlan = { kind: 'queue'; entry: PendingStep } | { kind: 'follow'; note?: string };
+export type RetryPlan =
+  | { kind: 'queue'; entry: PendingStep }
+  | { kind: 'ask'; workedMs: number | undefined }
+  | { kind: 'follow'; note?: string };
 
-/**
- * The plan for the finished record `rec`. A capacity failure queues its next capacity retry; a usage limit
- * queues a fresh attempt. Neither queues once the run has used its step budget. Anything else follows.
- */
-export function planRetry(run: Run, rec: StepRecord, policy: { maxStepsPerRun: number }, now: number): RetryPlan {
+export function sessionWorkMs(run: Run, rec: StepRecord): number | undefined {
+  const session = rec.session || undefined;
+  if (session === undefined && (rec.retry?.resumed || rec.continues?.resumed)) return undefined;
+  const records = session === undefined ? [rec] : run.history.filter((r) => r.index <= rec.index && r.session === session);
+  let total = 0;
+  for (const r of records) {
+    const ms = Date.parse(r.finishedAt ?? '') - Date.parse(r.startedAt);
+    if (!Number.isFinite(ms) || ms < 0) return undefined;
+    total += ms;
+  }
+  return total;
+}
+
+export function planRetry(run: Run, rec: StepRecord, policy: { maxStepsPerRun: number; quotaAskAfterMs: number }, now: number): RetryPlan {
   const room = run.history.length < policy.maxStepsPerRun;
   const stopped = ' Retry stopped: step limit reached.';
   switch (rec.failure?.kind) {
@@ -56,8 +67,12 @@ export function planRetry(run: Run, rec: StepRecord, policy: { maxStepsPerRun: n
       if (retry && room) return { kind: 'queue', entry: { ...againOf(rec), retry } };
       return { kind: 'follow', note: retry ? stopped : ` Retry limit reached (${capacityLink(rec.retry)?.attempt ?? 0} retries).` };
     }
-    case 'usage_limit':
-      return room ? { kind: 'queue', entry: restartEntry(rec, 'fresh') } : { kind: 'follow', note: stopped };
+    case 'usage_limit': {
+      if (!room) return { kind: 'follow', note: stopped };
+      const workedMs = sessionWorkMs(run, rec);
+      if (workedMs !== undefined && workedMs < policy.quotaAskAfterMs) return { kind: 'queue', entry: restartEntry(rec, 'fresh') };
+      return { kind: 'ask', workedMs };
+    }
     default:
       return { kind: 'follow' };
   }

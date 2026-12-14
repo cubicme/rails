@@ -76,13 +76,13 @@ describe('planRetry', () => {
 
   test('a usage limit queues a fresh attempt while the run has steps left, then follows with a note', () => {
     const rec = failed(1, 'claude-work');
-    assert.deepEqual(planRetry(run(2), rec, { maxStepsPerRun: 3 }, NOW), { kind: 'queue', entry: restartEntry(rec, 'fresh') });
-    assert.deepEqual(planRetry(run(3), rec, { maxStepsPerRun: 3 }, NOW), { kind: 'follow', note: ' Retry stopped: step limit reached.' });
+    assert.deepEqual(planRetry(run(2), rec, { maxStepsPerRun: 3, quotaAskAfterMs: 600_000 }, NOW), { kind: 'queue', entry: restartEntry(rec, 'fresh') });
+    assert.deepEqual(planRetry(run(3), rec, { maxStepsPerRun: 3, quotaAskAfterMs: 600_000 }, NOW), { kind: 'follow', note: ' Retry stopped: step limit reached.' });
   });
 
   test("a capacity failure right after a fresh attempt starts its own series at the first delay", () => {
     const rec = failed(2, 'chatgpt', { failure: { kind: 'capacity', message: 'busy' }, retry: { kind: 'fresh', of: 1, resumed: false } });
-    assert.deepEqual(planRetry(run(3), rec, { maxStepsPerRun: 30 }, NOW), {
+    assert.deepEqual(planRetry(run(3), rec, { maxStepsPerRun: 30, quotaAskAfterMs: 600_000 }, NOW), {
       kind: 'queue',
       entry: { stepId: 'review', from: 0, retry: { stepIndex: 2, attempt: 1, maxAttempts: 3, notBefore: iso(NOW + 30_000) } },
     });
