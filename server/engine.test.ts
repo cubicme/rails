@@ -4846,7 +4846,12 @@ describe('engine quota questions (unit 3)', () => {
     let r = await h.getRun(run.id);
     assert.deepEqual([r.requests[0].status, r.pending, r.status], ['open', [], 'waiting'], 'neither the answer nor its attempt was saved');
 
+    const saves: Run[] = [];
+    h.store.runs.put = async (saved) => { saves.push(structuredClone(saved)); await put(saved); };
     await h.engine.answer(question.id, { option: 'Wait', text: 'a note' });
+    h.store.runs.put = put;
+    assert.ok(saves.length > 0);
+    assert.ok(saves.every((x) => (x.requests[0].status === 'answered') === (x.pending.length === 1)), 'no save holds the answer without its attempt');
     r = await h.getRun(run.id);
     assert.deepEqual([r.requests[0].status, r.pending.map((e) => e.retry)], ['answered', [{ kind: 'wait', stepIndex: 0 }]]);
     await rejectsWithStatus(h.engine.answer(question.id, { option: 'Switch now', text: '' }), 409);
