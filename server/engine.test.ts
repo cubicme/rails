@@ -4630,6 +4630,148 @@ describe('engine quota questions (unit 3)', () => {
     assert.equal(quotaOf(r).length, 1, 'still one question');
   });
 
+  async function unsaved(h: AskHarness, runId: string, fn: () => Promise<void>): Promise<Run> {
+    const before = structuredClone(h.store.runs.items.get(runId)!);
+    await fn();
+    const lost = structuredClone(h.store.runs.items.get(runId)!);
+    h.store.runs.items.set(runId, before);
+    return lost;
+  }
+
+  test('Q2.C, Q3.C, Q3.D, Q4.C: an exit Rails did not save is read once after a restart, to the same decision; a saved question opens no second one', async () => {
+    const h = await askHarness();
+    const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 33 * MIN, session: 'review-s', limit: true, tick: false });
+    const lost = await unsaved(h, run.id, () => h.engine.tick());
+    assert.match(quotaOf(lost)[0]?.title ?? '', /^Review used 33 minutes /);
+    assert.equal((await h.getRun(run.id)).history[0].status, 'running', 'the restart finds the exit unprocessed');
+
+    h.advance(1 * MIN);
+    const restarted = createEngine(h.deps);
+    await restarted.tick();
+    let r = await h.getRun(run.id);
+    assert.equal(r.history.length, 1);
+    assert.deepEqual(r.history[0].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: RESET });
+    assert.equal(r.requests.length, 1);
+    assert.match(quotaOf(r)[0].title, /^Review used 34 minutes /, 'the record counts once, to the time it was read');
+
+    const lookups = h.broker.requests.length;
+    const again = createEngine(h.deps);
+    await again.tick();
+    await again.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.requests.length, r.history.length, r.pending, h.broker.requests.length], [1, 1, [], lookups]);
+  });
+
+  test('Q2.W, Q3.W, Q4.D: ticks that overlap classify one exit once and count its tokens once', async () => {
+    const h = await askHarness();
+    const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 20 * MIN, session: 'review-s', limit: true, tick: false, tokens: { input: 5000, output: 300 } });
+    await Promise.all([h.engine.tick(), h.engine.tick(), h.engine.syncReviews(), h.engine.tick()]);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.requests.length, r.history.length, r.pending.length], [1, 1, 0]);
+    assert.deepEqual(r.history[0].tokens, { input: 5000, output: 300 });
+    assert.equal(h.broker.reports.filter((x) => x.report.failure?.kind === 'usage_limit').length, 1);
+  });
+
+  test('Q2.L: a Claude exit without a structured usage limit is an ordinary failure and takes its error edge', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow([agentStep('review', { name: 'Review' }), scriptStep('fix', 'true')], [edge('review', 'fix', onError)]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.advance(30 * MIN);
+    await writeFile(path.join(h.store.stepDir(run.id, 0), 'log.txt'), `${CLAUDE_LIMIT_TEXT}\nError: something else\n`);
+    await h.finishAt(run.id, 0, 1);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.equal(r.history[0].failure, undefined);
+    assert.deepEqual([r.requests.length, r.history[1]?.stepId], [0, 'fix']);
+  });
+
+  test('Q2.P: Pause keeps the failure and holds its fresh attempt; a limit that exits after Cancel queues nothing', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow([agentStep('review', { name: 'Review' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await end(h, run.id, 0, { ms: 3 * MIN, session: 'review-s', limit: true });
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.history.length, r.history[0].failure?.kind], ['paused', 1, 'usage_limit']);
+    assert.deepEqual(r.pending.map((e) => e.retry), [{ kind: 'fresh', stepIndex: 0 }]);
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[1]?.retry?.of, 0);
+
+    const late = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.cancel(late.id);
+    h.advance(30 * MIN);
+    const dir = h.store.stepDir(late.id, 0);
+    await writeFile(path.join(dir, 'log.txt'), claudeLog('late-s', { limit: { resetsAt: RESETS_AT } }));
+    await h.executor.finish(dir, 1);
+    await h.engine.tick();
+    r = await h.getRun(late.id);
+    assert.deepEqual([r.status, r.history[0].error, r.history[0].failure, r.pending, r.requests], ['cancelled', 'cancelled', undefined, [], []]);
+  });
+
+  test('Q4.P, Q4.W: two limits that end together open two linked questions; Pause holds a choice; Cancel closes what is open', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), scriptStep('c', 'c'), gateway('join', 'join'), scriptStep('after', 'true')],
+      [edge('split', 'a'), edge('split', 'b'), edge('split', 'c'), edge('a', 'join'), edge('b', 'join'), edge('c', 'join'), edge('join', 'after')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.advance(12 * MIN);
+    for (const [index, session] of [[1, 'a-s'], [2, 'b-s']] as const) {
+      await writeFile(path.join(h.store.stepDir(run.id, index), 'log.txt'), claudeLog(session, { limit: { resetsAt: RESETS_AT } }));
+      await h.finishAt(run.id, index, 1);
+    }
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    const [qa, qb] = quotaOf(r);
+    assert.notEqual(qa.id, qb.id);
+    assert.deepEqual([r.history[1].asked, r.history[2].asked, qa.stepIndex, qb.stepIndex], [qa.id, qb.id, 1, 2]);
+    assert.deepEqual([r.status, r.history[3].status], ['running', 'running'], 'the sibling still runs');
+
+    await h.engine.pause(run.id);
+    h.advance(Date.parse(RESET) - h.now() + 1);
+    await h.engine.answer(qa.id, { option: 'Wait', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history.length, r.pending.map((e) => e.retry)], [4, [{ kind: 'wait', stepIndex: 1 }]], 'a due Wait does not launch while paused');
+
+    await h.engine.cancel(run.id);
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.requests.map((q) => q.status), ['answered', 'cancelled']);
+    assert.deepEqual([r.status, r.pending, r.history[3].error], ['cancelled', [], 'cancelled']);
+  });
+
+  test("Q4.S: a step's own question with the same words is no quota question: Stop goes to the step, and it may be declined", async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow([agentStep('plan', { name: 'Plan' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const ask = 'ASK: {"title":"Wait, switch now or stop the whole run?","options":["Wait","Switch now","Stop"]}';
+    await end(h, run.id, 0, { ms: 30 * MIN, session: 'plan-s', output: ask });
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].purpose, r.requests[0].options], [undefined, ['Wait', 'Switch now', 'Stop']]);
+    await h.engine.answer(r.requests[0].id, { option: 'Stop', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.history[1]?.continues?.request], ['running', r.requests[0].id]);
+
+    const other = await h.start(wf);
+    await h.engine.tick();
+    await end(h, other.id, 0, { ms: 1 * MIN, session: 'plan-t', output: ask });
+    await quiet(() => h.engine.decline((h.store.runs.items.get(other.id)!).requests[0].id));
+    assert.equal((await h.getRun(other.id)).status, 'failed');
+  });
+
   test('Q1.S, Q1.D: zero always asks, and a saved question stays as asked when the threshold changes', async () => {
     const h = await askHarness({ quotaAskAfterMs: 0 });
     const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
