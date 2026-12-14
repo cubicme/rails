@@ -3,7 +3,8 @@
 //
 // Errors: a catalog that cannot be read throws `broker: catalog read failed: <reason>`; a runner
 // request the broker refuses (400) throws a BrokerRequestError with the broker's problems; any other
-// failed runner request throws `broker: request for runner <key> failed: <reason>`. A report never
+// failed runner request throws `broker: request for runner <key> failed: <reason>`, an answer that is
+// no assignment included (a none whose retryAt is not a time, a runner without its key or assignedAt). A report never
 // throws; a failure is logged once. Nothing here logs or quotes a request body.
 
 import { DRIVERS, HARNESS_KINDS } from '../shared/broker';
@@ -99,17 +100,23 @@ function isCatalog(body: unknown): body is Catalog {
   return isObject(body) && Array.isArray(body.models) && Array.isArray(body.harnesses) && Array.isArray(body.accounts);
 }
 
+function isIsoTime(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const time = Date.parse(value);
+  return !Number.isNaN(time) && new Date(time).toISOString() === value;
+}
+
 function isAssignment(body: unknown): body is Assignment {
   if (!isObject(body)) return false;
   if (body.kind === 'runner') return 'runner' in body;
-  return body.kind === 'none' && typeof body.reason === 'string';
+  return body.kind === 'none' && typeof body.reason === 'string' && (body.retryAt === undefined || isIsoTime(body.retryAt));
 }
 
 /** The runner fields the engine uses, with their types; anything else in the runner is passed on as given. */
 function isRunner(value: unknown): value is Runner {
   if (!isObject(value)) return false;
-  const strings = ['assignmentId', 'harness', 'account', 'model', 'harnessModel', 'modelArgs', 'reason'] as const;
-  if (!strings.every((field) => typeof value[field] === 'string')) return false;
+  const strings = ['assignmentId', 'key', 'harness', 'account', 'model', 'harnessModel', 'modelArgs', 'reason'] as const;
+  if (!strings.every((field) => typeof value[field] === 'string') || !isIsoTime(value.assignedAt)) return false;
   if (!(HARNESS_KINDS as unknown[]).includes(value.kind) || !(DRIVERS as unknown[]).includes(value.driver)) return false;
   const { env, command } = value;
   if (!isObject(env) || !Object.values(env).every((v) => typeof v === 'string')) return false;

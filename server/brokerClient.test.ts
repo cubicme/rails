@@ -224,6 +224,10 @@ describe('createBrokerClient', () => {
       { ...good, command: { run: 'x', resume: 3 } },
       { ...good, modelArgs: undefined },
       { ...good, reason: undefined },
+      { ...good, key: undefined },
+      { ...good, assignedAt: undefined },
+      { ...good, assignedAt: 'yesterday' },
+      { ...good, assignedAt: '2026-02-30T09:00:00.000Z' },
       'runner',
     ];
     const net = fakeFetch(() => json(200, runner));
@@ -241,6 +245,23 @@ describe('createBrokerClient', () => {
     const lean = { kind: 'runner', runner: { ...good, command: noResume, extra: 'kept' } };
     net.handler = () => json(200, lean);
     assert.deepEqual(await client.requestRunner(request), lean);
+  });
+
+  it('a none whose retryAt is not a time is no assignment; a none with a time or without one is passed on', async () => {
+    const net = fakeFetch(() => json(200, none));
+    const client = createBrokerClient(BASE, { fetch: net.fetch });
+    assert.deepEqual(await client.requestRunner(request), none);
+    const { retryAt: _retryAt, ...permanent } = none;
+    net.handler = () => json(200, permanent);
+    assert.deepEqual(await client.requestRunner(request), permanent);
+    for (const retryAt of ['soon', 1797280200, '2026-11-02T14:00:00Z', '2026-13-02T14:00:00.000Z', null]) {
+      net.handler = () => json(200, { ...none, retryAt });
+      await assert.rejects(
+        client.requestRunner(request),
+        { message: 'broker: request for runner run-1/0 failed: the answer is not an assignment' },
+        JSON.stringify(retryAt),
+      );
+    }
   });
 
   it('a broker that cannot be reached fails the request with a message naming the key', async () => {
