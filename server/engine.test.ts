@@ -206,6 +206,20 @@ const on = (label: string): EdgeRule => ({ kind: 'outcome', label });
 const onError: EdgeRule = { kind: 'error' };
 const fallback: EdgeRule = { kind: 'fallback' };
 
+async function loseLookup(h: Pick<Harness, 'broker' | 'store' | 'engine'>, runId: string, match: (request: RunnerRequest) => boolean = () => true): Promise<Run> {
+  let saved: Run | undefined;
+  h.broker.afterDecide = (request) => {
+    if (!match(request)) return;
+    saved = structuredClone(h.store.runs.items.get(runId));
+    h.broker.afterDecide = undefined;
+    throw new Error('connection reset');
+  };
+  await quiet(() => h.engine.tick());
+  assert.ok(saved, 'the lookup was saved before it was sent');
+  h.store.runs.items.set(runId, saved);
+  return saved;
+}
+
 function holdKill(h: { executor: FakeExecutor }) {
   const kill = h.executor.killSession.bind(h.executor);
   let enter!: () => void;
@@ -2155,15 +2169,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     const run = await h.start(wf);
     const opens = h.at(600_000);
     h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'claude-work is out', retryAt: opens });
-    let saved: Run | undefined;
-    h.broker.afterDecide = (request) => {
-      if (!request.key.startsWith(`${run.id}/1/`)) return;
-      saved = structuredClone(h.store.runs.items.get(run.id));
-      h.broker.afterDecide = undefined;
-      throw new Error('connection reset');
-    };
-    await quiet(() => h.engine.tick());
-    assert.ok(saved, 'the lookup was saved before it was sent');
+    const saved = await loseLookup(h, run.id, (request) => request.key.startsWith(`${run.id}/1/`));
     assert.deepEqual(saved.history.map((x) => x.stepId), ['split']);
     const [a, b] = saved.pending;
     assert.deepEqual([a.stepId, a.selection], ['a', { kind: 'waiting', notBefore: opens, reason: 'claude-work is out' }]);
@@ -2172,7 +2178,6 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     const reserved = b.selection.request;
     assert.match(reserved.key, new RegExp(`^${run.id}/1/[0-9a-f-]{36}$`), 'a key of its own while A waits');
 
-    h.store.runs.items.set(run.id, saved);
     h.advance(600_000);
     const asked = h.broker.requests.length;
     await createEngine(h.deps).tick();
@@ -2446,17 +2451,9 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     async function savedLookup(h: QuotaHarness): Promise<{ run: Run; reserved: RunnerRequest }> {
       const wf = await h.addWorkflow([agentStep('review')], []);
       const started = await h.start(wf);
-      let saved: Run | undefined;
-      h.broker.afterDecide = () => {
-        saved = structuredClone(h.store.runs.items.get(started.id));
-        h.broker.afterDecide = undefined;
-        throw new Error('connection reset');
-      };
-      await quiet(() => h.engine.tick());
-      assert.ok(saved, 'the lookup was saved before it was sent');
+      const saved = await loseLookup(h, started.id);
       const [entry] = saved.pending;
       assert.ok(entry?.selection?.kind === 'asking');
-      h.store.runs.items.set(started.id, saved);
       return { run: saved, reserved: entry.selection.request };
     }
 
@@ -2502,21 +2499,13 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
       [{ name: 'reviewer', type: 'model', default: 'opus' }],
     );
     const run = await h.start(wf);
-    let saved: Run | undefined;
-    h.broker.afterDecide = () => {
-      saved = structuredClone(h.store.runs.items.get(run.id));
-      h.broker.afterDecide = undefined;
-      throw new Error('connection reset');
-    };
-    await quiet(() => h.engine.tick());
-    assert.ok(saved, 'the lookup was saved before it was sent');
+    const saved = await loseLookup(h, run.id);
     assert.deepEqual(saved.history.map((x) => [x.stepId, x.status]), [['split', 'succeeded'], ['tweak', 'running']]);
     const entry = saved.pending.find((p) => p.stepId === 'review');
     assert.ok(entry?.selection?.kind === 'asking');
     const reserved = entry.selection.request;
     assert.equal(reserved.model, 'opus');
 
-    h.store.runs.items.set(run.id, saved);
     await h.finishAt(run.id, 1, 0, 'VARS: {"reviewer":"no-such-model"}');
     const asked = h.broker.requests.length;
     await createEngine(h.deps).tick();
@@ -2548,14 +2537,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     const wf = await h.addWorkflow([agentStep('review')], []);
     const run = await h.start(wf);
     h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'claude-work is out', retryAt: h.at(60_000) });
-    let saved: Run | undefined;
-    h.broker.afterDecide = () => {
-      h.broker.afterDecide = undefined;
-      saved = structuredClone(h.store.runs.items.get(run.id));
-      throw new Error('rails died before it read the answer');
-    };
-    await quiet(() => h.engine.tick());
-    h.store.runs.items.set(run.id, saved!);
+    await loseLookup(h, run.id);
     h.advance(120_000);
     const restarted = createEngine(h.deps);
     await restarted.tick();
@@ -5553,17 +5535,9 @@ describe('engine resume after a failure (unit 4)', () => {
     const h = await clocked();
     const wf = await h.addWorkflow([gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split');
     const run = await h.start(wf);
-    let saved: Run | undefined;
-    h.broker.afterDecide = (request) => {
-      if (request.key !== `${run.id}/2`) return;
-      saved = structuredClone(h.store.runs.items.get(run.id));
-      h.broker.afterDecide = undefined;
-      throw new Error('connection reset');
-    };
-    await quiet(() => h.engine.tick());
-    assert.ok(saved?.pending[0]?.selection?.kind === 'asking');
+    const saved = await loseLookup(h, run.id, (request) => request.key === `${run.id}/2`);
+    assert.ok(saved.pending[0]?.selection?.kind === 'asking');
     const reserved = saved.pending[0].selection.request;
-    h.store.runs.items.set(run.id, saved);
     h.executor.sessions.add(run.id);
 
     await h.finishAt(run.id, 1, 1, 'Broke.');
