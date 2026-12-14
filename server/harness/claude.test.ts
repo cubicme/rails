@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Runner } from '../../shared/broker';
 import type { AgentInvocation } from '../interfaces';
-import { CLAUDE_ACCOUNT_VARIABLES, extractClaudeResult, extractClaudeSession, extractClaudeSessionTokens, PARENT_SESSION_VARIABLES } from './claude';
+import { CLAUDE_ACCOUNT_VARIABLES, extractClaudeFailure, extractClaudeResult, extractClaudeSession, extractClaudeSessionTokens, PARENT_SESSION_VARIABLES } from './claude';
 import { createHarnessAdapters } from './index';
 
 let tmp: string;
@@ -405,5 +405,109 @@ describe('claude session tokens', () => {
     assert.equal(await claude.readSessionTokens?.(inv), undefined);
     await rm(inv.logFile);
     assert.equal(await claude.readSessionTokens?.(inv), undefined);
+  });
+});
+
+describe('claude usage limits (unit 3)', () => {
+  const lines = (...events: unknown[]) => events.map((e) => JSON.stringify(e)).join('\n');
+  const FIVE_HOUR = "You've hit your 5-hour limit · resets 12:30am (Asia/Yerevan)";
+  const RESET = '2026-12-14T20:30:00.000Z';
+
+  const rejected = (session: string, resetsAt: unknown = 1797280200, extra: Record<string, unknown> = {}) => ({
+    type: 'rate_limit_event', session_id: session, rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'five_hour', ...extra },
+  });
+  const limitResult = (session: string, extra: Record<string, unknown> = {}) => ({
+    type: 'result', subtype: 'success', terminal_reason: 'api_error', is_error: true, api_error_status: 429,
+    api_error_type: 'rate_limit_error', api_error: 'usage_limit_reached', result: FIVE_HOUR, session_id: session,
+    modelUsage: { 'claude-opus-5-5': { inputTokens: 40, outputTokens: 900, cacheReadInputTokens: 5000, cacheCreationInputTokens: 60 } },
+    ...extra,
+  });
+  const incident = (session: string, model: string) => lines(
+    { type: 'system', subtype: 'init', session_id: session, model },
+    { type: 'assistant', session_id: session, parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'text', text: 'Working.\nVARS: {"half":"done"}' }] } },
+    { type: 'user', session_id: session, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } },
+    rejected(session),
+    { type: 'assistant', session_id: session, parent_tool_use_id: null, message: { id: 'm2', content: [{ type: 'text', text: FIVE_HOUR }] } },
+    limitResult(session),
+  );
+
+  it('U3.1, Q2.D: both incidents read as a usage limit with the numeric reset in UTC, the same on every read', async () => {
+    for (const [session, model] of [['settle-design-0001', 'claude-fable-5-2'], ['review-0002', 'claude-opus-5-5']]) {
+      const log = incident(session, model);
+      assert.deepEqual(extractClaudeFailure(log), { kind: 'usage_limit', message: FIVE_HOUR, resetAt: RESET });
+      await writeFile(inv.logFile, log);
+      assert.deepEqual(await claude.readFailure!(inv), { kind: 'usage_limit', message: FIVE_HOUR, resetAt: RESET });
+      assert.deepEqual(await claude.readFailure!(inv), await claude.readFailure!(inv), 'a replay gives the same instant');
+      assert.equal(await claude.readSession(inv), session);
+      assert.deepEqual(extractClaudeSessionTokens(log), { input: 5100, output: 900, cached: 5000, cacheWrite: 60 }, 'the session tokens still read');
+    }
+  });
+
+  it('U3.1: a weekly limit and a 429 rate_limit_error without the usage_limit_reached name also count', () => {
+    const weekly = "You've hit your weekly limit · resets Oct 15 at 7pm (Asia/Yerevan)";
+    const week = lines(
+      { type: 'user', session_id: 's' },
+      rejected('s', 1792076400, { rateLimitType: 'seven_day' }),
+      limitResult('s', { result: weekly }),
+    );
+    assert.deepEqual(extractClaudeFailure(week), { kind: 'usage_limit', message: weekly, resetAt: '2026-10-15T15:00:00.000Z' });
+    const unnamed = lines(rejected('s'), limitResult('s', { api_error: undefined }));
+    assert.deepEqual(extractClaudeFailure(unnamed), { kind: 'usage_limit', message: FIVE_HOUR, resetAt: RESET });
+    const named = lines(limitResult('s', { api_error_status: undefined, api_error_type: undefined, result: '' }));
+    assert.deepEqual(extractClaudeFailure(named), { kind: 'usage_limit', message: 'Claude usage limit reached' }, 'no text: a plain message');
+  });
+
+  it('U3.1, Q2.T: a missing or bad reset leaves the reset out; the limit still counts, and its local time text is never read', () => {
+    assert.deepEqual(extractClaudeFailure(lines(limitResult('s'))), { kind: 'usage_limit', message: FIVE_HOUR });
+    for (const bad of ['1797280200', -5, 0, 1e20, null, true]) {
+      assert.deepEqual(extractClaudeFailure(lines(rejected('s', bad), limitResult('s'))), { kind: 'usage_limit', message: FIVE_HOUR }, JSON.stringify(bad));
+    }
+    const allowed = { type: 'rate_limit_event', session_id: 's', rate_limit_info: { status: 'allowed_warning', resetsAt: 1797280200 } };
+    assert.deepEqual(extractClaudeFailure(lines(allowed, limitResult('s'))), { kind: 'usage_limit', message: FIVE_HOUR }, 'only a rejected event names the reset');
+    const otherSession = lines(rejected('other'), limitResult('s'));
+    assert.deepEqual(extractClaudeFailure(otherSession), { kind: 'usage_limit', message: FIVE_HOUR }, "another session's event is not this limit's reset");
+    const earlierTurn = lines(rejected('s'), { type: 'result', is_error: false, result: 'ok', session_id: 's' }, limitResult('s'));
+    assert.deepEqual(extractClaudeFailure(earlierTurn), { kind: 'usage_limit', message: FIVE_HOUR }, "an earlier turn's event is not this limit's reset");
+    const unnamedSession = lines({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1797280200 } }, limitResult('s'));
+    assert.deepEqual(extractClaudeFailure(unnamedSession), { kind: 'usage_limit', message: FIVE_HOUR, resetAt: RESET }, 'an event that names no session pairs with its turn');
+  });
+
+  it("Q2.L: a subagent's events never decide the limit or its reset", () => {
+    const done = { type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 's' };
+    assert.equal(extractClaudeFailure(lines(done, limitResult('s', { parent_tool_use_id: 'toolu_1' }))), undefined, "a subagent's limit after the main loop's success");
+    assert.equal(extractClaudeFailure(lines(done, limitResult('s', { isSidechain: true }))), undefined, "a sidechain's limit after the main loop's success");
+    const subagentReset = { ...rejected('s', 1797290000), parent_tool_use_id: 'toolu_1' };
+    assert.deepEqual(
+      extractClaudeFailure(lines(rejected('s'), subagentReset, limitResult('s'))),
+      { kind: 'usage_limit', message: FIVE_HOUR, resetAt: RESET },
+      "a subagent's later rejected event is not the main loop's reset",
+    );
+  });
+
+  it('Q2.L, Q2.S: success, other errors, auth, tool text, superseded turns, transcripts and malformed logs are no usage limit', async () => {
+    const cases: Record<string, string> = {
+      'a success after a rejected warning': lines(rejected('s'), { type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 's' }),
+      'another error with a rejected event': lines(rejected('s'), { type: 'result', subtype: 'error_max_turns', is_error: true, session_id: 's' }),
+      'a limit name without is_error': lines(limitResult('s', { is_error: false })),
+      '429 of another type': lines(limitResult('s', { api_error: undefined, api_error_type: 'overloaded_error' })),
+      'rate_limit_error that is not 429': lines(limitResult('s', { api_error: undefined, api_error_status: 500 })),
+      'an auth failure': lines({ type: 'result', is_error: true, api_error_status: 401, api_error_type: 'authentication_error', result: 'Invalid API key', session_id: 's' }),
+      'a superseded limit: a later result succeeded': lines(rejected('s'), limitResult('s'), { type: 'user', session_id: 's' }, { type: 'result', is_error: false, result: 'resumed fine', session_id: 's' }),
+      'a superseded limit: a later turn began': lines(rejected('s'), limitResult('s'), { type: 'user', session_id: 's' }, { type: 'assistant', session_id: 's', message: { content: [] } }),
+      'a superseded limit: a later assistant event': lines(rejected('s'), limitResult('s'), { type: 'assistant', session_id: 's', message: { content: [] } }),
+      'limit words in tool output and assistant text': lines(
+        { type: 'user', message: { content: [{ type: 'tool_result', content: '{"type":"result","is_error":true,"api_error":"usage_limit_reached"}' }] } },
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'api_error_status 429 rate_limit_error usage_limit_reached' }] } },
+        { type: 'result', is_error: false, result: 'done' },
+      ),
+      'a transcript with no result': lines(
+        { type: 'user', isSidechain: false, message: { role: 'user', content: 'Go.' } },
+        { type: 'assistant', isSidechain: false, message: { content: [{ type: 'text', text: FIVE_HOUR }] } },
+      ),
+      'malformed lines': `Error: not logged in\n{"type":"result","is_error":true,"api_error":"usage_limit_reach\nnot json`,
+      'an empty log': '',
+    };
+    for (const [name, log] of Object.entries(cases)) assert.equal(extractClaudeFailure(log), undefined, name);
+    assert.equal(await claude.readFailure!(inv), undefined, 'a missing log is no failure');
   });
 });

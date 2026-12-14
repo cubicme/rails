@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Driver, TokenUsage } from '../../shared/broker';
 import { sumTokens } from '../../shared/cost';
+import type { AgentFailure } from '../../shared/types';
 import type { AgentInvocation, HarnessAdapter } from '../interfaces';
 import type { RunnerTemplates } from './index';
 import { TMUX_CLIENT_VARIABLES, inStepSubshell, singleQuote } from './shell';
@@ -128,6 +129,39 @@ export function extractClaudeSession(log: string): string | undefined {
   return undefined;
 }
 
+/** Whether an event belongs to the main loop: a subagent's has `parent_tool_use_id` (stream-json) or `isSidechain` (transcript). */
+function isMain(event: Record<string, unknown>): boolean {
+  return !event.parent_tool_use_id && event.isSidechain !== true;
+}
+
+function resetInstant(seconds: unknown): string | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return undefined;
+  const at = new Date(seconds * 1000);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
+}
+
+export function extractClaudeFailure(log: string): AgentFailure | undefined {
+  const events = jsonEvents(log).filter(isMain);
+  let end = events.length - 1;
+  while (end >= 0 && events[end].type !== 'result') end--;
+  if (end < 0 || events.slice(end + 1).some((e) => e.type === 'user' || e.type === 'assistant')) return undefined;
+  const result = events[end];
+  const limit = result.api_error === 'usage_limit_reached' || (result.api_error_status === 429 && result.api_error_type === 'rate_limit_error');
+  if (result.is_error !== true || !limit) return undefined;
+  const session = (e: Record<string, unknown>) => (typeof e.session_id === 'string' && e.session_id !== '' ? e.session_id : undefined);
+  let resetAt: string | undefined;
+  for (let i = end - 1; i >= 0 && events[i].type !== 'result'; i--) {
+    const event = events[i];
+    const info = isRecord(event.rate_limit_info) ? event.rate_limit_info : undefined;
+    if (event.type !== 'rate_limit_event' || info?.status !== 'rejected') continue;
+    if (session(event) !== undefined && session(result) !== undefined && session(event) !== session(result)) continue;
+    resetAt = resetInstant(info.resetsAt);
+    break;
+  }
+  const text = typeof result.result === 'string' ? result.result.trim() : '';
+  return { kind: 'usage_limit', message: text || 'Claude usage limit reached', ...(resetAt !== undefined ? { resetAt } : {}) };
+}
+
 /** A token count: a finite, non-negative number. */
 function tokenCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -210,6 +244,14 @@ export function createClaudeAdapter(templates: RunnerTemplates): HarnessAdapter 
     resumeCommand(inv, runner, session) {
       const command = templates.resumeCommand(inv, runner, session);
       return command === undefined ? undefined : withClaudeStepEnvironment(command, runner.driver);
+    },
+    async readFailure(inv) {
+      try {
+        return extractClaudeFailure(await readFile(inv.logFile, 'utf8'));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw err;
+      }
     },
     async readSession(inv) {
       return (await sessionFromStopHook(inv)) ?? (await sessionFromLog(inv));
