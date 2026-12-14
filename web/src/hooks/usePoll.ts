@@ -6,7 +6,7 @@ export interface Poll<T> {
   error: string | undefined;
   /** Fetch now and restart the interval. */
   refresh: () => void;
-  /** Replace the data locally, e.g. with the response of a mutation. */
+  /** Replace the data locally, e.g. with the response of a mutation. A load already in flight is then dropped. */
   setData: Dispatch<SetStateAction<T | undefined>>;
 }
 
@@ -20,24 +20,32 @@ export function usePoll<T>(
   deps: readonly unknown[],
   enabled = true,
 ): Poll<T> {
-  const [data, setData] = useState<T>();
+  const [data, setState] = useState<T>();
   const [error, setError] = useState<string>();
   const [nonce, setNonce] = useState(0);
   const loadRef = useRef(load);
   loadRef.current = load;
+  const generation = useRef(0);
+  const setData = useCallback<Dispatch<SetStateAction<T | undefined>>>((value) => {
+    generation.current += 1;
+    setState(value);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     let timer: number | undefined;
     const tick = async () => {
+      const seen = generation.current;
       try {
         const value = await loadRef.current();
         if (cancelled) return;
-        setData(value);
-        setError(undefined);
+        if (generation.current === seen) {
+          setState(value);
+          setError(undefined);
+        }
       } catch (err) {
-        if (!cancelled) setError(errorMessage(err));
+        if (!cancelled && generation.current === seen) setError(errorMessage(err));
       }
       if (!cancelled) timer = window.setTimeout(tick, intervalMs);
     };
