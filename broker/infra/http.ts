@@ -107,7 +107,7 @@ type Json = Record<string, unknown>;
 
 const REPORT_STATUSES: AttemptReport['status'][] = ['succeeded', 'failed', 'cancelled'];
 type FailureKind = NonNullable<AttemptReport['failure']>['kind'];
-const FAILURE_KINDS: FailureKind[] = ['capacity', 'auth', 'other'];
+const FAILURE_KINDS: FailureKind[] = ['capacity', 'usage_limit', 'auth', 'other'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 /** An ISO 8601 date and time with a zone, as `Date.toISOString()` writes it. */

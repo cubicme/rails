@@ -375,6 +375,32 @@ test('POST /runners/:assignmentId/report keeps only the contract fields of a rep
   });
 });
 
+test('POST /runners/:assignmentId/report keeps a usage_limit failure with its message only, per assignment, and leaves each runner as it was', async (t) => {
+  const { call } = await setup(t);
+  const first = (await call('POST', '/runners', { key: 'run-1/0', model: 'opus' })).body.runner as Runner;
+  const second = (await call('POST', '/runners', { key: 'run-2/0', model: 'gpt-6-astra' })).body.runner as Runner;
+  const limit = (message: string) => ({
+    status: 'failed',
+    exitCode: 1,
+    failure: { kind: 'usage_limit', message, resetAt: '2026-11-02T14:00:00.000Z' },
+    finishedAt: '2026-11-02T09:30:00.000Z',
+  });
+
+  assert.equal((await call('POST', `/runners/${first.assignmentId}/report`, limit('session limit'))).status, 204);
+  assert.equal((await call('POST', `/runners/${second.assignmentId}/report`, limit('weekly limit'))).status, 204);
+
+  const records = (await call<AssignmentRecord[]>('GET', '/assignments')).body;
+  assert.deepEqual(
+    records.map((r) => [r.key, r.report?.failure]),
+    [
+      ['run-2/0', { kind: 'usage_limit', message: 'weekly limit' }],
+      ['run-1/0', { kind: 'usage_limit', message: 'session limit' }],
+    ],
+  );
+  assert.deepEqual((await call('GET', `/runners/${first.assignmentId}`)).body, first);
+  assert.deepEqual((await call('GET', `/runners/${second.assignmentId}`)).body, second);
+});
+
 test('POST /runners/:assignmentId/report for an unknown assignment is 404', async (t) => {
   const { usage, call } = await setup(t);
   assertError(await call('POST', '/runners/a-9/report', REPORT), 404, /a-9 not found/);
@@ -396,7 +422,7 @@ test('POST /runners/:assignmentId/report with a malformed report is 400 with the
     ['fractional exit code', { ...REPORT, exitCode: 1.5 }, /exitCode must be an integer/],
     ['exit code as text', { ...REPORT, exitCode: '0' }, /exitCode must be an integer/],
     ['failure not an object', { ...REPORT, failure: 'boom' }, /failure must be \{ kind, message \}/],
-    ['unknown failure kind', { ...REPORT, failure: { kind: 'quota', message: 'x' } }, /failure.kind must be one of capacity, auth, other/],
+    ['unknown failure kind', { ...REPORT, failure: { kind: 'quota', message: 'x' } }, /failure.kind must be one of capacity, usage_limit, auth, other/],
     ['failure without message', { ...REPORT, failure: { kind: 'auth' } }, /failure.message must be a string/],
     ['tokens not an object', { ...REPORT, tokens: 12 }, /tokens must be \{ input, output, cached\?, cacheWrite\? \}/],
     ['negative input tokens', { ...REPORT, tokens: { input: -1, output: 0 } }, /tokens.input must be a number >= 0/],

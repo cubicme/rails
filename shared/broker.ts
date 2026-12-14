@@ -269,7 +269,8 @@ export interface CostReport {
 export interface AttemptReport {
   status: 'succeeded' | 'failed' | 'cancelled';
   exitCode?: number;
-  failure?: { kind: 'capacity' | 'auth' | 'other'; message: string };
+  /** `usage_limit`: the provider refused the login for its usage (a session or a week). Only the message is kept. */
+  failure?: { kind: 'capacity' | 'usage_limit' | 'auth' | 'other'; message: string };
   tokens?: TokenUsage;
   /** ISO time the attempt ended. */
   finishedAt: string;
