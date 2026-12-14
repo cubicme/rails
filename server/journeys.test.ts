@@ -469,8 +469,22 @@ test('journey: when the work login is out, a work step runs on the personal logi
   assert.match(runner?.reason ?? '', /work accounts exhausted/);
 });
 
-test('journey: in a personal context an opus step runs on the personal login while the work login has room, and gets no runner once the personal login is out', async (t) => {
-  const { broker, settle, dispatched, ended, launch, createProject, saveWorkflow, startRun } = await app(t);
+const ASTRA_LINE = {
+  id: 'gpt-6.3-astra',
+  label: 'GPT-6.3 Astra',
+  attempts: 1,
+  tokens: { input: 500, output: 70, cached: 200 },
+  usd: (300 * 8 + 200 * 0.4 + 70 * 40) / 1_000_000,
+};
+
+async function costsSince(brokerUrl: string, since: string): Promise<CostReport> {
+  const until = new Date(Date.now() + 60_000).toISOString();
+  return (await (await fetch(`${brokerUrl}/costs?since=${since}&until=${until}`)).json()) as CostReport;
+}
+
+test('journey: in a personal context an opus step runs on the personal login while the work login has room, falls back to GPT-6.3 Astra once that login is out, and gets no runner when no personal login runs either model', async (t) => {
+  const { broker, reported, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const since = new Date(Date.now() - 60_000).toISOString();
   const context = await createProject({ personal: true });
   assert.equal(context.personal, true);
   const saved = await saveWorkflow({ name: 'Review', initialStepId: 'review', steps: [step('review', { effort: 'high' })], edges: [] });
@@ -484,16 +498,65 @@ test('journey: in a personal context an opus step runs on the personal login whi
   assert.ok(launch(run.id, 0).command.split('\n').includes(`export CLAUDE_CONFIG_DIR='${personal.env.CLAUDE_CONFIG_DIR}'`));
 
   broker.usage.exhaust('claude-personal');
-  const failed = await settle((await startRun(saved, context)).id, ended, 'the second run ends');
+  const second = await startRun(saved, context);
+  const onAstra = (await settle(second.id, dispatched(0), 'the review is dispatched on the fallback model')).history[0].runner;
+  assert.deepEqual([onAstra?.harness, onAstra?.account, onAstra?.model, onAstra?.effort], ['codex', 'chatgpt', 'gpt-6.3-astra', 'high']);
+  assert.match(
+    onAstra?.reason ?? '',
+    /^fallback to gpt-6\.3-astra: personal step: codex on chatgpt.*; no account can run opus for a personal step now \(claude-work: serves only work steps; claude-personal: Session is exhausted\)/,
+  );
+  assert.match(launch(second.id, 0).command, /\ncodex .*exec .*-m 'gpt-6\.3-astra' -c 'model_reasoning_effort="high"' -o /);
+  await agentFinishes(second.id, 0, 'Reviewed on Astra.');
+  assert.equal((await settle(second.id, ended, 'the fallback run ends')).status, 'done');
+  await reported(1);
+  assert.deepEqual((await costsSince(broker.url, since)).models, [ASTRA_LINE]);
+
+  broker.usage.set('claude-personal', { unavailableModels: ['opus'] }).set('chatgpt', { unavailableModels: ['gpt-6.3-astra'] });
+  const failed = await settle((await startRun(saved, context)).id, ended, 'the third run ends');
   assert.equal(failed.status, 'failed');
   assert.equal(failed.history[0].runner, undefined, 'it never lands on claude-work');
-  assert.match(failed.error ?? '', /^no runner: .*personal/);
+  assert.match(failed.error ?? '', /^no runner: .*personal.*fallback to gpt-6\.3-astra/);
   assert.ok(!wasLaunched(launch, failed.id, 0), 'nothing ran for the step without a runner');
+  const refusal = (await reported(1)).find((r) => r.key === `${failed.id}/0`)?.assignment;
+  assert.deepEqual(refusal && Object.keys(refusal).sort(), ['kind', 'reason']);
 });
 
-test('journey: a fable step whose logins are out of their Fable week takes its error edge, while opus runs on the same logins', async (t) => {
+test('journey: a fable step whose logins are out of their Fable week runs on GPT-6.3 Astra with the ChatGPT login, priced at Astra, while opus runs on the same logins', async (t) => {
   const { broker, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
+  const since = new Date(Date.now() - 60_000).toISOString();
   broker.usage.exhaust('claude-work', fableWeek()).exhaust('claude-personal', fableWeek());
+  const context = await createProject();
+  const saved = await saveWorkflow({
+    name: 'Fable first',
+    initialStepId: 'think',
+    steps: [step('think', { model: 'fable', effort: 'xhigh' }), step('done')],
+    edges: [always('e1', 'think', 'done')],
+  });
+
+  const run = await startRun(saved, context);
+  const think = (await settle(run.id, dispatched(0), 'the thinker is dispatched')).history[0].runner;
+  assert.deepEqual([think?.harness, think?.account, think?.model, think?.effort], ['codex', 'chatgpt', 'gpt-6.3-astra', 'xhigh']);
+  assert.match(
+    think?.reason ?? '',
+    /^fallback to gpt-6\.3-astra: preferred: codex on work account chatgpt.*; no account can run fable now \(claude-work: Fable is exhausted; claude-personal: Fable is exhausted\)/,
+  );
+  assert.match(launch(run.id, 0).command, /\ncodex .*exec .*-m 'gpt-6\.3-astra' -c 'model_reasoning_effort="xhigh"' -o /);
+
+  await agentFinishes(run.id, 0, 'Thought on Astra.');
+  const done = (await settle(run.id, dispatched(1), 'the next step is dispatched')).history[1].runner;
+  assert.deepEqual([done?.harness, done?.account, done?.model], ['claude', 'claude-work', 'opus']);
+  await agentFinishes(run.id, 1, 'Done on opus.');
+  assert.equal((await settle(run.id, ended, 'the run ends')).status, 'done');
+  await reported(2);
+  assert.deepEqual((await costsSince(broker.url, since)).models.find((m) => m.id === 'gpt-6.3-astra'), ASTRA_LINE);
+});
+
+test('journey: a fable step that no login can run, on either model, takes its error edge; without one the run fails with the broker reason', async (t) => {
+  const { broker, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun, reported } = await app(t);
+  broker.usage
+    .set('claude-work', { unavailableModels: ['fable'] })
+    .set('claude-personal', { unavailableModels: ['fable'] })
+    .set('chatgpt', { unavailableModels: ['gpt-6.3-astra'] });
   const context = await createProject();
   const saved = await saveWorkflow({
     name: 'Fable first',
@@ -508,7 +571,7 @@ test('journey: a fable step whose logins are out of their Fable week takes its e
   assert.equal(think.status, 'failed');
   assert.equal(think.exitCode, 1);
   assert.equal(think.runner, undefined);
-  assert.match(think.error ?? '', /^no runner: .*claude-work.*Fable/);
+  assert.match(think.error ?? '', /^no runner: no account can run fable now \(claude-work: fable is unavailable.*; fallback to gpt-6\.3-astra: .*chatgpt: gpt-6\.3-astra is unavailable/);
   assert.equal(moved.pending[0]?.retry, undefined, 'no runner is not a capacity failure');
   assert.ok(!wasLaunched(launch, run.id, 0), 'nothing ran for the step without a runner');
   assert.deepEqual([fallback.stepId, fallback.runner?.account, fallback.runner?.model], ['fallback', 'claude-work', 'opus']);
@@ -520,13 +583,48 @@ test('journey: a fable step whose logins are out of their Fable week takes its e
     [`${run.id}/0`, 'none', undefined],
     [`${run.id}/1`, 'runner', 'succeeded'],
   ]);
+  assert.equal(records[0].assignment.kind === 'none' && records[0].assignment.retryAt, undefined, 'nothing to wait for');
 
   // Without an error edge the run fails with the broker's reason.
-  broker.usage.exhaust('claude-work', exhaustedWindow()).exhaust('claude-personal', exhaustedWindow());
+  broker.usage.set('claude-work', { unavailableModels: ['opus'] }).set('claude-personal', { unavailableModels: ['opus'] });
   const alone = await saveWorkflow({ name: 'Opus alone', initialStepId: 'a', steps: [step('a')], edges: [] });
   const failed = await settle((await startRun(alone, context)).id, ended, 'the run ends');
   assert.equal(failed.status, 'failed');
   assert.match(failed.error ?? '', /^no runner: no account can run opus/);
+});
+
+test('journey: the shipped broker answers a step whose logins of both models are out with a timed refusal: the earliest opening, or a check when no login says', async (t) => {
+  const broker = await startBroker(t);
+  const ask = async (key: string) => {
+    const res = await fetch(`${broker.url}/runners`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, model: 'opus', effort: 'high' }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()) as AssignmentRecord['assignment'];
+  };
+  const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  const claudeOpens = inHours(2);
+  const astraOpens = inHours(1);
+  broker.usage
+    .exhaust('claude-work', exhaustedWindow({ resetsAt: claudeOpens }))
+    .exhaust('claude-personal', exhaustedWindow({ resetsAt: claudeOpens }))
+    .exhaust('chatgpt', exhaustedWindow({ kind: 'weekly', label: 'Week', resetsAt: astraOpens }));
+
+  const known = await ask('timed/0');
+  assert.equal(known.kind, 'none');
+  assert.equal(known.kind === 'none' && known.retryAt, new Date(astraOpens).toISOString());
+  assert.match(known.kind === 'none' ? known.reason : '', /^no account can run opus now .*; fallback to gpt-6\.3-astra: no account can run gpt-6\.3-astra now/);
+
+  broker.usage.set('claude-work').set('claude-personal').set('chatgpt');
+  broker.usage.exhaust('claude-work').exhaust('claude-personal').exhaust('chatgpt');
+  const before = Date.now();
+  const unknown = await ask('timed/1');
+  const after = Date.now();
+  const check = unknown.kind === 'none' && unknown.retryAt ? Date.parse(unknown.retryAt) : Number.NaN;
+  assert.ok(check >= before + 300_000 && check <= after + 300_000, `a check five minutes on, got ${String(unknown.kind === 'none' && unknown.retryAt)}`);
+  assert.match(unknown.kind === 'none' ? unknown.reason : '', /no reset time is known, so check again at /);
 });
 
 /** Whether step `index` of the run was launched, without failing when it was not. */

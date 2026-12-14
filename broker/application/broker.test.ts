@@ -8,6 +8,7 @@ import {
   SequenceIds,
   TEST_NOW,
   exhaustedWindow,
+  fallbackConfig,
   testConfig,
 } from '../testing/fakes';
 import type { BrokerConfig } from '../config.types';
@@ -404,6 +405,114 @@ test('malformed blocked accounts, a repeated one and blocked accounts with a pin
   assert.equal(store.records.length, 0);
 });
 
+test('a fallback runner is built from the model that runs: its harness templates, login env, flags and id, decided on one usage read', async () => {
+  const { config, usage, store, broker } = setup(fallbackConfig());
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+
+  const runner = runnerOf(await broker.requestRunner({ key: 'run-1/0', model: 'opus', effort: 'xhigh' }));
+
+  assert.deepEqual(
+    [runner.harness, runner.kind, runner.account, runner.model, runner.harnessModel, runner.effort, runner.driver],
+    ['codex', 'codex', 'chatgpt', 'gpt-6-astra', 'gpt-6-astra', 'xhigh', 'batch'],
+  );
+  assert.deepEqual(runner.command, { run: config.harnesses.codex.drivers.batch?.command, resume: config.harnesses.codex.drivers.batch?.resume });
+  assert.deepEqual(runner.env, {});
+  assert.equal(runner.modelArgs, `-m 'gpt-6-astra' -c 'model_reasoning_effort="xhigh"'`);
+  assert.match(runner.reason, /^fallback to gpt-6-astra: .*; no account can run opus now/);
+  assert.equal(usage.reads, 1);
+  assert.equal(store.records[0].request.model, 'opus');
+});
+
+test('the fallback is one step: a model whose fallback has its own fallback never goes on to the third', async () => {
+  const config = fallbackConfig();
+  config.models.find((m) => m.id === 'gpt-6-astra')!.fallback = 'gpt-6-luna';
+  const { usage, broker } = setup(config);
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT).set('chatgpt', { unavailableModels: ['gpt-6-astra'] });
+
+  const opus = await broker.requestRunner({ key: 'run-1/0', model: 'opus' });
+
+  assert.equal(opus.kind, 'none');
+  assert.doesNotMatch(opus.kind === 'none' ? opus.reason : '', /gpt-6-luna/);
+  assert.equal(runnerOf(await broker.requestRunner({ key: 'run-2/0', model: 'gpt-6-luna' })).model, 'gpt-6-luna');
+});
+
+test('with fallbacks both ways and every login out, the answer is none after one try of each model', async () => {
+  const { usage, broker } = setup(fallbackConfig());
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT).exhaust('chatgpt', SESSION_OUT);
+
+  const none = await broker.requestRunner({ key: 'run-1/0', model: 'opus' });
+
+  assert.equal(none.kind, 'none');
+  const reason = none.kind === 'none' ? none.reason : '';
+  assert.equal(reason.match(/fallback to/g)?.length, 1);
+  assert.equal(none.kind === 'none' && none.retryAt, '2026-11-02T14:00:00.000Z');
+});
+
+test('a broker.json without fallbacks keeps the old answer: none when the logins of the model are out', async () => {
+  const { usage, broker } = setup(testConfig());
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+
+  const none = await broker.requestRunner({ key: 'run-1/0', model: 'opus' });
+
+  assert.equal(none.kind, 'none');
+  assert.doesNotMatch(none.kind === 'none' ? none.reason : '', /fallback/);
+});
+
+test('a request the requested model cannot take is refused, even when its fallback could take it', async () => {
+  const { usage, broker } = setup(fallbackConfig());
+
+  await assert.rejects(
+    broker.requestRunner({ key: 'run-1/0', model: 'gpt-6-astra', effort: 'max' }),
+    (err: unknown) => err instanceof InvalidRequest && err.problems.join() === 'no harness accepts effort max for gpt-6-astra',
+  );
+  assert.equal(usage.reads, 0);
+});
+
+test('neither a changed catalog copy nor a fallback field in the request changes the fallback the broker uses', async () => {
+  const { usage, broker } = setup(fallbackConfig());
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+  const copy = broker.catalog() as unknown as { models: Record<string, unknown>[] };
+  for (const model of copy.models) model.fallback = 'gpt-6-luna';
+  copy.models.reverse();
+
+  const runner = runnerOf(await broker.requestRunner({ key: 'run-1/0', model: 'opus', fallback: 'gpt-6-luna' } as RunnerRequest));
+
+  assert.equal(runner.model, 'gpt-6-astra');
+  assert.ok(!JSON.stringify(broker.catalog()).includes('fallback'));
+});
+
+test('a restart with another fallback changes new keys only, and a stored refusal replays after the reset while a new key runs', async () => {
+  const store = new MemoryAssignmentStore();
+  const before = setup(testConfig(), store);
+  before.usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+  const refused = await before.broker.requestRunner({ key: 'run-1/0', model: 'opus' });
+  assert.equal(refused.kind, 'none');
+
+  const after = setup(fallbackConfig(), store);
+  after.clock.set('2026-11-02T14:00:00.000Z');
+  after.usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+
+  assert.deepEqual(await after.broker.requestRunner({ key: 'run-1/0', model: 'opus' }), refused);
+  assert.equal(after.usage.reads, 0);
+  assert.equal(runnerOf(await after.broker.requestRunner({ key: 'run-1/1', model: 'opus' })).model, 'gpt-6-astra');
+  after.usage.set('claude-work').set('claude-personal');
+  assert.equal(runnerOf(await after.broker.requestRunner({ key: 'run-1/2', model: 'opus' })).model, 'opus');
+  assert.deepEqual(await after.broker.requestRunner({ key: 'run-1/0', model: 'opus' }), refused);
+});
+
+test('blocked accounts count for their own request only, and a new broker on an empty store honors them as sent', async () => {
+  const blocked = [{ account: 'claude-work', until: '2026-11-02T10:00:00.000Z' }];
+  const { broker } = setup();
+
+  const withBlock = runnerOf(await broker.requestRunner({ key: 'run-1/0', model: 'opus', blocked }));
+  const without = runnerOf(await broker.requestRunner({ key: 'run-2/0', model: 'opus' }));
+  const fresh = runnerOf(await setup().broker.requestRunner({ key: 'run-1/0', model: 'opus', blocked }));
+
+  assert.equal(withBlock.account, 'claude-personal');
+  assert.equal(without.account, 'claude-work');
+  assert.equal(fresh.account, 'claude-personal');
+});
+
 test('the catalog from the service never contains command templates, env values, emails or tokens', () => {
   const { config, broker } = setup();
 
@@ -532,6 +641,31 @@ test('a report sent again replaces the first: it counts once, and a success turn
   await broker.report(second.assignmentId, { status: 'cancelled', tokens: OPUS_RUN, finishedAt: '2026-11-02T09:40:00.000Z' });
 
   assert.deepEqual(await broker.costs(DAY), { ...DAY, accounts: [], models: [] });
+});
+
+test('a fallback attempt is priced at the model that ran, and an attempt that hit a usage limit never counts', async () => {
+  const config = pricedConfig();
+  for (const model of config.models) if (model.id === 'opus') model.fallback = 'gpt-6-astra';
+  const store = new MemoryAssignmentStore();
+  const { usage, broker } = setup(config, store);
+  usage.exhaust('claude-work', SESSION_OUT).exhaust('claude-personal', SESSION_OUT);
+
+  const ran = runnerOf(await broker.requestRunner({ key: 'run-1/0', model: 'opus' }));
+  await broker.report(ran.assignmentId, { status: 'succeeded', tokens: ASTRA_RUN, finishedAt: '2026-11-02T09:30:00.000Z' });
+  usage.set('claude-work');
+  const limited = runnerOf(await broker.requestRunner({ key: 'run-2/0', model: 'opus' }));
+  await broker.report(limited.assignmentId, {
+    status: 'failed',
+    failure: { kind: 'usage_limit', message: 'session limit' },
+    tokens: OPUS_RUN,
+    finishedAt: '2026-11-02T09:40:00.000Z',
+  });
+
+  const report = await broker.costs(DAY);
+
+  assert.equal(limited.model, 'opus');
+  assert.deepEqual(rounded(report.models), [{ id: 'gpt-6-astra', label: 'GPT-6 Astra', attempts: 1, tokens: ASTRA_RUN, usd: 7 }]);
+  assert.deepEqual(rounded(report.accounts), [{ id: 'chatgpt', label: 'ChatGPT', attempts: 1, tokens: ASTRA_RUN, usd: 7 }]);
 });
 
 test('a line with a model that has no price keeps its tokens and has no usd', async () => {

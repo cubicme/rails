@@ -278,6 +278,21 @@ test('POST /runners with a request the broker cannot act on is 400 with every pr
   assert.equal(store.records.length, 0);
 });
 
+test('POST /runners keeps blocked accounts as the contract has them, and a malformed block is 400', async (t) => {
+  const { store, call } = await setup(t);
+  const blocked = [{ account: 'claude-work', until: '2026-11-02T13:45:00+04:00', note: 'dropped' }];
+
+  const reply = await call<Assignment>('POST', '/runners', { key: 'run-1/0', model: 'opus', blocked });
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal((reply.body as { runner: Runner }).runner.account, 'claude-personal');
+  const listed = await call<AssignmentRecord[]>('GET', '/assignments');
+  assert.deepEqual(listed.body[0].request.blocked, [{ account: 'claude-work', until: '2026-11-02T09:45:00.000Z' }]);
+
+  const bad = assertProblems(await call('POST', '/runners', { key: 'run-2/0', model: 'opus', blocked: [{ account: 'claude-work', until: 'soon' }] }));
+  assert.ok(bad.some((p) => /blocked\[0\]\.until must be an ISO date and time/.test(p)), bad.join('\n'));
+  assert.equal(store.records.length, 1);
+});
+
 test('POST /runners needs a JSON object body', async (t) => {
   const { store, call } = await setup(t);
   const list = await call('POST', '/runners', [{ key: 'run-1/0', model: 'opus' }]);

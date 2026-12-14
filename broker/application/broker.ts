@@ -27,6 +27,7 @@ export function createBroker(deps: {
   const { config, usage, assignments, clock, ids } = deps;
   const catalog = buildCatalog(config);
   const priceOf = priceLookup(catalog.models);
+  const fallbackOf = new Map(config.models.flatMap((m) => (m.fallback !== undefined ? [[m.id, m.fallback] as const] : [])));
 
   // One queue for every request: each one reads the store, decides and writes before the next starts.
   let queue: Promise<unknown> = Promise.resolve();
@@ -85,7 +86,8 @@ export function createBroker(deps: {
         const problems = problemsOf(input, config, catalog);
         if (problems.length > 0) throw new InvalidRequest(problems);
         const request = contractFields(input);
-        const decision = decideRunner({ request, catalog, availability: await usage.read() });
+        const availability = await usage.read();
+        const decision = decideRunner({ request, catalog, availability, fallback: fallbackOf.get(request.model), now: clock.now() });
         const assignment: Assignment =
           decision.kind === 'runner'
             ? { kind: 'runner', runner: toRunner(request, decision) }

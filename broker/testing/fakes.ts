@@ -96,6 +96,13 @@ export function testConfig(): BrokerConfig {
   };
 }
 
+export function fallbackConfig(): BrokerConfig {
+  const config = testConfig();
+  const targets: Record<string, string> = { fable: 'gpt-6-astra', opus: 'gpt-6-astra', 'gpt-6-astra': 'opus' };
+  for (const model of config.models) if (targets[model.id]) model.fallback = targets[model.id];
+  return config;
+}
+
 /** An exhausted window; the Session limit unless `overrides` say otherwise. */
 export function exhaustedWindow(overrides: Partial<UsageWindow> = {}): UsageWindow {
   return { kind: 'session', label: 'Session', percent: 100, severity: 'critical', exhausted: true, ...overrides };

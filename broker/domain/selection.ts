@@ -1,37 +1,67 @@
-// The selection policy: which harness and account run a step now. Pure: the same request, catalog
-// and availability always give the same decision, so it is tested without I/O. Every skip keeps
+// The selection policy: which harness and account run a step now. Pure: the same request, catalog,
+// availability and time always give the same decision, so it is tested without I/O. Every skip keeps
 // its reason, so the answer says why a runner was picked, or why none was.
 
 import type { Account, AccountAvailability, Catalog, Harness, Model, RunnerRequest } from '../../shared/broker';
 import { exhaustedFor, exhaustingWindows } from './availability';
 import { harnessesFor } from './catalog';
-import type { RunnerDecision } from './events';
+import type { NoRunnerAvailable, RunnerDecided, RunnerDecision } from './events';
+
+export const RECHECK_MS = 300_000;
 
 interface Candidate {
   harness: Harness;
   account: Account;
 }
 
-/** Why an account was not used. `freeAt` is when it has room again, when it was exhausted and that is known. */
 interface Skip {
   why: string;
   exhausted: boolean;
-  freeAt?: { time: number; iso: string };
+  temporary: boolean;
+  opening?: number;
+}
+
+interface Refusal {
+  kind: 'none';
+  reason: string;
+  skips: Skip[];
 }
 
 export function decideRunner(input: {
   request: RunnerRequest;
   catalog: Catalog;
   availability: AccountAvailability[];
+  fallback?: string;
+  now: Date;
 }): RunnerDecision {
-  const { request, catalog, availability } = input;
+  const { request, catalog, availability, fallback } = input;
+  const now = input.now.getTime();
+  const first = decideModel(request, catalog, availability, now);
+  if (first.kind === 'runner') return first;
+  if (request.pin || fallback === undefined) return refused(first.reason, [first], now);
+
+  const second = decideModel({ ...request, model: fallback }, catalog, availability, now);
+  if (second.kind === 'runner') return { ...second, reason: `fallback to ${fallback}: ${second.reason}; ${first.reason}` };
+  return refused(`${first.reason}; fallback to ${fallback}: ${second.reason}`, [first, second], now);
+}
+
+function refused(reason: string, refusals: Refusal[], now: number): NoRunnerAvailable {
+  const temporary = refusals.flatMap((r) => r.skips).filter((s) => s.temporary);
+  const openings = temporary.flatMap((s) => (s.opening === undefined ? [] : [s.opening]));
+  if (openings.length > 0) return { kind: 'none', reason, retryAt: new Date(Math.min(...openings)).toISOString() };
+  if (temporary.length === 0) return { kind: 'none', reason };
+  const check = new Date(now + RECHECK_MS).toISOString();
+  return { kind: 'none', reason: `${reason}; no reset time is known, so check again at ${check}`, retryAt: check };
+}
+
+function decideModel(request: RunnerRequest, catalog: Catalog, availability: AccountAvailability[], now: number): RunnerDecided | Refusal {
   const model = catalog.models.find((m) => m.id === request.model);
-  if (!model) return { kind: 'none', reason: `unknown model ${request.model}` };
+  if (!model) return { kind: 'none', reason: `unknown model ${request.model}`, skips: [] };
 
   // 1. The harnesses that can run the step at all.
   const { fit, skipped } = harnessesFor(catalog, request);
   if (fit.length === 0) {
-    return { kind: 'none', reason: `no harness runs ${model.id}${conditions(request)} (${skipped.join('; ')})` };
+    return { kind: 'none', reason: `no harness runs ${model.id}${conditions(request)} (${skipped.join('; ')})`, skips: [] };
   }
 
   // 2. Their accounts, in preference order. A work step tries every work account, on every harness,
@@ -48,24 +78,33 @@ export function decideRunner(input: {
       if (account.provider !== model.provider || !account.harnesses.includes(harness.id)) continue;
       if (request.pin && account.id !== request.pin.account) continue;
       // The personal rule holds even for a pin: a personal step never runs on a work-only login.
-      if (personal && !account.serves.includes('personal')) note(account, { why: 'serves only work steps', exhausted: false });
-      else if (personal || account.serves.includes('work')) first.push({ harness, account });
+      if (personal && !account.serves.includes('personal')) {
+        note(account, { why: 'serves only work steps', exhausted: false, temporary: false });
+      } else if (personal || account.serves.includes('work')) first.push({ harness, account });
       else fallback.push({ harness, account });
     }
   }
 
   // 3. The first account with room for the model runs the step.
   const usageOf = new Map(availability.map((a) => [a.accountId, a]));
+  const blockOf = new Map<string, number>();
+  for (const block of request.blocked ?? []) {
+    const until = Date.parse(block.until);
+    if (until > now) blockOf.set(block.account, until);
+  }
   const hasRoom = (candidate: Candidate): boolean => {
     const usage = usageOf.get(candidate.account.id);
+    const block = blockOf.get(candidate.account.id);
+    const reasons: string[] = [];
+    if (block !== undefined) reasons.push(`refused an earlier attempt, blocked until ${new Date(block).toISOString()}`);
     // An account the usage reader does not list is unknown, and unknown counts as room.
-    if (!usage) return true;
-    const why = exhaustedFor(usage, model);
-    if (why === undefined) return true;
-    note(candidate.account, { why, exhausted: true, freeAt: freeAt(usage, model) });
+    const out = usage && exhaustedFor(usage, model);
+    if (out !== undefined) reasons.push(out);
+    if (reasons.length === 0) return true;
+    note(candidate.account, { why: reasons.join(', '), exhausted: true, ...opening(usage, model, block, now) });
     return false;
   };
-  const runner = (candidate: Candidate, reason: string): RunnerDecision => ({
+  const runner = (candidate: Candidate, reason: string): RunnerDecided => ({
     kind: 'runner',
     harness: candidate.harness,
     account: candidate.account,
@@ -89,21 +128,13 @@ export function decideRunner(input: {
     return runner(c, `work accounts exhausted; using personal account ${c.account.id}`);
   }
 
-  // 4. Nothing left: say why for each account, and when the first blocked one has room again.
+  // 4. Nothing left: say why for each account.
   const scope = request.pin ? ` on pinned account ${request.pin.account}` : personal ? ' for a personal step' : '';
   if (skips.size === 0) {
-    return { kind: 'none', reason: `no account runs ${model.id} with ${fit.map((h) => h.id).join(' or ')}${scope}` };
+    return { kind: 'none', reason: `no account runs ${model.id} with ${fit.map((h) => h.id).join(' or ')}${scope}`, skips: [] };
   }
   const list = inCatalogOrder(catalog, skips).map(([id, skip]) => `${id}: ${skip.why}`);
-  let retryAt: { time: number; iso: string } | undefined;
-  for (const skip of skips.values()) {
-    if (skip.freeAt && (!retryAt || skip.freeAt.time < retryAt.time)) retryAt = skip.freeAt;
-  }
-  return {
-    kind: 'none',
-    reason: `no account can run ${model.id}${scope} now (${list.join('; ')})`,
-    ...(retryAt ? { retryAt: retryAt.iso } : {}),
-  };
+  return { kind: 'none', reason: `no account can run ${model.id}${scope} now (${list.join('; ')})`, skips: [...skips.values()] };
 }
 
 /** " with effort max and needs skill:x", for a `none` that no harness can run. */
@@ -130,18 +161,19 @@ function exhaustedNote(catalog: Catalog, skips: Map<string, Skip>): string {
   return list.length > 0 ? ` (${list.join('; ')})` : '';
 }
 
-/**
- * When the account has room for the model again: when the last of its blocking windows resets.
- * Unknown when a blocking window has no reset time, or the provider calls the model unavailable.
- */
-function freeAt(usage: AccountAvailability, model: Model): { time: number; iso: string } | undefined {
-  if (usage.unavailableModels.includes(model.id)) return undefined;
-  let latest: { time: number; iso: string } | undefined;
-  for (const window of exhaustingWindows(usage, model)) {
-    if (window.resetsAt === undefined) return undefined;
-    const time = Date.parse(window.resetsAt);
-    if (Number.isNaN(time)) return undefined;
-    if (!latest || time > latest.time) latest = { time, iso: window.resetsAt };
+function opening(
+  usage: AccountAvailability | undefined,
+  model: Model,
+  block: number | undefined,
+  now: number,
+): { temporary: boolean; opening?: number } {
+  const ends: (number | undefined)[] = block !== undefined ? [block] : [];
+  for (const window of usage ? exhaustingWindows(usage, model) : []) {
+    const reset = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
+    ends.push(reset > now ? reset : undefined);
   }
-  return latest;
+  if (ends.length === 0) return { temporary: false };
+  const unavailable = usage !== undefined && usage.error === undefined && usage.unavailableModels.includes(model.id);
+  if (unavailable || ends.includes(undefined)) return { temporary: true };
+  return { temporary: true, opening: Math.max(...(ends as number[])) };
 }
