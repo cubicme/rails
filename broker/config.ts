@@ -54,7 +54,7 @@ const SESSION = '{session}';
 const AUDIENCES: Audience[] = ['work', 'personal'];
 
 const TOP_KEYS = ['port', 'usageTtlMs', 'usageTimeoutMs', 'dataDir', 'models', 'harnesses', 'accounts'];
-const MODEL_KEYS = ['id', 'provider', 'label', 'price'];
+const MODEL_KEYS = ['id', 'provider', 'label', 'price', 'fallback'];
 const PRICE_KEYS = ['input', 'cached', 'cacheWrite', 'output'] as const;
 const HARNESS_KEYS = ['kind', 'label', 'drivers', 'defaultDriver', 'capabilities', 'models'];
 const DRIVER_KEYS = ['command', 'resume'];
@@ -202,9 +202,26 @@ function parseModels(raw: unknown, problems: string[]): { models: ModelConfig[];
     const label = requiredString(entry, 'label', at, problems);
     const price = parsePrice(entry.price, at, problems);
     if (goodId !== undefined) index.set(goodId, provider);
-    models.push({ id: id as string, provider: provider as ProviderId, label: label as string, ...(price ? { price } : {}) });
+    const { fallback } = entry;
+    models.push({
+      id: id as string,
+      provider: provider as ProviderId,
+      label: label as string,
+      ...(price ? { price } : {}),
+      ...(fallback !== undefined ? { fallback: fallback as string } : {}),
+    });
+  });
+  models.forEach((model, i) => {
+    if (model.fallback !== undefined) checkFallback(model, index, `models[${i}]`, problems);
   });
   return { models, index };
+}
+
+function checkFallback(model: ModelConfig, index: ModelIndex, at: string, problems: string[]): void {
+  const target: unknown = model.fallback;
+  if (!isNonEmptyString(target)) problems.push(`${at}.fallback must be a non-empty model id (got ${show(target)})`);
+  else if (target === model.id) problems.push(`${at}.fallback must name another model, not ${show(target)} itself`);
+  else if (!index.has(target)) problems.push(`${at}.fallback names an unknown model ${show(target)}`);
 }
 
 /** Optional. Four rates in USD per million tokens, each a number >= 0 (0 is a price: free). */

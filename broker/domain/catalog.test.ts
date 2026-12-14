@@ -86,6 +86,19 @@ test('a model priced in broker.json carries its price in the catalog; a model wi
   assert.equal('price' in catalog.models[0], false);
 });
 
+test('a fallback in broker.json never reaches the catalog, and the catalog is the same with or without one', () => {
+  const plain = buildCatalog(testConfig());
+  const config = testConfig();
+  config.models[0].fallback = 'gpt-6-astra';
+  config.models[1].fallback = 'gpt-6-astra';
+  config.models[2].fallback = 'opus';
+
+  const catalog = buildCatalog(config);
+
+  assert.ok(!JSON.stringify(catalog).includes('fallback'));
+  assert.deepEqual(catalog, plain);
+});
+
 test('a harness fits a step when it runs the model, accepts the effort and has every need', () => {
   const catalog = buildCatalog(testConfig());
 

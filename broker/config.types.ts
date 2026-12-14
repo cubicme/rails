@@ -33,6 +33,11 @@ export interface ModelConfig {
   label: string;
   /** Each rate >= 0. Absent: the model is not priced. */
   price?: ModelPrice;
+  /**
+   * Another model in `models`, tried once when no account can run this one. Never followed further,
+   * so a pair (opus -> astra -> opus) is fine. Private to the broker: the catalog never shows it.
+   */
+  fallback?: string;
 }
 
 /** Where an account's usage is read from. */

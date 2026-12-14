@@ -127,6 +127,10 @@ describe('loadBrokerConfig', () => {
     );
     // Every shipped model has a list price (the values and their sources are in broker/README.md).
     assert.deepEqual(config.models.filter((m) => m.price === undefined).map((m) => m.id), []);
+    assert.deepEqual(
+      config.models.flatMap((m) => (m.fallback === undefined ? [] : [`${m.id}->${m.fallback}`])),
+      ['fable->gpt-6.3-astra', 'opus->gpt-6.3-astra', 'gpt-6.3-astra->opus'],
+    );
     assert.deepEqual(Object.keys(config.harnesses), ['claude', 'codex']);
 
     const claude = config.harnesses.claude;
@@ -323,6 +327,50 @@ describe('loadBrokerConfig', () => {
       );
       assert.match(problems(edit((r) => (r.models[0].price = null))), /models\[0\]\.price must be an object/);
       assert.match(problems(edit((r) => (r.models[0].price = [1, 1, 1, 1]))), /models\[0\]\.price must be an object/);
+    });
+
+    it('keeps a fallback that names a model listed later or earlier, and both ends of a pair; a model without one has none', () => {
+      const config = loadBrokerConfig(
+        write(
+          edit((r) => {
+            r.models[0].fallback = 'gpt-6-astra';
+            r.models[1].fallback = 'opus';
+          }),
+        ),
+      );
+      assert.deepEqual(
+        config.models.map((m) => [m.id, m.fallback]),
+        [
+          ['opus', 'gpt-6-astra'],
+          ['gpt-6-astra', 'opus'],
+        ],
+      );
+      assert.equal('fallback' in loadBrokerConfig(write(base())).models[0], false);
+    });
+
+    it('rejects a fallback that is not a string, is blank, names an unknown model or names the model itself, so the broker never starts on it', () => {
+      const message = problems(
+        edit((r) => {
+          r.models.push({ id: 'sonnet', provider: 'anthropic', label: 'Sonnet', fallback: ' ' });
+          r.models.push({ id: 'luna', provider: 'openai', label: 'Luna', fallback: 42 });
+          r.models[0].fallback = 'gpt-7';
+          r.models[1].fallback = 'gpt-6-astra';
+        }),
+      );
+      assert.match(message, /models\[0\]\.fallback names an unknown model "gpt-7"/);
+      assert.match(message, /models\[1\]\.fallback must name another model, not "gpt-6-astra" itself/);
+      assert.match(message, /models\[2\]\.fallback must be a non-empty model id \(got " "\)/);
+      assert.match(message, /models\[3\]\.fallback must be a non-empty model id \(got 42\)/);
+    });
+
+    it('reads a changed fallback only when the file is loaded again', () => {
+      const file = write(edit((r) => (r.models[0].fallback = 'gpt-6-astra')));
+      const loaded = loadBrokerConfig(file);
+
+      writeFileSync(file, JSON.stringify(base()));
+
+      assert.equal(loaded.models[0].fallback, 'gpt-6-astra');
+      assert.equal(loadBrokerConfig(file).models[0].fallback, undefined);
     });
   });
 
