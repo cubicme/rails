@@ -4772,6 +4772,233 @@ describe('engine quota questions (unit 3)', () => {
     assert.equal((await h.getRun(other.id)).status, 'failed');
   });
 
+  async function longLimit(h: AskHarness, wf?: Workflow) {
+    const run = await h.start(wf ?? await h.addWorkflow([settle()], []));
+    await h.engine.tick();
+    const index = (await h.getRun(run.id)).history.find((x) => x.stepId === 'settle')!.index;
+    await end(h, run.id, index, { ms: 33 * MIN, session: 'settle-design-0001', limit: true });
+    const question = quotaOf(await h.getRun(run.id))[0];
+    assert.ok(question, 'Settle design asks');
+    return { run, question, index };
+  }
+
+  test('U3.3, Q5.S: Wait tries only the old login at the reset and resumes the session; the note never reaches a step', async () => {
+    const h = await askHarness();
+    const { run, question } = await longLimit(h);
+    await h.engine.answer(question.id, { option: 'wait', text: 'take your time' });
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].status, r.requests[0].answer?.option, r.requests[0].answer?.text, r.status], ['answered', 'Wait', 'take your time', 'running']);
+    assert.deepEqual(r.pending, [{
+      stepId: 'settle', retry: { kind: 'wait', stepIndex: 0 },
+      selection: { kind: 'waiting', notBefore: RESET, reason: `wait for claude-work to reset at ${RESET}` },
+    }]);
+    h.advance(Date.parse(RESET) - h.now() - 1);
+    await h.engine.tick();
+    assert.deepEqual([(await h.getRun(run.id)).history.length, h.broker.requests.length], [1, 1], 'nothing asks before the reset');
+    h.advance(1);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    const { key, ...asked } = h.broker.requests[1];
+    assert.match(key, new RegExp(`^${run.id}/1/`), 'a lookup after a wait asks under a new key');
+    assert.deepEqual(asked, { model: 'fable', effort: 'xhigh', pin: { harness: 'claude', account: 'claude-work' } });
+    assert.deepEqual([r.history[1].retry, r.history[1].runner?.account], [{ kind: 'wait', of: 0, resumed: true }, 'claude-work']);
+    assert.deepEqual(h.claude.resumes.map((x) => x.session), ['settle-design-0001']);
+    assert.doesNotMatch(await h.promptOf(run.id, 1), /take your time/);
+    assert.equal(h.executor.launched(run.id, 1)?.env?.WF_ANSWER, undefined);
+  });
+
+  test('U3.3, Q5.T: Switch now asks at once for a fresh session on another login; a late Switch still skips the spent login; a late Wait is due now', async () => {
+    const h = await askHarness();
+    const now = await longLimit(h);
+    await h.engine.answer(now.question.id, { option: 'Switch now', text: '' });
+    await h.engine.tick();
+    let r = await h.getRun(now.run.id);
+    assert.deepEqual(h.broker.requests.at(-1), { key: `${now.run.id}/1`, model: 'fable', effort: 'xhigh', blocked: [{ account: 'claude-work', until: RESET }] });
+    assert.deepEqual([r.history[1].retry, r.history[1].runner?.account], [{ kind: 'fresh', of: 0, resumed: false }, 'claude-personal']);
+    assert.doesNotMatch(h.executor.launched(now.run.id, 1)?.command ?? '', /--resume/);
+
+    const late = await longLimit(h);
+    h.advance(Date.parse(RESET) - h.now() + 60_000);
+    await h.engine.answer(late.question.id, { option: 'Switch now', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(late.run.id);
+    assert.deepEqual(h.broker.requests.at(-1)?.blocked, [{ account: 'claude-work', until: h.iso(300_000) }]);
+    assert.equal(r.history[1].runner?.account, 'claude-personal');
+
+    const wait = await longLimit(h);
+    h.advance(10 * 3_600_000);
+    await h.engine.answer(wait.question.id, { option: 'Wait', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(wait.run.id);
+    assert.deepEqual([r.history[1]?.retry, r.history[1]?.runner?.account], [{ kind: 'wait', of: 0, resumed: true }, 'claude-work']);
+  });
+
+  test('U3.4, Q5.C, Q5.D: only one of the three choices answers; the answer and its attempt are saved together; a second answer conflicts', async () => {
+    const h = await askHarness();
+    const { run, question } = await longLimit(h);
+    await rejectsWithStatus(h.engine.answer(question.id, { text: 'please wait' }), 400);
+    await rejectsWithStatus(h.engine.answer(question.id, { option: 'Maybe', text: '' }), 400);
+    await rejectsWithStatus(h.engine.decline(question.id), 409);
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('disk full'); };
+    await assert.rejects(h.engine.answer(question.id, { option: 'Wait', text: 'a note' }), /disk full/);
+    h.store.runs.put = put;
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].status, r.pending, r.status], ['open', [], 'waiting'], 'neither the answer nor its attempt was saved');
+
+    await h.engine.answer(question.id, { option: 'Wait', text: 'a note' });
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].status, r.pending.map((e) => e.retry)], ['answered', [{ kind: 'wait', stepIndex: 0 }]]);
+    await rejectsWithStatus(h.engine.answer(question.id, { option: 'Switch now', text: '' }), 409);
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].answer?.option, r.requests[0].answer?.text, r.pending.length], ['Wait', 'a note', 1]);
+  });
+
+  test('Q5.P: a choice made while a pause is requested waits for Resume', async () => {
+    const h = await askHarness();
+    const run = await h.start(await h.addWorkflow([settle()], []));
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await end(h, run.id, 0, { ms: 33 * MIN, session: 'settle-s', limit: true });
+    let r = await h.getRun(run.id);
+    assert.equal(r.status, 'waiting');
+    await h.engine.answer(quotaOf(r)[0].id, { option: 'Switch now', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.history.length, r.pending.length], ['paused', 1, 1]);
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history[1]?.retry, { kind: 'fresh', of: 0, resumed: false });
+  });
+
+  async function interruptedStop(h: AskHarness, questionId: string) {
+    const put = h.store.runs.put.bind(h.store.runs);
+    const kill = h.executor.killSession.bind(h.executor);
+    h.executor.killSession = async (id) => {
+      await kill(id);
+      h.store.runs.put = async () => { throw new Error('rails died'); };
+    };
+    await assert.rejects(h.engine.answer(questionId, { option: 'Stop', text: '' }), /rails died/);
+    h.store.runs.put = put;
+    h.executor.killSession = kill;
+    return createEngine(h.deps);
+  }
+
+  async function stopScene(h: AskHarness) {
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), settle(), scriptStep('rescue', 'true'), scriptStep('after', 'true')],
+      [edge('split', 'a'), edge('split', 'b'), edge('split', 'settle'), edge('a', 'rescue', onError), edge('b', 'after')],
+      'split',
+    );
+    return longLimit(h, wf);
+  }
+
+  test('U3.3, Q6.C, Q6.T: a Stop cut off after the kill ends cancelled on restart, before a dead sibling or a finished one can queue work', async () => {
+    const h = await askHarness();
+    const { run, question } = await stopScene(h);
+    const restarted = await interruptedStop(h, question.id);
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.pauseRequested, r.requests[0].answer?.option, r.history.filter((x) => x.status === 'running').length], ['running', true, 'Stop', 2]);
+    await h.executor.finish(h.store.stepDir(run.id, 2), 0);
+    await restarted.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.pending, r.joins, r.history.length], ['cancelled', [], {}, 4]);
+    assert.deepEqual(r.history.slice(1, 3).map((x) => [x.stepId, x.status, x.error]), [['a', 'failed', 'cancelled'], ['b', 'failed', 'cancelled']]);
+    const stopped = new Set([r.history[1].runner?.assignmentId, r.history[2].runner?.assignmentId]);
+    const reports = h.broker.reports.filter((x) => stopped.has(x.assignmentId)).map((x) => x.report.status);
+    assert.ok(reports.length >= 2 && reports.every((status) => status === 'cancelled'), `the siblings are reported cancelled, never failed: ${reports}`);
+    await restarted.tick();
+    assert.equal((await h.getRun(run.id)).history.length, 4, 'no rescue ever launches');
+  });
+
+  test('Q6.P, Q6.S: Stop overrides Pause and clears queued work and other questions; an unfinished Stop ends before Resume, Pause, an answer or a tick act', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('plan'), agentStep('other'), settle()],
+      [edge('split', 'plan'), edge('split', 'other'), edge('split', 'settle')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await end(h, run.id, 1, { ms: 1 * MIN, session: 'plan-s', output: 'ASK: Plan size?' });
+    await end(h, run.id, 2, { ms: 1 * MIN, session: 'other-s', output: 'ASK: Other size?' });
+    await h.engine.pause(run.id);
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: '3' });
+    await end(h, run.id, 3, { ms: 31 * MIN, session: 'settle-s', limit: true });
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.pending.length, r.requests.map((q) => q.status)], [1, ['answered', 'open', 'open']]);
+    await h.engine.answer(quotaOf(r)[0].id, { option: 'Stop', text: 'enough' });
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.pending, r.pauseRequested, r.requests.map((q) => q.status)], ['cancelled', [], false, ['answered', 'cancelled', 'answered']]);
+
+    for (const act of ['resume', 'pause', 'answer', 'tick'] as const) {
+      const again = await longLimit(h, await h.addWorkflow([settle(), agentStep('side')], [], 'settle'));
+      const side = await h.getRun(again.run.id);
+      const restarted = await interruptedStop(h, again.question.id);
+      if (act === 'resume') await rejectsWithStatus(restarted.resume(again.run.id), 409);
+      if (act === 'pause') await rejectsWithStatus(restarted.pause(again.run.id), 409);
+      if (act === 'answer') await rejectsWithStatus(restarted.answer(again.question.id, { option: 'Wait', text: '' }), 409);
+      if (act === 'tick') await restarted.tick();
+      r = await h.getRun(again.run.id);
+      assert.deepEqual([r.status, r.history.length, r.pending], ['cancelled', side.history.length, []], act);
+    }
+  });
+
+  /** Holds the next session kill until `release`. `entered` resolves once a call reaches it, inside the run's lock. */
+  function holdKill(h: AskHarness) {
+    const kill = h.executor.killSession.bind(h.executor);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    h.executor.killSession = async (id) => {
+      h.executor.killSession = kill;
+      enter();
+      await gate;
+      await kill(id);
+    };
+    return { entered, release };
+  }
+
+  test('Q6.W: Cancel racing Stop has one terminal effect, whichever takes the lock first', async () => {
+    const h = await askHarness();
+    for (const first of ['stop', 'cancel'] as const) {
+      const { run, question } = await stopScene(h);
+      const stop = () => h.engine.answer(question.id, { option: 'Stop', text: '' });
+      const cancel = () => h.engine.cancel(run.id);
+      const hold = holdKill(h);
+      const winner = first === 'stop' ? stop() : cancel();
+      await hold.entered;
+      const loser = first === 'stop' ? cancel() : stop();
+      hold.release();
+      const [won, lost] = await Promise.allSettled([winner, loser]);
+      assert.equal(won.status, 'fulfilled', first);
+      assert.equal(lost.status === 'rejected' && (lost.reason as EngineError).status, 409, first);
+      const r = await h.getRun(run.id);
+      assert.deepEqual(
+        [r.status, r.requests[0].status, r.requests[0].answer?.option],
+        first === 'stop' ? ['cancelled', 'answered', 'Stop'] : ['cancelled', 'cancelled', undefined],
+        first,
+      );
+      const ids = new Set(r.history.slice(1, 3).map((x) => x.runner?.assignmentId));
+      assert.deepEqual(h.broker.reports.filter((x) => ids.has(x.assignmentId)).map((x) => x.report.status), ['cancelled', 'cancelled'], `${first}: each sibling is reported once, cancelled`);
+    }
+  });
+
+  test('Q6.D: a Stop whose kill fails still ends cancelled and keeps the kill error; repeated cleanup changes nothing', async () => {
+    const h = await askHarness();
+    const { run, question } = await stopScene(h);
+    h.executor.killSession = async () => { throw new Error('tmux is gone'); };
+    const answered = await h.engine.answer(question.id, { option: 'Stop', text: '' });
+    assert.equal(answered.status, 'cancelled');
+    const saved = await h.getRun(run.id);
+    assert.equal(saved.error, "could not kill the run's session: tmux is gone");
+    const restarted = createEngine(h.deps);
+    await restarted.tick();
+    await rejectsWithStatus(restarted.cancel(run.id), 409);
+    assert.deepEqual(await h.getRun(run.id), saved);
+  });
+
   test('Q1.S, Q1.D: zero always asks, and a saved question stays as asked when the threshold changes', async () => {
     const h = await askHarness({ quotaAskAfterMs: 0 });
     const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
