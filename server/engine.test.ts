@@ -2282,6 +2282,29 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.match(await h.promptOf(run.id, 1), /The previous attempt \(step 0\) did not finish\./);
   });
 
+  test("a fresh attempt of a continuation also blocks what its asking attempt's chain ran out on, and keeps that chain's model", async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('build', { bindings: { model: 'builder' } })], [], 'build', [{ name: 'builder', type: 'model', default: 'opus' }]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const workReset = h.at(3_600_000);
+    await failUsage(h, run.id, 0, { resetAt: workReset });
+    await h.finishCurrent(run.id, 0, 'ASK: Which database?\nVARS: {"builder":"fable"}');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'Postgres' });
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.runner?.account, x.retry?.of, x.continues?.resumed]), [['claude-work', undefined, undefined], ['claude-personal', 0, undefined], ['claude-personal', undefined, false]]);
+    const personalReset = h.at(7_200_000);
+    await failUsage(h, run.id, 2, { resetAt: personalReset });
+    r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.at(-1), {
+      key: `${run.id}/3`, model: 'opus',
+      blocked: [{ account: 'claude-personal', until: personalReset }, { account: 'claude-work', until: workReset }],
+    }, 'the first dispatch resolved opus, before the step rebound it');
+    assert.deepEqual([r.history[3].runner?.model, r.history[3].continues], ['gpt-6-astra', { request: r.requests[0].id, resumed: false }]);
+  });
+
   test('a request raised in a tick is announced once a saved lookup saves it, even when Rails dies before the tick ends', async () => {
     const h = await quotaHarness({ onRequest: 'notify-me' });
     const wf = await h.addWorkflow(
