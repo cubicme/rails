@@ -22,7 +22,7 @@ import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
-import type { AssignmentRecord, TokenUsage } from '../shared/broker';
+import type { AssignmentRecord, CostReport, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { createBrokerClient } from './brokerClient';
@@ -416,6 +416,37 @@ test('journey: a planner on GPT-6.2 Astra hands over to an implementer on GPT-6.
       ['codex', 'chatgpt', 'gpt-6.2-sol', 'low', 'succeeded'],
     ],
   );
+});
+
+test('journey: a reviewer on GPT-6.3 Astra runs on Codex with the ChatGPT login, and the broker prices its tokens at the Astra list price', async (t) => {
+  const { broker, reported, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const since = new Date(Date.now() - 60_000).toISOString();
+  const context = await createProject();
+  const saved = await saveWorkflow({
+    name: 'Review on Astra',
+    initialStepId: 'review',
+    steps: [step('review', { model: 'gpt-6.3-astra', effort: 'xhigh' })],
+    edges: [],
+  });
+
+  const run = await startRun(saved, context);
+  await settle(run.id, dispatched(0), 'the reviewer is dispatched');
+  assert.match(launch(run.id, 0).command, /\ncodex .*exec .*-m 'gpt-6\.3-astra' -c 'model_reasoning_effort="xhigh"' -o /);
+
+  await agentFinishes(run.id, 0, 'Reviewed.');
+  const finished = await settle(run.id, ended, 'the run ends');
+  assert.equal(finished.status, 'done', finished.error);
+  assert.deepEqual(
+    finished.history.map((r) => [r.runner?.harness, r.runner?.account, r.runner?.model, r.runner?.effort, r.status]),
+    [['codex', 'chatgpt', 'gpt-6.3-astra', 'xhigh', 'succeeded']],
+  );
+
+  await reported(1);
+  const until = new Date(Date.now() + 60_000).toISOString();
+  const costs = (await (await fetch(`${broker.url}/costs?since=${since}&until=${until}`)).json()) as CostReport;
+  assert.deepEqual(costs.models, [
+    { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', attempts: 1, tokens: { input: 500, output: 70, cached: 200 }, usd: (300 * 8 + 200 * 0.4 + 70 * 40) / 1_000_000 },
+  ]);
 });
 
 test('journey: when the work login is out, a work step runs on the personal login under its config dir, and the record says why', async (t) => {
