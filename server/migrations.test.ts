@@ -395,6 +395,24 @@ describe('migrateRun', () => {
     assert.deepEqual(run.pending, [{ stepId: 'plan', retry }]);
   });
 
+  it('passes a run with fresh and wait attempts, saved lookups and quota failures through as it is', async () => {
+    const run = JSON.parse(JSON.stringify(await migrateRun(v1Run(), artifactsDir))) as Run;
+    const recovering: Run = {
+      ...run,
+      history: [
+        { ...run.history[0], status: 'failed', failure: { kind: 'usage_limit', message: 'limit', resetAt: T(9) } },
+        { ...run.history[1], retry: { kind: 'fresh', of: 0, resumed: false } },
+      ],
+      pending: [
+        { stepId: 'plan', retry: { kind: 'wait', stepIndex: 0 }, selection: { kind: 'waiting', notBefore: T(9), reason: 'wait for claude-work' } },
+        { stepId: 'review', selection: { kind: 'asking', request: { key: 'run/2', model: 'opus', blocked: [{ account: 'claude-work', until: T(9) }] } } },
+      ],
+    };
+    const before = structuredClone(recovering);
+    assert.equal(await migrateRun(recovering, artifactsDir), recovering);
+    assert.deepEqual(recovering, before);
+  });
+
   it('gives an ended round-9 run (no pending step) an empty pending list', async () => {
     const run = await migrateRun(await round9Run({ status: 'done' }), artifactsDir);
     assert.deepEqual(run.pending, []);
