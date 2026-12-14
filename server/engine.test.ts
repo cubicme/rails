@@ -2227,13 +2227,18 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.equal(prompt.split('do build').length - 1, 1, 'the task once');
   });
 
-  test('R1.S: a retry whose source is missing, later, of another step or not ended, or whose answer is a quota question, cannot launch', async () => {
+  test('R1.S: a retry whose source is missing, later, of another step or not ended, a wait whose source has no runner, or an answer that is a quota question, cannot launch', async () => {
     const cases: Array<[string, (r: Run) => void, RegExp]> = [
       ['missing', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 99 } }), /pending fresh retry does not name an ended attempt of step b/],
       ['forward', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: r.history.length } }), /does not name an ended attempt/],
       ['other step', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 0 } }), /does not name an ended attempt of step b/],
       ['succeeded', (r) => r.pending.push({ stepId: 'a', retry: { kind: 'fresh', stepIndex: 0 } }), /pending fresh retry does not name an ended attempt of step a/],
       ['running', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'wait', stepIndex: 1 } }), /pending wait retry does not name an ended attempt/],
+      ['wait without a runner', (r) => {
+        r.history[1].status = 'failed';
+        delete r.history[1].runner;
+        r.pending.push({ stepId: 'b', retry: { kind: 'wait', stepIndex: 1 } });
+      }, /pending wait retry does not name an ended attempt of step b/],
       ['cyclic link', (r) => {
         r.history[1] = { ...r.history[1], status: 'failed', retry: { kind: 'fresh', of: 1, resumed: false } };
         r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 1 } });
@@ -2254,11 +2259,13 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
       seed(r);
       await h.store.runs.put(r);
       const launched = h.executor.steps.length;
+      const asked = h.broker.requests.length;
       await quiet(() => h.engine.tick());
       const after = await h.getRun(run.id);
       assert.equal(after.status, 'failed', name);
       assert.match(after.error ?? '', error, name);
       assert.equal(h.executor.steps.length, launched, `${name}: nothing launched`);
+      assert.equal(h.broker.requests.length, asked, `${name}: no lookup sent`);
     }
   });
 
