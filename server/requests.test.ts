@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Ask, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, isQuotaStop, openRequestOf, QUOTA_OPTIONS, quotaAsk, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -202,5 +202,52 @@ describe('continuationOf', () => {
     assert.throws(() => continuationOf(r, { stepId: 's1', answer: 'q1' }), /pending answer q1 is not an answered request/);
     req.purpose = 'quota';
     assert.throws(() => continuationOf(r, r.pending[0]), /pending answer q1 is not an answered request/);
+  });
+});
+
+describe('quota questions (unit 3)', () => {
+  const runner = { assignmentId: 'asg', harness: 'claude', kind: 'claude', account: 'claude-work', model: 'fable', harnessModel: 'fable', driver: 'batch', reason: 'test' } as const;
+  function quota(extra: Partial<StepRecord> = {}): { r: Run; req: Request } {
+    const r = run({ history: [record(0, {
+      stepName: 'Settle design', status: 'failed', runner, session: 's', from: 3, finishedAt: AT,
+      failure: { kind: 'usage_limit', message: 'limit', resetAt: '2026-12-14T20:30:00.000Z' }, ...extra,
+    })] });
+    const req = raiseRequest(r, r.history[0], quotaAsk(r.history[0], 33 * 60_000), { id: 'q1', at: AT, purpose: 'quota' });
+    r.status = 'waiting';
+    return { r, req };
+  }
+
+  test('U3.4: the question offers Wait, Switch now and Stop in that order and only the engine gives it its purpose', () => {
+    const { req } = quota();
+    assert.deepEqual([req.purpose, req.options, req.to], ['quota', ['Wait', 'Switch now', 'Stop'], 'user']);
+    assert.deepEqual([...QUOTA_OPTIONS], ['Wait', 'Switch now', 'Stop']);
+    assert.equal(req.title, 'Settle design used 33 minutes on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?');
+    const { r } = waiting({ title: 'Wait, switch now or stop?', options: [...QUOTA_OPTIONS], to: 'user' });
+    assert.equal(r.requests[0].purpose, undefined, 'the same words from a step are an ordinary question');
+  });
+
+  test('U3.4: Wait and Switch now queue another attempt of the source with its workflow answer; Stop queues nothing', () => {
+    for (const [option, kind] of [['Wait', 'wait'], [' switch now ', 'fresh']] as const) {
+      const { r } = quota({ continues: { request: 'workflow-q', resumed: true } });
+      answerRequest(r, 'q1', { option, text: 'a note' }, AT);
+      assert.deepEqual(r.pending.map(({ selection: _s, ...e }) => e), [{ stepId: 's0', from: 3, answer: 'workflow-q', retry: { kind, stepIndex: 0 } }]);
+      assert.equal(r.requests[0].answer?.text, 'a note');
+      assert.equal(r.status, 'running');
+    }
+    const { r } = quota();
+    const req = answerRequest(r, 'q1', { option: 'STOP', text: '' }, AT);
+    assert.deepEqual([req.answer?.option, r.pending, isQuotaStop(req)], ['Stop', [], true]);
+  });
+
+  test('U3.4: text alone, another option, Decline and a forged quota question are refused', () => {
+    failsWith(() => answerRequest(quota().r, 'q1', { text: 'please wait' }, AT), 400, /must choose one of: Wait, Switch now, Stop/);
+    failsWith(() => answerRequest(quota().r, 'q1', { option: 'Later', text: '' }, AT), 400, /must choose one of/);
+    failsWith(() => declineRequest(quota().r, 'q1'), 409, /cannot be declined: choose Wait, Switch now, Stop/);
+    const notLimit = quota({ failure: { kind: 'capacity', message: 'busy' } }).r;
+    assert.throws(() => answerRequest(notLimit, 'q1', { option: 'Wait', text: '' }, AT), /does not name the usage limit that raised it/);
+    const forged = quota().r;
+    forged.history[0].asked = 'another';
+    assert.throws(() => answerRequest(forged, 'q1', { option: 'Stop', text: '' }, AT), /does not name the usage limit/);
+    assert.deepEqual([forged.requests[0].status, forged.pending], ['open', []]);
   });
 });

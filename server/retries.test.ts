@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { RunnerRecord, StepRecord } from '../shared/types';
-import { blocksFor, planRetry, restartEntry, USAGE_RECHECK_MS } from './retries';
+import { blocksFor, planRetry, restartEntry, sessionWorkMs, USAGE_RECHECK_MS } from './retries';
 
 const NOW = Date.parse('2026-12-14T17:00:00.000Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -86,5 +86,48 @@ describe('planRetry', () => {
       kind: 'queue',
       entry: { stepId: 'review', from: 0, retry: { stepIndex: 2, attempt: 1, maxAttempts: 3, notBefore: iso(NOW + 30_000) } },
     });
+  });
+});
+
+describe('sessionWorkMs and the quota question (unit 3)', () => {
+  const policy = { maxStepsPerRun: 30, quotaAskAfterMs: 600_000 };
+  const minutes = (from: number, to: number) => ({ startedAt: iso(NOW + from * 60_000), finishedAt: iso(NOW + to * 60_000) });
+  const runOf = (...history: StepRecord[]) => ({ history }) as never;
+
+  test('Q3.S, Q3.P, Q3.T, Q3.D: the records of one session add up, gaps and other sessions do not; a reread gives the same answer', () => {
+    const first = failed(0, 'claude-work', { session: 's', failure: undefined, status: 'succeeded', ...minutes(0, 8) });
+    const other = failed(1, 'claude-work', { session: 'other', ...minutes(0, 30) });
+    const resumed = failed(2, 'claude-work', { session: 's', continues: { request: 'q', resumed: true }, ...minutes(180, 183) });
+    const run = runOf(first, other, resumed);
+    assert.equal(sessionWorkMs(run, resumed), 11 * 60_000);
+    assert.equal(sessionWorkMs(run, other), 30 * 60_000);
+    assert.deepEqual(planRetry(run, resumed, policy, NOW), { kind: 'ask', workedMs: 11 * 60_000 });
+    assert.deepEqual(planRetry(run, resumed, policy, NOW), planRetry(structuredClone(run), resumed, policy, NOW));
+  });
+
+  test('U3.2: an attempt without a token counts alone; an invalid time or a resumed attempt without a token is unknown and asks', () => {
+    const lone = failed(1, 'claude-work', minutes(0, 6));
+    assert.equal(sessionWorkMs(runOf(failed(0, 'claude-work', minutes(0, 6)), lone), lone), 6 * 60_000);
+    assert.deepEqual(planRetry(runOf(lone), lone, policy, NOW), { kind: 'queue', entry: restartEntry(lone, 'fresh') });
+    for (const rec of [
+      failed(0, 'claude-work', { finishedAt: undefined }),
+      failed(0, 'claude-work', { startedAt: 'not a time' }),
+      failed(0, 'claude-work', minutes(5, 4)),
+      failed(0, 'claude-work', { retry: { kind: 'wait', of: 0, resumed: true }, ...minutes(0, 1) }),
+      failed(0, 'claude-work', { continues: { request: 'q', resumed: true }, ...minutes(0, 1) }),
+    ]) {
+      assert.equal(sessionWorkMs(runOf(rec), rec), undefined);
+      assert.deepEqual(planRetry(runOf(rec), rec, policy, NOW), { kind: 'ask', workedMs: undefined });
+    }
+  });
+
+  test('Q1.T, Q1.D: at the threshold it asks, one millisecond under it queues; zero always asks; at the step limit it follows', () => {
+    const at = failed(0, 'claude-work', { startedAt: iso(NOW), finishedAt: iso(NOW + 600_000) });
+    const under = failed(0, 'claude-work', { startedAt: iso(NOW), finishedAt: iso(NOW + 599_999) });
+    assert.equal(planRetry(runOf(at), at, policy, NOW).kind, 'ask');
+    assert.equal(planRetry(runOf(under), under, policy, NOW).kind, 'queue');
+    const instant = failed(0, 'claude-work', { startedAt: iso(NOW), finishedAt: iso(NOW) });
+    assert.equal(planRetry(runOf(instant), instant, { ...policy, quotaAskAfterMs: 0 }, NOW).kind, 'ask');
+    assert.deepEqual(planRetry(runOf(at), at, { ...policy, maxStepsPerRun: 1 }, NOW), { kind: 'follow', note: ' Retry stopped: step limit reached.' });
   });
 });
