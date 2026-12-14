@@ -10,7 +10,8 @@
 //             another login, or the model's fallback.
 //   wait      the same login, model and effort once the login has room again, resuming the session when it can.
 // A fresh or wait attempt names its immediate source in `of`. A step the broker could not serve (`none`)
-// has no provider failure and is never retried here.
+// has no provider failure and is never retried here. A usage limit of a session that worked quotaAskAfterMs
+// or longer (sessionWorkMs) queues nothing: the engine asks the owner, whose Wait or Switch now queues it.
 
 import type { RunnerRequest } from '../shared/broker';
 import type { PendingRestart, PendingRetry, PendingStep, RetryLink, Run, Step, StepRecord } from '../shared/types';
