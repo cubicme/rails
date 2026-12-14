@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Runner } from '../shared/broker';
 import type { Request, Step, StepRecord } from '../shared/types';
-import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptAnswer, runnerProblems, runnerRequest } from './continuation';
 import { runnerRecordOf } from './engine';
 import type { AgentInvocation } from './interfaces';
 import type { Continuation } from './requests';
-import { FakeBrokerClient, FakeHarnessAdapter } from './testing/fakes';
+import { FAKE_CATALOG, FakeBrokerClient, FakeHarnessAdapter } from './testing/fakes';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -186,7 +186,63 @@ describe('continuationCommand', () => {
   });
 });
 
+describe('runnerRequest with blocked logins', () => {
+  test('an unpinned request carries the blocked logins; a pinned one never does', () => {
+    const blocked = [{ account: 'claude-work', until: AT }];
+    assert.deepEqual(runnerRequest('run1/4', { ...step, bindings: undefined }, work, undefined, blocked), {
+      key: 'run1/4', model: 'fable', effort: 'max', needs: ['resume'], blocked,
+    });
+    const rec = asking({ status: 'failed' });
+    assert.ok(!('blocked' in runnerRequest('run1/4', pinStep(step, rec), work, rec, blocked)), 'a pin and blocks never go together');
+  });
+});
+
+describe('runnerProblems', () => {
+  const request = { key: 'run1/2', model: 'gpt-6-astra', effort: 'high' as const, needs: ['resume' as const] };
+
+  test('a runner that fits its request has none; an unpinned request may run the fallback model', () => {
+    assert.deepEqual(runnerProblems(request, codexRunner(), FAKE_CATALOG), []);
+    assert.deepEqual(runnerProblems({ ...request, model: 'opus' }, codexRunner(), FAKE_CATALOG), []);
+  });
+
+  test('another key, a left pin or pinned model, another effort, a missing need, a work-only login for a personal step', () => {
+    const pin = { harness: 'codex', account: 'chatgpt' };
+    assert.deepEqual(runnerProblems(request, codexRunner({ key: 'run1/9' }), FAKE_CATALOG), ['it answers key run1/9']);
+    assert.deepEqual(runnerProblems({ ...request, pin: { harness: 'claude', account: 'claude-work' } }, codexRunner(), FAKE_CATALOG), [
+      'it runs on codex with chatgpt, not the pinned claude with claude-work',
+    ]);
+    assert.deepEqual(runnerProblems({ ...request, model: 'gpt-6-luna', pin }, codexRunner(), FAKE_CATALOG), ['it runs gpt-6-astra, not the pinned gpt-6-luna']);
+    assert.deepEqual(runnerProblems({ ...request, effort: 'low' }, codexRunner(), FAKE_CATALOG), ['its effort is high, not low']);
+    assert.deepEqual(runnerProblems({ ...request, needs: ['interactive'] }, codexRunner(), FAKE_CATALOG), ['its harness codex lacks interactive']);
+    const claude = new FakeBrokerClient().decide({ key: 'run1/2', model: 'opus', effort: 'high' });
+    assert.ok(claude.kind === 'runner');
+    assert.deepEqual(runnerProblems({ key: 'run1/2', model: 'opus', effort: 'high', needs: ['interactive'] }, claude.runner, FAKE_CATALOG), [
+      'its harness claude lacks interactive',
+    ], 'the interactive need also needs the interactive driver');
+    assert.deepEqual(runnerProblems({ key: 'run1/2', model: 'opus', effort: 'high', personal: true }, claude.runner, FAKE_CATALOG), [
+      'claude-work does not serve personal steps',
+    ]);
+  });
+
+  test('a blocked login fits only when the broker assigned it once the block ended', () => {
+    const until = '2026-11-02T10:00:00.000Z';
+    const blocked = { ...request, blocked: [{ account: 'chatgpt', until }] };
+    assert.deepEqual(runnerProblems(blocked, codexRunner({ assignedAt: '2026-11-02T09:59:59.999Z' }), FAKE_CATALOG), [
+      `chatgpt is blocked until ${until}`,
+    ]);
+    assert.deepEqual(runnerProblems(blocked, codexRunner({ assignedAt: until }), FAKE_CATALOG), []);
+    assert.deepEqual(runnerProblems(blocked, codexRunner({ assignedAt: 'not a time' }), FAKE_CATALOG), [`chatgpt is blocked until ${until}`]);
+  });
+});
+
 describe('commandForSession', () => {
+  test('a session never moves to another model, even on the same login', () => {
+    const adapter = new FakeHarnessAdapter('codex');
+    const luna = codexRunner({ model: 'gpt-6-luna', harnessModel: 'gpt-6-luna' });
+    assert.equal(commandForSession(adapter, inv, luna, asking({ status: 'failed' })).resumed, false);
+    assert.equal(adapter.resumes.length, 0);
+  });
+
   test('resumes a failed attempt the same way', () => {
     const adapter = new FakeHarnessAdapter('codex');
     const runner = codexRunner();

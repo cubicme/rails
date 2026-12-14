@@ -1,15 +1,17 @@
-// Continuation and retry: how a step runs again after an earlier attempt. An answered step (a
-// continuation) and a capacity retry are pinned to the earlier attempt's runner: the engine asks the
-// broker again with that runner's harness and account as the pin and its model and effort, so a
-// fresh runner (current templates) lands on the same login and its session can be resumed; the
-// broker still answers none when that account is exhausted. A legacy record without a runner is not
-// pinned. An earlier attempt that ran in its step's own directory pins that directory too (the engine
-// dispatches there again); otherwise the step runs in the run's cwd at dispatch. The command resumes
-// the earlier session when the adapter captured a token, the new runner has a resume template, runs on
-// the same harness and account, and the cwd did not move; otherwise it starts fresh and the prompt
-// carries the answer next to the asking step's message. Both paths must work.
+// Continuation and retry: how a step runs again after an earlier attempt, and what the engine asks the
+// broker for. An answered step (a continuation), a capacity retry and a wait retry are pinned to the
+// earlier attempt's runner: the engine asks the broker again with that runner's harness and account as
+// the pin and its model and effort, so a fresh runner (current templates) lands on the same login and its
+// session can be resumed; the broker answers none when that account is exhausted. A fresh retry is never
+// pinned and never resumes. A legacy record without a runner is not pinned. An earlier attempt that ran
+// in its step's own directory keeps that directory (the engine dispatches there again); otherwise the
+// step runs in the run's cwd at dispatch. The command resumes the earlier session when the adapter
+// captured a token, the new runner has a resume template, runs the same model on the same harness and
+// account, and the cwd did not move; otherwise it starts fresh and the prompt carries the answer next to
+// the asking step's message. Both paths must work. Whatever the broker answers is checked against the
+// request before it runs (runnerProblems).
 
-import type { Capability, Driver, Runner, RunnerRequest } from '../shared/broker';
+import type { Capability, Catalog, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
 import type { Context, Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
@@ -68,9 +70,16 @@ export function pinStep(step: Step, pinned: StepRecord): Step {
 /**
  * What the engine asks the broker for an agent step: its model, effort and needs as given (absent
  * fields stay absent), pinned to the earlier attempt's harness and account for a continuation or a
- * retry. `step` is the step to dispatch, so for a pinned dispatch it is already the pinStep of `pinned`.
+ * pinned retry. `step` is the step to dispatch, so for a pinned dispatch it is already the pinStep of
+ * `pinned`. `blocked` goes only on an unpinned request (retries.ts, blocksFor).
  */
-export function runnerRequest(key: string, step: Step, context: Pick<Context, 'personal'>, pinned?: StepRecord): RunnerRequest {
+export function runnerRequest(
+  key: string,
+  step: Step,
+  context: Pick<Context, 'personal'>,
+  pinned?: StepRecord,
+  blocked?: RunnerRequest['blocked'],
+): RunnerRequest {
   const pin = pinned === undefined ? undefined : pinOf(pinned);
   return {
     key,
@@ -78,8 +87,32 @@ export function runnerRequest(key: string, step: Step, context: Pick<Context, 'p
     ...(step.effort !== undefined ? { effort: step.effort } : {}),
     ...(context.personal === true ? { personal: true } : {}),
     ...(step.needs !== undefined ? { needs: [...step.needs] } : {}),
-    ...(pin !== undefined ? { pin } : {}),
+    ...(pin !== undefined ? { pin } : blocked !== undefined ? { blocked: blocked.map((b) => ({ ...b })) } : {}),
   };
+}
+
+export function runnerProblems(request: RunnerRequest, runner: Runner, catalog: Catalog): string[] {
+  const problems: string[] = [];
+  if (runner.key !== request.key) problems.push(`it answers key ${runner.key}`);
+  const { pin } = request;
+  if (pin && (runner.harness !== pin.harness || runner.account !== pin.account)) {
+    problems.push(`it runs on ${runner.harness} with ${runner.account}, not the pinned ${pin.harness} with ${pin.account}`);
+  }
+  if (pin && runner.model !== request.model) problems.push(`it runs ${runner.model}, not the pinned ${request.model}`);
+  if (runner.effort !== request.effort) problems.push(`its effort is ${runner.effort ?? 'the default'}, not ${request.effort ?? 'the default'}`);
+  const harness = catalog.harnesses.find((h) => h.id === runner.harness);
+  const missing = (request.needs ?? []).filter(
+    (need) => !harness?.capabilities.includes(need) || (need === 'interactive' && runner.driver !== 'interactive'),
+  );
+  if (missing.length > 0) problems.push(`its harness ${runner.harness} lacks ${missing.join(', ')}`);
+  if (request.personal && !catalog.accounts.find((a) => a.id === runner.account)?.serves.includes('personal')) {
+    problems.push(`${runner.account} does not serve personal steps`);
+  }
+  const block = request.blocked?.find((b) => b.account === runner.account);
+  if (block && !(Date.parse(runner.assignedAt) >= Date.parse(block.until))) {
+    problems.push(`${runner.account} is blocked until ${block.until}`);
+  }
+  return problems;
 }
 
 /**
@@ -97,8 +130,9 @@ export function continuationCommand(
 
 /**
  * Resumes the earlier attempt `record` when it has a session, ran in the same directory (attemptCwd)
- * and on the same harness and account as `runner`, and the runner can resume (the adapter renders its
- * resume template); otherwise the fresh command. A session never moves to another login or harness.
+ * and the same model on the same harness and account as `runner`, and the runner can resume (the
+ * adapter renders its resume template); otherwise the fresh command. A session never moves to another
+ * login, harness or model.
  */
 export function commandForSession(
   adapter: HarnessAdapter,
@@ -109,7 +143,7 @@ export function commandForSession(
   const { session } = record;
   const earlier = runnerOf(record);
   const sameCwd = inv.cwd === attemptCwd(record);
-  const sameLogin = earlier !== undefined && earlier.harness === runner.harness && earlier.account === runner.account;
+  const sameLogin = earlier !== undefined && earlier.harness === runner.harness && earlier.account === runner.account && earlier.model === runner.model;
   const resume = session && sameCwd && sameLogin ? adapter.resumeCommand(inv, runner, session) : undefined;
   return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, runner), resumed: false };
 }
