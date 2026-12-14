@@ -246,9 +246,15 @@ export interface RunService {
    * Sets answer { by: 'user', at }, status answered; pushes the pending entry { stepId: the asking
    * step, from: the asking record, answer: requestId }. A waiting run becomes running; a running or
    * paused run keeps its status. A tick dispatches the continuation.
+   * A quota question (purpose 'quota') takes exactly one of Wait, Switch now, Stop (else 400); its text
+   * is a note that no step sees. Wait queues a wait attempt of the usage-limit record, Switch now a fresh
+   * one, in the same save. Stop is saved first with the run active and a pause requested, then the run is
+   * cancelled as by cancel; the call returns after that save. The Inbox import answers through the same path.
+   * A run holding an answered Stop it has not finished (a crash between the two saves) is cancelled before
+   * any tick, pause, resume, answer or decline acts on it.
    */
   answer(requestId: string, input: AnswerInput): Promise<Run>;
-  /** Same 404/409 as answer. Request cancelled; the run fails (failRun) with "request declined: <title>". */
+  /** Same 404/409 as answer, and 409 for a quota question. Request cancelled; the run fails (failRun) with "request declined: <title>". */
   decline(requestId: string): Promise<Run>;
   /** Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). */
   requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
@@ -270,7 +276,8 @@ export interface RunService {
    *      nonzero agent exit: readFailure classifies terminal provider errors (capacity, usage_limit).
    *        A classified failure keeps artifacts but does not apply partial reports. What follows is
    *        retries.ts planRetry: a capacity failure schedules up to three retries with delays of 30, 60
-   *        and 120 seconds before evaluating error edges; a usage limit queues a fresh attempt. Save the
+   *        and 120 seconds before evaluating error edges; a usage limit queues a fresh attempt when its
+   *        session worked less than config.quotaAskAfterMs, else opens a quota question. Save the
    *        deadline and retry count in the run; each attempt keeps its own history record and files.
    *        On exhaustion or at the step limit, take the normal error edge or fail with the provider's message.
    *      every finished agent attempt (success, failure, and cancel through RunService.cancel):
@@ -282,11 +289,13 @@ export interface RunService {
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
    *      a capacity failure with retries left pushes { stepId, from: record.from, retry, answer:
-   *        the record's continued request, if any }; a usage limit pushes the same with
-   *        retry { kind: 'fresh', stepIndex: record.index };
+   *        the record's continued request, if any }; a usage limit of a short session pushes the same
+   *        with retry { kind: 'fresh', stepIndex: record.index }; a long one, or one whose time is
+   *        unknown, opens a user request with purpose 'quota' and options Wait, Switch now, Stop, linked
+   *        by record.asked, even when the step may not ask: no entry, no transition, the siblings go on;
    *      exit 0 and report.ask: push an open Request, record.asked; no entry, no transition; the
    *        siblings go on and any number of requests may be open. After the save, run
-   *        config.onRequest detached once per request raised in this tick (WF_RUN_ID,
+   *        config.onRequest detached once per request raised in this tick and still open (WF_RUN_ID,
    *        WF_REQUEST_ID, WF_REQUEST_TITLE, WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is
    *        logged, never fails the run;
    *      otherwise transition: next -> each target is queued { stepId, from: record.index }; a join
