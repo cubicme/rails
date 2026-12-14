@@ -70,3 +70,27 @@ test('an Other reply to a choice question answers with its text, or picks the st
   question.answer = { selected: [], other: '  ' };
   assert.throws(() => reviewResponse(request, messages), /requires one of the offered choices/);
 });
+
+test('Q7.S, U3.4: a quota reply needs one pick among the exact offered labels in order; anything else is an error, never a choice', () => {
+  const request: Request = { id: 'q', runId: 'run', stepIndex: 4, stepName: 'Settle design', to: 'user', purpose: 'quota',
+    title: 'Settle design used 33 minutes on fable with claude-work. Wait, switch or stop?', status: 'open', createdAt: '',
+    review: { messageId: 'ask' }, options: ['Wait', 'Switch now', 'Stop'] };
+  const stock = (label: string) => 'Answered 1 question.\n\n## Answers to your questions\n\n1 of 1 question answered.\n\n' +
+    `### Q1. ${request.title}\nAnswer: ${label}`;
+  const thread = (answer: { selected: string[]; other?: string; skipped?: boolean }, opts: { labels?: string[]; author?: string; body?: string } = {}) => [
+    { id: 'ask', author: { kind: 'agent' }, reply_to: null, body: '', questions: [{ kind: 'single', key: 'q1', state: 'sent', sent_reply_id: 'reply',
+      choices: (opts.labels ?? request.options).map((label) => ({ label })), answer }] },
+    { id: 'reply', author: { kind: opts.author ?? 'person' }, reply_to: 'ask', body: opts.body ?? stock(answer.selected[0] ?? '') },
+  ];
+  assert.deepEqual(reviewResponse(request, thread({ selected: ['Stop'] })), { option: 'Stop', text: '' });
+  const noted = `${stock('Wait')}\n\nThe reset is soon.`;
+  assert.deepEqual(reviewResponse(request, thread({ selected: ['Wait'] }, { body: noted })), { option: 'Wait', text: noted }, 'a note stays with the decision');
+  const refused = /Choose exactly one of Wait, Switch now, Stop/;
+  assert.throws(() => reviewResponse(request, thread({ selected: ['Stop'] }, { labels: ['Stop', 'Wait', 'Switch now'] })), refused, 'labels in another order');
+  assert.throws(() => reviewResponse(request, thread({ selected: ['Stop'] }, { labels: ['Wait', 'Switch', 'Stop'] })), refused, 'a renamed label');
+  assert.throws(() => reviewResponse(request, thread({ selected: ['Stop', 'Wait'] })), refused, 'two picks');
+  assert.throws(() => reviewResponse(request, thread({ selected: [] })), refused, 'no pick');
+  assert.throws(() => reviewResponse(request, thread({ selected: [], other: 'stop it all' })), refused, 'Other');
+  assert.throws(() => reviewResponse(request, thread({ selected: ['Stop'], skipped: true })), /skipped/);
+  assert.equal(reviewResponse(request, thread({ selected: ['Stop'] }, { author: 'agent' })), undefined, "only the person's reply answers");
+});

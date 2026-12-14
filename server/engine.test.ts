@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
-import type { Context, Edge, EdgeRule, PendingRetry, PendingStep, Run, Step, VariableDef, Workflow } from '../shared/types';
+import type { Context, Edge, EdgeRule, PendingRetry, PendingStep, Request, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createFsm } from './fsm';
@@ -4997,6 +4997,175 @@ describe('engine quota questions (unit 3)', () => {
     await restarted.tick();
     await rejectsWithStatus(restarted.cancel(run.id), 409);
     assert.deepEqual(await h.getRun(run.id), saved);
+  });
+
+  function withInbox(h: AskHarness) {
+    const inbox = {
+      published: [] as { id: string; files: string[] }[],
+      withdrawn: [] as string[][],
+      messages: [] as Awaited<ReturnType<ReviewInbox['read']>>,
+      failPublish: undefined as string | undefined,
+      hold: undefined as Promise<void> | undefined,
+    };
+    const reviews: ReviewInbox = {
+      async publish(_run, request, files) {
+        inbox.published.push({ id: request.id, files });
+        const failure = inbox.failPublish;
+        inbox.failPublish = undefined;
+        if (failure) throw new Error(failure);
+        return { threadId: 'thread', messageId: `ask-${request.id}` };
+      },
+      async read() {
+        await inbox.hold;
+        return inbox.messages;
+      },
+      async withdraw(_request, keys) { inbox.withdrawn.push(keys); },
+      async url() { return 'http://localhost:9999/#thread=thread'; },
+    };
+    h.engine = createEngine({ ...h.deps, reviews });
+    return inbox;
+  }
+
+  function picked(request: Request, label: string, state = 'sent') {
+    const ask = `ask-${request.id}`;
+    return [
+      { id: ask, author: { kind: 'agent' }, reply_to: null, body: '', questions: [{
+        state, kind: 'single', key: 'q1', choices: request.options.map((l) => ({ label: l })),
+        answer: state === 'open' ? null : { selected: [label] }, sent_reply_id: state === 'open' ? null : `reply-${request.id}`,
+      }] },
+      ...(state === 'open' ? [] : [{ id: `reply-${request.id}`, author: { kind: 'person' }, reply_to: ask,
+        body: `Answered 1 question.\n\n## Answers to your questions\n\n1 of 1 question answered.\n\n### Q1. ${request.title}\nAnswer: ${label}` }]),
+    ];
+  }
+
+  test('Q7.C, Q7.D, Q7.T: each quota question publishes alone with no files, again under its own ID after a failure; one reply queues once', async () => {
+    const h = await askHarness({ onRequest: 'notify' });
+    const inbox = withInbox(h);
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.advance(12 * MIN);
+    for (const [index, session] of [[1, 'a-s'], [2, 'b-s']] as const) {
+      await writeFile(path.join(h.store.stepDir(run.id, index), 'log.txt'), claudeLog(session, { limit: { resetsAt: RESETS_AT } }));
+      await h.finishAt(run.id, index, 1);
+    }
+    await h.engine.tick();
+    const [qa, qb] = quotaOf(await h.getRun(run.id));
+    assert.deepEqual(h.notified.map((n) => n.env.WF_REQUEST_ID), [qa.id, qb.id]);
+    inbox.failPublish = 'Inbox is down';
+    await h.engine.syncReviews();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.requests.map((q) => [q.review?.error, q.review?.messageId]), [['Inbox is down', undefined], [undefined, `ask-${qb.id}`]]);
+    await h.engine.syncReviews();
+    assert.deepEqual(inbox.published, [{ id: qa.id, files: [] }, { id: qb.id, files: [] }, { id: qa.id, files: [] }]);
+    assert.equal(existsSync(path.join(h.store.stepDir(run.id, 1), 'review')), false, 'no review files are made');
+
+    inbox.messages = picked(qa, 'Switch now');
+    await h.engine.syncReviews();
+    await Promise.all([h.engine.syncReviews(), h.engine.syncReviews()]);
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.requests[0].answer?.option, r.requests[0].review?.settled, r.pending.map((e) => e.retry)], ['Switch now', true, [{ kind: 'fresh', stepIndex: 1 }]]);
+  });
+
+  test('Q7.T: a quota question closed in the tick that raised it is never announced', async () => {
+    const h = await askHarness({ onRequest: 'notify' });
+    const wf = await h.addWorkflow([gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split');
+    const run = await h.start(wf);
+    await h.engine.tick();
+    h.advance(12 * MIN);
+    await writeFile(path.join(h.store.stepDir(run.id, 1), 'log.txt'), claudeLog('a-s', { limit: { resetsAt: RESETS_AT } }));
+    await h.finishAt(run.id, 1, 1);
+    await h.finishAt(run.id, 2, 1);
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.requests.map((q) => q.status)], ['failed', ['cancelled']]);
+    assert.deepEqual(h.notified, []);
+  });
+
+  test('Q5.W, Q7.W: a Rails answer and an Inbox reply race for one question; whichever lands first acts, once', async () => {
+    const h = await askHarness();
+    const inbox = withInbox(h);
+    const first = await longLimit(h);
+    await h.engine.syncReviews();
+    let release!: () => void;
+    inbox.hold = new Promise((resolve) => { release = resolve; });
+    inbox.messages = picked(first.question, 'Stop');
+    const sync = h.engine.syncReviews();
+    await h.engine.answer(first.question.id, { option: 'Switch now', text: '' });
+    release();
+    await sync;
+    inbox.hold = undefined;
+    let r = await h.getRun(first.run.id);
+    assert.deepEqual([r.status, r.requests[0].answer?.option, r.pending.map((e) => e.retry)], ['running', 'Switch now', [{ kind: 'fresh', stepIndex: 0 }]]);
+
+    const second = await longLimit(h);
+    await h.engine.syncReviews();
+    inbox.messages = picked(second.question, 'Wait');
+    const put = h.store.runs.put.bind(h.store.runs);
+    let saving!: () => void;
+    let saved!: () => void;
+    const inLock = new Promise<void>((resolve) => { saving = resolve; });
+    const gate = new Promise<void>((resolve) => { saved = resolve; });
+    h.store.runs.put = async (item) => {
+      if (item.id === second.run.id) {
+        h.store.runs.put = put;
+        saving();
+        await gate;
+      }
+      await put(item);
+    };
+    const imported = h.engine.syncReviews();
+    await inLock;
+    const stop = h.engine.answer(second.question.id, { option: 'Stop', text: '' });
+    await new Promise((resolve) => setImmediate(resolve));
+    saved();
+    const [, railsStop] = await Promise.allSettled([imported, stop]);
+    assert.equal(railsStop.status === 'rejected' && (railsStop.reason as EngineError).status, 409);
+    r = await h.getRun(second.run.id);
+    assert.deepEqual([r.status, r.requests[0].status, r.requests[0].answer?.option, r.requests[0].review?.settled], ['running', 'answered', 'Wait', true]);
+    assert.deepEqual(r.pending, [{
+      stepId: 'settle', retry: { kind: 'wait', stepIndex: second.index },
+      selection: { kind: 'waiting', notBefore: RESET, reason: `wait for claude-work to reset at ${RESET}` },
+    }]);
+  });
+
+  test('Q7.P, Q7.S: a closed quota question is withdrawn and a late reply does nothing; a reply that is not one exact pick shows an error', async () => {
+    const h = await askHarness();
+    const inbox = withInbox(h);
+    const { run, question } = await longLimit(h);
+    await h.engine.syncReviews();
+    inbox.messages = picked(question, 'Stop').map((m) => m.questions
+      ? { ...m, questions: m.questions.map((q) => ({ ...q, choices: [{ label: 'Stop' }, { label: 'Wait' }, { label: 'Switch now' }] })) }
+      : m);
+    await h.engine.syncReviews();
+    let r = await h.getRun(run.id);
+    assert.match(r.requests[0].review?.error ?? '', /Choose exactly one of Wait, Switch now, Stop/);
+    assert.deepEqual([r.status, r.requests[0].status], ['waiting', 'open'], 'the Rails form stays');
+
+    inbox.messages = picked(question, 'Wait', 'open');
+    await h.engine.answer(question.id, { option: 'Wait', text: '' });
+    await h.engine.syncReviews();
+    assert.deepEqual(inbox.withdrawn, [[`ask-${question.id}/q1`]]);
+    inbox.messages = picked(question, 'Stop');
+    await h.engine.syncReviews();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.requests[0].answer?.option, r.pending.length, r.requests[0].review?.settled], ['running', 'Wait', 1, true]);
+  });
+
+  test('U3.3: an Inbox Stop cancels the run as a Rails Stop does', async () => {
+    const h = await askHarness();
+    const inbox = withInbox(h);
+    const { run, question } = await stopScene(h);
+    await h.engine.syncReviews();
+    inbox.messages = picked(question, 'Stop');
+    await h.engine.syncReviews();
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.requests[0].answer?.option, r.requests[0].review?.settled, r.pending], ['cancelled', 'Stop', true, []]);
+    assert.ok(h.executor.killed.includes(run.id));
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history.length, 4);
   });
 
   test('Q1.S, Q1.D: zero always asks, and a saved question stays as asked when the threshold changes', async () => {
