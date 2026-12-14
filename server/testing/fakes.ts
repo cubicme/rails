@@ -417,20 +417,24 @@ function fakeModelArgs(kind: HarnessKind, harnessModel: string, effort: Effort |
  * A broker in memory. `requestRunner` records every request. The first answer for a key sticks, as with
  * the broker: it comes from `answers` when the test set one for the key, else from `decide`, and a later
  * change of `answers` does not change it. Before `decide`, a request the broker would refuse (an unknown
- * model, an effort that is not a level or that no harness accepts for the model) throws a
- * BrokerRequestError with the broker's problems, as the HTTP client does on a 400; a refusal is not kept.
+ * model, an effort that is not a level or that no harness accepts for the model, blocked logins with a
+ * pin) throws a BrokerRequestError with the broker's problems, as the HTTP client does on a 400; a
+ * refusal is not kept.
  */
 export class FakeBrokerClient implements BrokerClient {
   /** What `catalog()` serves and `decide` reads; a test may replace or change it. */
   catalogValue: Catalog;
   /** Answers set by the test, by request key. They win over `decide` for a key not yet answered. */
   readonly answers = new Map<string, Assignment>();
+  readonly fallbacks = new Map<string, string>();
+  readonly outUntil = new Map<string, string>();
   readonly requests: RunnerRequest[] = [];
   readonly reports: Array<{ assignmentId: string; report: AttemptReport }> = [];
   /** When set, the next `catalog()` or `requestRunner()` throws it, then it is cleared. `report()` never throws, as the port says. */
   failNext?: Error;
   /** While set, every `catalog()` and `requestRunner()` throws it, like a broker that is down. */
   down?: Error;
+  afterDecide?: (request: RunnerRequest) => void;
   /** The first answer given for each key. */
   private readonly given = new Map<string, Assignment>();
   private assignments = 0;
@@ -465,10 +469,14 @@ export class FakeBrokerClient implements BrokerClient {
       assignment = structuredClone(set ?? this.decide(request));
       this.given.set(request.key, assignment);
     }
+    this.afterDecide?.(structuredClone(request));
     return structuredClone(assignment);
   }
 
-  /** The model and effort problems of broker/application/broker.ts, with its wording. */
+  get answeredKeys(): string[] {
+    return [...this.given.keys()];
+  }
+
   private problemsOf(request: RunnerRequest): string[] {
     const problems: string[] = [];
     const model = this.catalogValue.models.find((m) => m.id === request.model);
@@ -479,6 +487,7 @@ export class FakeBrokerClient implements BrokerClient {
         problems.push(`no harness accepts effort ${request.effort} for ${model.id}`);
       }
     }
+    if (request.pin !== undefined && (request.blocked?.length ?? 0) > 0) problems.push('blocked cannot go with a pin');
     return problems;
   }
 
@@ -487,17 +496,40 @@ export class FakeBrokerClient implements BrokerClient {
   }
 
   /**
-   * The default answer: the broker's selection over `catalogValue`, without usage windows (every account
-   * has room). A test may replace it.
+   * The default answer: the broker's selection over `catalogValue`, with no usage windows: every login has
+   * room unless `outUntil` or the request's `blocked` lists it, each taken as live. A test may replace it.
    *   harness  the harnesses in catalog order that run the model, accept the effort and have every need;
    *            only the pinned one when pinned. None fits: `none`.
    *   account  over those harnesses in order, the first account of the model's provider that lists the
-   *            harness: a personal step takes one that serves personal (a pin too: a pinned work-only
-   *            account gives `none`); a work step takes one that serves work, else a personal-only one.
+   *            harness and is not out or blocked: a personal step takes one that serves personal (a pin too:
+   *            a pinned work-only account gives `none`); a work step takes one that serves work, else a
+   *            personal-only one.
+   *   fallback an unpinned request the model cannot run tries `fallbacks` once, with the same effort and needs.
+   *   none     `retryAt` is the earliest time a login that is out or blocked has room again, when one is.
    *   driver   interactive when the step needs it, else the harness's defaultDriver.
    */
   decide(request: RunnerRequest): Assignment {
-    const none = (reason: string): Assignment => ({ kind: 'none', reason });
+    const first = this.decideModel(request);
+    const target = request.pin === undefined ? this.fallbacks.get(request.model) : undefined;
+    if (first.assignment.kind === 'runner' || target === undefined) return first.assignment;
+    const second = this.decideModel({ ...request, model: target });
+    if (second.assignment.kind === 'runner') {
+      second.assignment.runner.reason = `fallback to ${target}: ${second.assignment.runner.reason}`;
+      return second.assignment;
+    }
+    const openings = [first.opening, second.opening].filter((at): at is string => at !== undefined).sort();
+    return {
+      kind: 'none',
+      reason: `${first.assignment.reason}; fallback to ${target}: ${second.assignment.reason}`,
+      ...(openings.length > 0 ? { retryAt: openings[0] } : {}),
+    };
+  }
+
+  private decideModel(request: RunnerRequest): { assignment: Assignment; opening?: string } {
+    const none = (reason: string, opening?: string) => ({
+      assignment: { kind: 'none', reason, ...(opening !== undefined ? { retryAt: opening } : {}) } as Assignment & { kind: 'none' },
+      ...(opening !== undefined ? { opening } : {}),
+    });
     const model = this.catalogValue.models.find((m) => m.id === request.model);
     if (model === undefined) return none(`unknown model ${request.model}`);
     const fit = this.catalogValue.harnesses.filter(
@@ -518,6 +550,7 @@ export class FakeBrokerClient implements BrokerClient {
     const personal = request.personal === true;
     const first: Array<{ harness: Harness; account: Account }> = [];
     const fallback: Array<{ harness: Harness; account: Account }> = [];
+    const out = new Map<string, string>();
     let refused: string | undefined;
     for (const harness of fit) {
       for (const account of this.catalogValue.accounts) {
@@ -525,12 +558,21 @@ export class FakeBrokerClient implements BrokerClient {
         if (request.pin !== undefined && account.id !== request.pin.account) continue;
         if (personal && !account.serves.includes('personal')) {
           refused ??= `account ${account.id} serves only work steps; a personal step cannot run on it`;
-        } else if (personal || account.serves.includes('work')) first.push({ harness, account });
+          continue;
+        }
+        const until = [this.outUntil.get(account.id), request.blocked?.find((b) => b.account === account.id)?.until]
+          .filter((at): at is string => at !== undefined).sort().at(-1);
+        if (until !== undefined) out.set(account.id, until);
+        else if (personal || account.serves.includes('work')) first.push({ harness, account });
         else fallback.push({ harness, account });
       }
     }
     const pick = first[0] ?? fallback[0];
     if (pick === undefined) {
+      if (out.size > 0) {
+        const logins = [...out].map(([id, until]) => `${id} until ${until}`);
+        return none(`every login for ${request.model} is out: ${logins.join(', ')}`, [...out.values()].sort()[0]);
+      }
       const scope = request.pin ? ` on pinned account ${request.pin.account}` : personal ? ' for a personal step' : '';
       return none(refused ?? `no account runs ${request.model}${scope}`);
     }
@@ -559,7 +601,7 @@ export class FakeBrokerClient implements BrokerClient {
       reason,
       assignedAt: '2026-11-02T09:00:00.000Z',
     };
-    return { kind: 'runner', runner };
+    return { assignment: { kind: 'runner', runner } };
   }
 }
 

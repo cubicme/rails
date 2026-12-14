@@ -63,4 +63,38 @@ describe('FakeBrokerClient', () => {
     assert.equal(none.kind, 'none');
     assert.match(none.reason, /no harness runs gpt-6-astra with needs interactive/);
   });
+
+  it('the fake broker skips blocked logins and logins that are out, then tries the fallback model, then answers when one has room', async () => {
+    const broker = new FakeBrokerClient();
+    broker.fallbacks.set('opus', 'gpt-6-astra');
+    const work = await broker.requestRunner({ key: 'k/0', model: 'opus', blocked: [{ account: 'claude-work', until: '2026-12-14T20:30:00.000Z' }] });
+    assert.equal(work.kind === 'runner' && work.runner.account, 'claude-personal', 'a work step falls back to the personal login');
+    const both = [{ account: 'claude-work', until: '2026-12-14T20:30:00.000Z' }, { account: 'claude-personal', until: '2026-12-14T21:00:00.000Z' }];
+    const astra = await broker.requestRunner({ key: 'k/1', model: 'opus', effort: 'high', blocked: both });
+    assert.ok(astra.kind === 'runner');
+    assert.deepEqual([astra.runner.model, astra.runner.account, astra.runner.effort, astra.runner.key], ['gpt-6-astra', 'chatgpt', 'high', 'k/1']);
+    assert.match(astra.runner.reason, /^fallback to gpt-6-astra: preferred: codex on chatgpt/);
+    broker.outUntil.set('chatgpt', '2026-12-14T20:00:00.000Z');
+    const none = await broker.requestRunner({ key: 'k/2', model: 'opus', blocked: both });
+    assert.deepEqual(none.kind === 'none' && none.retryAt, '2026-12-14T20:00:00.000Z', 'the earliest opening over both models');
+    assert.match(none.kind === 'none' ? none.reason : '', /claude-work until .*; fallback to gpt-6-astra: every login for gpt-6-astra is out: chatgpt until/);
+    const pinned = await broker.requestRunner({ key: 'k/3', model: 'gpt-6-astra', pin: { harness: 'codex', account: 'chatgpt' } });
+    assert.deepEqual(pinned.kind === 'none' && pinned.retryAt, '2026-12-14T20:00:00.000Z', 'a pin waits for its own login and never falls back');
+    await assert.rejects(
+      broker.requestRunner({ key: 'k/4', model: 'opus', pin: { harness: 'claude', account: 'claude-work' }, blocked: both }),
+      (err: unknown) => err instanceof BrokerRequestError && /blocked cannot go with a pin/.test(err.message),
+    );
+  });
+
+  it('the fake broker can lose an answer it kept: the same key then gets it again', async () => {
+    const broker = new FakeBrokerClient();
+    broker.afterDecide = () => {
+      throw new Error('connection reset');
+    };
+    await assert.rejects(broker.requestRunner({ key: 'k/0', model: 'opus' }), /connection reset/);
+    broker.afterDecide = undefined;
+    const again = await broker.requestRunner({ key: 'k/0', model: 'fable' });
+    assert.equal(again.kind === 'runner' && again.runner.model, 'opus', 'the kept answer, whatever the body says');
+    assert.deepEqual(broker.answeredKeys, ['k/0']);
+  });
 });
