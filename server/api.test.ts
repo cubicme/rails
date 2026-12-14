@@ -93,8 +93,10 @@ class FakeRuns implements RunService {
   pause(runId: string) {
     return this.act('pause', runId, { pauseRequested: true });
   }
-  resume(runId: string) {
-    return this.act('resume', runId, { pauseRequested: false, status: 'running' });
+  async resume(runId: string, opts?: { expectedUpdatedAt?: string }) {
+    const run = await this.act('resume', runId, { pauseRequested: false, status: 'running' });
+    this.calls.at(-1)!.args.push(opts);
+    return run;
   }
   cancel(runId: string) {
     return this.act('cancel', runId, { status: 'cancelled' });
@@ -1004,6 +1006,24 @@ test('runs: pause, resume and cancel delegate to the service', async (t) => {
 
   assertError(await call('POST', '/runs/missing/pause'), 404, /Run missing not found/);
   assert.equal(runs.calls.length, 3);
+});
+
+test('runs: Resume takes no body or { expectedUpdatedAt } and passes it on; a malformed body never reaches the service (F6.L)', async (t) => {
+  const { call, store, runs } = await setup(t);
+  await store.runs.put(makeRun());
+  for (const body of [undefined, {}, { expectedUpdatedAt: T0 }]) assert.equal((await call('POST', '/runs/run-1/resume', body)).status, 200);
+  assert.deepEqual(runs.calls.map((c) => c.args), [['run-1', {}], ['run-1', {}], ['run-1', { expectedUpdatedAt: T0 }]]);
+
+  for (const body of [{ expectedUpdatedAt: 5 }, { expectedUpdatedAt: '' }, { expectedUpdatedAt: null }]) {
+    assertMalformed(await call('POST', '/runs/run-1/resume', body), /^expectedUpdatedAt must be a non-empty string$/, JSON.stringify(body));
+  }
+  assertMalformed(await call('POST', '/runs/run-1/resume', [T0]), /^Request body must be a JSON object$/);
+  assertError(await call('POST', '/runs/run-1/resume', undefined, '{"expectedUpdatedAt":'), 400);
+  assert.equal(runs.calls.length, 3);
+
+  assertError(await call('POST', '/runs/missing/resume', { expectedUpdatedAt: T0 }), 404, /Run missing not found/);
+  runs.failNext.resume = Object.assign(new Error('run run-1 changed since the version you saw'), { status: 409 });
+  assertError(await call('POST', '/runs/run-1/resume', { expectedUpdatedAt: T0 }), 409, /^run run-1 changed since the version you saw$/);
 });
 
 test('errors: service status maps to HTTP status, problems pass through, anything else is 500', async (t) => {

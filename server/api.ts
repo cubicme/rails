@@ -19,6 +19,7 @@ import type {
   ContextInput,
   PromptText,
   RequestStatusFilter,
+  ResumeInput,
   RunSummary,
   StartRunInput,
   StepLog,
@@ -442,6 +443,14 @@ function parseStartRunInput(rawBody: unknown): StartRunInput {
   };
 }
 
+function parseResumeInput(rawBody: unknown): ResumeInput {
+  if (rawBody === undefined) return {};
+  const body = requireObjectBody(rawBody);
+  if (body.expectedUpdatedAt === undefined) return {};
+  if (typeof body.expectedUpdatedAt !== 'string' || !body.expectedUpdatedAt) failIfMalformed(['expectedUpdatedAt must be a non-empty string']);
+  return { expectedUpdatedAt: body.expectedUpdatedAt as string };
+}
+
 /** `option` is a string or absent; `text` is a string. Whether they fit the request is the service's rule. */
 function parseAnswerInput(rawBody: unknown): AnswerInput {
   const body = requireObjectBody(rawBody);
@@ -680,8 +689,9 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   }));
 
   router.post('/runs/:id/resume', wrap(async (req, res) => {
+    const input = parseResumeInput(req.body);
     await mustGet(store.runs, req.params.id, 'Run');
-    res.json(await runs.resume(req.params.id));
+    res.json(await runs.resume(req.params.id, input));
   }));
 
   router.post('/runs/:id/cancel', wrap(async (req, res) => {
