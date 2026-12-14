@@ -2282,6 +2282,36 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.match(await h.promptOf(run.id, 1), /The previous attempt \(step 0\) did not finish\./);
   });
 
+  test('a request raised in a tick is announced once a saved lookup saves it, even when Rails dies before the tick ends', async () => {
+    const h = await quotaHarness({ onRequest: 'notify-me' });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), agentStep('c'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('b', 'c'), edge('a', 'join'), edge('c', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'ASK: Which colour?');
+    await h.finishAt(run.id, 2, 0, 'B done.');
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.broker.afterDecide = () => {
+      h.broker.afterDecide = undefined;
+      h.store.runs.put = async () => {
+        throw new Error('rails died');
+      };
+      throw new Error('rails died before it read the answer');
+    };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    const stored = await h.getRun(run.id);
+    const [request] = stored.requests;
+    assert.deepEqual([stored.status, request.status, stored.pending.map((p) => [p.stepId, p.selection?.kind])], ['running', 'open', [['c', 'asking']]]);
+    assert.deepEqual(h.notified.map((n) => [n.env.WF_REQUEST_ID, n.stored?.requests.length]), [[request.id, 1]], 'announced after the save that holds it');
+    await createEngine(h.deps).tick();
+    assert.equal(h.notified.length, 1, 'not announced again after the restart');
+    assert.equal((await h.getRun(run.id)).history[3].stepId, 'c');
+  });
+
   test('R1.T: an entry waiting on its selection gives its slot to a sibling', async () => {
     const h = await quotaHarness({ maxParallel: 1 });
     const wf = await h.addWorkflow(
