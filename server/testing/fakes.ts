@@ -676,3 +676,28 @@ export class FakeHarnessAdapters implements HarnessAdapters {
     return adapter;
   }
 }
+
+export const CLAUDE_LIMIT_TEXT = "You've hit your 5-hour limit · resets 12:30am (Asia/Yerevan)";
+
+export function claudeLog(
+  session: string,
+  opts: { limit?: { resetsAt: number | null }; text?: string; tokens?: { input: number; output: number } } = {},
+): string {
+  const tokens = opts.tokens ?? { input: 1000, output: 100 };
+  const modelUsage = { 'claude-opus-5-5': { inputTokens: tokens.input, outputTokens: tokens.output } };
+  const events: unknown[] = [{ type: 'system', subtype: 'init', session_id: session }];
+  if (opts.limit) {
+    events.push({ type: 'user', session_id: session, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } });
+    if (opts.limit.resetsAt !== null) {
+      events.push({ type: 'rate_limit_event', session_id: session, rate_limit_info: { status: 'rejected', resetsAt: opts.limit.resetsAt, rateLimitType: 'five_hour' } });
+    }
+    events.push({ type: 'assistant', session_id: session, parent_tool_use_id: null, message: { content: [{ type: 'text', text: CLAUDE_LIMIT_TEXT }] } });
+    events.push({
+      type: 'result', subtype: 'success', terminal_reason: 'api_error', is_error: true, api_error_status: 429,
+      api_error_type: 'rate_limit_error', api_error: 'usage_limit_reached', result: CLAUDE_LIMIT_TEXT, session_id: session, modelUsage,
+    });
+  } else {
+    events.push({ type: 'result', subtype: 'success', is_error: false, result: opts.text ?? 'Done.', session_id: session, modelUsage });
+  }
+  return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+}

@@ -16,7 +16,7 @@ import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
 import { openRequestOf } from './requests';
 import { capacityLink, isCapacityRetry, restartEntry } from './retries';
-import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog, FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 const roots: string[] = [];
 after(async () => {
@@ -4422,4 +4422,226 @@ test('answering in Rails during publication withdraws the Inbox question and que
   assert.equal(saved.requests[0].answer?.text, 'Direct answer');
   assert.deepEqual(withdrawn, [['ask/q1']]);
   assert.equal(saved.requests[0].review?.settled, true);
+});
+
+describe('engine quota questions (unit 3)', () => {
+  const START = Date.parse('2026-12-14T16:26:08.477Z');
+  const RESETS_AT = 1797280200;
+  const RESET = '2026-12-14T20:30:00.000Z';
+  const MIN = 60_000;
+  const realClaude = createHarnessAdapters().get('claude');
+
+  async function askHarness(opts: Parameters<typeof harness>[0] = {}) {
+    let time = START;
+    const h = await harness({ ...opts, now: () => time });
+    for (const [model, fallback] of [['opus', 'gpt-6-astra'], ['fable', 'gpt-6-astra'], ['gpt-6-astra', 'opus']]) h.broker.fallbacks.set(model, fallback);
+    h.claude.readFailure = realClaude.readFailure!;
+    h.claude.readSession = realClaude.readSession;
+    h.claude.readSessionTokens = realClaude.readSessionTokens!;
+    return { ...h, advance: (ms: number) => { time += ms; }, now: () => time, iso: (ms = 0) => new Date(time + ms).toISOString() };
+  }
+  type AskHarness = Awaited<ReturnType<typeof askHarness>>;
+
+  async function end(
+    h: AskHarness, runId: string, index: number,
+    opts: { ms: number; session?: string; limit?: boolean; resetsAt?: number | null; output?: string; tick?: boolean; tokens?: { input: number; output: number } },
+  ) {
+    h.advance(opts.ms);
+    const log = claudeLog(opts.session as string, {
+      ...(opts.limit ? { limit: { resetsAt: opts.resetsAt === undefined ? RESETS_AT : opts.resetsAt } } : { text: opts.output }),
+      ...(opts.tokens ? { tokens: opts.tokens } : {}),
+    });
+    await writeFile(path.join(h.store.stepDir(runId, index), 'log.txt'), log);
+    await h.finishAt(runId, index, opts.limit ? 1 : 0, opts.output);
+    if (opts.tick !== false) await h.engine.tick();
+  }
+
+  const quotaOf = (r: Run) => r.requests.filter((q) => q.purpose === 'quota');
+  const settle = () => agentStep('settle', { name: 'Settle design', model: 'fable', effort: 'xhigh' });
+  const settleTitle = (minutes: string) =>
+    `Settle design used ${minutes} on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?`;
+
+  test('U3.1, U3.2, Q2.T, Q4.T: Settle design worked 33 minutes, so it asks; its sibling goes on; nothing retries until the owner chooses', async () => {
+    const h = await askHarness({ onRequest: 'notify' });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('notes', 'notes'), settle(), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'notes'), edge('split', 'settle'), edge('notes', 'join'), edge('settle', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history.map((r) => [r.stepName, r.startedAt]), [
+      ['Split', new Date(START).toISOString()], ['NOTES', new Date(START).toISOString()], ['Settle design', new Date(START).toISOString()],
+    ], 'every stamp reads the injected clock');
+    await writeFile(path.join(h.store.stepDir(run.id, 1), 'log.txt'), 'Notes.\nVARS: {"shared":"sibling"}');
+    await h.executor.finish(h.store.stepDir(run.id, 1), 0);
+    await end(h, run.id, 2, {
+      ms: 33 * MIN + 2_137, session: 'settle-design-0001', limit: true, tokens: { input: 9000, output: 700 },
+      output: 'Half done.\nVARS: {"shared":"wrong"}\nOUTCOME: ok\nASK: ignore this partial request',
+    });
+
+    const r = await h.getRun(run.id);
+    const failed = r.history[2];
+    assert.deepEqual(failed.failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: RESET });
+    assert.deepEqual([failed.runner?.model, failed.runner?.account, failed.session, failed.report], ['fable', 'claude-work', 'settle-design-0001', { vars: {} }]);
+    assert.deepEqual(failed.tokens, { input: 9000, output: 700 });
+    assert.equal(failed.finishedAt, new Date(START + 33 * MIN + 2_137).toISOString());
+    assert.equal(r.current.vars.shared, 'sibling', 'a partial VARS never overwrites a sibling');
+    const [question] = quotaOf(r);
+    assert.deepEqual(
+      { title: question.title, options: question.options, to: question.to, stepIndex: question.stepIndex, status: question.status },
+      { title: settleTitle('33 minutes'), options: ['Wait', 'Switch now', 'Stop'], to: 'user', stepIndex: 2, status: 'open' },
+    );
+    assert.equal(r.requests.length, 1, "the partial ASK raised no request");
+    assert.equal(failed.asked, question.id);
+    assert.deepEqual(r.pending, [], 'no retry until the owner chooses');
+    assert.deepEqual(Object.values(r.joins), [{ 'notes->join:always': 1 }], 'the sibling arrived at the join');
+    assert.equal(r.status, 'waiting');
+    assert.deepEqual(h.broker.requests.map((q) => q.key), [`${run.id}/2`], 'no lookup for another attempt');
+    const report = h.broker.reports.find((x) => x.assignmentId === failed.runner?.assignmentId)?.report;
+    assert.deepEqual([report?.status, report?.failure], ['failed', { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT }]);
+    assert.deepEqual(h.notified.map((n) => [n.env.WF_REQUEST_ID, n.stored?.requests.length]), [[question.id, 1]], 'announced once, after the save');
+
+    await h.engine.tick();
+    await h.engine.tick();
+    const again = await h.getRun(run.id);
+    assert.equal(again.requests.length, 1, 'later ticks open no second question');
+    assert.equal(again.history.length, 3);
+    assert.equal(h.notified.length, 1);
+  });
+
+  test('U3.2, Q1.T: one millisecond under the threshold switches by itself; equality asks', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow([agentStep('review', { name: 'Review' })], []);
+    const short = await h.start(wf);
+    await h.engine.tick();
+    await end(h, short.id, 0, { ms: 600_000 - 1, session: 'review-0002', limit: true });
+    let r = await h.getRun(short.id);
+    assert.equal(r.requests.length, 0);
+    assert.deepEqual([r.history[1]?.retry, r.history[1]?.runner?.account], [{ kind: 'fresh', of: 0, resumed: false }, 'claude-personal']);
+
+    const long = await h.start(wf);
+    await h.engine.tick();
+    await end(h, long.id, 0, { ms: 600_000, session: 'review-0003', limit: true });
+    r = await h.getRun(long.id);
+    assert.equal(quotaOf(r).length, 1);
+    assert.match(quotaOf(r)[0].title, /^Review used 10 minutes on opus with claude-work\. /);
+    assert.equal(r.history.length, 1);
+  });
+
+  test('U3.2, Q3.S, Q3.P: a short resumed turn adds its session\'s earlier time; the wait for an answer or a reset never counts', async () => {
+    const h = await askHarness();
+    const wf = await h.addWorkflow([agentStep('plan', { name: 'Plan' })], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 8 * MIN, session: 'plan-s', output: 'Which page size?\nASK: Page size?' });
+    let r = await h.getRun(run.id);
+    h.advance(3 * 3_600_000);
+    await h.engine.answer(r.requests[0].id, { text: '20' });
+    await h.engine.tick();
+    await end(h, run.id, 1, { ms: 3 * MIN, session: 'plan-s', limit: true });
+    r = await h.getRun(run.id);
+    assert.equal(r.history[1].continues?.resumed, true);
+    assert.match(quotaOf(r)[0].title, /^Plan used 11 minutes on opus with claude-work\. Wait until 20:30 UTC on 14 Dec to try this session again/);
+
+    await h.engine.answer(quotaOf(r)[0].id, { option: 'Wait', text: '' });
+    h.advance(Date.parse(RESET) - h.now());
+    await h.engine.tick();
+    await end(h, run.id, 2, { ms: 1 * MIN, session: 'plan-s', limit: true, resetsAt: RESETS_AT + 3_600 });
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history[2].retry, { kind: 'wait', of: 1, resumed: true });
+    assert.match(quotaOf(r)[1].title, /^Plan used 12 minutes .* Wait until 21:30 UTC on 14 Dec /);
+  });
+
+  test('Q3.L, Q3.T: attempts without a token count alone, and sibling sessions that end together stay apart', async () => {
+    const h = await askHarness();
+    const lone = await h.start(await h.addWorkflow([agentStep('lone', { name: 'Lone' })], []));
+    await h.engine.tick();
+    await end(h, lone.id, 0, { ms: 6 * MIN, limit: true });
+    await end(h, lone.id, 1, { ms: 6 * MIN, limit: true });
+    let r = await h.getRun(lone.id);
+    assert.equal(r.history[0].session, undefined);
+    assert.equal(r.requests.length, 0, 'two token-less attempts of 6 minutes are not one session of 12');
+    assert.deepEqual(r.history.map((x) => x.retry?.of), [undefined, 0, 1]);
+
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), scriptStep('after', 'true')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'after')],
+      'split',
+    );
+    const pair = await h.start(wf);
+    await h.engine.tick();
+    h.advance(8 * MIN);
+    for (const [index, session] of [[1, 'a-session'], [2, 'b-session']] as const) {
+      await writeFile(path.join(h.store.stepDir(pair.id, index), 'log.txt'), claudeLog(session, { limit: { resetsAt: RESETS_AT } }));
+      await h.finishAt(pair.id, index, 1);
+    }
+    await h.engine.tick();
+    r = await h.getRun(pair.id);
+    assert.equal(r.requests.length, 0, 'two sessions of 8 minutes each switch by themselves');
+    assert.deepEqual(r.history.slice(3).map((x) => [x.stepId, x.retry]), [
+      ['a', { kind: 'fresh', of: 1, resumed: false }], ['b', { kind: 'fresh', of: 2, resumed: false }],
+    ]);
+  });
+
+  test('U3.2: a resumed turn that saved no token asks, says the time is unknown and that Wait starts again with the files', async () => {
+    const h = await askHarness();
+    const run = await h.start(await h.addWorkflow([agentStep('plan', { name: 'Plan' })], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 1 * MIN, session: 'plan-s', output: 'ASK: Go on?' });
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'yes' });
+    await h.engine.tick();
+    await end(h, run.id, 1, { ms: 1 * MIN, limit: true, resetsAt: null });
+    const r = await h.getRun(run.id);
+    assert.equal(r.history[1].continues?.resumed, true);
+    assert.equal(r.history[1].session, undefined);
+    const check = new Date(Date.parse(r.history[1].finishedAt!) + 300_000).toISOString().slice(11, 16);
+    assert.equal(quotaOf(r)[0].title,
+      `Plan used an unknown time on opus with claude-work. No session token was saved, so Wait to check again at ${check} UTC on 14 Dec (no reset time is known) starts again on claude-work with the files, switch now to a fresh session with the files, or stop the whole run?`);
+  });
+
+  test('U3.2: a step that may not ask and an answered continuation each ask once; the choice keeps the workflow answer, never the note', async () => {
+    const h = await askHarness();
+    const quiet = await h.start(await h.addWorkflow([agentStep('silent', { name: 'Silent', ask: false })], []));
+    await h.engine.tick();
+    await end(h, quiet.id, 0, { ms: 12 * MIN, session: 'silent-s', limit: true });
+    assert.equal(quotaOf(await h.getRun(quiet.id)).length, 1, 'ask: false still asks the owner about quota');
+
+    const run = await h.start(await h.addWorkflow([agentStep('plan', { name: 'Plan' })], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 11 * MIN, session: 'plan-s', output: 'ASK: {"title":"Size?","options":["10","20"]}' });
+    const asked = (await h.getRun(run.id)).requests[0];
+    await h.engine.answer(asked.id, { option: '20', text: 'twenty' });
+    await h.engine.tick();
+    await end(h, run.id, 1, { ms: 1 * MIN, session: 'plan-s', limit: true });
+    let r = await h.getRun(run.id);
+    assert.equal(quotaOf(r).length, 1);
+    await h.engine.answer(quotaOf(r)[0].id, { option: 'switch NOW', text: 'my private note' });
+    r = await h.getRun(run.id);
+    assert.deepEqual(quotaOf(r)[0].answer && [quotaOf(r)[0].answer!.option, quotaOf(r)[0].answer!.text], ['Switch now', 'my private note']);
+    assert.deepEqual(r.pending, [{ stepId: 'plan', from: 0, answer: asked.id, retry: { kind: 'fresh', stepIndex: 1 } }]);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[2].continues?.request, r.history[2].retry], [asked.id, { kind: 'fresh', of: 1, resumed: false }]);
+    const prompt = await h.promptOf(run.id, 2);
+    assert.match(prompt, /Chosen option: 20/);
+    assert.doesNotMatch(prompt, /my private note|Switch now/);
+    assert.equal(h.executor.launched(run.id, 2)?.env?.WF_ANSWER, 'twenty');
+    assert.equal(quotaOf(r).length, 1, 'still one question');
+  });
+
+  test('Q1.S, Q1.D: zero always asks, and a saved question stays as asked when the threshold changes', async () => {
+    const h = await askHarness({ quotaAskAfterMs: 0 });
+    const run = await h.start(await h.addWorkflow([agentStep('review', { name: 'Review' })], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 0, session: 'review-s', limit: true });
+    const asked = structuredClone(quotaOf(await h.getRun(run.id))[0]);
+    assert.match(asked.title, /^Review used less than a minute on opus/);
+    const later = createEngine({ ...h.deps, config: { ...h.config, quotaAskAfterMs: 36_000_000 } });
+    await later.tick();
+    await later.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(quotaOf(r), [asked]);
+    assert.deepEqual([r.pending, r.history.length], [[], 1]);
+  });
 });
