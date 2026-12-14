@@ -5796,6 +5796,37 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.deepEqual([lookup.blocked?.map((b) => b.account), (await h.getRun(run.id)).history[2].runner?.account], [['claude-work'], 'claude-personal']);
   });
 
+  test('U4.1: an older failure with no log gets one ordinary fresh attempt; an older script resumes while the broker is down', async () => {
+    const h = await clocked();
+    h.claude.readFailure = createHarnessAdapters().get('claude').readFailure!;
+    const run = await line(h);
+    await h.finishAt(run.id, 1, 1);
+    await quiet(() => h.engine.tick());
+    const older = await h.getRun(run.id);
+    delete older.resumePoint;
+    await h.store.runs.put(older);
+    let r = await resumed(h, run.id);
+    assert.deepEqual([r.history[1].failure, r.pending], [undefined, [{ stepId: 'b', from: 0, retry: freshOf(1) }]]);
+    await h.engine.tick();
+    assert.deepEqual([h.broker.requests.at(-1)?.blocked, (await h.getRun(run.id)).history[2].runner?.account], [undefined, 'claude-work']);
+
+    const wf = await h.addWorkflow([scriptStep('s1', 'true'), scriptStep('s2', 'exit 1')], [edge('s1', 's2')]);
+    const scripted = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(scripted.id, 0);
+    await h.engine.tick();
+    await h.finishCurrent(scripted.id, 1);
+    await quiet(() => h.engine.tick());
+    const old = await h.getRun(scripted.id);
+    delete old.resumePoint;
+    await h.store.runs.put(old);
+    h.broker.down = new Error('broker unreachable');
+    r = await resumed(h, scripted.id);
+    await h.engine.tick();
+    r = await h.getRun(scripted.id);
+    assert.deepEqual([r.status, r.history[2].stepId, r.history[2].retry, r.history[2].status], ['running', 's2', { kind: 'fresh', of: 1, resumed: false }, 'running']);
+  });
+
   test('F6.W, F6.S, F6.P: Resume checks the version it was given inside the lock; an older one changes nothing', async () => {
     const h = await clocked();
     const run = await line(h);

@@ -183,6 +183,26 @@ describe('store collections', () => {
   });
 });
 
+describe('store resume points (unit 4)', () => {
+  it('F1.L, F3.T: a point, a null point and no point each read back as written, join keys named like Object properties included', async () => {
+    const store = createStore(dataDir);
+    const joins = JSON.parse('{"__proto__":{"__proto__":0,"constructor":1}}') as Run['joins'];
+    const saved: Run = { ...run('with-point'), status: 'failed', pending: [], resumePoint: { pending: [{ stepId: 's1', retry: { kind: 'fresh', stepIndex: 0 } }], joins, reopen: ['q1'] } };
+    await store.runs.put(saved);
+    await store.runs.put({ ...run('unsafe'), status: 'failed', pending: [], resumePoint: null });
+    await store.runs.put({ ...run('older'), status: 'failed', pending: [] });
+
+    const fresh = createStore(dataDir);
+    const point = (await fresh.runs.get('with-point'))!.resumePoint!;
+    assert.deepEqual(point, saved.resumePoint);
+    assert.ok(Object.hasOwn(point.joins, '__proto__') && Object.hasOwn(point.joins.__proto__, '__proto__'));
+    assert.equal(Object.getPrototypeOf(point.joins), Object.prototype);
+    assert.equal((await fresh.runs.get('unsafe'))!.resumePoint, null, 'null stays null: never resumable');
+    const older = (await fresh.runs.get('older'))!;
+    assert.equal(Object.hasOwn(older, 'resumePoint'), false, 'no point stays absent: Resume checks the last step');
+  });
+});
+
 describe('store directories', () => {
   it('artifactsDir is <runDir>/artifacts, absolute and created on demand', async () => {
     const store = createStore(path.relative(process.cwd(), dataDir));

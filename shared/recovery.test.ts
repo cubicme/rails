@@ -199,12 +199,16 @@ describe('resumePlan of a run that failed before points were saved', () => {
     assert.match(reason(resumePlan(failedRun(steps, edges, partial))), /parallel branches cannot be told apart/);
     const stoppedBefore = [...partial.slice(0, 2), failed(2, 'y', { from: 1, error: 'run failed: step exited 1' }), failed(3, 'x', { from: 1 })];
     assert.match(reason(resumePlan(failedRun(steps, edges, stoppedBefore))), /step 2 "Y" did not finish either/);
+    const rescuable = failedRun([...steps, step('rescue')], [...edges, edge('y', 'rescue', { kind: 'error' })], stoppedBefore);
+    assert.match(reason(resumePlan(rescuable)), /step 2 "Y" did not finish either/);
     const stoppedAfter = [...partial.slice(0, 2), failed(2, 'x', { from: 1 }), failed(3, 'y', { from: 1, error: 'run failed: step exited 1' })];
     assert.match(reason(resumePlan(failedRun(steps, edges, stoppedAfter))), /does not name the failure of its last step "Y"/);
     const misjoined = history.map((r) => (r.index === 5 ? { ...r, joined: [2, 4] } : r));
     assert.match(reason(resumePlan(failedRun(steps, edges, misjoined))), /its join does not name one finished step per incoming edge/);
     const twice = history.map((r) => (r.index === 2 ? { ...r, stepId: 'x', stepName: 'X' } : r)).map((r) => (r.index === 5 ? { ...r, joined: [4, 2] } : r));
     assert.match(reason(resumePlan(failedRun(steps, edges, twice))), /join does not name|not the split's branches/);
+    const third = failedRun([...steps, step('z')], [...edges, edge('split', 'z')], history);
+    assert.match(reason(resumePlan(third)), /its joined branches are not the split's branches/);
     const inBranch = [...history.slice(0, 6), failed(6, 'x', { from: 1 })];
     assert.match(reason(resumePlan(failedRun(steps, edges, inBranch))), /failed in a branch whose join had not fired/);
   });

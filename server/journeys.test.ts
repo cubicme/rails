@@ -24,7 +24,7 @@ import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/f
 import { CLAUDE_LIMIT_TEXT, claudeLog } from './testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
-import type { Context, Run, Step, Workflow } from '../shared/types';
+import type { Context, Run, Step, StepRecord, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
@@ -299,6 +299,8 @@ async function app(
     saveWorkflow,
     startRun,
     projectDir,
+    dataDir,
+    executor,
   };
 }
 
@@ -1450,4 +1452,165 @@ test('journey (unit 3): Claude runs out on a long Settle design, which asks over
     0, { kind: 'fresh', of: 0, resumed: false }, 'opus', 'claude-personal',
   ]);
   assert.doesNotMatch(h.launch(review.id, 1).command, /--resume/);
+});
+
+async function incident(
+  h: Awaited<ReturnType<typeof app>>,
+  context: Context,
+  opts: { id: string; name: string; steps: [string, 'agent' | 'script', string][]; records: string[]; model: string; startedAt: string; finishedAt: string; asked?: boolean },
+): Promise<{ run: Run; file: string; bytes: string }> {
+  const steps = opts.steps.map(([id, kind, name]) => ({ ...step(id, { name, kind, model: kind === 'agent' ? opts.model : '', ...(kind === 'agent' ? { effort: 'xhigh' } : { script: 'true', dispatch: '' }) }) }));
+  const edges = steps.slice(1).map((s, i) => ({ id: `e${i}`, from: steps[i].id, to: s.id, rule: { kind: 'always' as const } }));
+  const runDir = path.join(h.dataDir, 'runs', opts.id);
+  const artifactsDir = path.join(runDir, 'artifacts');
+  const at = '2026-12-14T15:00:00.000Z';
+  const tail = opts.records.length - 1;
+  const history: StepRecord[] = opts.records.map((stepId, index) => {
+    const s = steps.find((x) => x.id === stepId)!;
+    const last = index === tail;
+    return {
+      index, stepId, stepName: s.name, kind: s.kind,
+      ...(s.kind === 'agent' ? { runner: {
+        assignmentId: `old-${index}`, harness: 'claude', kind: 'claude' as const, account: 'claude-work', model: opts.model, harnessModel: opts.model,
+        effort: 'xhigh' as const, driver: 'batch' as const, reason: `preferred: claude on work account claude-work, the first with room for ${opts.model}`,
+      } } : {}),
+      ...(last ? { session: `${opts.id}-session` } : {}),
+      ...(index > 0 ? { from: index - 1 } : {}),
+      ...(opts.asked && index === 0 ? { asked: `${opts.id}-q0` } : {}),
+      ...(opts.asked && index === 1 ? { continues: { request: `${opts.id}-q0`, resumed: true } } : {}),
+      context: { vars: { cwd: h.projectDir }, artifacts: [] },
+      protocol: { outcomes: [], outcomeRequired: false, artifactsDir },
+      startedAt: last ? opts.startedAt : at, finishedAt: last ? opts.finishedAt : at,
+      exitCode: last ? 1 : 0, status: last ? 'failed' : 'succeeded', report: { vars: {} }, artifactsOut: [],
+    };
+  });
+  const run: Run = {
+    id: opts.id, workflowId: `wf-${opts.id}`,
+    workflow: { id: `wf-${opts.id}`, name: opts.name, version: 3, initialStepId: steps[0].id, variables: [], steps, edges, createdAt: at, updatedAt: at },
+    contextId: context.id, context, request: 'Recover the incident.', variables: {}, current: { vars: { cwd: h.projectDir }, artifacts: [] },
+    status: 'failed', pending: [], joins: {}, pauseRequested: false, history,
+    requests: opts.asked ? [{
+      id: `${opts.id}-q0`, runId: opts.id, stepIndex: 0, stepName: steps[0].name, title: 'Which scope?', options: [], to: 'user', status: 'answered',
+      createdAt: at, answer: { text: 'the small one', by: 'user', at },
+    }] : [],
+    error: 'step exited 1', createdAt: at, updatedAt: opts.finishedAt,
+  };
+  await mkdir(path.join(runDir, 'steps', String(tail)), { recursive: true });
+  await writeFile(path.join(runDir, 'steps', String(tail), 'log.txt'), claudeLog(`${opts.id}-session`, { limit: { resetsAt: 1797280200 } }));
+  const file = path.join(runDir, 'run.json');
+  const bytes = `${JSON.stringify(run, null, 2)}\n`;
+  await writeFile(file, bytes);
+  return { run, file, bytes };
+}
+
+test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; Resume switches Review by itself and asks about Settle design (U4.1)', async (t) => {
+  let time = Date.parse('2026-12-15T08:00:00.000Z');
+  const h = await app(t, { now: () => time });
+  const context = await h.createProject();
+  const review = await incident(h, context, {
+    id: 'a1061dba-review', name: 'pstack - review fixes', model: 'opus', asked: true,
+    steps: [['frame', 'agent', 'Frame'], ['check', 'script', 'Check'], ['plan', 'agent', 'Plan'], ['build', 'agent', 'Build'], ['fix', 'agent', 'Fix'], ['prep', 'agent', 'Prep'], ['review', 'agent', 'Review']],
+    records: ['frame', 'frame', 'check', 'plan', 'build', 'fix', 'prep', 'review'],
+    startedAt: '2026-12-14T16:55:35.979Z', finishedAt: '2026-12-14T16:59:22.260Z',
+  });
+  const settle = await incident(h, context, {
+    id: '5cf18e7b-settle', name: 'pstack - feature (units)-astra', model: 'fable',
+    steps: [['frame', 'agent', 'Frame'], ['notes', 'script', 'Notes'], ['design', 'agent', 'Architect'], ['second', 'agent', 'Second opinion'], ['settle', 'agent', 'Settle design']],
+    records: ['frame', 'notes', 'design', 'second', 'settle'],
+    startedAt: '2026-12-14T16:26:08.477Z', finishedAt: '2026-12-14T16:59:10.614Z',
+  });
+
+  for (const { run, file, bytes } of [review, settle]) {
+    assert.deepEqual(await h.getRun(run.id), run);
+    await h.tick();
+    assert.equal(await readFile(file, 'utf8'), bytes, `${run.id}: GET and ticks leave the file as it was`);
+  }
+
+  const resumed = await h.call<Run>('POST', `/runs/${review.run.id}/resume`);
+  assert.equal(resumed.status, 200, resumed.text);
+  let r = await h.getRun(review.run.id);
+  assert.deepEqual([r.status, r.error, r.resumePoint, r.history.length], ['running', undefined, undefined, 8]);
+  assert.deepEqual(r.history[7].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: '2026-12-14T20:30:00.000Z' });
+  assert.deepEqual(r.pending, [{ stepId: 'review', from: 6, retry: { kind: 'fresh', stepIndex: 7 } }]);
+  assert.deepEqual(r.requests.map((q) => [q.id, q.status]), [[`${review.run.id}-q0`, 'answered']], "Review's earlier answer stays");
+  assert.equal(h.executor.launched.length, 0, 'nothing launches before a tick');
+  r = await h.settle(review.run.id, h.dispatched(8), 'the fresh attempt starts');
+  assert.deepEqual([r.history[8].retry, r.history[8].runner?.model, r.history[8].runner?.account], [{ kind: 'fresh', of: 7, resumed: false }, 'opus', 'claude-personal']);
+  assert.doesNotMatch(h.launch(review.run.id, 8).command, /--resume/);
+
+  const asked = await h.call<Run>('POST', `/runs/${settle.run.id}/resume`);
+  assert.equal(asked.status, 200, asked.text);
+  r = await h.getRun(settle.run.id);
+  assert.deepEqual([r.status, r.pending, r.requests.length], ['waiting', [], 1]);
+  const [question] = r.requests;
+  assert.deepEqual([question.purpose, question.stepIndex, question.status, r.history[4].asked], ['quota', 4, 'open', question.id]);
+  assert.equal(question.title,
+    'Settle design used 33 minutes on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?');
+  const open = (await h.call<RequestSummary[]>('GET', '/requests?status=open')).body;
+  assert.deepEqual(open.map((s) => s.request.id), [question.id]);
+
+  assert.equal((await h.call('POST', `/requests/${question.id}/answer`, { option: 'Wait', text: '' })).status, 200);
+  time += 1_000;
+  r = await h.settle(settle.run.id, h.dispatched(5), 'the wait attempt starts');
+  assert.deepEqual([r.history[5].retry, r.history[5].runner?.account, r.history[5].runner?.model], [{ kind: 'wait', of: 4, resumed: true }, 'claude-work', 'fable']);
+  assert.match(h.launch(settle.run.id, 5).command, /--resume "5cf18e7b-settle-session"/);
+  assert.equal((await h.call('POST', `/runs/${settle.run.id}/resume`)).status, 200, 'a bodyless Resume of a running run does nothing');
+});
+
+test('journey (unit 4): Resume over HTTP checks its body and version, restores once under racing calls, and survives a lost answer or a crash (U4.4)', async (t) => {
+  const h = await app(t);
+  const context = await h.createProject();
+  const wf = await h.saveWorkflow({
+    name: 'Pair', initialStepId: 'split',
+    steps: [step('split', { kind: 'split', model: '', dispatch: '' }), step('a'), step('b')],
+    edges: [always('s-a', 'split', 'a'), always('s-b', 'split', 'b')],
+  });
+  const run = await h.startRun(wf, context);
+  await h.settle(run.id, h.dispatched(2), 'both branches start');
+  await h.agentFinishes(run.id, 1, 'Pick one.\nASK: Which one?');
+  await h.agentFinishes(run.id, 2, 'Broke.', undefined, { exitCode: 1 });
+  let r = await h.settle(run.id, h.ended, 'the run fails');
+  assert.deepEqual([r.status, r.requests.map((q) => q.status), r.resumePoint?.reopen], ['failed', ['cancelled'], [r.requests[0].id]]);
+  const failed = r;
+
+  assert.equal((await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: 7 })).status, 400);
+  assert.equal((await h.call('POST', '/runs/no-such-run/resume')).status, 404);
+  const stale = await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: run.updatedAt });
+  assert.equal(stale.status, 409, stale.text);
+  assert.deepEqual(await h.getRun(run.id), failed);
+
+  h.crash.dead = true;
+  assert.equal((await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: failed.updatedAt })).status, 500);
+  h.restart();
+  assert.deepEqual(await h.getRun(run.id), failed);
+
+  const launched = h.executor.launched.length;
+  const clicks = await Promise.all([1, 2].map(() => h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: failed.updatedAt })));
+  assert.deepEqual(clicks.map((c) => c.status).sort(), [200, 409]);
+  r = await h.getRun(run.id);
+  assert.deepEqual([r.status, r.requests.map((q) => q.status), r.pending.map((p) => p.retry)], ['running', ['cancelled', 'open'], [{ kind: 'fresh', stepIndex: 2 }]]);
+  assert.equal(r.history[1].asked, r.requests[1].id);
+  assert.equal(h.executor.launched.length, launched);
+  const restored = r;
+  assert.equal((await h.call('POST', `/requests/${failed.requests[0].id}/answer`, { text: 'old' })).status, 409);
+
+  await h.settle(run.id, h.dispatched(3), 'the fresh attempt starts');
+  await h.agentFinishes(run.id, 3, 'Broke again.', undefined, { exitCode: 1 });
+  r = await h.settle(run.id, h.ended, 'the run fails again');
+  for (const version of [failed.updatedAt, restored.updatedAt]) {
+    assert.equal((await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: version })).status, 409);
+  }
+  assert.deepEqual(await h.getRun(run.id), r);
+  assert.deepEqual(r.resumePoint?.reopen, [restored.requests[1].id]);
+
+  const [resume, cancel] = await Promise.all([
+    h.call<Run>('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: r.updatedAt }),
+    h.call<Run>('POST', `/runs/${run.id}/cancel`),
+  ]);
+  const after = await h.getRun(run.id);
+  if (cancel.status === 200) {
+    assert.deepEqual([resume.status, after.status, after.pending, after.requests.at(-1)?.status], [200, 'cancelled', [], 'cancelled']);
+  } else {
+    assert.deepEqual([cancel.status, resume.status, after.status, after.requests.at(-1)?.status], [409, 200, 'running', 'open']);
+  }
 });
