@@ -11,7 +11,7 @@
 
 import type { Capability, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Answer, CallResult, Context, PendingStep, Request, Run, Step, StepRecord } from '../shared/types';
+import type { Answer, Call, CallResult, Context, PendingStep, Request, Run, Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
 
 /** What the next dispatch continues: the record it continues (`asking`) and what came back to it. */
@@ -37,9 +37,15 @@ export function continuationOf(run: Run, entry: PendingStep): Continuation | und
   if (!call) return undefined;
   const asking = entry.from === undefined ? undefined : run.history[entry.from];
   if (!asking) throw new Error(`pending call result ${call.id} names no step of this run`);
-  const tool = run.calls?.find((c) => c.id === call.id)?.tool ?? '';
+  const live = run.calls?.find((c) => c.id === call.id);
+  const tool = live?.tool ?? '';
   const how = asking.called === call.id ? 'called' : 'answered';
-  return { kind: 'result', asking, call: { id: call.id, tool }, result: call.result, how };
+  return { kind: 'result', asking, call: { id: call.id, tool }, result: unansweredEnd(call.result, live) ?? call.result, how };
+}
+
+function unansweredEnd(queued: CallResult, live: Call | undefined): CallResult | undefined {
+  if (queued.state !== 'ready' || !live?.result || live.result.state === 'ready') return undefined;
+  return live.answers.some((a) => a.requestId === queued.requestId) ? undefined : live.result;
 }
 
 /** The runner of an earlier agent attempt, when it has one. */

@@ -449,7 +449,8 @@ and `WF_CALLS_JSON` give it. An answer to a question the tool no longer asks is 
 
 The answering step continues when the child ends or asks its caller again. When the child ends while it
 holds (a person cancels it, or another of its branches fails), the call takes that end and is no longer
-open. A refused answer (an unknown
+open. A step that still waits to be given the question (its run is paused, or it waits for a retry)
+continues with that end. A refused answer (an unknown
 call, a call that does not hold, a request the call no longer asks, an option it does not offer) leaves the call open, and the step continues
 with a `failed` result. A call can stay open across steps for as long as the calling run lives. In a run
 a person started, `"to": "caller"` goes to the person. A plain `ASK` in a child run goes to the person's
