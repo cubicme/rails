@@ -3,7 +3,7 @@ import { ReviewLink } from './ReviewLink';
 import { useState } from 'react';
 import type { ModelPrice } from '../../../shared/broker';
 import { costUsd, counts } from '../../../shared/cost';
-import { RESERVED_VARS, type Request, type StepRecord } from '../../../shared/types';
+import { RESERVED_VARS, type AgentFailure, type Request, type StepRecord } from '../../../shared/types';
 import { isGateway } from '../../../shared/variables';
 import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
@@ -127,13 +127,21 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
             </dd>
           </>
         )}
-        {record.retry && !('kind' in record.retry) && (
+        {record.retry && (
           <>
-            <dt>Capacity retry</dt>
+            <dt>{'kind' in record.retry ? 'Retry of' : 'Capacity retry'}</dt>
             <dd>
-              {record.retry.attempt} of step #{record.retry.of}{' '}
-              <span className="muted">({record.retry.resumed ? 'resumed session' : 'fresh session'})</span>
+              {'kind' in record.retry
+                ? `step #${record.retry.of}${record.retry.kind === 'wait' ? ' after waiting for its login' : ''}`
+                : `${record.retry.attempt} of step #${record.retry.of}`}
+              {runner && <span className="muted"> ({record.retry.resumed ? 'resumed session' : 'fresh session'})</span>}
             </dd>
+          </>
+        )}
+        {record.failure && (
+          <>
+            <dt>Limit</dt>
+            <dd>{limitOf(record.failure)}</dd>
           </>
         )}
         <dt>Exit code</dt>
@@ -201,4 +209,9 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
       {open.log && <StepLogView runId={runId} index={record.index} onAttachCommand={onAttachCommand} />}
     </li>
   );
+}
+
+function limitOf(failure: AgentFailure): string {
+  if (failure.kind === 'capacity') return 'model at capacity';
+  return failure.resetAt ? `usage limit, resets ${formatDateTime(failure.resetAt)}` : 'usage limit, no reset time is known';
 }

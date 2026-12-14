@@ -147,3 +147,25 @@ test('a split record has no Prompt and no Log button; a join record has a Messag
   assert.deepEqual(buttons(render({ ...gateway, kind: 'join', joined: [1, 2], messageArtifact: '3-join.md' })), ['Message']);
   assert.deepEqual(buttons(render({ ...gateway, kind: 'script' })), ['Log'], 'a script record keeps its log');
 });
+
+const onWork = { assignmentId: 'as4', harness: 'claude', kind: 'claude' as const, account: 'claude-work', model: 'fable', harnessModel: 'fable', driver: 'batch' as const, reason: '' };
+
+test('another attempt names its source step and whether its agent session was resumed; scripts and refusals claim no session', () => {
+  const again = (over: Partial<StepRecord>) => new Map(facts(render({ ...attempt, ...over })));
+  assert.equal(again({ runner: onWork, retry: { kind: 'fresh', of: 3, resumed: false } }).get('Retry of'), 'step #3 (fresh session)');
+  assert.equal(again({ runner: onWork, retry: { kind: 'wait', of: 3, resumed: true } }).get('Retry of'), 'step #3 after waiting for its login (resumed session)');
+  assert.equal(again({ runner: onWork, retry: { kind: 'wait', of: 3, resumed: false } }).get('Retry of'), 'step #3 after waiting for its login (fresh session)');
+  assert.equal(again({ kind: 'script', retry: { kind: 'fresh', of: 4, resumed: false } }).get('Retry of'), 'step #4');
+  assert.equal(again({ status: 'failed', error: 'no runner: none', retry: { kind: 'fresh', of: 3, resumed: false } }).get('Retry of'), 'step #3');
+  assert.equal(again({ runner: onWork, retry: { of: 0, attempt: 2, resumed: true } }).get('Capacity retry'), '2 of step #0 (resumed session)');
+  assert.equal(again({ status: 'failed', error: 'no runner: none', retry: { of: 0, attempt: 2, resumed: false } }).get('Capacity retry'), '2 of step #0');
+});
+
+test('an attempt stopped by a limit says which, and when its login resets or that no reset time is known', () => {
+  const limit = (failure: StepRecord['failure']) => new Map(facts(render({ ...attempt, runner: onWork, status: 'failed', exitCode: 1, failure }))).get('Limit');
+  const resetAt = '2026-12-14T20:30:00.000Z';
+  assert.equal(limit({ kind: 'usage_limit', message: 'limit', resetAt }), `usage limit, resets ${new Date(resetAt).toLocaleString()}`);
+  assert.equal(limit({ kind: 'usage_limit', message: 'limit' }), 'usage limit, no reset time is known');
+  assert.equal(limit({ kind: 'capacity', message: 'overloaded' }), 'model at capacity');
+  assert.equal(limit(undefined), undefined);
+});
