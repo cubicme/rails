@@ -6,8 +6,10 @@
 // A run may hold any number of open requests: a step that asks stops only its own branch, its
 // siblings go on. The run is `waiting` only while nothing runs or waits for dispatch and a request
 // is open (the engine settles the status). Answering queues a pending entry for the asking step that
-// carries the answer, so its dispatch is a continuation of that step (see continuationOf). The engine owns everything else:
-// failing the run on decline, persisting, and announcing a new request.
+// carries the answer, so its dispatch is a continuation of that step (see continuationOf). A quota question
+// (purpose 'quota', raised by the engine after a usage limit) queues another attempt of the stopped record instead,
+// or nothing for Stop. The engine owns everything else: failing the run on decline, cancelling it on a quota Stop,
+// persisting, and announcing a new request.
 
 import type { AnswerInput } from '../shared/api';
 import type { Answer, Ask, PendingStep, Request, Run, StepRecord } from '../shared/types';

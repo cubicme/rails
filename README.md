@@ -371,8 +371,9 @@ pick a runner, and its HTTP routes.
 
 - `broker.json`, at the repo root, holds the models, the harnesses (with their drivers and command
   templates) and the accounts. It holds no secrets: logins stay in the keychain and in each CLI's own files.
-- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `maxParallel`, `onRequest`, `plannotatorInbox`, `tmuxSocket` and
-  `broker.url` (default `http://127.0.0.1:3002/broker`). The url must point at this machine (`localhost`,
+- `config.json` holds only rails' own settings: `port`, `tickMs`, `maxStepsPerRun`, `maxParallel`, `quotaAskAfterMs`, `onRequest`, `plannotatorInbox`, `tmuxSocket` and
+  `broker.url` (default `http://127.0.0.1:3002/broker`). `quotaAskAfterMs` (default 600000, ten minutes; 0 always asks):
+  after a usage limit, a session that worked this long asks Wait, Switch now or Stop instead of switching by itself. The url must point at this machine (`localhost`,
   `127.x.x.x` or `[::1]`): rails sends runner requests only to a local broker. A config.json that still has
   `agents` or `fallback` is refused, with a message that points at broker.json.
 - No permission flags are passed, so each CLI runs with the settings of the login it runs as
