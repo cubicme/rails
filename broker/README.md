@@ -196,7 +196,8 @@ What each part means:
     cost is unknown. See [Prices and costs](#prices-and-costs).
   - `fallback`: optional. Another model in `models`, tried once when no account can run this one. It is never
     followed further, so `opus` and `gpt-6.3-astra` may name each other. It must not name the model itself or a model
-    the file does not list. Clients never see it: the catalog leaves it out.
+    the file does not list. Clients never see it: the catalog leaves it out. The shipped `broker.json` sends `fable`
+    and `opus` to `gpt-6.3-astra`, and `gpt-6.3-astra` to `opus`.
 - `harnesses`: one entry per harness, keyed by its id. The order is the order of preference.
   - `kind`: which family of code rails uses to run it and read its logs: `claude`, `codex` or `pi`.
   - `drivers`: the command templates per driver. `command` starts a step. `resume` continues a session and must

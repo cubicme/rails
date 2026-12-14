@@ -129,6 +129,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   runs. Cancel kills the tmux session and cancels every open request.
 - A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
   output stays in its log (the Log button). A run that ends done keeps its session.
+- A failed run's page has **Resume** when its failure can be resumed: the run goes on in place, from
+  where it failed. See [Resume a failed run](#resume-a-failed-run).
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
   one on its page. It opens the Runs tab with Start a run filled from that run: workflow, context,
   request and start variables. The start variables are the values the run started with, not values
@@ -216,7 +218,76 @@ After the last retry fails, the engine takes the workflow's error edge. Without 
 The engine preserves artifacts from capacity failures but ignores their partial `VARS`, `ASK` and `OUTCOME` reports.
 
 The policy lives in `server/retries.ts`. The engine schedules and dispatches retries through its normal tick loop.
-Existing failed runs stay failed; this policy applies when a running step finishes.
+This policy applies when a running step finishes. A failed run stays failed until you resume it
+(see [Resume a failed run](#resume-a-failed-run)).
+
+### Usage limits
+
+When the provider refuses a login because it is out of usage, the step fails with a `usage_limit` failure.
+Today the Claude harness reads it from the step's log, with the time the login resets when the log gives it.
+A Codex step that runs out fails as any other step. After a usage limit the engine does not fail the run.
+What it does depends on how long the session worked, over all its attempts in that session:
+
+- **Less than `quotaAskAfterMs`** (config.json, default 600000: ten minutes): the engine starts a **fresh**
+  attempt by itself. It asks for the model and effort the step first ran with. It blocks each login that ran
+  out until that login resets. So the broker picks another login for the same model first. It uses the
+  model's fallback only when no login has room (see [broker/README.md](broker/README.md#how-a-runner-is-picked)).
+- **`quotaAskAfterMs` or more, or a time Rails cannot tell:** the engine asks you before it discards the
+  session. The question goes to `user` and names the step, the model, the login and the time worked. It has
+  three options and no Decline:
+  - **Wait**: run again on the same login, model and effort when the login resets, and resume the session
+    when it can. When the provider gave no reset time, Rails checks again 5 minutes after the failure. That
+    time is an estimate.
+  - **Switch now**: start a fresh attempt now, as above.
+  - **Stop**: cancel the whole run.
+
+  A note is optional. It stays with the answer and never reaches the step. In the Plannotator Inbox, the reply
+  must pick exactly one option. Any other reply leaves the question open, and the Rails form shows the reason.
+  Set `quotaAskAfterMs` to 0 to always ask.
+
+A fresh or Wait attempt may find no runner yet. When the broker says when to try again (`retryAt`), the
+attempt waits in place. It writes no record and does not count toward `maxStepsPerRun`. The run page shows
+each wait with its step, the broker's reason and the local time. When no reset time is known, the time is
+marked as an estimate. Pause holds every wait. Cancel clears them. The history record of each new attempt
+shows the login, the model and the broker's reason. The reason of a fallback starts with `fallback to <model>:`.
+
+### Resume a failed run
+
+When a step fails the run, Rails saves a **recovery point** with the run. It holds what the run had not
+finished:
+
+- A fresh attempt of the step that failed, and of each step the failure stopped.
+- The steps that were queued and not started, with any wait they had.
+- The inputs that had arrived at a join that had not fired.
+- The questions the failure closed.
+
+Press **Resume** on the run's page to see this list: each step by number and name, and each question. Nothing
+is sent until you press **Resume run**. **Not now** closes the list. Resume then restores the point in the
+same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A join
+keeps its inputs and fires once the rest arrive. Each closed question is asked again under a new ID. The old
+ID answers 409.
+
+A step that runs again repeats its work. A script runs again from the start, and an agent may repeat outside
+effects such as a push or a message. The prompt of an agent's new attempt tells it to inspect the existing work
+and not to repeat completed actions. Rails cannot make an effect happen only once.
+
+Resume is disabled, and the page says why, in these cases:
+
+- The failure was saved as not safe to resume: the run's session could not be killed, a question was declined,
+  the error came from outside a step, a join could not fire, or the run used all `maxStepsPerRun` steps.
+- The run still has live work, or the owner chose Stop on a quota question.
+- The run failed before Rails saved recovery points, and its history is not simple enough. For such a run,
+  Resume runs its last step again only when that step is a failed agent or script step, and every other step
+  finished in a line or in one split whose join fired. Rails reads that step's log when you press Resume run.
+  A usage limit found there goes on as in [Usage limits](#usage-limits), so Resume may ask the quota question
+  instead. The list says that it may ask.
+
+Rails checks again when you press Resume run. It answers 409 with the reason when the run used all its steps
+or its session is still alive. The page sends the version of the run it showed
+(`POST /api/runs/:id/resume` with `{ "expectedUpdatedAt": "<updatedAt>" }`). When the run changed since, for
+example because another tab resumed it, the answer is 409 and nothing changes. The page shows the reason and
+reads the run again. When the run changes while the list is open, the page asks you to press Resume again.
+Resume of a paused run sends its version too. **Re-run** stays available to start a new run instead.
 
 ## Run variables
 
@@ -287,6 +358,7 @@ instead of `OUTCOME:`. Then:
    that is **Other**. The continuation then gets no chosen option (`WF_ANSWER_OPTION` is empty).
    The run dispatches the asking step again as a *continuation*. It reports as usual, or asks again.
 4. **Decline** fails the run with `request declined: <question>`. Cancelling the run cancels every open request.
+   A quota question has no Decline: it takes Wait, Switch now or Stop (see [Usage limits](#usage-limits)).
 
 A continuation runs on the asking attempt's runner. Rails asks the broker again with a **pin**: the
 earlier runner's harness and account, with its model and effort. So the session can resume on the same
@@ -384,8 +456,9 @@ pick a runner, and its HTTP routes.
 1. Rails resolves the step's variables and checks the step against the broker's catalog (read at most
    once a minute).
 2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `needs`,
-   and `personal` when the run's context is personal. A continuation or a retry adds a pin (see
-   [Inbox and requests](#inbox-and-requests)).
+   and `personal` when the run's context is personal. A continuation, a capacity retry and a Wait after a
+   usage limit add a pin (see [Inbox and requests](#inbox-and-requests)). A fresh attempt after a usage limit
+   has no pin: it lists the logins that ran out in `blocked` (see [Usage limits](#usage-limits)).
    The same key always gets the same answer.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.
@@ -432,11 +505,15 @@ claude driver keeps both variables: its wrapper and Stop hook address the step's
 
 ### When the broker has no runner
 
-The broker answers **none** when no account that can run the model has room, or when no harness runs the
-model with these needs and this effort. Rails then records the attempt as failed without starting a
-process, with the error `no runner: <reason>`. The run moves on as after any failed step: it takes the
-step's error edge when there is one, else the run fails. It is never retried as a capacity failure, and
-there is no fallback to another model.
+The broker answers **none** when no account can run the model or its fallback, or when no harness runs the
+model with these needs and this effort. The broker has already tried the model's one fallback when the
+request has no pin (see [broker/README.md](broker/README.md#how-a-runner-is-picked)).
+
+When the answer says when to try again (`retryAt`), the step waits in place until then, and the run page shows
+the wait (see [Usage limits](#usage-limits)). A capacity retry does not wait. Otherwise Rails records the attempt
+as failed without starting a process, with the error `no runner: <reason>`. The run moves on as after any
+failed step: it takes the step's error edge when there is one, else the run fails. It is never retried as a
+capacity failure.
 
 ### When the broker is down
 
