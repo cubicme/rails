@@ -115,6 +115,7 @@ describe('loadBrokerConfig', () => {
         'fable/anthropic/Fable',
         'opus/anthropic/Opus',
         'sonnet/anthropic/Sonnet',
+        'gpt-6.3-astra/openai/GPT-6.3 Astra',
         'gpt-6.2-astra/openai/GPT-6.2 Astra',
         'gpt-6.2-sol/openai/GPT-6.2 Sol',
         'gpt-6-astra/openai/GPT-6 Astra',
@@ -145,7 +146,7 @@ describe('loadBrokerConfig', () => {
     assert.equal(codex.kind, 'codex');
     assert.deepEqual(Object.keys(codex.drivers), ['batch']);
     assert.deepEqual(codex.capabilities, ['resume']);
-    assert.deepEqual(Object.keys(codex.models), ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.6-sol']);
+    assert.deepEqual(Object.keys(codex.models), ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.6-sol']);
     for (const model of Object.values(codex.models)) {
       assert.deepEqual(model.efforts, ['low', 'medium', 'high', 'xhigh']);
     }

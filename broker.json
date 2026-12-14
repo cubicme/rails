@@ -9,6 +9,8 @@
       "price": { "input": 4, "cached": 0.2, "cacheWrite": 8, "output": 20 } },
     { "id": "sonnet", "provider": "anthropic", "label": "Sonnet",
       "price": { "input": 2, "cached": 0.1, "cacheWrite": 4, "output": 10 } },
+    { "id": "gpt-6.3-astra", "provider": "openai", "label": "GPT-6.3 Astra",
+      "price": { "input": 8, "cached": 0.4, "cacheWrite": 0, "output": 40 } },
     { "id": "gpt-6.2-astra", "provider": "openai", "label": "GPT-6.2 Astra",
       "price": { "input": 8, "cached": 0.4, "cacheWrite": 0, "output": 40 } },
     { "id": "gpt-6.2-sol", "provider": "openai", "label": "GPT-6.2 Sol",
@@ -58,6 +60,7 @@
       "defaultDriver": "batch",
       "capabilities": ["resume"],
       "models": {
+        "gpt-6.3-astra": { "id": "gpt-6.3-astra", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6.2-astra": { "id": "gpt-6.2-astra", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6.2-sol": { "id": "gpt-6.2-sol", "efforts": ["low", "medium", "high", "xhigh"] },
         "gpt-6-astra": { "id": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh"] },
