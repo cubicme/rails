@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { Ask, Request, Run, StepRecord } from '../shared/types';
+import type { Ask, Call, CallResult, PendingStep, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 import { continuationOf } from './continuation';
 import { answerInputFor, answerRequest, cancelOpenRequests, declineRequest, openRequestOf, raiseRequest } from './requests';
@@ -209,5 +209,48 @@ describe('continuationOf', () => {
     const { r } = waiting();
     assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'q1' }), /pending answer q1 is not an answered request/);
     assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'gone' }), /pending answer gone is not an answered request/);
+  });
+});
+
+describe('continuationOf a queued call result', () => {
+  const asked: CallResult = { state: 'ready', requestId: 'r1', question: { title: 'Stop the app?', options: ['stop'] }, outputs: {}, messageArtifact: '0-hold.result.md', at: AT };
+  const askedAgain: CallResult = { state: 'ready', requestId: 'r2', question: { title: 'Stop it now?', options: ['stop'] }, outputs: {}, at: AT };
+  const cancelled: CallResult = { state: 'failed', error: "the tool's run was cancelled", outputs: {}, at: AT };
+  const ended: CallResult = { state: 'done', outputs: { url: 'gone' }, messageArtifact: '1-hold.result.md', at: AT };
+  const answeredByStep1 = [{ stepIndex: 1, requestId: 'r1', option: 'stop', text: '', at: AT }];
+  const retry = { stepIndex: 2, attempt: 1, maxAttempts: 3, notBefore: AT };
+
+  function queued(call: Pick<Call, 'status' | 'result' | 'answers'>, extra: Partial<PendingStep> = {}): CallResult {
+    const c: Call = { id: 'c1', tool: 'hold', input: {}, stepIndex: 0, stepName: 'Step 0', createdAt: AT, ...call };
+    const r = run({ history: [record(0, { called: 'c1' }), record(1)], calls: [c] });
+    const continuation = continuationOf(r, { stepId: 's0', from: 0, call: { id: 'c1', result: asked }, ...extra });
+    assert.ok(continuation?.kind === 'result');
+    assert.deepEqual([continuation.call, continuation.how, continuation.asking], [{ id: 'c1', tool: 'hold' }, 'called', r.history[0]]);
+    return continuation.result;
+  }
+
+  test('a question nobody answered whose call has ended continues with the end', () => {
+    assert.deepEqual(queued({ status: 'failed', result: cancelled, answers: [] }), cancelled);
+  });
+
+  test('a capacity retry of a question nobody answered whose call has ended continues with the end', () => {
+    assert.deepEqual(queued({ status: 'failed', result: cancelled, answers: [] }, { retry }), cancelled);
+  });
+
+  test('a question whose call still holds it continues with the question', () => {
+    assert.deepEqual(queued({ status: 'ready', result: asked, answers: [] }), asked);
+  });
+
+  test('a question another step answered continues with the question while the tool works on the answer', () => {
+    assert.deepEqual(queued({ status: 'working', result: asked, answers: answeredByStep1 }), asked);
+  });
+
+  test('a question another step answered continues with the question after the call ends, with and without a retry: the end is that step\'s', () => {
+    assert.deepEqual(queued({ status: 'done', result: ended, answers: answeredByStep1 }), asked);
+    assert.deepEqual(queued({ status: 'done', result: ended, answers: answeredByStep1 }, { retry }), asked);
+  });
+
+  test('a question another step answered continues with that question when the call now holds a later one', () => {
+    assert.deepEqual(queued({ status: 'ready', result: askedAgain, answers: answeredByStep1 }), asked);
   });
 });
