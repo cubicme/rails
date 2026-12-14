@@ -13,11 +13,11 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, PendingStep, Prompt, Request, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type { Artifact, PendingStep, Prompt, Request, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerRequest } from './continuation';
+import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerProblems, runnerRequest } from './continuation';
 import { EngineError } from './errors';
 import { resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
@@ -38,8 +38,8 @@ import type {
   Store,
   Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest } from './requests';
-import { nextCapacityRetry, stepForRetry } from './retries';
+import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, raiseRequest, type Continuation } from './requests';
+import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, stepForRetry } from './retries';
 
 export interface EngineDeps {
   store: Store;
@@ -141,6 +141,26 @@ function running(run: Run): StepRecord[] {
   return run.history.filter((rec) => rec.status === 'running');
 }
 
+function withModelOf(step: Step, from: Pick<Step, 'model' | 'effort'>): Step {
+  const { effort: _effort, ...rest } = step;
+  return { ...rest, model: from.model, ...(from.effort !== undefined ? { effort: from.effort } : {}) };
+}
+
+function asRequested(step: Step, request: RunnerRequest): Step {
+  const { needs: _needs, ...rest } = withModelOf(step, request);
+  return { ...rest, ...(request.needs !== undefined ? { needs: [...request.needs] } : {}) };
+}
+
+interface AttemptPlan {
+  continuation?: Continuation;
+  kind?: 'capacity' | 'fresh' | 'wait';
+  source?: StepRecord;
+  pinned?: StepRecord;
+  ranIn?: StepRecord;
+  chain?: StepRecord[];
+  origin?: StepRecord;
+}
+
 
 function stepFiles(stepDir: string) {
   return {
@@ -230,12 +250,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   /**
    * The directory `step` has of its own, absolute; undefined when it runs in the run's cwd. A
-   * continuation or a retry runs where the earlier attempt (`pinned`) ran: its own directory, or the
+   * continuation or a retry runs where the earlier attempt (`ranIn`) ran: its own directory, or the
    * run's cwd when it had none. Otherwise the resolved step's cwd: blank is none, and a relative path
    * resolves against `runCwd`.
    */
-  function ownCwdOf(step: Step, runCwd: string, pinned: StepRecord | undefined): string | undefined {
-    if (pinned) return pinned.cwd;
+  function ownCwdOf(step: Step, runCwd: string, ranIn: StepRecord | undefined): string | undefined {
+    if (ranIn) return ranIn.cwd;
     const dir = step.cwd?.trim();
     return dir ? resolveCwd(dir, runCwd) : undefined;
   }
@@ -279,19 +299,26 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /**
-   * Resolve variables, pin a continuation's or retry's model and effort, then validate the step:
-   * an agent step against the broker's catalog (a catalog that cannot be read fails the run with the
-   * client's error), a script step against no catalog, so it runs whatever the broker's state.
+   * The step `entry` dispatches, resolved with the current variables, then given the model and effort
+   * of what it runs again: a pinned attempt's model, effort and driver needs (pinStep); for a fresh
+   * attempt after a usage limit, the model and effort its chain's first dispatch resolved to (originOf),
+   * so neither a later binding nor a fallback the broker picked opens a third model; for a saved lookup,
+   * what it asked for. Then validated: an agent step against the broker's catalog (a catalog that cannot
+   * be read fails the run with the client's error), a script step against no catalog, so it runs
+   * whatever the broker's state.
    */
-  async function stepToDispatch(run: Run, stepId: string, pinned: StepRecord | undefined): Promise<Step> {
-    const resolved = resolveStep(findStep(run, stepId), run.current.vars);
-    const step = pinned ? pinStep(resolved, pinned) : resolved;
+  async function stepToDispatch(run: Run, entry: PendingStep, plan: AttemptPlan): Promise<{ step: Step; catalog: Catalog }> {
+    const workflowStep = findStep(run, entry.stepId);
+    let step = resolveStep(workflowStep, run.current.vars);
+    if (plan.pinned) step = pinStep(step, plan.pinned);
+    else if (plan.origin) step = withModelOf(step, resolveStep(workflowStep, plan.origin.context.vars));
+    if (entry.selection?.kind === 'asking') step = asRequested(step, entry.selection.request);
     const catalog = step.kind === 'agent' ? await broker.catalog() : NO_CATALOG;
     const problems = validateStep(step, catalog, run.context);
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
     }
-    return step;
+    return { step, catalog };
   }
 
   /** The broker's answer for an agent step. A refusal (400) names the step; an unreachable broker throws the client's error. */
@@ -422,16 +449,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * The step that led to `entry`, as the prompt names it: the record at `entry.from`, or the record
    * before it when that is a split. An entry without
    * `from` (the initial step, its retries, an entry saved before round 10) falls back to the last
-   * finished record before the dispatch, or before a retry's original attempt.
+   * finished record before the dispatch, or before the first attempt a retry runs again.
    */
-  function previousOf(run: Run, entry: PendingStep, failed: StepRecord | undefined): PromptInput['previous'] {
+  function previousOf(run: Run, entry: PendingStep, source: StepRecord | undefined): PromptInput['previous'] {
     if (entry.from !== undefined) {
       // A split writes no message: a step after it names the step before the split.
       let rec: StepRecord | undefined = run.history[entry.from];
       while (rec?.kind === 'split' && rec.from !== undefined) rec = run.history[rec.from];
       return previousSection(rec);
     }
-    const before = failed ? failed.retry?.of ?? failed.index : run.history.length;
+    const before = source ? firstAttemptOf(run, source).index : run.history.length;
     let i = before - 1;
     while (i >= 0 && run.history[i].status === 'running') i--;
     return previousSection(run.history[i]);
@@ -529,19 +556,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /**
-   * What a finished record leads to: a capacity retry, a request when it asked, else its transition.
-   * Runs after every record of the tick has finished, in history order.
+   * What a finished record leads to: another attempt (retries.ts, planRetry), a request when it asked,
+   * else its transition. Runs after every record of the tick has finished, in history order.
    */
   async function afterStep(run: Run, rec: StepRecord): Promise<void> {
-    const retry = nextCapacityRetry(rec, now());
-    if (retry && run.history.length < config.maxStepsPerRun) {
-      // A retried continuation keeps its answer.
-      pushPending(run, { stepId: rec.stepId, from: rec.from, retry, ...(rec.continues ? { answer: rec.continues.request } : {}) });
+    const plan = planRetry(run, rec, config, now());
+    if (plan.kind === 'queue') {
+      pushPending(run, plan.entry);
       return;
     }
-    if (rec.failure) {
-      rec.error += retry ? ' Retry stopped: step limit reached.' : ` Retry limit reached (${rec.retry?.attempt ?? 0} retries).`;
-    }
+    if (plan.note) rec.error += plan.note;
 
     const exitCode = rec.exitCode ?? 1;
     const report = rec.report ?? { vars: {} };
@@ -667,23 +691,59 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- step dispatch ---------------------------------------------------------
 
+  function retrySourceOf(run: Run, entry: PendingStep): StepRecord | undefined {
+    const { retry } = entry;
+    if (retry === undefined) return undefined;
+    const found: StepRecord | undefined = run.history[retry.stepIndex];
+    const source = found?.stepId === entry.stepId ? found : undefined;
+    if (isCapacityRetry(retry)) {
+      if (source?.status !== 'failed' || source.failure?.kind !== 'capacity') throw new Error('pending retry does not name a failed capacity attempt');
+      return source;
+    }
+    const executable = source?.kind === 'agent' || source?.kind === 'script';
+    const ended = source?.status === 'failed' || (source?.status === 'succeeded' && failsRun(run, source));
+    if (!source || !executable || !ended || (retry.kind === 'wait' && source.runner === undefined)) {
+      throw new Error(`pending ${retry.kind} retry does not name an ended attempt of step ${entry.stepId}`);
+    }
+    return source;
+  }
+
+  function failsRun(run: Run, rec: StepRecord): boolean {
+    const report = rec.report ?? { vars: {} };
+    return !report.ask && fsm.transition(run.workflow, rec.stepId, { exitCode: rec.exitCode ?? 0, report }).kind === 'fail';
+  }
+
+  function attemptPlan(run: Run, entry: PendingStep): AttemptPlan {
+    const continuation = continuationOf(run, entry);
+    const source = retrySourceOf(run, entry);
+    const kind = entry.retry === undefined ? undefined : isCapacityRetry(entry.retry) ? 'capacity' : entry.retry.kind;
+    const ranIn = source ?? continuation?.asking;
+    if (kind !== 'fresh') return { continuation, kind, source, pinned: ranIn, ranIn };
+    const chain = chainOf(run, source!);
+    return { continuation, kind, source, ranIn, chain, origin: originOf(chain) };
+  }
+
+  function lookupKey(run: Run, index: number): string {
+    const deferred = run.pending.some((e) => e.selection?.kind === 'waiting');
+    return deferred ? `${run.id}/${index}/${randomUUID()}` : `${run.id}/${index}`;
+  }
+
+  function retryLinkOf(retry: NonNullable<PendingStep['retry']>, source: StepRecord, resumed: boolean): RetryLink {
+    if (!isCapacityRetry(retry)) return { kind: retry.kind, of: source.index, resumed };
+    return { of: capacityLink(source.retry)?.of ?? source.index, attempt: retry.attempt, resumed };
+  }
+
   async function dispatch(run: Run, entry: PendingStep): Promise<void> {
     if (run.history.length >= config.maxStepsPerRun) {
       await failRun(run, 'step limit reached');
       return;
     }
-    const { stepId, retry } = entry;
-    const gateway = findStep(run, stepId);
+    const gateway = findStep(run, entry.stepId);
     if (isGateway(gateway.kind)) return fireGateway(run, entry, gateway);
     // An answered request makes this dispatch a continuation of the step that asked.
-    const continuation = continuationOf(run, entry);
-    const failed = retry ? run.history[retry.stepIndex] : undefined;
-    if (retry && (!failed || failed.stepId !== stepId || failed.status !== 'failed' || failed.failure?.kind !== 'capacity')) {
-      throw new Error('pending retry does not name a failed capacity attempt');
-    }
-    // A retry and a continuation run on the earlier attempt's runner (continuation.ts).
-    const pinned = failed ?? continuation?.asking;
-    const step = await stepToDispatch(run, stepId, pinned);
+    const plan = attemptPlan(run, entry);
+    const { continuation, source } = plan;
+    const { step, catalog } = await stepToDispatch(run, entry, plan);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -692,7 +752,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
     // A step with a directory of its own runs there; it never changes the run's cwd.
     const runCwd = runCwdOf(run.current);
-    const ownCwd = ownCwdOf(step, runCwd, pinned);
+    const ownCwd = ownCwdOf(step, runCwd, plan.ranIn);
     const cwd = ownCwd ?? runCwd;
     await assertDirectory(cwd, ownCwd === undefined ? undefined : step.name);
     const artifactsDir = store.artifactsDir(run.id);
@@ -709,18 +769,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     };
     const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from' | 'cwd'> => ({
       ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
-      ...(retry && failed ? { retry: { of: failed.retry?.of ?? failed.index, attempt: retry.attempt, resumed } } : {}),
+      ...(entry.retry && source ? { retry: retryLinkOf(entry.retry, source, resumed) } : {}),
       ...(entry.from !== undefined ? { from: entry.from } : {}),
       ...(ownCwd !== undefined ? { cwd: ownCwd } : {}),
     });
 
     let runner: Runner | undefined;
     if (step.kind === 'agent') {
-      const assignment = await requestRunner(step, runnerRequest(`${run.id}/${index}`, step, run.context, pinned));
+      const request = entry.selection?.kind === 'asking'
+        ? entry.selection.request
+        : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
+          plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
+      entry.selection = { kind: 'asking', request };
+      await saveInTick(run);
+      const assignment = await requestRunner(step, request);
       if (assignment.kind === 'none') {
+        if (assignment.retryAt !== undefined && plan.kind !== 'capacity') {
+          entry.selection = { kind: 'waiting', notBefore: assignment.retryAt, reason: assignment.reason };
+          return;
+        }
         takePending(run, entry);
         await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
         return;
+      }
+      const problems = runnerProblems(request, assignment.runner, catalog);
+      if (problems.length > 0) {
+        sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
+        throw new Error(`broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`);
       }
       runner = assignment.runner;
     }
@@ -733,18 +808,19 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         command = await scripts.command(inv, step.script);
       } else {
         const adapter = harnesses.get(runner.kind);
-        if (failed) ({ command, resumed } = commandForSession(adapter, inv, runner, failed));
+        if (plan.kind === 'fresh') command = adapter.command(inv, runner);
+        else if (source) ({ command, resumed } = commandForSession(adapter, inv, runner, source));
         else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
         else command = adapter.command(inv, runner);
         prompt = fsm.composePrompt({
-          step: failed ? stepForRetry(step, failed) : step,
+          step: source ? stepForRetry(step, source) : step,
           project: { text: run.context.text, cwd },
           request: run.request,
           context,
           protocol,
-          previous: previousOf(run, entry, failed),
+          previous: previousOf(run, entry, source),
           // Retry prompts retain full context and any user answer, even when resuming a session.
-          ...(continuation ? { answer: promptAnswer(continuation), resumed: failed ? false : resumed } : {}),
+          ...(continuation ? { answer: promptAnswer(continuation), resumed: source ? false : resumed } : {}),
         });
         await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       }
@@ -855,23 +931,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   /**
    * Dispatches pending entries in order while the run goes on, no pause is requested and fewer than
-   * config.maxParallel records run. An entry whose retry deadline is ahead is skipped, not waited on.
-   * Entries queued meanwhile (a split's branches) are dispatched in the same pass.
+   * config.maxParallel records run. A saved lookup goes first: its key names the next index, which no
+   * other entry may take before it. An entry whose deadline is ahead (a capacity retry, a selection that
+   * waits) is skipped, not waited on, and so is one that was tried in this pass: an entry the broker
+   * refused for now stays where it is and asks again on a later tick. Entries queued meanwhile (a
+   * split's branches) are dispatched in the same pass.
    */
   async function dispatchPending(run: Run): Promise<boolean> {
-    let changed = false;
+    const tried = new Set<PendingStep>();
+    const open = () => !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < config.maxParallel;
+    const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
+    if (reserved && open()) {
+      tried.add(reserved);
+      await dispatch(run, reserved);
+    }
     let i = 0;
-    while (i < run.pending.length && !TERMINAL.has(run.status) && !run.pauseRequested && running(run).length < config.maxParallel) {
+    while (i < run.pending.length && open()) {
       const entry = run.pending[i];
-      if (entry.retry && now() < Date.parse(entry.retry.notBefore)) {
+      const notBefore = notBeforeOf(entry);
+      if (tried.has(entry) || (notBefore !== undefined && now() < notBefore)) {
         i++;
         continue;
       }
+      tried.add(entry);
       await dispatch(run, entry);
-      changed = true;
       if (run.pending[i] === entry) i++;
     }
-    return changed;
+    return tried.size > 0;
   }
 
   /**
@@ -914,20 +1000,27 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
+  const announced = new WeakMap<Run, number>();
+
+  /**
+   * Saves a run in a tick, then announces the requests raised since its last save in the tick: after
+   * the save, so a hook that reads GET /requests sees the request.
+   */
+  async function saveInTick(run: Run): Promise<void> {
+    await save(run);
+    for (const request of run.requests.slice(announced.get(run) ?? run.requests.length)) announce(run, request);
+    announced.set(run, run.requests.length);
+  }
+
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
-    // Requests are only appended, so the ones past this count were raised in this tick.
-    const known = run.requests.length;
+    announced.set(run, run.requests.length);
     try {
-      if (!(await advance(run))) return;
-      await save(run);
+      if (await advance(run)) await saveInTick(run);
     } catch (err) {
       await failFromError(run, err);
-      return;
     }
-    // Announce after the save, so a hook that reads GET /requests sees the request.
-    for (const request of run.requests.slice(known)) announce(run, request);
   }
 
   /** Runs config.onRequest for a request a step raised in this tick. Never fails the run. */

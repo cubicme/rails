@@ -11,7 +11,7 @@
 
 export type { Capability, Driver, Effort, HarnessKind, TokenUsage } from './broker';
 export { DRIVERS, EFFORT_LEVELS } from './broker';
-import type { Capability, Effort, Runner, TokenUsage } from './broker';
+import type { Capability, Effort, Runner, RunnerRequest, TokenUsage } from './broker';
 
 // ---------------------------------------------------------------------------
 // Context: the stored seed of a run
@@ -272,19 +272,39 @@ export interface Report {
 export type RunStatus = 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type StepStatus = 'running' | 'succeeded' | 'failed';
 
-/** A provider failure that the engine can retry. */
-export interface AgentFailure {
-  kind: 'capacity';
-  message: string;
-}
+/**
+ * A provider failure that the engine can retry. `capacity`: the model is busy for a moment.
+ * `usage_limit`: the login is out of usage; `resetAt` (UTC ISO) is when the provider said it has room again.
+ */
+export type AgentFailure =
+  | { kind: 'capacity'; message: string }
+  | { kind: 'usage_limit'; message: string; resetAt?: string };
 
-/** A delayed retry, saved with the run so a server restart keeps the deadline. */
+/** A delayed capacity retry, saved with the run so a server restart keeps the deadline. It has no `kind`. */
 export interface PendingRetry {
   stepIndex: number;
   attempt: number;
   maxAttempts: number;
   notBefore: string;
 }
+
+/**
+ * Another attempt of the record at `stepIndex`. `fresh`: a new session on whatever the broker picks,
+ * never resumed. `wait`: the same login, model and effort, resuming the session when it can.
+ */
+export interface PendingRestart {
+  kind: 'fresh' | 'wait';
+  stepIndex: number;
+}
+
+/**
+ * Where an agent entry is with the broker. `asking`: the request was saved and is being sent, so after a
+ * crash it is sent again unchanged, before any other dispatch takes its index. `waiting`: the broker had no
+ * runner until `notBefore`, or the entry waits for a login to reset; `reason` says why.
+ */
+export type RunnerSelection =
+  | { kind: 'asking'; request: RunnerRequest }
+  | { kind: 'waiting'; notBefore: string; reason: string };
 
 /**
  * A step waiting for a tick to dispatch it. The entry carries what used to live on the run:
@@ -294,13 +314,23 @@ export interface PendingStep {
   stepId: string;
   /** Index of the record whose transition led here: the prompt's previous step. Absent for the initial step and for entries migrated from before round 10. */
   from?: number;
-  /** Id of the answered request this dispatch continues; the asking record is run.history[request.stepIndex]. */
+  /** Id of the answered workflow request this dispatch continues; the asking record is run.history[request.stepIndex]. */
   answer?: string;
-  /** Present while a capacity retry waits for its deadline. */
-  retry?: PendingRetry;
+  /** A capacity retry waiting for its deadline, or another attempt of a failed record. */
+  retry?: PendingRetry | PendingRestart;
+  /** Agent steps only. Absent until the entry asks the broker. */
+  selection?: RunnerSelection;
   /** Join steps only: the records that arrived, one per incoming edge, in the join's incoming-edge order. */
   joined?: number[];
 }
+
+/**
+ * How an attempt runs an earlier one again. A capacity retry has no `kind`: `of` is the first attempt of
+ * its series and `attempt` counts from 1. A fresh or wait attempt names its immediate source in `of`.
+ */
+export type RetryLink =
+  | { of: number; attempt: number; resumed: boolean }
+  | { kind: 'fresh' | 'wait'; of: number; resumed: boolean };
 
 /**
  * What ran an agent step's attempt, as the broker assigned it. The identity only: the runner's env
@@ -330,8 +360,8 @@ export interface StepRecord {
   asked?: string;
   /** Set on a continuation: the request it answers, and whether it resumed the asking step's session. */
   continues?: { request: string; resumed: boolean };
-  /** `of` is the original attempt's index; attempt counts retries, starting at 1. */
-  retry?: { of: number; attempt: number; resumed: boolean };
+  /** Set on another attempt of an earlier record; see RetryLink. */
+  retry?: RetryLink;
   /** The record whose transition dispatched this one. Absent for the initial step and for records from before round 10. */
   from?: number;
   /** Join records only: the branch records whose messages the join combined, in incoming-edge order. */
@@ -420,6 +450,8 @@ export interface RequestReview {
 
 export interface Request extends Ask {
   review?: RequestReview;
+  /** `quota`: the engine asks how to go on after a usage limit. Its answer never reaches a step. Absent: a step asked. */
+  purpose?: 'quota';
   id: string;
   runId: string;
   /** Index in run.history of the step that asked. */

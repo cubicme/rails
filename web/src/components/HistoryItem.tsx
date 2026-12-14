@@ -127,7 +127,7 @@ export function HistoryItem({ runId, record, requests, price, onViewArtifact, on
             </dd>
           </>
         )}
-        {record.retry && (
+        {record.retry && !('kind' in record.retry) && (
           <>
             <dt>Capacity retry</dt>
             <dd>

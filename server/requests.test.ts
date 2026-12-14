@@ -195,4 +195,12 @@ describe('continuationOf', () => {
     assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'q1' }), /pending answer q1 is not an answered request/);
     assert.throws(() => continuationOf(r, { stepId: 's0', answer: 'gone' }), /pending answer gone is not an answered request/);
   });
+
+  test("a workflow answer must be an ordinary request of the entry's own step: never another step's, never a quota question", () => {
+    const { r, req } = waiting();
+    answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT);
+    assert.throws(() => continuationOf(r, { stepId: 's1', answer: 'q1' }), /pending answer q1 is not an answered request/);
+    req.purpose = 'quota';
+    assert.throws(() => continuationOf(r, r.pending[0]), /pending answer q1 is not an answered request/);
+  });
 });

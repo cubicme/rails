@@ -185,7 +185,7 @@ export default function RunDetailPage() {
       )}
       {run.pending.map(
         ({ stepId, retry }, i) =>
-          retry && (
+          retry && !('kind' in retry) && (
             <div key={`retry-${i}`} className="waiting-banner card" role="status">
               <strong>Model at capacity.</strong> {stepNameOf(run, stepId)}: retry {retry.attempt} of {retry.maxAttempts}{' '}
               {status === 'paused' || pauseRequested ? 'is paused.' : 'is scheduled.'} Earliest start:{' '}

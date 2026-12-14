@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
-import type { Context, Edge, EdgeRule, Run, Step, VariableDef, Workflow } from '../shared/types';
+import type { Context, Edge, EdgeRule, PendingRetry, PendingStep, Run, Step, VariableDef, Workflow } from '../shared/types';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createFsm } from './fsm';
@@ -15,6 +15,7 @@ import { migrateRun } from './migrations';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
 import { openRequestOf } from './requests';
+import { capacityLink, isCapacityRetry, restartEntry } from './retries';
 import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 const roots: string[] = [];
@@ -151,6 +152,10 @@ async function harness(
 }
 
 type Harness = Awaited<ReturnType<typeof harness>>;
+
+function capacity(entry: PendingStep | undefined): PendingRetry | undefined {
+  return isCapacityRetry(entry?.retry) ? entry.retry : undefined;
+}
 
 /** Runs `fn` with console.error captured; returns what it logged and what `fn` returned. */
 async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
@@ -1516,6 +1521,20 @@ describe('engine capacity retries', () => {
     assert.equal(r.current.vars.cwd, h.projectDir);
   });
 
+  test('a capacity retry whose pinned login ran out takes the error edge at once, even when the broker names an opening', async () => {
+    const h = await capacityHarness();
+    const wf = await h.addWorkflow([codexStep('review'), agentStep('recover')], [edge('review', 'recover', onError)]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'chatgpt: Week exhausted', retryAt: new Date(h.now() + 3_600_000).toISOString() });
+    h.advance(30_000);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.error]), [['review', capacityMessage], ['review', 'no runner: chatgpt: Week exhausted'], ['recover', undefined]]);
+    assert.deepEqual(r.pending, []);
+  });
+
   test('a capacity retry whose pinned account has no room takes the error edge and is not retried again', async () => {
     const h = await capacityHarness();
     const wf = await h.addWorkflow([codexStep('review'), agentStep('recover')], [edge('review', 'recover', onError)]);
@@ -1608,8 +1627,8 @@ describe('engine capacity retries', () => {
     await writeFile(path.join(dir, 'log.txt'), capacityLog);
     await restarted.tick();
     r = await h.getRun(run.id);
-    assert.equal(r.pending[0]?.retry?.attempt, 2);
-    assert.equal(r.pending[0]?.retry?.notBefore, new Date(h.now() + 60_000).toISOString());
+    assert.equal(capacity(r.pending[0])?.attempt, 2);
+    assert.equal(capacity(r.pending[0])?.notBefore, new Date(h.now() + 60_000).toISOString());
   });
 
   for (const errorEdge of [false, true]) {
@@ -1624,8 +1643,8 @@ describe('engine capacity retries', () => {
       for (const [i, delay] of [30_000, 60_000, 120_000].entries()) {
         await failCapacity(h, run.id);
         const r = await h.getRun(run.id);
-        assert.equal(r.pending[0]?.retry?.attempt, i + 1);
-        assert.equal(r.pending[0]?.retry?.notBefore, new Date(h.now() + delay).toISOString());
+        assert.equal(capacity(r.pending[0])?.attempt, i + 1);
+        assert.equal(capacity(r.pending[0])?.notBefore, new Date(h.now() + delay).toISOString());
         h.advance(delay);
         await h.engine.tick();
       }
@@ -1730,7 +1749,7 @@ describe('engine capacity retries', () => {
     await h.engine.tick();
     assert.equal((await h.getRun(run.id)).history[2].retry, undefined);
     await failCapacity(h, run.id);
-    assert.equal((await h.getRun(run.id)).pending[0]?.retry?.attempt, 1);
+    assert.equal(capacity((await h.getRun(run.id)).pending[0])?.attempt, 1);
   });
 
   test('an answered continuation keeps its answer and resumes the failed attempt', async () => {
@@ -1808,6 +1827,774 @@ describe('engine capacity retries', () => {
   });
 });
 
+const usageMessage = "You've hit your 5-hour limit";
+
+describe('engine quota recovery: fresh and wait attempts, delayed selection (unit 2)', () => {
+  async function quotaHarness(opts: Parameters<typeof harness>[0] = {}) {
+    let time = Date.now();
+    const h = await harness({ ...opts, now: () => time });
+    for (const [model, fallback] of [['opus', 'gpt-6-astra'], ['fable', 'gpt-6-astra'], ['gpt-6-astra', 'opus']]) h.broker.fallbacks.set(model, fallback);
+    return {
+      ...h,
+      advance: (ms: number) => { time += ms; },
+      now: () => time,
+      at: (ms: number) => new Date(time + ms).toISOString(),
+    };
+  }
+  type QuotaHarness = Awaited<ReturnType<typeof quotaHarness>>;
+
+  async function failUsage(h: QuotaHarness, runId: string, index: number, opts: { resetAt?: string; output?: string } = {}) {
+    const failure = { kind: 'usage_limit' as const, message: usageMessage, ...(opts.resetAt ? { resetAt: opts.resetAt } : {}) };
+    h.claude.failure = failure;
+    h.codex.failure = failure;
+    await h.finishAt(runId, index, 1, opts.output);
+    await h.engine.tick();
+    h.claude.failure = undefined;
+    h.codex.failure = undefined;
+  }
+
+  async function choose(h: QuotaHarness, runId: string, index: number, kind: 'fresh' | 'wait', opts: { resetAt?: string } = {}) {
+    await h.engine.pause(runId);
+    await failUsage(h, runId, index, opts);
+    const r = await h.getRun(runId);
+    assert.deepEqual(r.pending.map((p) => p.retry), [{ kind: 'fresh', stepIndex: index }], 'the pause holds the fresh attempt');
+    r.pending = [restartEntry(r.history[index], kind)];
+    await h.store.runs.put(r);
+    await h.engine.resume(runId);
+  }
+
+  function refuseFor(h: QuotaHarness, ms: number) {
+    const decide = h.broker.decide.bind(h.broker);
+    const state = { on: true, reason: 'every login is out' };
+    h.broker.decide = (request) => (state.on ? { kind: 'none', reason: state.reason, retryAt: h.at(ms) } : decide(request));
+    return state;
+  }
+
+  test('U2.1: a usage limit queues a fresh attempt that keeps files, inputs and the answer, blocks the login, and never bounces between blocked logins', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('implement'), agentStep('review', { effort: 'high' })], [edge('implement', 'review')]);
+    const run = await h.start(wf, 'Review the implementation');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Implemented.\nVARS: {"branch":"keep-me"}');
+    await h.engine.tick();
+    h.claude.session = 'work-session';
+    h.claude.tokens = { input: 3000, output: 50 };
+    const evidence = path.join(h.store.artifactsDir(run.id), 'review-evidence.md');
+    await writeFile(evidence, 'Half the review.');
+    const workReset = h.at(3_600_000);
+    await failUsage(h, run.id, 1, { resetAt: workReset, output: 'VARS: {"branch":"wrong"}\nOUTCOME: PASS\nASK: Ignore this partial request' });
+
+    let r = await h.getRun(run.id);
+    const failed = r.history[1];
+    assert.deepEqual(failed.failure, { kind: 'usage_limit', message: usageMessage, resetAt: workReset });
+    assert.deepEqual(failed.report, { vars: {} }, 'partial controls are ignored');
+    assert.equal(r.current.vars.branch, 'keep-me');
+    assert.equal(r.requests.length, 0);
+    assert.ok(r.current.artifacts.some((a) => a.name === 'review-evidence.md'));
+    assert.deepEqual(h.broker.requests[2], { key: `${run.id}/2`, model: 'opus', effort: 'high', blocked: [{ account: 'claude-work', until: workReset }] });
+    const fresh = r.history[2];
+    assert.deepEqual([fresh.status, fresh.from, fresh.retry, fresh.runner?.account, fresh.runner?.model], [
+      'running', 0, { kind: 'fresh', of: 1, resumed: false }, 'claude-personal', 'opus',
+    ]);
+    assert.deepEqual(r.pending, []);
+    assert.equal(h.claude.resumes.length, 0, 'a fresh attempt never resumes the earlier session');
+    assert.doesNotMatch(h.executor.launched(run.id, 2)?.command ?? '', /--resume/);
+    const prompt = await h.promptOf(run.id, 2);
+    assert.match(prompt, /Review the implementation/);
+    assert.match(prompt, /review-evidence\.md/);
+    assert.match(prompt, /The previous attempt \(step 1\) stopped because its login ran out of usage/);
+    assert.match(prompt, /Do not repeat completed actions/);
+    assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'IMPLEMENT', messageArtifact: '0-implement.md' });
+    assert.doesNotMatch(await h.promptOf(run.id, 1), /ran out of usage/, "the source's own files stay as they were");
+    assert.equal(await readFile(evidence, 'utf8'), 'Half the review.');
+
+    h.claude.session = 'personal-session';
+    h.claude.tokens = { input: 400, output: 4 };
+    const personalReset = h.at(7_200_000);
+    await failUsage(h, run.id, 2, { resetAt: personalReset });
+    r = await h.getRun(run.id);
+    assert.deepEqual(r.history[2].tokens, { input: 400, output: 4 }, 'a fresh session counts all it used');
+    assert.deepEqual(h.broker.requests[3], {
+      key: `${run.id}/3`, model: 'opus', effort: 'high',
+      blocked: [{ account: 'claude-personal', until: personalReset }, { account: 'claude-work', until: workReset }],
+    });
+    const astra = r.history[3];
+    assert.deepEqual([astra.runner?.model, astra.runner?.account, astra.retry], ['gpt-6-astra', 'chatgpt', { kind: 'fresh', of: 2, resumed: false }]);
+    assert.match(astra.runner?.reason ?? '', /^fallback to gpt-6-astra: /);
+
+    await failUsage(h, run.id, 3);
+    r = await h.getRun(run.id);
+    const check = new Date(Date.parse(r.history[3].finishedAt!) + 300_000).toISOString();
+    assert.deepEqual(h.broker.requests[4], {
+      key: `${run.id}/4`, model: 'opus', effort: 'high',
+      blocked: [{ account: 'chatgpt', until: check }, { account: 'claude-personal', until: personalReset }, { account: 'claude-work', until: workReset }],
+    });
+    assert.equal(r.history.length, 4, 'a timed refusal adds no record');
+    assert.equal(r.status, 'running');
+    assert.equal(r.pending.length, 1);
+    const [waiting] = r.pending;
+    assert.deepEqual([waiting.stepId, waiting.from, waiting.retry], ['review', 0, { kind: 'fresh', stepIndex: 3 }]);
+    assert.equal(waiting.selection?.kind === 'waiting' && waiting.selection.notBefore, check);
+    assert.match(waiting.selection?.kind === 'waiting' ? waiting.selection.reason : '', /every login for gpt-6-astra is out: chatgpt until/);
+  });
+
+  test("U2.1, R4.D, R5.T, R6.T: a fresh attempt asks for the model its step first resolved to after a sibling rebinds it, and sees the siblings' effects", async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('review', { bindings: { model: 'reviewer' } }), scriptStep('tweak', 'true'), scriptStep('notes', 'true'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'review'), edge('split', 'tweak'), edge('split', 'notes'), edge('review', 'join'), edge('tweak', 'join'), edge('notes', 'join'), edge('join', 'done')],
+      'split',
+      [{ name: 'reviewer', type: 'model', default: 'opus' }],
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[1].runner?.model, 'opus');
+    await writeFile(path.join(h.store.artifactsDir(run.id), 'tweak-notes.md'), 'Tweaked.');
+    await h.finishAt(run.id, 2, 0, 'VARS: {"reviewer":"fable"}');
+    await h.engine.tick();
+    await h.finishAt(run.id, 3, 0, 'VARS: {"note":"late"}');
+    await failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) });
+
+    const r = await h.getRun(run.id);
+    const fresh = r.history[4];
+    assert.deepEqual([fresh.stepId, fresh.retry, fresh.runner?.model], ['review', { kind: 'fresh', of: 1, resumed: false }, 'opus']);
+    assert.equal(h.broker.requests.at(-1)?.model, 'opus', 'the model the review first resolved to, not the rebound fable');
+    assert.deepEqual([fresh.context.vars.reviewer, fresh.context.vars.note], ['fable', 'late'], "the siblings' variables merged before the retry");
+    assert.deepEqual(fresh.context.artifacts.find((a) => a.name === 'tweak-notes.md')?.producedBy, { stepIndex: 2, stepName: 'TWEAK' });
+    assert.match(await h.promptOf(run.id, 4), /tweak-notes\.md/);
+  });
+
+  test('R4.T: a fresh attempt that lands on Codex starts its own capacity series there', async () => {
+    const h = await quotaHarness();
+    h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await failUsage(h, run.id, 0, { resetAt: h.at(3_600_000) });
+    await failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) });
+    assert.equal((await h.getRun(run.id)).history[2].runner?.kind, 'codex');
+    for (const [attempt, delay] of [[1, 30_000], [2, 60_000]]) {
+      const dir = await h.finishCurrent(run.id, 1);
+      await writeFile(path.join(dir, 'log.txt'), capacityLog);
+      await h.engine.tick();
+      const r = await h.getRun(run.id);
+      assert.deepEqual(capacity(r.pending[0]), { stepIndex: r.history.length - 1, attempt, maxAttempts: 3, notBefore: h.at(delay) });
+      h.advance(delay);
+      await h.engine.tick();
+      const retry = (await h.getRun(run.id)).history.at(-1)!;
+      assert.deepEqual([retry.retry, retry.runner?.account, retry.runner?.model], [{ of: 2, attempt, resumed: false }, 'chatgpt', 'gpt-6-astra']);
+      assert.deepEqual(h.broker.requests.at(-1)?.pin, { harness: 'codex', account: 'chatgpt' });
+    }
+  });
+
+  test('a usage limit at the step limit fails the run with the provider message and the reason it stopped', async () => {
+    const h = await quotaHarness({ maxStepsPerRun: 2 });
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await quiet(() => failUsage(h, run.id, 0, { resetAt: h.at(3_600_000) }));
+    await quiet(() => failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) }));
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.history.length, 2);
+    assert.match(r.error ?? '', new RegExp(`${usageMessage} Retry stopped: step limit reached\\.`));
+  });
+
+  test("U2.1, R1.P, R5.P: Pause holds the fresh attempt, which then runs with the inputs at its dispatch; Cancel clears it", async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('review'), scriptStep('notes', 'true'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'review'), edge('split', 'notes'), edge('review', 'join'), edge('notes', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) });
+    let r = await h.getRun(run.id);
+    assert.equal(r.history.length, 3, 'nothing starts while paused');
+    assert.deepEqual(r.pending.map((p) => p.retry), [{ kind: 'fresh', stepIndex: 1 }]);
+    await h.finishAt(run.id, 2, 0, 'VARS: {"note":"while paused"}');
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).status, 'paused');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[3].retry, r.history[3].context.vars.note], [{ kind: 'fresh', of: 1, resumed: false }, 'while paused']);
+
+    const other = await h.start(await h.addWorkflow([agentStep('solo')], []));
+    await h.engine.tick();
+    await h.engine.pause(other.id);
+    await failUsage(h, other.id, 0, { resetAt: h.at(3_600_000) });
+    await h.engine.cancel(other.id);
+    await createEngine(h.deps).tick();
+    const cancelled = await h.getRun(other.id);
+    assert.deepEqual([cancelled.status, cancelled.pending, cancelled.history.length], ['cancelled', [], 1]);
+  });
+
+  test('U2.2, R3.T: Wait pins the failed runner and resumes its session at the reset, due at equality, with the full prompt', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('implement'), codexStep('review', { effort: 'high' })], [edge('implement', 'review')]);
+    const run = await h.start(wf, 'Review it');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Implemented.');
+    await h.engine.tick();
+    h.codex.session = 'review-thread';
+    h.codex.tokens = { input: 3000, output: 50 };
+    await choose(h, run.id, 1, 'wait', { resetAt: h.at(3_600_000) });
+    h.advance(3_599_999);
+    await h.engine.tick();
+    assert.equal(h.broker.requests.length, 2, 'nothing asks before the reset');
+    h.advance(1);
+    await h.engine.tick();
+
+    const r = await h.getRun(run.id);
+    const wait = r.history[2];
+    const { key, ...asked } = h.broker.requests[2];
+    assert.match(key, new RegExp(`^${run.id}/2/[0-9a-f-]{36}$`), 'an entry that waited asks under a key of its own');
+    assert.deepEqual(asked, { model: 'gpt-6-astra', effort: 'high', pin: { harness: 'codex', account: 'chatgpt' } });
+    assert.deepEqual([wait.retry, wait.from, wait.runner?.account], [{ kind: 'wait', of: 1, resumed: true }, 0, 'chatgpt']);
+    assert.deepEqual(h.codex.resumes.map((x) => x.session), ['review-thread']);
+    assert.deepEqual(r.pending, []);
+    const prompt = await h.promptOf(run.id, 2);
+    assert.match(prompt, /Review it/);
+    assert.match(prompt, /stopped because its login ran out of usage/);
+    assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'IMPLEMENT', messageArtifact: '0-implement.md' });
+    h.codex.tokens = { input: 4000, output: 80 };
+    await h.finishCurrent(run.id, 0, 'OUTCOME: PASS');
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).history[2].tokens, { input: 1000, output: 30 }, 'the resumed session counts only what it added');
+  });
+
+  test('U2.2, R5.S: Wait starts fresh on its login without a token, a resume template or the same run cwd; its own cwd holds', async () => {
+    for (const scenario of ['no token', 'no template', 'moved run cwd', 'own cwd'] as const) {
+      const h = await quotaHarness();
+      const wt = path.join(h.root, 'wt');
+      await mkdir(wt);
+      const moved = path.join(h.root, 'moved');
+      await mkdir(moved);
+      const wf = await h.addWorkflow([codexStep('review', scenario === 'own cwd' ? { cwd: wt } : {})], []);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      h.codex.session = scenario === 'no token' ? undefined : 'review-thread';
+      const reset = h.at(1_000);
+      await choose(h, run.id, 0, 'wait', { resetAt: reset });
+      if (scenario === 'no template') {
+        const decide = h.broker.decide.bind(h.broker);
+        h.broker.decide = (request) => {
+          const answer = decide(request);
+          if (answer.kind === 'runner') delete answer.runner.command.resume;
+          return answer;
+        };
+      }
+      if (scenario === 'moved run cwd' || scenario === 'own cwd') {
+        const stored = await h.getRun(run.id);
+        stored.current.vars.cwd = moved;
+        await h.store.runs.put(stored);
+      }
+      h.advance(1_000);
+      await h.engine.tick();
+      const r = await h.getRun(run.id);
+      const resumed = scenario === 'own cwd';
+      assert.deepEqual([r.history[1].retry, r.history[1].runner?.account], [{ kind: 'wait', of: 0, resumed }, 'chatgpt'], scenario);
+      assert.equal(h.codex.resumes.length, resumed ? 1 : 0, scenario);
+      assert.equal(h.executor.launched(run.id, 1)?.cwd, scenario === 'own cwd' ? wt : scenario === 'moved run cwd' ? moved : h.projectDir, scenario);
+    }
+  });
+
+  test('U2.2: a fresh attempt of a script runs it again with its original answer environment, without the broker or a session', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([scriptStep('check', 'run-checks'), agentStep('after')], [edge('check', 'after', onError)]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ASK: Which suite?');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { text: 'the slow one' });
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 1, 'suite failed');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['check', 'succeeded'], ['check', 'failed'], ['after', 'running']]);
+    r.pending.push(restartEntry(r.history[1], 'fresh'));
+    await h.store.runs.put(r);
+    const asked = h.broker.requests.length;
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    const again = r.history[3];
+    assert.deepEqual([again.stepId, again.retry, again.continues, again.runner, again.session], [
+      'check', { kind: 'fresh', of: 1, resumed: false }, { request: r.requests[0].id, resumed: false }, undefined, undefined,
+    ]);
+    assert.equal(h.broker.requests.length, asked, 'a script never asks the broker');
+    assert.equal(h.executor.launched(run.id, 3)?.env?.WF_ANSWER, 'the slow one');
+    assert.equal(h.scripts.calls.at(-1)?.source, 'run-checks');
+  });
+
+  test('U2.3, R2.C, R2.D, R2.T, R3.C: after a crash between the broker and the save, the saved lookup goes first, before a sibling that became due', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    const opens = h.at(600_000);
+    h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'claude-work is out', retryAt: opens });
+    let saved: Run | undefined;
+    h.broker.afterDecide = (request) => {
+      if (!request.key.startsWith(`${run.id}/1/`)) return;
+      saved = structuredClone(h.store.runs.items.get(run.id));
+      h.broker.afterDecide = undefined;
+      throw new Error('connection reset');
+    };
+    await quiet(() => h.engine.tick());
+    assert.ok(saved, 'the lookup was saved before it was sent');
+    assert.deepEqual(saved.history.map((x) => x.stepId), ['split']);
+    const [a, b] = saved.pending;
+    assert.deepEqual([a.stepId, a.selection], ['a', { kind: 'waiting', notBefore: opens, reason: 'claude-work is out' }]);
+    assert.equal(b.stepId, 'b');
+    assert.ok(b.selection?.kind === 'asking');
+    const reserved = b.selection.request;
+    assert.match(reserved.key, new RegExp(`^${run.id}/1/[0-9a-f-]{36}$`), 'a key of its own while A waits');
+
+    h.store.runs.items.set(run.id, saved);
+    h.advance(600_000);
+    const asked = h.broker.requests.length;
+    await createEngine(h.deps).tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests[asked], reserved);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.index, x.status]), [['split', 0, 'succeeded'], ['b', 1, 'running'], ['a', 2, 'running']]);
+    assert.deepEqual(r.history.slice(1).map((x) => x.runner?.assignmentId), ['asg-1', 'asg-2'], 'B gets the runner kept before the crash');
+    assert.match(h.broker.requests[asked + 1].key, new RegExp(`^${run.id}/2/[0-9a-f-]{36}$`), 'A asks again under a new key');
+    assert.deepEqual(h.broker.answeredKeys, [`${run.id}/1`, reserved.key, h.broker.requests[asked + 1].key], 'each key decided once');
+    assert.deepEqual(h.executor.steps.map((s) => s.stepIndex), [1, 2], 'each starts once');
+    assert.deepEqual(r.pending, []);
+  });
+
+  test('R1.C, R6.D: a crash before the tick saves anything reopens one fresh attempt per source, and its message once', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => {
+      throw new Error('disk gone');
+    };
+    await quiet(() => failUsage(h, run.id, 0, { resetAt: h.at(3_600_000) }));
+    h.store.runs.put = put;
+    assert.equal((await h.getRun(run.id)).history[0].status, 'running', 'nothing of the tick was saved');
+    assert.equal(h.broker.requests.length, 1, 'the fresh lookup was never sent');
+
+    h.claude.failure = { kind: 'usage_limit', message: usageMessage };
+    await createEngine(h.deps).tick();
+    h.claude.failure = undefined;
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.status, x.retry]), [['failed', undefined], ['running', { kind: 'fresh', of: 0, resumed: false }]]);
+    assert.deepEqual(r.pending, []);
+    assert.deepEqual(h.executor.steps.map((s) => s.stepIndex), [0, 1]);
+    assert.equal(r.current.artifacts.filter((x) => x.name === messageArtifactName(0, 'REVIEW')).length, 1);
+  });
+
+  test('R1.D, R5.C: a reloaded fresh attempt keeps its workflow answer and previous step, and its unsent prompt is built again', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('plan'), agentStep('build')], [edge('plan', 'build')]);
+    const run = await h.start(wf, 'Ship the feature');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'Planned.');
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'ASK: Which database?');
+    await h.engine.tick();
+    const requestId = (await h.getRun(run.id)).requests[0].id;
+    await h.engine.answer(requestId, { text: 'Postgres' });
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await failUsage(h, run.id, 2, { resetAt: h.at(3_600_000) });
+    await h.store.runs.put(JSON.parse(JSON.stringify(await h.getRun(run.id))));
+    const restarted = createEngine(h.deps);
+    await restarted.resume(run.id);
+    await restarted.tick();
+
+    const r = await h.getRun(run.id);
+    const fresh = r.history[3];
+    assert.deepEqual([fresh.retry, fresh.from, fresh.continues], [{ kind: 'fresh', of: 2, resumed: false }, 1, { request: requestId, resumed: false }]);
+    assert.equal(h.executor.launched(run.id, 3)?.env?.WF_ANSWER, 'Postgres');
+    const composed = h.fsm.composed.at(-1)!;
+    assert.deepEqual(composed.previous, { stepName: 'BUILD', messageArtifact: '1-build.md' }, 'the asking record, as for the continuation');
+    assert.equal(composed.answer?.answer.text, 'Postgres');
+    assert.equal(composed.resumed, false, 'the full prompt with the answer');
+    const prompt = await h.promptOf(run.id, 3);
+    assert.match(prompt, /Ship the feature/);
+    assert.equal(prompt.split('Postgres').length - 1, 1, 'the answer once');
+    assert.equal(prompt.split('do build').length - 1, 1, 'the task once');
+  });
+
+  test('R1.S: a retry whose source is missing, later, of another step or not ended, or whose answer is a quota question, cannot launch', async () => {
+    const cases: Array<[string, (r: Run) => void, RegExp]> = [
+      ['missing', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 99 } }), /pending fresh retry does not name an ended attempt of step b/],
+      ['forward', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: r.history.length } }), /does not name an ended attempt/],
+      ['other step', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 0 } }), /does not name an ended attempt of step b/],
+      ['succeeded', (r) => r.pending.push({ stepId: 'a', retry: { kind: 'fresh', stepIndex: 0 } }), /pending fresh retry does not name an ended attempt of step a/],
+      ['running', (r) => r.pending.push({ stepId: 'b', retry: { kind: 'wait', stepIndex: 1 } }), /pending wait retry does not name an ended attempt/],
+      ['cyclic link', (r) => {
+        r.history[1] = { ...r.history[1], status: 'failed', retry: { kind: 'fresh', of: 1, resumed: false } };
+        r.pending.push({ stepId: 'b', retry: { kind: 'fresh', stepIndex: 1 } });
+      }, /step 1 links to step 1, which is not an earlier record of the run/],
+      ['quota answer', (r) => {
+        r.requests.push({ id: 'q-quota', runId: r.id, stepIndex: 1, stepName: 'B', purpose: 'quota', title: 'Wait?', options: ['Wait', 'Switch now', 'Stop'], to: 'user', status: 'answered', createdAt: r.createdAt, answer: { option: 'Wait', text: '', by: 'user', at: r.createdAt } });
+        r.pending.push({ stepId: 'b', answer: 'q-quota' });
+      }, /pending answer q-quota is not an answered request/],
+    ];
+    for (const [name, seed, error] of cases) {
+      const h = await quotaHarness();
+      const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      await h.finishCurrent(run.id, 0, 'A done.');
+      await h.engine.tick();
+      const r = await h.getRun(run.id);
+      seed(r);
+      await h.store.runs.put(r);
+      const launched = h.executor.steps.length;
+      await quiet(() => h.engine.tick());
+      const after = await h.getRun(run.id);
+      assert.equal(after.status, 'failed', name);
+      assert.match(after.error ?? '', error, name);
+      assert.equal(h.executor.steps.length, launched, `${name}: nothing launched`);
+    }
+  });
+
+  test('a fresh attempt may run again a step whose exit 0 led to a fatal transition, with the full prompt', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b'), agentStep('c')], [edge('a', 'b', on('PASS')), edge('a', 'c', on('FAIL'))]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await quiet(async () => {
+      await h.finishCurrent(run.id, 0, 'OUTCOME: MAYBE');
+      await h.engine.tick();
+    });
+    const r = await h.getRun(run.id);
+    assert.equal(r.status, 'failed');
+    Object.assign(r, { status: 'running', pending: [restartEntry(r.history[0], 'fresh')] });
+    delete r.error;
+    await h.store.runs.put(r);
+    await h.engine.tick();
+    const again = (await h.getRun(run.id)).history[1];
+    assert.deepEqual([again.stepId, again.status, again.retry], ['a', 'running', { kind: 'fresh', of: 0, resumed: false }]);
+    assert.match(await h.promptOf(run.id, 1), /The previous attempt \(step 0\) did not finish\./);
+  });
+
+  test('R1.T: an entry waiting on its selection gives its slot to a sibling', async () => {
+    const h = await quotaHarness({ maxParallel: 1 });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'out for now', retryAt: h.at(600_000) });
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['split', 'succeeded'], ['b', 'running']]);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, p.selection?.kind]), [['a', 'waiting']]);
+    assert.equal(r.status, 'running');
+  });
+
+  test('R2.S: a runner that answers another key, leaves its pin or runs on a login blocked when it was assigned fails the run visibly; one assigned after the block ends runs', async () => {
+    const cases = ['excluded', 'wrong key', 'wrong pin', 'after the block'] as const;
+    for (const name of cases) {
+      const h = await quotaHarness();
+      const wf = await h.addWorkflow([agentStep('review')], []);
+      const run = await h.start(wf);
+      await h.engine.tick();
+      const reset = h.at(3_600_000);
+      if (name === 'wrong pin') {
+        await choose(h, run.id, 0, 'wait', { resetAt: h.at(0) });
+        const decide = h.broker.decide.bind(h.broker);
+        h.broker.decide = (request) => decide({ ...request, pin: { harness: 'claude', account: 'claude-personal' } });
+        await quiet(() => h.engine.tick());
+      } else {
+        const decide = h.broker.decide.bind(h.broker);
+        h.broker.decide = (request) => {
+          const answer = decide({ ...request, blocked: undefined });
+          if (answer.kind !== 'runner') return answer;
+          if (name === 'wrong key') answer.runner.key = `${run.id}/0`;
+          if (name === 'after the block') answer.runner.assignedAt = reset;
+          return answer;
+        };
+        await quiet(() => failUsage(h, run.id, 0, { resetAt: reset }));
+      }
+      const r = await h.getRun(run.id);
+      if (name === 'after the block') {
+        assert.deepEqual([r.status, r.history[1].runner?.account], ['running', 'claude-work'], name);
+        continue;
+      }
+      assert.equal(r.status, 'failed', name);
+      assert.match(r.error ?? '', /broker gave step "REVIEW" a runner that does not fit its request: /, name);
+      const why = { excluded: /claude-work is blocked until/, 'wrong key': /it answers key/, 'wrong pin': /not the pinned claude with claude-work/ }[name];
+      assert.match(r.error ?? '', why, name);
+      assert.equal(h.executor.steps.length, 1, `${name}: nothing launched`);
+      assert.ok(h.broker.reports.some((x) => x.assignmentId === 'asg-2' && x.report.status === 'failed'), `${name}: the refused assignment is closed`);
+    }
+  });
+
+  test('R2.W: a dispatch held at the broker reserves its index for its entry alone; a concurrent tick and Pause wait', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
+    const run = await h.start(wf);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    const requestRunner = h.broker.requestRunner.bind(h.broker);
+    h.broker.requestRunner = async (request) => {
+      entered();
+      await gate;
+      return requestRunner(request);
+    };
+    const first = h.engine.tick();
+    await inside;
+    const stored = await h.getRun(run.id);
+    assert.deepEqual(stored.pending.map((p) => p.selection), [{ kind: 'asking', request: { key: `${run.id}/0`, model: 'opus' } }]);
+    const second = h.engine.tick();
+    const paused = h.engine.pause(run.id);
+    release();
+    await Promise.all([first, second, paused]);
+    const r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`]);
+    assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [1, true, []]);
+  });
+
+  test('R2.L, R3.S: a first lookup asks under its index key; a past timed refusal waits in place and asks under a new key on the next tick', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'claude-work is out', retryAt: h.at(-60_000) });
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`], 'one lookup in the tick, under the index key');
+    assert.deepEqual([r.status, r.history.length, r.pending[0].selection], ['running', 0, { kind: 'waiting', notBefore: h.at(-60_000), reason: 'claude-work is out' }]);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.match(h.broker.requests[1].key, new RegExp(`^${run.id}/0/[0-9a-f-]{36}$`));
+    assert.deepEqual([r.history.length, r.history[0].status, r.history[0].runner?.account, r.pending], [1, 'running', 'claude-work', []]);
+  });
+
+  test('R3.D: a timed refusal that keeps coming back spends no step, report or slot, and asks once per tick when due', async () => {
+    const h = await quotaHarness({ maxStepsPerRun: 1 });
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    const refusal = refuseFor(h, 60_000);
+    await h.engine.tick();
+    for (let i = 0; i < 4; i++) {
+      h.advance(60_000);
+      await h.engine.tick();
+      await h.engine.tick();
+    }
+    const r = await h.getRun(run.id);
+    assert.equal(h.broker.requests.length, 5, 'the first lookup and one per due tick');
+    assert.deepEqual([r.status, r.history.length, h.broker.reports.length, h.executor.steps.length], ['running', 0, 0, 0]);
+    refusal.on = false;
+    h.advance(60_000);
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[0].status, 'running', 'the step budget is still there');
+  });
+
+  test('R3.T: waits that end together each ask once, under their own keys, and each gets its own record', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    const opens = h.at(300_000);
+    const refusal = refuseFor(h, 300_000);
+    await h.engine.tick();
+    assert.deepEqual((await h.getRun(run.id)).pending.map((p) => p.selection?.kind === 'waiting' && p.selection.notBefore), [opens, opens]);
+    refusal.on = false;
+    h.advance(300_000);
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    const keys = h.broker.requests.slice(2).map((x) => x.key);
+    assert.equal(new Set(keys).size, 2);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.index]), [['split', 0], ['a', 1], ['b', 2]]);
+    assert.notEqual(r.history[1].runner?.assignmentId, r.history[2].runner?.assignmentId);
+  });
+
+  test('R3.P, R3.W: a paused wait keeps its deadline through Resume, Cancel stops it for good, and Resume racing ticks starts it once', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    const opens = h.at(300_000);
+    const refusal = refuseFor(h, 300_000);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).status, 'paused');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    assert.equal(h.broker.requests.length, 1, 'Resume does not end the wait early');
+    await h.engine.pause(run.id);
+    refusal.on = false;
+    h.advance(300_000);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.pending[0].selection], ['paused', { kind: 'waiting', notBefore: opens, reason: 'every login is out' }]);
+    await Promise.all([h.engine.resume(run.id), h.engine.tick(), h.engine.tick(), createEngine(h.deps).tick()]);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history.length, h.executor.steps.length], [1, 1]);
+
+    const other = await h.start(wf);
+    const again = refuseFor(h, 300_000);
+    await h.engine.tick();
+    await h.engine.cancel(other.id);
+    again.on = false;
+    h.advance(300_000);
+    await createEngine(h.deps).tick();
+    const cancelled = await h.getRun(other.id);
+    assert.deepEqual([cancelled.status, cancelled.pending, cancelled.history.length], ['cancelled', [], 0]);
+  });
+
+  test('R4.C, R4.W: siblings stopped together each launch a fresh attempt on their own assignment, saved before it runs', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    const seen: Run[] = [];
+    const runStep = h.executor.runStep.bind(h.executor);
+    h.executor.runStep = async (opts) => {
+      seen.push((await h.store.runs.get(opts.runId))!);
+      return runStep(opts);
+    };
+    await h.finishAt(run.id, 1, 1);
+    await failUsage(h, run.id, 2, { resetAt: h.at(3_600_000) });
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(3).map((x) => [x.stepId, x.retry, x.runner?.account]), [
+      ['a', { kind: 'fresh', of: 1, resumed: false }, 'claude-personal'],
+      ['b', { kind: 'fresh', of: 2, resumed: false }, 'claude-personal'],
+    ]);
+    assert.deepEqual(h.broker.requests.slice(2).map((x) => x.key), [`${run.id}/3`, `${run.id}/4`]);
+    assert.notEqual(r.history[3].runner?.assignmentId, r.history[4].runner?.assignmentId);
+    assert.deepEqual(seen.map((s) => [s.history.length, s.history.at(-1)?.status, s.pending.length]), [[4, 'running', 1], [5, 'running', 0]], 'each launch saved first, its entry consumed');
+  });
+
+  test('R5.W, R5.D: two answered branches stopped together keep their own answers, each given once in a full prompt', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('done')],
+      [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'done')],
+      'split',
+    );
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 0, 'ASK: Colour for A?');
+    await h.finishAt(run.id, 2, 0, 'ASK: Colour for B?');
+    await h.engine.tick();
+    const [qa, qb] = (await h.getRun(run.id)).requests;
+    await h.engine.answer(qa.id, { text: 'amber' });
+    await h.engine.answer(qb.id, { text: 'blue' });
+    await h.engine.tick();
+    await h.finishAt(run.id, 3, 1);
+    await failUsage(h, run.id, 4, { resetAt: h.at(3_600_000) });
+    const r = await h.getRun(run.id);
+    const answers = r.history.slice(5).map((x) => [x.stepId, x.continues?.request, h.executor.launched(run.id, x.index)?.env?.WF_ANSWER]);
+    assert.deepEqual(answers, [['a', qa.id, 'amber'], ['b', qb.id, 'blue']]);
+    for (const [index, answer, other] of [[5, 'amber', 'blue'], [6, 'blue', 'amber']] as const) {
+      const prompt = await h.promptOf(run.id, index);
+      assert.equal(prompt.split(`Answer: ${answer}`).length - 1, 1, `step ${index} has its answer once`);
+      assert.doesNotMatch(prompt, new RegExp(`Answer: ${other}`));
+    }
+  });
+
+  test("R5.L: an entry without from names the step before the chain's first attempt, through every retry link", async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('x'), agentStep('r')], [edge('x', 'r')]);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 0, 'X done.');
+    await h.engine.tick();
+    const stored = await h.getRun(run.id);
+    delete stored.history[1].from;
+    await h.store.runs.put(stored);
+    await failUsage(h, run.id, 1, { resetAt: h.at(1_000) });
+    await failUsage(h, run.id, 2, { resetAt: h.at(1_000) });
+    h.advance(2_000);
+    await failUsage(h, run.id, 3, { resetAt: h.at(3_600_000) });
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.map((x) => [x.stepId, x.from, x.retry?.of]), [['x', undefined, undefined], ['r', undefined, undefined], ['r', undefined, 1], ['r', undefined, 2], ['r', undefined, 3]]);
+    assert.deepEqual(h.fsm.composed.at(-1)?.previous, { stepName: 'X', messageArtifact: '0-x.md' });
+  });
+
+  test('R6.P, R6.S: a stale exit file cannot finish a fresh attempt, and after Cancel the source keeps its log, prompt and message', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await writeFile(path.join(h.store.stepDir(run.id, 0), 'log.txt'), 'the first attempt log');
+    await h.engine.pause(run.id);
+    await failUsage(h, run.id, 0, { resetAt: h.at(3_600_000), output: 'half a review' });
+    await writeFile(path.join(h.store.stepDir(run.id, 1), 'exit'), '0\n');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history[1].status, 'running', 'the leftover exit was removed before the launch');
+    await h.engine.cancel(run.id);
+    assert.equal(await h.engine.stepLog(run.id, 0), 'the first attempt log');
+    assert.match(await h.engine.stepPrompt(run.id, 0), /do review/);
+    assert.equal(await h.engine.artifact(run.id, messageArtifactName(0, 'REVIEW')), 'half a review');
+  });
+
+  test("a late Switch blocks the source's login for one lookup although its reset passed; the recheck lets it run there", async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow([agentStep('review')], []);
+    const run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await failUsage(h, run.id, 0, { resetAt: h.at(1_000) });
+    h.advance(60_000);
+    h.broker.outUntil.set('claude-personal', h.at(120_000)).set('chatgpt', h.at(120_000));
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual(h.broker.requests[1].blocked, [{ account: 'claude-work', until: h.at(300_000) }]);
+    assert.equal(r.pending[0].selection?.kind === 'waiting' && r.pending[0].selection.notBefore, h.at(120_000));
+    h.advance(120_000);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(h.broker.requests[2].blocked, undefined, 'the passed reset blocks nothing on a recheck');
+    assert.equal(r.history[1].runner?.account, 'claude-work');
+  });
+
+  test('U2.3: a permanent none, a refusal (400) and a broker that cannot be reached stay distinct, and none of them waits', async () => {
+    const outcomes: string[] = [];
+    for (const kind of ['none', '400', 'down'] as const) {
+      const h = await quotaHarness();
+      const wf = await h.addWorkflow([agentStep('review')], []);
+      const run = await h.start(wf);
+      if (kind === 'none') h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'no login runs opus' });
+      const thrown = { '400': new BrokerRequestError('Invalid runner request: unknown model', ['unknown model']), down: new Error(`broker: request for runner ${run.id}/0 failed: fetch failed (ECONNREFUSED)`) };
+      if (kind !== 'none') {
+        h.broker.requestRunner = async () => {
+          throw thrown[kind];
+        };
+      }
+      await quiet(() => h.engine.tick());
+      const r = await h.getRun(run.id);
+      assert.deepEqual([r.status, r.pending], ['failed', []], kind);
+      outcomes.push((r.error ?? '').replace(run.id, '<run>'));
+    }
+    assert.deepEqual(outcomes, [
+      'no runner: no login runs opus',
+      'broker refused step "REVIEW": Invalid runner request: unknown model',
+      'broker: request for runner <run>/0 failed: fetch failed (ECONNREFUSED)',
+    ]);
+  });
+});
+
 describe('engine pending list and from (round 10)', () => {
   test('a new run has one pending entry for the initial step; its record has no from; the next record remembers it', async () => {
     const h = await harness();
@@ -1857,6 +2644,7 @@ describe('engine pending list and from (round 10)', () => {
     await h.engine.tick();
     const r = await h.getRun(run.id);
     assert.deepEqual(r.history.map((x) => [x.stepId, x.status]), [['a', 'running']]);
+    assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`], 'an entry saved without a selection asks under the index key');
   });
 
   test('an entry saved before round 10 has no from: the previous step is the last finished record', async () => {
@@ -2335,13 +3123,13 @@ describe('engine parallel steps (round 10)', () => {
     await h.engine.tick();
     let r = await h.getRun(run.id);
     assert.deepEqual(r.history.slice(2).map((x) => [x.stepId, x.status]), [['a', 'failed'], ['b', 'running'], ['c', 'running']]);
-    assert.deepEqual(r.pending.map((p) => [p.stepId, p.retry?.attempt]), [['a', 1]]);
+    assert.deepEqual(r.pending.map((p) => [p.stepId, capacity(p)?.attempt]), [['a', 1]]);
     assert.equal(r.status, 'running');
     await h.finishAt(run.id, 3, 0, 'B.');
     time += 30_000;
     await h.engine.tick();
     r = await h.getRun(run.id);
-    assert.deepEqual([r.history[5].stepId, r.history[5].retry?.attempt], ['a', 1]);
+    assert.deepEqual([r.history[5].stepId, capacityLink(r.history[5].retry)?.attempt], ['a', 1]);
   });
   test('a future retry at the head of the queue does not block a ready sibling behind it', async () => {
     let time = Date.now();
@@ -2355,7 +3143,8 @@ describe('engine parallel steps (round 10)', () => {
     await h.engine.tick();
     const stored = await h.getRun(run.id);
     const [retry] = stored.pending;
-    assert.ok(retry.retry && Date.parse(retry.retry.notBefore) > time, 'the retry waits for a deadline ahead');
+    const due = capacity(retry)?.notBefore;
+    assert.ok(due && Date.parse(due) > time, 'the retry waits for a deadline ahead');
     // The retry heads the queue; C, ready, comes after it.
     stored.pending = [retry, { stepId: 'c' }];
     await h.store.runs.put(stored);
@@ -2363,7 +3152,7 @@ describe('engine parallel steps (round 10)', () => {
     let r = await h.getRun(run.id);
     assert.deepEqual(r.history.slice(1).map((x) => [x.stepId, x.status]), [['c', 'running']]);
     assert.deepEqual(r.pending.map((p) => p.stepId), ['a']);
-    time = Date.parse(retry.retry.notBefore) + 1;
+    time = Date.parse(due) + 1;
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.deepEqual(r.history.slice(1).map((x) => [x.stepId, x.status]), [['c', 'running'], ['a', 'running']]);

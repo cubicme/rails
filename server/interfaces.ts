@@ -267,11 +267,12 @@ export interface RunService {
    *      current = fsm.applyReport(current, report, attemptCwd(record)) + the new artifacts, where
    *        attemptCwd is record.cwd (the step's own directory) or else record.context.vars.cwd;
    *      agent steps: record.session = adapter.readSession;
-   *      nonzero agent exit: readFailure classifies terminal provider errors. Capacity failures
-   *        keep artifacts but do not apply partial reports. Schedule up to three retries with
-   *        delays of 30, 60 and 120 seconds before evaluating error edges. Save the deadline
-   *        and retry count in the run; each attempt keeps its own history record and files.
-   *        On exhaustion, take the normal error edge or fail with the provider's message.
+   *      nonzero agent exit: readFailure classifies terminal provider errors (capacity, usage_limit).
+   *        A classified failure keeps artifacts but does not apply partial reports. What follows is
+   *        retries.ts planRetry: a capacity failure schedules up to three retries with delays of 30, 60
+   *        and 120 seconds before evaluating error edges; a usage limit queues a fresh attempt. Save the
+   *        deadline and retry count in the run; each attempt keeps its own history record and files.
+   *        On exhaustion or at the step limit, take the normal error edge or fail with the provider's message.
    *      every finished agent attempt (success, failure, and cancel through RunService.cancel):
    *        record.sessionTokens = adapter.readSessionTokens when the log has them; record.tokens =
    *        sessionTokens minus the sessionTokens of the latest earlier record with the same session
@@ -281,7 +282,8 @@ export interface RunService {
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
    *      a capacity failure with retries left pushes { stepId, from: record.from, retry, answer:
-   *        the record's continued request, if any };
+   *        the record's continued request, if any }; a usage limit pushes the same with
+   *        retry { kind: 'fresh', stepIndex: record.index };
    *      exit 0 and report.ask: push an open Request, record.asked; no entry, no transition; the
    *        siblings go on and any number of requests may be open. After the save, run
    *        config.onRequest detached once per request raised in this tick (WF_RUN_ID,
@@ -301,10 +303,13 @@ export interface RunService {
    *        outcome <label or none>)` and its message text (empty when it has none), registered as
    *        the join's artifact; any other read or write error fails the run; then its transition is
    *        applied as in stage 2. Gateways count toward maxStepsPerRun and never count as running;
-   *      if the entry has a retry, skip it until its deadline (the others go on); the retry is pinned to the failed
-   *        attempt (see "continuation and retry" below), resumes its session when possible,
-   *        retains any user answer and the full prompt. The entry leaves `pending` when its
-   *        dispatch starts. Retries count toward maxStepsPerRun.
+   *      an entry with a saved lookup (selection asking) goes first, before any other entry can take its
+   *        index; then the others in order. Skip an entry until its deadline (a capacity retry's
+   *        notBefore, or a waiting selection's notBefore), and one already tried in this pass; the
+   *        others go on. A capacity or wait retry is pinned to its source (see "continuation and retry"
+   *        below) and resumes its session when possible; a fresh one is not pinned and never resumes.
+   *        Every retry retains any workflow answer and the full prompt. The entry leaves `pending`
+   *        when its dispatch starts. Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
    *      step = resolveStep(snapshot step, current.vars), with a continuation's or retry's pinned
    *        model and effort; fail the run when validateStep(step, catalog, run.context) reports problems
@@ -322,11 +327,21 @@ export interface RunService {
    *            WF_ARTIFACTS_DIR, WF_ARTIFACTS_JSON (current.artifacts), WF_VARS_JSON,
    *            WF_VAR_<KEY> per var; WF_ASK=0 when protocol.ask is false (the interactive
    *            claude driver reads it), absent otherwise;
-   *      agent step: broker.requestRunner({ key: `<runId>/<index>`, model, effort, needs, personal,
-   *        pin? }) with the step's fields, and personal: true when run.context is personal;
+   *      agent step: broker.requestRunner({ key, model, effort, needs, personal, pin? | blocked? }) with
+   *        the step's fields, and personal: true when run.context is personal. key is
+   *        `<runId>/<index>`, with `/<uuid>` after it while any entry waits on a selection. The request
+   *        is saved on the entry as selection { kind: 'asking', request } BEFORE it is sent; a saved
+   *        one is sent again unchanged, with its model and effort. A fresh attempt after a usage limit
+   *        asks for the model and effort its chain first resolved to and blocks the logins that ran
+   *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
    *          an unreachable broker fails the run with the client's error; other runs go on;
-   *        `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,
+   *        a runner that does not fit the request (continuation.ts, runnerProblems) closes its
+   *          assignment and fails the run with 'broker gave step "X" a runner that does not fit its
+   *          request: <why>';
+   *        `none` with retryAt, for any entry but a capacity retry: the entry stays where it is with
+   *          selection { kind: 'waiting', notBefore: retryAt, reason }; no record, report, slot or step;
+   *        any other `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,
    *          startedAt = finishedAt, context, protocol) without starting a process, then
    *          fsm.transition(workflow, stepId, { exitCode: 1, report: { vars: {} } }): the error
    *          edge when there is one, else the run fails with that error. It counts toward
@@ -340,24 +355,28 @@ export interface RunService {
    *      script step: scriptRunner.command; no runner;
    *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
    *
-   *  - continuation (entry.answer set) and retry (entry.retry set) are pinned to the earlier
-   *      attempt (the asking record, or the failed one): the request takes model and effort from its
+   *  - continuation (entry.answer set) and a capacity or wait retry (entry.retry set) are pinned to the
+   *      earlier attempt (the asking record, or the source): the request takes model and effort from its
    *      record.runner and pin = { harness, account } of it, while needs stay the resolved step's
    *      and personal follows run.context; the broker hands out a fresh runner with current
-   *      templates and still answers none when that account is exhausted. A legacy record without a runner is
+   *      templates and answers none when that account is exhausted. A legacy record without a runner is
    *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
-   *      session, the new runner has the same harness and account, and cwd equals the directory the
-   *      earlier attempt ran in (attemptCwd); else a fresh command.
+   *      session, the new runner runs the same model on the same harness and account, and cwd equals
+   *      the directory the earlier attempt ran in (attemptCwd); else a fresh command. A fresh retry
+   *      runs where its source ran, is not pinned and always gets the fresh command.
    *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
    *      Script continuations re-run the script with the extra env.
    *      Continuations count toward maxStepsPerRun.
    *    Retry: the prompt is the full prompt with the retry note (resumed or not); record.retry =
-   *      { of, attempt, resumed }.
+   *      { of: the series' first attempt, attempt, resumed } for capacity, { kind, of: the source,
+   *      resumed } for fresh and wait. A retry's source is a record of the same step that failed, or
+   *      whose exit 0 led to a fatal transition; anything else fails the run.
    *
    *  - previous step of the prompt: the record at entry.from, the record whose transition led
    *      here (a continuation: the asking record; a retry: the failed attempt's from). An entry
-   *      without `from` (the initial step, an entry saved before round 10): the last finished record.
+   *      without `from` (the initial step, an entry saved before round 10): the last finished record
+   *      before the dispatch, or before the first attempt a retry runs again (through its retry links).
    *      Every record keeps the entry's `from`.
    *
    *  4. Settle: running while a record runs or an entry is pending (paused instead when

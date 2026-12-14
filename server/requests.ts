@@ -113,12 +113,16 @@ export interface Continuation {
   asking: StepRecord;
 }
 
-/** The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. */
+/**
+ * The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. Throws
+ * unless the answer is an answered request a record of the entry's own step raised; an engine question
+ * about quota (purpose `quota`) is never a step's answer.
+ */
 export function continuationOf(run: Run, entry: PendingStep): Continuation | undefined {
   if (!entry.answer) return undefined;
   const request = run.requests.find((r) => r.id === entry.answer);
   const asking = request && run.history[request.stepIndex];
-  if (!request || request.status !== 'answered' || !request.answer || !asking) {
+  if (!request || request.status !== 'answered' || !request.answer || !asking || asking.stepId !== entry.stepId || request.purpose !== undefined) {
     throw new Error(`pending answer ${entry.answer} is not an answered request of this run`);
   }
   return { request, answer: request.answer, asking };
