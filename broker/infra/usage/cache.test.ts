@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { UsageWindow } from '../../../shared/broker';
+import type { Assignment, UsageWindow } from '../../../shared/broker';
+import { createBroker } from '../../application/broker';
 import type { UsageSource } from '../../application/ports';
-import { FakeUsageSource, FixedClock, TEST_NOW, exhaustedWindow } from '../../testing/fakes';
+import { FakeUsageSource, FixedClock, MemoryAssignmentStore, SequenceIds, TEST_NOW, exhaustedWindow, testConfig } from '../../testing/fakes';
 import { createUsageReader } from './cache';
 
 const TTL = 300_000;
@@ -161,4 +162,83 @@ test('a caller changing what it got never changes the cache', async () => {
   const [again] = await reader.read();
   assert.deepEqual(again.windows, [exhaustedWindow()]);
   assert.equal(again.error, undefined);
+});
+
+test('a read whose exhausted window resets inside the TTL is read again once the reset has passed, and only that account', async () => {
+  const { clock, work, chatgpt, reader } = setup();
+  const reset = new Date(Date.parse(TEST_NOW) + 120_000).toISOString();
+  work.result = { windows: [exhaustedWindow({ resetsAt: reset })], unavailableModels: [] };
+
+  await reader.read();
+  clock.advance(119_999);
+  await reader.read();
+  assert.equal(work.fetches, 1);
+
+  work.result = { windows: [], unavailableModels: [] };
+  clock.advance(1);
+  const [claude] = await reader.read();
+  assert.equal(work.fetches, 2);
+  assert.deepEqual(claude.windows, []);
+  assert.equal(chatgpt.fetches, 1);
+
+  clock.advance(60_000);
+  await reader.read();
+  assert.equal(work.fetches, 2);
+});
+
+test('a provider that still says exhausted with the passed reset time is not read again until the TTL', async () => {
+  const { clock, work, reader } = setup();
+  const reset = new Date(Date.parse(TEST_NOW) + 120_000).toISOString();
+  work.result = { windows: [exhaustedWindow({ resetsAt: reset })], unavailableModels: [] };
+
+  await reader.read();
+  clock.advance(120_000);
+  await reader.read();
+  clock.advance(60_000);
+  await reader.read();
+  assert.equal(work.fetches, 2);
+
+  clock.advance(TTL);
+  await reader.read();
+  assert.equal(work.fetches, 3);
+});
+
+test('callers that come in together after a reset share one new read', async () => {
+  const { clock, work, reader } = setup();
+  work.result = { windows: [exhaustedWindow({ resetsAt: new Date(Date.parse(TEST_NOW) + 60_000).toISOString() })], unavailableModels: [] };
+  await reader.read();
+  clock.advance(60_000);
+  work.hold = true;
+
+  const first = reader.read();
+  const second = reader.read();
+  await until(() => work.waiting === 1);
+  work.release();
+
+  await Promise.all([first, second]);
+  assert.equal(work.fetches, 2);
+});
+
+test('with the broker: after a reset inside the TTL a new key runs on the login, and a provider still out past its reset gets a check, never a past time', async () => {
+  const clock = new FixedClock();
+  const work = new FakeUsageSource({ windows: [exhaustedWindow({ resetsAt: '2026-11-02T09:05:00.000Z' })], unavailableModels: [] });
+  const usage = createUsageReader({ 'claude-work': work }, { ttlMs: TTL, timeoutMs: 1_000, clock });
+  const broker = createBroker({ config: testConfig(), usage, assignments: new MemoryAssignmentStore(), clock, ids: new SequenceIds() });
+  const pinned = { model: 'opus', pin: { harness: 'claude', account: 'claude-work' } };
+  const answer = (a: Assignment) => (a.kind === 'runner' ? a.runner.account : `none until ${a.retryAt}`);
+
+  clock.advance(180_000);
+  assert.equal(answer(await broker.requestRunner({ key: 'x', ...pinned })), 'none until 2026-11-02T09:05:00.000Z');
+
+  clock.advance(180_000);
+  assert.equal(answer(await broker.requestRunner({ key: 'y', ...pinned })), 'none until 2026-11-02T09:11:00.000Z');
+  assert.equal(work.fetches, 2);
+
+  work.result = { windows: [], unavailableModels: [] };
+  clock.advance(120_000);
+  assert.equal(answer(await broker.requestRunner({ key: 'z', ...pinned })), 'none until 2026-11-02T09:13:00.000Z');
+  assert.equal(work.fetches, 2);
+  clock.advance(TTL);
+  assert.equal(answer(await broker.requestRunner({ key: 'w', ...pinned })), 'claude-work');
+  assert.equal(work.fetches, 3);
 });

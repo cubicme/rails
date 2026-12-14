@@ -1,5 +1,5 @@
 // The usage of every account, read through a per-account cache. A read is reused while it is
-// younger than the TTL; `refresh` reads again. Accounts are read in parallel, each under its own
+// younger than the TTL and no exhausted window in it has reset since; `refresh` reads again. Accounts are read in parallel, each under its own
 // timeout, and at most one read per account is in flight: a second caller waits for the same one.
 // A failed or timed-out read is cached like any other, so a dead source is not hit on every call.
 
@@ -16,10 +16,14 @@ export function createUsageReader(
   const cached = new Map<string, AccountAvailability>();
   const inFlight = new Map<string, Promise<AccountAvailability>>();
 
-  /** A cached read is young while 0 <= age < ttlMs; a read from the future (the clock went back) is not. */
   function young(availability: AccountAvailability, now: number): boolean {
-    const age = now - Date.parse(availability.fetchedAt);
-    return age >= 0 && age < ttlMs;
+    const fetchedAt = Date.parse(availability.fetchedAt);
+    const age = now - fetchedAt;
+    const resetSince = availability.windows.some((w) => {
+      const reset = w.exhausted && w.resetsAt !== undefined ? Date.parse(w.resetsAt) : Number.NaN;
+      return fetchedAt < reset && reset <= now;
+    });
+    return age >= 0 && age < ttlMs && !resetSince;
   }
 
   /** Joins the read in flight for the account, or starts one. Never rejects. */
