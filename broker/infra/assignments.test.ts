@@ -14,6 +14,7 @@ import {
   SequenceIds,
   TEST_NOW,
   exhaustedWindow,
+  fallbackConfig,
   testConfig,
 } from '../testing/fakes';
 import { createAssignmentStore } from './assignments';
@@ -354,5 +355,41 @@ describe('the broker on a sqlite file', () => {
     assert.equal(usageAfter.reads, 0);
     assert.deepEqual(await after.runner('a-1'), first.kind === 'runner' ? first.runner : undefined);
     assert.equal((await after.assignments(50)).length, 1);
+  });
+
+  test('a timed refusal and the blocked accounts it was asked with survive a restart, and the key replays it after the opening', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'rails-broker-refusal-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const file = join(root, 'broker.sqlite');
+    const request = {
+      key: 'run-1/0',
+      model: 'opus',
+      personal: true,
+      blocked: [{ account: 'claude-personal', until: '2026-11-02T13:30:00+01:00' }],
+    };
+
+    const before = createBroker({
+      config: fallbackConfig(),
+      usage: new FakeUsageReader().exhaust('chatgpt', exhaustedWindow({ resetsAt: '2026-11-02T15:00:00.000Z' })),
+      assignments: createAssignmentStore(file),
+      clock: new FixedClock(),
+      ids: new SequenceIds('a-'),
+    });
+    const refused = await before.requestRunner(request);
+    assert.equal(refused.kind === 'none' && refused.retryAt, '2026-11-02T12:30:00.000Z');
+
+    const usageAfter = new FakeUsageReader();
+    const after = createBroker({
+      config: fallbackConfig(),
+      usage: usageAfter,
+      assignments: createAssignmentStore(file),
+      clock: new FixedClock('2026-11-02T16:00:00.000Z'),
+      ids: new SequenceIds('b-'),
+    });
+    assert.deepEqual(await after.requestRunner(request), refused);
+    assert.equal(usageAfter.reads, 0);
+    const [record] = await after.assignments(50);
+    assert.deepEqual(record.request.blocked, [{ account: 'claude-personal', until: '2026-11-02T12:30:00.000Z' }]);
+    assert.match(refused.kind === 'none' ? refused.reason : '', /fallback to gpt-6-astra/);
   });
 });
