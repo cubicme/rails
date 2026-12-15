@@ -7,7 +7,7 @@
 // that runs run.sh, whose dynamic parts are escaped below.
 
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Executor, RunStepOptions } from './interfaces';
 import { stepLabel } from './names';
@@ -109,6 +109,14 @@ export function parseExitFile(content: string): number | undefined {
   if (!m) return undefined;
   const n = Number.parseInt(m[1], 10);
   return Number.isSafeInteger(n) ? n : undefined;
+}
+
+/** The wrapper writes the exit file as the command ends, even while Rails is offline. */
+export async function exitTime(stepDir: string, started: string, observed: string): Promise<string> {
+  const file = await stat(path.join(stepDir, 'exit')).catch(() => undefined);
+  if (!file?.isFile()) return observed;
+  const end = Math.round(file.mtimeMs);
+  return Date.parse(started) <= end && end <= Date.parse(observed) ? new Date(end).toISOString() : observed;
 }
 
 /** A failed connection, signal or timeout can leave the step running. Only accept tmux's explicit negatives. */

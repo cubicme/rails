@@ -8,6 +8,7 @@
 // assigned) is reported back to it, best effort.
 
 import { randomUUID } from 'node:crypto';
+import { exitTime } from './executor';
 import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
@@ -651,7 +652,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const kept = run.current.artifacts.filter((a) => a.name !== messageName);
     run.current = { ...next, artifacts: [...kept, ...(message ? [message] : []), ...produced] };
 
-    rec.finishedAt = nowIso();
+    const observed = nowIso();
+    rec.finishedAt = lostSession || rec.kind !== 'agent'
+      ? observed
+      : await exitTime(store.stepDir(run.id, rec.index), rec.startedAt, observed);
     rec.exitCode = exitCode;
     rec.status = exitCode === 0 ? 'succeeded' : 'failed';
     rec.report = report;
