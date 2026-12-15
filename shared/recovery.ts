@@ -1,5 +1,20 @@
 import type { PendingStep, Request, ResumePoint, Run, RunnerSelection, StepRecord } from './types';
 
+export const USAGE_RECHECK_MS = 300_000;
+
+export function resetOf(rec: StepRecord): string {
+  if (rec.failure?.kind === 'usage_limit' && rec.failure.resetAt !== undefined) return rec.failure.resetAt;
+  return new Date(Date.parse(rec.finishedAt ?? rec.startedAt) + USAGE_RECHECK_MS).toISOString();
+}
+
+export function waitEnd(run: Run, entry: PendingStep): 'reset' | 'check' | undefined {
+  const { retry, selection } = entry;
+  if (selection?.kind !== 'waiting' || retry === undefined || !('kind' in retry)) return undefined;
+  const source: StepRecord | undefined = run.history[retry.stepIndex];
+  if (source?.failure?.kind !== 'usage_limit' || Date.parse(selection.notBefore) !== Date.parse(resetOf(source))) return undefined;
+  return source.failure.resetAt === undefined ? 'check' : 'reset';
+}
+
 export type ResumePlan =
   | { ok: true; pending: PendingStep[]; joins: Run['joins']; reopen: string[]; legacy: boolean }
   | { ok: false; reason: string };

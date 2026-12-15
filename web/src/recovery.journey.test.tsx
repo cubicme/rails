@@ -494,13 +494,13 @@ const waits = runOf({
   history: [
     rec(0, 'a', { status: 'failed', exitCode: 1, failure: { kind: 'capacity', message: 'overloaded' } }),
     rec(1, 'c', { status: 'failed', exitCode: 1, failure: { kind: 'usage_limit', message: 'limit', resetAt: reset } }),
-    rec(2, 'd', { status: 'failed', exitCode: 1, failure: { kind: 'usage_limit', message: 'limit' } }),
+    rec(2, 'd', { status: 'failed', exitCode: 1, finishedAt: '2026-12-14T16:10:00.000Z', failure: { kind: 'usage_limit', message: 'limit' } }),
     rec(3, 'notify', { status: 'running', finishedAt: undefined, exitCode: undefined, runner: runner('chatgpt', 'gpt-6-astra', 'fallback to gpt-6-astra: preferred harness; claude-work: Week (Fable) exhausted') }),
   ],
   pending: [
     { stepId: 'a', retry: { stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: check } },
     { stepId: 'c', retry: { kind: 'wait', stepIndex: 1 }, selection: { kind: 'waiting', notBefore: reset, reason: `wait for claude-work to reset at ${reset}` } },
-    { stepId: 'd', retry: { kind: 'fresh', stepIndex: 2 }, selection: { kind: 'waiting', notBefore: check, reason: `no account can run fable now; no reset time is known, so check again at ${check}` } },
+    { stepId: 'd', retry: { kind: 'fresh', stepIndex: 2 }, selection: { kind: 'waiting', notBefore: check, reason: `no account can run fable now (claude-work: refused an earlier attempt, blocked until ${check})` } },
   ],
 });
 
@@ -513,11 +513,19 @@ test('U5.3, V2.C, V2.W, V2.T: each saved wait shows its step, reason, local time
     const [capacity, known, estimate] = banners();
     assert.equal(capacity, `Model at capacity. Test A: retry 1 of 3 is scheduled. Earliest start: ${local(check)}.`);
     assert.equal(known, `Waiting for a runner. Docs (another attempt of #1): wait for claude-work to reset at ${reset}. Tries again at ${local(reset)}, when the login resets.`);
-    assert.equal(estimate, `Waiting for a runner. Tone (another attempt of #2): no account can run fable now; no reset time is known, so check again at ${check}. Checks again at about ${local(check)}: no reset time is known.`);
+    assert.equal(estimate, `Waiting for a runner. Tone (another attempt of #2): no account can run fable now (claude-work: refused an earlier attempt, blocked until ${check}). Checks again at about ${local(check)}: no reset time is known.`);
   }
   const notify = [...document.querySelectorAll('.history-item')][3];
   assert.match(notify.textContent ?? '', /gpt-6-astra/);
   assert.match(notify.textContent ?? '', /fallback to gpt-6-astra: preferred harness/);
+});
+
+test('I7-6: a wait for a time the broker named, which no source explains, claims no reset', async () => {
+  const reason = 'every login for fable is out: claude-work until 20:30';
+  serve({ r1: () => runOf({ history: [rec(0, 'plan')], pending: [{ stepId: 'notify', from: 0, selection: { kind: 'waiting', notBefore: reset, reason } }] }) });
+  app = await mountApp('/runs/r1');
+  await waitFor(() => banners().length === 1, 'the wait');
+  assert.equal(banners()[0], `Waiting for a runner. Notify: ${reason}. Tries again at ${local(reset)}.`);
 });
 
 test('U5.3, V2.P: a paused run says each wait is paused; a cancelled run shows none', async () => {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { RunnerRecord, StepRecord } from '../shared/types';
-import { blocksFor, planRetry, restartEntry, sessionWorkMs, USAGE_RECHECK_MS } from './retries';
+import { USAGE_RECHECK_MS } from '../shared/recovery';
+import { blocksFor, planRetry, restartEntry, sessionWorkMs } from './retries';
 
 const NOW = Date.parse('2026-12-14T17:00:00.000Z');
 const iso = (ms: number) => new Date(ms).toISOString();

@@ -15,12 +15,10 @@
 // or longer (sessionWorkMs) queues nothing: the engine asks the owner, whose Wait or Switch now queues it.
 
 import type { RunnerRequest } from '../shared/broker';
-import { againOf } from '../shared/recovery';
+import { againOf, resetOf, USAGE_RECHECK_MS } from '../shared/recovery';
 import type { PendingRestart, PendingRetry, PendingStep, RetryLink, Run, Step, StepRecord } from '../shared/types';
 
 export const CAPACITY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const;
-/** [Guess] A usage limit that names no reset time is checked again this long after the failure. */
-export const USAGE_RECHECK_MS = 300_000;
 
 export function capacityLink(link: RetryLink | undefined): Exclude<RetryLink, { kind: string }> | undefined {
   return link !== undefined && !('kind' in link) ? link : undefined;
@@ -91,12 +89,6 @@ export function restartEntry(source: StepRecord, kind: PendingRestart['kind']): 
     entry.selection = { kind: 'waiting', notBefore, reason };
   }
   return entry;
-}
-
-/** When the login a usage limit stopped has room again: the provider's reset time, else a check USAGE_RECHECK_MS after the failure. */
-export function resetOf(rec: StepRecord): string {
-  if (rec.failure?.kind === 'usage_limit' && rec.failure.resetAt !== undefined) return rec.failure.resetAt;
-  return new Date(Date.parse(rec.finishedAt ?? rec.startedAt) + USAGE_RECHECK_MS).toISOString();
 }
 
 export function notBeforeOf(entry: PendingStep): number | undefined {

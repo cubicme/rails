@@ -14,7 +14,8 @@
 import type { AnswerInput } from '../shared/api';
 import type { Answer, Ask, PendingStep, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
-import { resetOf, restartEntry } from './retries';
+import { resetOf } from '../shared/recovery';
+import { restartEntry } from './retries';
 
 export const QUOTA_OPTIONS = ['Wait', 'Switch now', 'Stop'] as const;
 

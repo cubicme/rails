@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
-import { resumePlan } from '../../../shared/recovery';
+import { resumePlan, waitEnd } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
 import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
@@ -324,13 +324,17 @@ function PendingWait({ run, entry, paused }: { run: Run; entry: PendingStep; pau
     );
   }
   if (selection?.kind !== 'waiting') return null;
-  const estimate = selection.reason.includes('no reset time is known');
   const when = formatDateTime(selection.notBefore);
+  const end = waitEnd(run, entry);
+  const next =
+    end === 'reset' ? `Tries again at ${when}, when the login resets.`
+    : end === 'check' ? `Checks again at about ${when}: no reset time is known.`
+    : `Tries again at ${when}.`;
   return (
     <div className="waiting-banner card" role="status">
       <strong>Waiting for a runner.</strong> {name}
       {retry && ` (another attempt of #${retry.stepIndex})`}: {selection.reason}.{' '}
-      {estimate ? `Checks again at about ${when}: no reset time is known.` : `Tries again at ${when}, when the login resets.`}
+      {next}
       {paused && ' Paused: nothing starts until you resume the run.'}
     </div>
   );
