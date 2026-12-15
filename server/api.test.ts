@@ -459,6 +459,22 @@ test('contexts: tools are stored with their fixed inputs; [] or no key stores no
   assert.equal(store.contexts.items.size, 1);
 });
 
+test('contexts: a fixed effort that is no effort level is refused at save; a valid one saves without asking the broker', async (t) => {
+  const { call, store, broker } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo', variables: [{ name: 'level', type: 'effort', default: '' }] }));
+  const body = (level: string) => ({ name: 'Repo', cwd: '/tmp/repo', tools: [{ name: 'echo', workflowId: 'wf-echo', fixed: { level } }] });
+  assert.deepEqual(assertInvalid(await call('POST', '/contexts', body('turbo'))), [
+    'Tool "echo": Variable "level" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
+  ]);
+
+  const marker = new Error('the broker was asked');
+  broker.failNext = marker;
+  const saved = await call<Context>('POST', '/contexts', body(''));
+  assert.equal(saved.status, 201, saved.text);
+  assert.equal(broker.failNext, marker, 'the save did not read the catalog');
+  assert.equal(store.contexts.items.size, 1);
+});
+
 test('a save that leaves the tool fields out keeps them; given empty, they are cleared', async (t) => {
   const { call, store } = await setup(t);
   await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo' }));
