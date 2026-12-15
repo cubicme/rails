@@ -238,7 +238,8 @@ What it does depends on how long the session worked, over all its attempts in th
   - **Wait**: run again on the same login, model and effort when the login resets, and resume the session
     when it can. When the provider gave no reset time, Rails checks again 5 minutes after the failure. That
     time is an estimate.
-  - **Switch now**: start a fresh attempt now, as above.
+  - **Switch now**: start a fresh attempt now, as above. When no other login and no fallback has room before
+    this login resets, the attempt waits for it and then resumes the session there, as Wait does.
   - **Stop**: cancel the whole run.
 
   A note is optional. It stays with the answer and never reaches the step. In the Plannotator Inbox, the reply

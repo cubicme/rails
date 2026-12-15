@@ -289,8 +289,9 @@ export interface PendingRetry {
 }
 
 /**
- * Another attempt of the record at `stepIndex`. `fresh`: a new session on whatever the broker picks,
- * never resumed. `wait`: the same login, model and effort, resuming the session when it can.
+ * Another attempt of the record at `stepIndex`. `fresh`: a new session on whatever the broker picks; after
+ * a usage limit, the source's session when the broker picks its own login and model again. `wait`: the
+ * same login, model and effort, resuming the session when it can.
  */
 export interface PendingRestart {
   kind: 'fresh' | 'wait';

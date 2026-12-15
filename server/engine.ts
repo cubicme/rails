@@ -844,7 +844,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         command = await scripts.command(inv, step.script);
       } else {
         const adapter = harnesses.get(runner.kind);
-        if (plan.kind === 'fresh') command = adapter.command(inv, runner);
+        if (plan.kind === 'fresh' && source?.failure?.kind !== 'usage_limit') command = adapter.command(inv, runner);
         else if (source) ({ command, resumed } = commandForSession(adapter, inv, runner, source));
         else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
         else command = adapter.command(inv, runner);

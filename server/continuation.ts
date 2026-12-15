@@ -3,7 +3,7 @@
 // earlier attempt's runner: the engine asks the broker again with that runner's harness and account as
 // the pin and its model and effort, so a fresh runner (current templates) lands on the same login and its
 // session can be resumed; the broker answers none when that account is exhausted. A fresh retry is never
-// pinned and never resumes. A legacy record without a runner is not pinned. An earlier attempt that ran
+// pinned; it resumes only after a usage limit, when the broker puts it back on the source's own login. A legacy record without a runner is not pinned. An earlier attempt that ran
 // in its step's own directory keeps that directory (the engine dispatches there again); otherwise the
 // step runs in the run's cwd at dispatch. The command resumes the earlier session when the adapter
 // captured a token, the new runner has a resume template, runs the same model on the same harness and

@@ -2783,6 +2783,36 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.equal(waiting.selection?.kind === 'waiting' && waiting.selection.notBefore, later, 'the broker said the login is still out');
   });
 
+  test('I7-3: Switch now with no other login or fallback free waits for the same login, then resumes the session there; a fresh attempt elsewhere starts fresh', async () => {
+    const h = await quotaHarness({ quotaAskAfterMs: 0 });
+    const run = await h.start(await h.addWorkflow([agentStep('settle', { model: 'fable' })], []));
+    await h.engine.tick();
+    h.claude.session = 'settle-session';
+    const reset = h.at(3_600_000);
+    h.broker.outUntil.set('claude-personal', h.at(7_200_000)).set('chatgpt', h.at(86_400_000));
+    await failUsage(h, run.id, 0, { resetAt: reset });
+    let r = await h.getRun(run.id);
+    await h.engine.answer(r.requests[0].id, { option: 'Switch now', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history.length, r.pending[0].selection?.kind === 'waiting' && r.pending[0].selection.notBefore], [1, reset], 'nothing else can run it before the reset');
+    h.advance(3_600_000);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[1].runner?.account, r.history[1].runner?.model, r.history[1].retry], ['claude-work', 'fable', { kind: 'fresh', of: 0, resumed: true }]);
+    assert.equal(h.claude.resumes.at(-1)?.session, 'settle-session');
+
+    h.claude.session = 'second-session';
+    h.broker.outUntil.delete('claude-personal');
+    await failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) });
+    r = await h.getRun(run.id);
+    await h.engine.answer(r.requests.at(-1)!.id, { option: 'Switch now', text: '' });
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[2].runner?.account, r.history[2].retry], ['claude-personal', { kind: 'fresh', of: 1, resumed: false }], 'another login starts fresh');
+    assert.doesNotMatch(h.executor.launched(run.id, 2)?.command ?? '', /--resume/);
+  });
+
   test('I7-1: a Wait the owner chose survives a broker that is down at the reset; Resume resumes the session on the same login', async () => {
     const h = await quotaHarness();
     const run = await h.start(await h.addWorkflow([agentStep('settle', { model: 'fable' })], []));

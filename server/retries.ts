@@ -5,9 +5,10 @@
 //   capacity  no `kind`. The model was busy: up to three retries after 30, 60 and 120 seconds, pinned to
 //             the failed attempt's runner (continuation.ts: pinStep, runnerRequest, commandForSession) so its
 //             session can be resumed. Its `of` is the first attempt of its series.
-//   fresh     a new session, never resumed. After a usage limit it asks for the model and effort its chain
-//             started with (originOf) and blocks the logins that ran out (blocksFor); the broker then picks
-//             another login, or the model's fallback.
+//   fresh     a new session. After a usage limit it asks for the model and effort its chain started with
+//             (originOf) and blocks the logins that ran out (blocksFor); the broker then picks another login,
+//             or the model's fallback. Only when it puts the attempt back on the source's own login and model
+//             (after that login reset) does the attempt resume the source's session.
 //   wait      the same login, model and effort once the login has room again, resuming the session when it can.
 // A fresh or wait attempt names its immediate source in `of`. A step the broker could not serve (`none`)
 // has no provider failure and is never retried here. A usage limit of a session that worked quotaAskAfterMs

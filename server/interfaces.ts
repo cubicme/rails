@@ -324,7 +324,8 @@ export interface RunService {
    *        index; then the others in order. Skip an entry until its deadline (a capacity retry's
    *        notBefore, or a waiting selection's notBefore), and one already tried in this pass; the
    *        others go on. A capacity or wait retry is pinned to its source (see "continuation and retry"
-   *        below) and resumes its session when possible; a fresh one is not pinned and never resumes.
+   *        below) and resumes its session when possible; a fresh one is not pinned, and resumes only
+   *        after a usage limit, when the broker puts it back on its source's own login and model.
    *        Every retry retains any workflow answer and the full prompt. The entry leaves `pending`
    *        when its dispatch starts. Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
@@ -383,7 +384,8 @@ export interface RunService {
    *      dispatched fresh, without a pin. adapter.resumeCommand when the earlier record has a
    *      session, the new runner runs the same model on the same harness and account, and cwd equals
    *      the directory the earlier attempt ran in (attemptCwd); else a fresh command. A fresh retry
-   *      runs where its source ran, is not pinned and always gets the fresh command.
+   *      runs where its source ran and is not pinned. It gets the fresh command, except after a usage
+   *      limit: when the broker puts it back on its source's own login and model, it resumes as above.
    *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
    *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
    *      Script continuations re-run the script with the extra env.
