@@ -60,9 +60,9 @@ interface RowProps {
 function ToolRow({ index, tool, workflows, catalog, onChange, onRemove }: RowProps) {
   const workflow = workflows?.find((w) => w.id === tool.workflowId);
   const setFixed = (name: string, value: string | undefined) => {
+    if (value !== undefined) return onChange({ fixed: { ...tool.fixed, [name]: value } });
     const fixed = { ...tool.fixed };
-    if (value === undefined) delete fixed[name];
-    else fixed[name] = value;
+    delete fixed[name];
     onChange({ fixed });
   };
 

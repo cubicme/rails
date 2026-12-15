@@ -484,8 +484,7 @@ function parseCall(raw: string): CallLine {
   if (given !== undefined && (given === null || typeof given !== 'object' || Array.isArray(given))) {
     return { ok: false, tool, problem: 'the CALL line\'s "input" must be a JSON object' };
   }
-  const input: Vars = {};
-  for (const [k, v] of Object.entries((given ?? {}) as Record<string, unknown>)) input[k] = coerce(v);
+  const input: Vars = Object.fromEntries(Object.entries((given ?? {}) as Record<string, unknown>).map(([k, v]) => [k, coerce(v)]));
   return { ok: true, tool, input };
 }
 
@@ -590,9 +589,7 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
     if (outcome) report.outcome = outcome;
   }
   if (varsLine) {
-    for (const [k, v] of Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value))) {
-      report.vars[k] = coerce(v);
-    }
+    report.vars = Object.fromEntries(Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value)).map(([k, v]) => [k, coerce(v)]));
   }
   return { ...report, ...lastNonBlankSuspend(suspendLines) };
 }

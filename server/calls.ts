@@ -100,11 +100,8 @@ export interface ChildOutcome {
 }
 
 function outputsOf(child: Run): Vars {
-  const outputs: Vars = {};
-  for (const { name } of child.workflow.outputs ?? []) {
-    if (Object.hasOwn(child.current.vars, name)) outputs[name] = child.current.vars[name];
-  }
-  return outputs;
+  const declared = (child.workflow.outputs ?? []).filter(({ name }) => Object.hasOwn(child.current.vars, name));
+  return Object.fromEntries(declared.map(({ name }) => [name, child.current.vars[name]]));
 }
 
 function lastMessage(records: StepRecord[]): string | undefined {
