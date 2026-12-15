@@ -1,4 +1,4 @@
-import type { ResumePlan } from '../../../shared/recovery';
+import { keepsSession, unansweredLimit, type ResumePlan } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
 import { formatDateTime } from '../format';
 
@@ -39,6 +39,12 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
           usage limit, Rails may ask you how to go on instead.
         </p>
       )}
+      {!plan.legacy && plan.pending.some((entry) => unansweredLimit(run, entry)) && (
+        <p>
+          A step that stopped on a usage limit has no answer to a quota question. If its session worked long, Rails asks
+          you how to go on instead of starting it again.
+        </p>
+      )}
       <p className="warn-text">
         A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
         push or a message.
@@ -76,7 +82,11 @@ function againLine(run: Run, entry: PendingStep): string {
   let how: string;
   if (!('kind' in retry)) how = `capacity retry ${retry.attempt} of ${retry.maxAttempts}, not before ${formatDateTime(retry.notBefore)}`;
   else if (source?.kind === 'script') how = 'the script runs again';
-  else if (retry.kind === 'wait') how = `waits for ${source?.runner?.account ?? 'its login'}, then resumes its session`;
-  else how = 'a fresh session';
+  else if (retry.kind === 'wait') {
+    const login = source?.runner?.account ?? 'its login';
+    how = source && keepsSession(run, source) ? `waits for ${login}, then resumes its session` : `waits for ${login}, then starts a fresh session there`;
+  } else if (source?.failure?.kind === 'usage_limit' && keepsSession(run, source)) {
+    how = 'a fresh session, or its own session again if its login is the first with room';
+  } else how = 'a fresh session';
   return `#${retry.stepIndex} ${source?.stepName ?? entry.stepId} (${why}): ${how}`;
 }

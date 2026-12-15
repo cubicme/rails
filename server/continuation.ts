@@ -12,7 +12,7 @@
 // request before it runs (runnerProblems).
 
 import type { Capability, Catalog, Driver, Runner, RunnerRequest } from '../shared/broker';
-import { RESERVED_VARS } from '../shared/types';
+import { resumableIn } from '../shared/recovery';
 import type { Context, Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
 import type { Continuation } from './requests';
@@ -20,14 +20,6 @@ import type { Continuation } from './requests';
 /** The runner of an earlier agent attempt, when it has one. */
 function runnerOf(record: StepRecord): StepRecord['runner'] {
   return record.kind === 'agent' ? record.runner : undefined;
-}
-
-/**
- * The directory an attempt ran in: its step's own (record.cwd) when it had one, else the run's cwd it
- * was dispatched with. A continuation or a retry of an attempt with its own directory runs there again.
- */
-export function attemptCwd(record: Pick<StepRecord, 'cwd' | 'context'>): string {
-  return record.cwd ?? record.context.vars[RESERVED_VARS.cwd] ?? '';
 }
 
 /** The earlier attempt's harness and account; undefined for a script record or a legacy record without a runner. */
@@ -140,11 +132,9 @@ export function commandForSession(
   runner: Runner,
   record: StepRecord,
 ): { command: string; resumed: boolean } {
-  const { session } = record;
   const earlier = runnerOf(record);
-  const sameCwd = inv.cwd === attemptCwd(record);
   const sameLogin = earlier !== undefined && earlier.harness === runner.harness && earlier.account === runner.account && earlier.model === runner.model;
-  const resume = session && sameCwd && sameLogin ? adapter.resumeCommand(inv, runner, session) : undefined;
+  const resume = sameLogin && resumableIn(record, inv.cwd) ? adapter.resumeCommand(inv, runner, record.session) : undefined;
   return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, runner), resumed: false };
 }
 

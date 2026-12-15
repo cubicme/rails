@@ -333,6 +333,44 @@ test('U5.1: a failure that is not safe to resume keeps Resume disabled and says 
   assert.deepEqual(writes(api), []);
 });
 
+test('I7-7: the confirmation says a step resumes its session only when the server will: a saved token, and the directory it ran in', async () => {
+  const limit = { kind: 'usage_limit' as const, message: "You've hit your limit", resetAt: reset };
+  const cwd = (dir: string) => ({ vars: { cwd: dir }, artifacts: [] });
+  const sessions = runOf({
+    status: 'failed',
+    error: 'step exited 1',
+    current: cwd('/work/rails'),
+    history: [
+      rec(0, 'plan', { context: cwd('/work/rails') }),
+      rec(1, 'fan', { from: 0, context: cwd('/work/rails') }),
+      rec(2, 'a', { from: 1, status: 'failed', exitCode: 1, failure: limit, context: cwd('/work/rails') }),
+      rec(3, 'c', { from: 1, status: 'failed', exitCode: 1, failure: limit, session: 's-c', context: cwd('/work/old') }),
+      rec(4, 'd', { from: 1, status: 'failed', exitCode: 1, failure: limit, session: 's-d', context: cwd('/work/rails') }),
+      rec(5, 'notify', { from: 0, status: 'failed', exitCode: 1, failure: limit, session: 's-n', context: cwd('/work/rails') }),
+    ],
+    resumePoint: {
+      pending: [
+        { stepId: 'a', from: 1, retry: { kind: 'wait', stepIndex: 2 } },
+        { stepId: 'c', from: 1, retry: { kind: 'wait', stepIndex: 3 } },
+        { stepId: 'd', from: 1, retry: { kind: 'wait', stepIndex: 4 } },
+        { stepId: 'notify', from: 0, retry: { kind: 'fresh', stepIndex: 5 } },
+      ],
+      joins: {},
+      reopen: [],
+    },
+  });
+  serve({ r1: () => sessions });
+  app = await mountApp('/runs/r1');
+  const shown = await openResume();
+  assert.deepEqual(items(shown, 'Runs again'), [
+    '#2 Test A (failed): waits for claude-work, then starts a fresh session there',
+    '#3 Docs (failed): waits for claude-work, then starts a fresh session there',
+    '#4 Tone (failed): waits for claude-work, then resumes its session',
+    '#5 Notify (failed): a fresh session, or its own session again if its login is the first with room',
+  ]);
+  assert.match(shown.textContent ?? '', /has no answer to a quota question\. If its session worked long, Rails asks you how to go on/);
+});
+
 test('U5.1: a run that failed before points were saved resumes its last step, and says that Resume may ask instead', async () => {
   serve({ r2: () => legacy });
   app = await mountApp('/runs/r2');

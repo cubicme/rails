@@ -1,3 +1,4 @@
+import { RESERVED_VARS } from './types';
 import type { PendingStep, Request, ResumePoint, Run, RunnerSelection, StepRecord } from './types';
 
 export const USAGE_RECHECK_MS = 300_000;
@@ -5,6 +6,27 @@ export const USAGE_RECHECK_MS = 300_000;
 export function resetOf(rec: StepRecord): string {
   if (rec.failure?.kind === 'usage_limit' && rec.failure.resetAt !== undefined) return rec.failure.resetAt;
   return new Date(Date.parse(rec.finishedAt ?? rec.startedAt) + USAGE_RECHECK_MS).toISOString();
+}
+
+export function attemptCwd(record: Pick<StepRecord, 'cwd' | 'context'>): string {
+  return record.cwd ?? record.context.vars[RESERVED_VARS.cwd] ?? '';
+}
+
+export function resumableIn(record: StepRecord, cwd: string): record is StepRecord & { session: string } {
+  return Boolean(record.session) && cwd === attemptCwd(record);
+}
+
+export function keepsSession(run: Run, source: StepRecord): boolean {
+  return resumableIn(source, source.cwd ?? run.current.vars[RESERVED_VARS.cwd] ?? '');
+}
+
+export function unansweredLimit(run: Run, entry: PendingStep): StepRecord | undefined {
+  const { retry } = entry;
+  if (retry === undefined || !('kind' in retry) || retry.kind !== 'fresh') return undefined;
+  const source: StepRecord | undefined = run.history[retry.stepIndex];
+  if (source?.failure?.kind !== 'usage_limit') return undefined;
+  const chosen = run.requests.some((r) => r.purpose === 'quota' && r.stepIndex === source.index && r.status === 'answered');
+  return chosen ? undefined : source;
 }
 
 export function waitEnd(run: Run, entry: PendingStep): 'reset' | 'check' | undefined {

@@ -12,13 +12,13 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { isQuotaStop, resumePlan } from '../shared/recovery';
+import { attemptCwd, isQuotaStop, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type { Artifact, Ask, PendingStep, Prompt, Request, ResumePoint, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { attemptCwd, commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerProblems, runnerRequest } from './continuation';
+import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerProblems, runnerRequest } from './continuation';
 import { EngineError } from './errors';
 import { resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
@@ -1251,16 +1251,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await save(run);
     for (const request of run.requests.slice(before)) announce(run, request);
     return run;
-  }
-
-  /** The usage-limit source of a fresh `entry` when no answered quota question chose that attempt. */
-  function unansweredLimit(run: Run, entry: PendingStep): StepRecord | undefined {
-    const { retry } = entry;
-    if (retry === undefined || isCapacityRetry(retry) || retry.kind !== 'fresh') return undefined;
-    const source: StepRecord | undefined = run.history[retry.stepIndex];
-    if (source?.failure?.kind !== 'usage_limit') return undefined;
-    const chosen = run.requests.some((r) => r.purpose === 'quota' && r.stepIndex === source.index && r.status === 'answered');
-    return chosen ? undefined : source;
   }
 
   async function unclassifiedLimit(run: Run, rec: StepRecord): Promise<StepRecord['failure']> {
