@@ -36,6 +36,10 @@ that uses it, so update the first checkout too, and restart its broker after the
 3. **Runs**: choose workflow + context, write the request, start.
 4. **Inbox**: answer the steps that asked for something. See [Inbox and requests](#inbox-and-requests).
 
+To add [pstack · Review loop](workflows/review-loop/README.md) to a running local instance,
+run `npm run workflow:install`. It supports building a feature, applying review fixes, and
+reviewing a change independently.
+
 Every page but the workflow editor has a sidebar on the right. A page with a form puts it on top (start a
 run on Runs, the context form on Contexts); under it is always the account usage. The editor keeps its own
 panels and full height.
@@ -248,7 +252,10 @@ This policy applies when a running step finishes. A failed run stays failed unti
 When the provider refuses a login because it is out of usage, the step fails with a `usage_limit` failure.
 Today the Claude harness reads it from the step's log, with the time the login resets when the log gives it.
 A Codex step that runs out fails as any other step. After a usage limit the engine does not fail the run.
-What it does depends on how long the session worked, over all its attempts in that session:
+Rails adds up the time worked across attempts in that session. It uses the agent's exit file
+timestamp when it lies between launch and observation. This excludes time Rails spent offline
+after the command finished. If the file time is unavailable or inconsistent, Rails uses the
+observation time.
 
 - **Less than `quotaAskAfterMs`** (config.json, default 600000: ten minutes): the engine starts a **fresh**
   attempt by itself. It asks for the model and effort the step first ran with. It blocks each login that ran
@@ -310,6 +317,9 @@ the tool gets a failed result explaining the release. Rails does not start the t
 A child run retries usage limits just like any other run. Once the child fails, its caller receives
 that failure once. If you press **Resume** on the child, it continues independently at the same URL.
 Its caller keeps the original result, and questions addressed to the caller now come to you.
+Before a failed child resumes, Rails saves a private copy of its failure message and records
+the digest. A delayed caller can still read that message after the child replaces the original
+file. Older returned results without a digest still depend on their original file.
 
 A step that runs again repeats its work. A script runs again from the start, and an agent may repeat outside
 effects such as a push or a message. The prompt of an agent's new attempt tells it to inspect the existing work
@@ -600,8 +610,9 @@ pick a runner, and its HTTP routes.
 
 ### How an agent step runs
 
-1. Rails resolves the step's variables and checks the step against the broker's catalog (read at most
-   once a minute).
+1. Rails resolves the step's variables and checks the step against the broker's catalog, cached
+   for a minute. When only catalog information contradicts an assigned runner, Rails refreshes
+   once and checks the same assignment again. A failed refresh keeps the reservation for Resume.
 2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `needs`,
    and `personal` when the run's context is personal. A continuation, a capacity retry and a Wait after a
    usage limit add a pin (see [Inbox and requests](#inbox-and-requests)). A fresh attempt after a usage limit
