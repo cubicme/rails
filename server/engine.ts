@@ -54,6 +54,7 @@ import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
+import { createLocks } from './locks';
 import { callResultName, messageArtifactName } from './names';
 import type {
   AgentInvocation,
@@ -232,21 +233,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- per-run serialization ------------------------------------------------
 
-  const locks = new Map<string, Promise<void>>();
-
-  function withLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = locks.get(runId) ?? Promise.resolve();
-    const result = prev.then(fn);
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    locks.set(runId, tail);
-    void tail.then(() => {
-      if (locks.get(runId) === tail) locks.delete(runId);
-    });
-    return result;
-  }
+  const withLock = createLocks();
 
   async function loadRun(runId: string): Promise<Run> {
     const run = await store.runs.get(runId);
