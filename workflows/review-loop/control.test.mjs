@@ -61,3 +61,112 @@ test('next rejects missing units, malformed boundaries and empty cards', t => {
   write('unit-4.md', '  ');
   run('next', /Empty unit-4/);
 });
+
+const open = {
+  id: 'duplicate-work', outcome: 'Resume repeats completed work', status: 'open',
+  evidence: 'A completed before the restart and ran twice', directive: 'Preserve the recorded completion'
+};
+const risk = { id: 'slow-start', outcome: 'Startup delay', status: 'risk', evidence: 'One extra read' };
+const fixed = { ...open, status: 'fixed', evidence: 'Restart probe ran A once' };
+const verdict = (...issues) => ({
+  decision: issues.some(i => i.status === 'open') ? 'rework' : 'accept', plan_check: 'keep', issues
+});
+
+function review(t) {
+  const f = fixture(t);
+  assert.equal(f.run('next'), 'MORE');
+  f.vars.lap = '1';
+  f.ledger = () => JSON.parse(readFileSync(f.vars.ledger, 'utf8'));
+  return f;
+}
+
+test('repeated outcome escalates once even if renamed, final review binds the next correction', t => {
+  const { vars, run, write, ledger } = review(t);
+  write('verdict-1.json', verdict(open, risk));
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(run('route'), 'REWORK'); // replay after restart
+  assert.equal(ledger().reviews.length, 1);
+  write('verdict-1.json', verdict());
+  run('route', /Already recorded/);
+  vars.lap = '2';
+  write('verdict-2.json', verdict({ ...open, id: 'renamed', outcome: ' RESUME  repeats completed work ' }));
+  assert.equal(run('route'), 'OPINION');
+  assert.equal(run('route'), 'OPINION');
+  assert.equal(vars.dispute_ids, open.id);
+  vars.lap = '3';
+  write('verdict-3.json', verdict(open));
+  run('route', /out of sequence/);
+  vars.lap = vars.opinion_lap = '2';
+  write('verdict-2-final.json', verdict(open));
+  run('route', /opinion-2.md/);
+  write('opinion-2.md', 'Replay is unsafe. Apply the recorded completion.');
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(ledger().issues[0].binding, true);
+  vars.lap = '3';
+  run('route', /Binding decision.*duplicate-work.*verdict-3.json/);
+  assert.equal(ledger().reviews.length, 3);
+  write('verdict-3.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(ledger().issues.find(i => i.id === risk.id).status, 'risk');
+  assert.equal(run('next'), 'MORE');
+  vars.lap = '4';
+  write('verdict-4.json', verdict({ ...risk, status: 'fixed', evidence: 'Cached result' }));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(ledger().issues.find(i => i.id === risk.id).status, 'fixed');
+  assert.equal(run('next'), 'DONE');
+});
+
+test('whole-change review can reject a dispute after independent advice and verify again', t => {
+  const { vars, run, write } = review(t);
+  Object.assign(vars, { phase: 'whole', batch_last: '3', pending_ends: '' });
+  write('verdict-1.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '2';
+  write('verdict-2.json', verdict({ ...open, outcome: 'Step ran twice' }));
+  assert.equal(run('route'), 'OPINION');
+  vars.opinion_lap = '2';
+  write('opinion-2.md', 'The trace covers two different run IDs.');
+  write('verdict-2-final.json', verdict({ ...open, status: 'rejected', evidence: 'Different run IDs' }));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(vars.dispute_ids, '');
+  assert.equal(run('next'), 'DONE');
+});
+
+test('required work cannot disappear, become a risk, or pass without a resolution', t => {
+  const { vars, run, write } = review(t);
+  write('verdict-1.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '2';
+  for (const [bad, message] of [
+    [verdict(), /Missing resolution/],
+    [verdict({ ...open, status: 'risk' }), /Cannot defer/],
+    [verdict({ ...open, status: 'deferred' }), /Invalid status/],
+    [verdict({ ...open, directive: '' }), /Missing directive/],
+    [verdict({ ...fixed, evidence: ' ' }), /Missing outcome or evidence/],
+    [verdict(fixed, fixed), /Duplicate issue/],
+    [{ ...verdict(open), decision: 'accept' }, /Decision must match/],
+    [{ ...verdict(fixed), decision: 'rework' }, /Decision must match/]
+  ]) {
+    write('verdict-2.json', bad);
+    run('route', message);
+  }
+  write('verdict-2.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+});
+
+test('review may regroup remaining units only and must record a plan adjustment', t => {
+  const { vars, run, write } = fixture(t);
+  Object.assign(vars, { pending_ends: '1,3', lap: '1' });
+  assert.equal(run('next'), 'MORE');
+  write('verdict-1.json', { ...verdict(), pending_ends: '2,3' });
+  run('route', /requires adjust/);
+  for (const invalid of ['1,3', '2,4', '2']) {
+    write('verdict-1.json', { ...verdict(), plan_check: 'adjust', pending_ends: invalid });
+    run('route', /Batch ends/);
+  }
+  write('verdict-1.json', { ...verdict(), plan_check: 'adjust', pending_ends: '2,3' });
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(run('next'), 'MORE');
+  assert.deepEqual([vars.batch_first, vars.batch_last, vars.pending_ends], ['2', '2', '3']);
+});

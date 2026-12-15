@@ -1,7 +1,8 @@
 // Embedded verbatim in Rails scripts. Invoke with node --input-type=module - next|route.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const env = process.env;
 const dir = env.WF_ARTIFACTS_DIR || env.WF_VAR_ARTIFACTS;
@@ -49,12 +50,83 @@ function next() {
   }];
 }
 
+const nonempty = value => typeof value === 'string' && value.trim();
+const normalize = outcome => outcome.trim().toLowerCase().replace(/\s+/g, ' ');
+
+function assess(issues, verdict, lap, bindingIds, file) {
+  const current = new Map(issues.map(issue => [issue.id, issue]));
+  const seen = new Set();
+  const disputes = [];
+  check(Array.isArray(verdict.issues), 'Expected an issues array');
+  for (const item of verdict.issues) {
+    const { id, outcome, status, evidence, directive } = item;
+    check(typeof id === 'string' && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id), 'Expected a stable kebab-case issue id');
+    check(nonempty(outcome) && nonempty(evidence), `Missing outcome or evidence for ${id}`);
+    check(['open', 'fixed', 'rejected', 'risk'].includes(status), `Invalid status for ${id}`);
+    // An unchanged consequence under a new name still belongs to the original dispute.
+    const same = [...current.values()].find(i => normalize(i.outcome) === normalize(outcome));
+    check(!same || same.id === id || !current.has(id), `Conflicting outcomes for ${id}`);
+    const key = same?.id ?? id;
+    const prior = current.get(key);
+    check(!seen.has(key), `Duplicate issue ${key}`);
+    seen.add(key);
+    check(prior?.status !== 'open' || status !== 'risk', `Cannot defer open issue ${key}`);
+    if (status === 'open') {
+      check(nonempty(directive), `Missing directive for ${key}`);
+      check(!prior?.binding, `Binding decision for ${key} still unresolved. Get owner resolution, verify it, then update ${file} with evidence before retrying.`);
+      if (!bindingIds && prior?.status === 'open') disputes.push(key);
+    }
+    current.set(key, { ...item, id: key, lap, binding: status === 'open' && !!bindingIds?.includes(key) });
+  }
+  for (const issue of issues) {
+    check(issue.status !== 'open' || seen.has(issue.id), `Missing resolution for ${issue.id}`);
+  }
+  const open = [...current.values()].some(issue => issue.status === 'open');
+  check(verdict.decision === (open ? 'rework' : 'accept'), 'Decision must match open issues');
+  return { issues: [...current.values()], disputes };
+}
+
+function route() {
+  check(phase !== 'plan', 'No batch to review');
+  const lap = positive(env.WF_VAR_LAP, 'lap');
+  const final = env.WF_VAR_OPINION_LAP === String(lap);
+  const file = `verdict-${lap}${final ? '-final' : ''}.json`;
+  const verdict = JSON.parse(read(file));
+  const ledger = resolve(dir, 'review-ledger.json');
+  const state = existsSync(ledger) ? JSON.parse(read('review-ledger.json')) : { issues: [], reviews: [] };
+  const prior = state.reviews.at(-1);
+  // A restart may replay the script after the ledger was committed but before Rails saved VARS.
+  if (prior?.lap === lap && prior.final === final) {
+    check(isDeepStrictEqual(prior.verdict, verdict), `Already recorded a different ${file}`);
+    return prior.result;
+  }
+  const pendingOpinion = prior?.result[0] === 'OPINION';
+  check(final === pendingOpinion && lap === (prior?.lap ?? 0) + (final ? 0 : 1),
+    'Review out of sequence. Check lap, opinion_lap and the review ledger.');
+  if (final) read(`opinion-${lap}.md`);
+  const { plan_check, pending_ends = pending } = verdict;
+  check(['keep', 'adjust'].includes(plan_check), 'Invalid plan_check');
+  check(typeof pending_ends === 'string' && (plan_check === 'adjust' || pending_ends === pending),
+    'Changing pending_ends requires adjust');
+  bounds(pending_ends);
+  const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
+  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file);
+  const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
+  const result = [outcome, { ledger, dispute_ids: disputes.join(','), plan_check, pending_ends }];
+  state.issues = issues;
+  state.reviews.push({ lap, final, verdict, result });
+  const tmp = ledger + '.tmp';
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+  renameSync(tmp, ledger);
+  return result;
+}
+
 try {
   check(dir, 'Missing WF_ARTIFACTS_DIR');
   check(['plan', 'batches', 'whole'].includes(phase), 'Invalid phase');
   const action = process.argv[2];
-  check(action === 'next', 'Expected next');
-  const [outcome, vars] = next();
+  check(action === 'next' || action === 'route', 'Expected next or route');
+  const [outcome, vars] = action === 'next' ? next() : route();
   console.log('VARS: ' + JSON.stringify(vars));
   console.log('OUTCOME: ' + outcome);
 } catch (error) {
