@@ -479,10 +479,15 @@ export interface RunService {
    *        (calls.ts releaseCalls), so a child that holds reads the release and never an answer of
    *        this pass; save with the status unchanged. A run
    *        that holds a saved failure (not ended, resumePoint set) keeps it: a second failure in the
-   *        same pass does not replace the first.
+   *        same pass does not replace the first. If two writes fail while a sibling is running,
+   *        .pending-failure.json keeps the decision for that exact run revision. The next tick
+   *        or control finishes it. If neither location is writable, warn and retry with the
+   *        session still live. A kill without a saved decision could trigger an error edge.
    *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its
    *        work: it is applied as stage 1 applies it, and the saved point queues what follows it in
-   *        place of a fresh attempt of it. When that apply throws, resumePoint is null and the error
+   *        place of a fresh attempt of it. With a recovery point, a late nonzero exit confirmed
+   *        as a usage limit follows the normal quota policy. Other nonzero exits stay stopped.
+   *        When that apply throws, resumePoint is null and the error
    *        is '<reason> (<apply error>)'; steps 3 and 4 still run, so the run still ends.
    *     3. Mark every record that still runs failed with 'run failed: <reason>' (never exit 137) and
    *        report it to the broker as cancelled; cancel every open request.
