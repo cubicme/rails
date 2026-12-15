@@ -176,8 +176,9 @@ The rules while steps run in parallel:
 - **A branch that fails fails the run at once** (a non-zero exit with no error edge, no runner with no
   error edge, a step that cannot be dispatched). Rails saves the failure and its recovery point first.
   Then the session is killed, every running step is marked failed with `run failed: <reason>`, and
-  pending steps are dropped. It is the same as Cancel, with another reason. A step that ends with exit 0
-  before the kill keeps its result, and Resume does not run it again. If Rails stops in the middle, it
+  pending steps are dropped. It is the same as Cancel, with another reason. When the failure keeps a
+  recovery point, a step that ends with exit 0 before the kill keeps its result, and Resume does not run it
+  again. When the failure is not safe to resume, that step is marked failed too. If Rails stops in the middle, it
   finishes the failure when it starts again, so a stopped step never takes its error edge.
 - **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
   `waiting` only while nothing runs, nothing is pending and a request is open. Answering continues the
