@@ -874,7 +874,7 @@ test('inside a real terminal: the command owns it, a closed window is a real end
     assert.equal(repeated.starts().length, 1);
     assert.deepEqual(withdrawn.starts(), []);
     await files.requestStop(repeated);
-    await until(() => existsSync(repeated.at('completion.json')), 'the stop');
+    assert.equal((await settled(repeated)).kind, 'completed');
   } finally {
     if (server > 1) { try { process.kill(server, 'SIGCONT'); } catch { /* ended */ } tmux('kill-server'); }
     rmSync(home, { recursive: true, force: true });
