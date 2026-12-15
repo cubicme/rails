@@ -17,6 +17,11 @@ import { ISO_HINT, isoTimeOf } from './isoTime';
 import { InvalidRequest } from './ports';
 import type { AssignmentStore, BrokerService, Clock, Ids, UsageReader } from './ports';
 
+function withIsoRetryAt(assignment: Assignment): Assignment {
+  if (assignment.kind !== 'none' || assignment.retryAt === undefined) return assignment;
+  return { ...assignment, retryAt: new Date(assignment.retryAt).toISOString() };
+}
+
 export function createBroker(deps: {
   config: BrokerConfig;
   usage: UsageReader;
@@ -82,7 +87,7 @@ export function createBroker(deps: {
         // The same key gets the same answer, whatever changed since: even when broker.json changed
         // and the stored request would no longer be valid. So the lookup comes before the checks.
         const stored = await assignments.byKey(key);
-        if (stored) return stored.assignment;
+        if (stored) return withIsoRetryAt(stored.assignment);
         const problems = problemsOf(input, config, catalog);
         if (problems.length > 0) throw new InvalidRequest(problems);
         const request = contractFields(input);

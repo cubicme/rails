@@ -28,7 +28,8 @@ API_PORT=3191 BROKER_PORT=3192 WEB_PORT=5191 npm run dev:web
 
 The API finds the broker through `broker.url` in that checkout's config.json, not through `BROKER_PORT`,
 so point it at `http://127.0.0.1:3192/broker`. To share the first checkout's broker instead, skip
-`dev:broker` and leave out `BROKER_PORT`.
+`dev:broker` and leave out `BROKER_PORT`. A shared broker must run code at least as new as each server
+that uses it, so update the first checkout too, and restart its broker after the update.
 
 1. **Contexts**: name, working directory, and free text about the project.
 2. **Workflows**: draw steps and edges, pick the initial step, save.
