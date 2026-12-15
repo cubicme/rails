@@ -6529,6 +6529,32 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.deepEqual([r.status, r.history.at(-1)?.status, r.history.at(-1)?.runner?.account], ['running', 'running', 'claude-personal']);
   });
 
+  test('R25-F7 I1-2: a Switch now made after the spent login reset keeps its block through the misfit, so Resume asks under a new key with that block and runs on another login', async () => {
+    const h = await clocked({ quotaAskAfterMs: 0 });
+    const run = await h.start(await h.addWorkflow([agentStep('review')], []));
+    await h.engine.tick();
+    const honours = ignoresBlocked(h);
+    h.claude.failure = { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: h.iso(60_000) };
+    await h.finishAt(run.id, 0, 1);
+    await h.engine.tick();
+    h.claude.failure = undefined;
+    h.advance(120_000);
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { option: 'Switch now', text: '' });
+    await quiet(() => h.engine.tick());
+    const switched = h.broker.requests.at(-1)!;
+    assert.deepEqual(switched.blocked, [{ account: 'claude-work', until: h.iso(300_000) }], 'Switch now blocks the spent login for five minutes, although its reset passed');
+    assert.equal((await h.getRun(run.id)).status, 'failed');
+    honours();
+    h.advance(10_000);
+    const sent = h.broker.requests.length;
+    await resumed(h, run.id);
+    await h.engine.tick();
+    const asked = h.broker.requests.slice(sent);
+    assert.deepEqual(asked.map((q) => [q.key.replace(/[0-9a-f-]{36}$/, '<uuid>'), q.blocked]), [[`${run.id}/1/<uuid>`, switched.blocked]], 'the block of the Switch now is sent again');
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.history[1]?.runner?.account, r.history[1]?.retry], ['running', 'claude-personal', { kind: 'fresh', of: 0, resumed: false }]);
+  });
+
   test('I7-1, F1.C, F2.C: an error before a step starts keeps the pending work, with its saved lookup, also when Resume meets it again', async () => {
     const down = () => new Error('broker: request for runner failed: fetch failed (ECONNREFUSED)');
     let h = await clocked();
