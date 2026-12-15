@@ -170,3 +170,82 @@ test('review may regroup remaining units only and must record a plan adjustment'
   assert.equal(run('next'), 'MORE');
   assert.deepEqual([vars.batch_first, vars.batch_last, vars.pending_ends], ['2', '2', '3']);
 });
+
+function whole(t) {
+  const f = review(t);
+  Object.assign(f.vars, { phase: 'whole', batch_last: '3', pending_ends: '' });
+  f.write('verdict-1.json', verdict());
+  assert.equal(f.run('route'), 'ACCEPT');
+  f.repair = (lap, overrides = {}) => {
+    f.vars.lap = String(lap);
+    f.vars.directive = `repair-${lap - 1}.json`;
+    const { id, outcome, evidence, directive } = open;
+    f.write(f.vars.directive, { issues: [{ id, outcome, evidence, directive, ...overrides }] });
+  };
+  return f;
+}
+
+test('two external rejections across accepted repairs force an opinion and a binding decision', t => {
+  const { vars, repair, write, run, ledger } = whole(t);
+  repair(2);
+  write('verdict-2.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(ledger().issues[0].externalRejections, 1);
+  repair(3, { id: 'repeated-write', outcome: 'RESUME repeats completed work' });
+  write('verdict-3.json', verdict({ ...fixed, id: 'repeated-write', status: 'rejected' }));
+  assert.equal(run('route'), 'OPINION');
+  assert.equal(vars.dispute_ids, open.id);
+  assert.equal(run('route'), 'OPINION');
+  assert.equal(ledger().reviews.at(-1).repair.issues[0].directive, open.directive);
+  vars.opinion_lap = '3';
+  write('opinion-3.md', 'The restart repeated completed work.');
+  write('verdict-3-final.json', verdict());
+  run('route', /Missing resolution/);
+  write('verdict-3-final.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '4'; // The stale directive must not be counted again.
+  write('verdict-4.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(ledger().issues[0].externalRejections, 2);
+  repair(5);
+  write('verdict-5.json', verdict(fixed));
+  run('route', /Binding decision.*duplicate-work/);
+});
+
+test('an unrelated repair remains independent and an accepted final verdict also limits further repairs', t => {
+  const { repair, write, run, vars } = whole(t);
+  repair(2);
+  write('verdict-2.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  repair(3, { id: risk.id, outcome: risk.outcome });
+  write('verdict-3.json', verdict({ ...risk, status: 'fixed' }));
+  assert.equal(run('route'), 'ACCEPT');
+  repair(4);
+  write('verdict-4.json', verdict(fixed));
+  assert.equal(run('route'), 'OPINION');
+  vars.opinion_lap = '4';
+  write('opinion-4.md', 'Both attempts used different input.');
+  write('verdict-4-final.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  repair(5);
+  write('verdict-5.json', verdict(fixed));
+  run('route', /Binding decision.*duplicate-work/);
+});
+
+test('review explicitly resolves every external rejection and ignores old directives on rework', t => {
+  const { vars, repair, run, write, ledger } = whole(t);
+  repair(2, { directive: '' });
+  write('verdict-2.json', verdict());
+  run('route', /Missing directive/);
+  repair(2);
+  run('route', /Missing resolution/);
+  write('verdict-2.json', verdict({ ...fixed, status: 'risk' }));
+  run('route', /Cannot defer/);
+  write('verdict-2.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '3';
+  write('verdict-3.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
+  assert.equal(ledger().issues[0].externalRejections, 1);
+});

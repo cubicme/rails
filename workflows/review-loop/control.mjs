@@ -53,34 +53,53 @@ function next() {
 const nonempty = value => typeof value === 'string' && value.trim();
 const normalize = outcome => outcome.trim().toLowerCase().replace(/\s+/g, ' ');
 
-function assess(issues, verdict, lap, bindingIds, file) {
+// An unchanged consequence under a new name still belongs to the original dispute.
+function issueKey(current, { id, outcome, evidence }) {
+  check(typeof id === 'string' && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id), 'Expected a stable kebab-case issue id');
+  check(nonempty(outcome) && nonempty(evidence), `Missing outcome or evidence for ${id}`);
+  const same = [...current.values()].find(i => normalize(i.outcome) === normalize(outcome));
+  check(!same || same.id === id || !current.has(id), `Conflicting outcomes for ${id}`);
+  return same?.id ?? id;
+}
+
+function assess(issues, verdict, lap, bindingIds, file, repair) {
   const current = new Map(issues.map(issue => [issue.id, issue]));
+  const required = new Set(issues.filter(issue => issue.status === 'open').map(issue => issue.id));
+  for (const id of bindingIds ?? []) required.add(id);
+  const external = new Set();
+  for (const item of repair?.issues ?? []) {
+    const key = issueKey(current, item);
+    check(nonempty(item.directive), `Missing directive for ${key}`);
+    check(!external.has(key), `Duplicate repair issue ${key}`);
+    check(!current.get(key)?.decided,
+      `Binding decision for ${key} failed external verification again. Resolve with the owner before starting a new run.`);
+    if (!current.has(key)) current.set(key, { id: key, outcome: item.outcome });
+    external.add(key);
+    required.add(key);
+  }
   const seen = new Set();
   const disputes = [];
   check(Array.isArray(verdict.issues), 'Expected an issues array');
   for (const item of verdict.issues) {
-    const { id, outcome, status, evidence, directive } = item;
-    check(typeof id === 'string' && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id), 'Expected a stable kebab-case issue id');
-    check(nonempty(outcome) && nonempty(evidence), `Missing outcome or evidence for ${id}`);
-    check(['open', 'fixed', 'rejected', 'risk'].includes(status), `Invalid status for ${id}`);
-    // An unchanged consequence under a new name still belongs to the original dispute.
-    const same = [...current.values()].find(i => normalize(i.outcome) === normalize(outcome));
-    check(!same || same.id === id || !current.has(id), `Conflicting outcomes for ${id}`);
-    const key = same?.id ?? id;
+    const { status, directive } = item;
+    const key = issueKey(current, item);
+    check(['open', 'fixed', 'rejected', 'risk'].includes(status), `Invalid status for ${key}`);
     const prior = current.get(key);
     check(!seen.has(key), `Duplicate issue ${key}`);
     seen.add(key);
-    check(prior?.status !== 'open' || status !== 'risk', `Cannot defer open issue ${key}`);
+    check(!required.has(key) || status !== 'risk', `Cannot defer open issue ${key}`);
     if (status === 'open') {
       check(nonempty(directive), `Missing directive for ${key}`);
       check(!prior?.binding, `Binding decision for ${key} still unresolved. Get owner resolution, verify it, then update ${file} with evidence before retrying.`);
-      if (!bindingIds && prior?.status === 'open') disputes.push(key);
     }
-    current.set(key, { ...item, id: key, lap, binding: status === 'open' && !!bindingIds?.includes(key) });
+    // Verify can keep rejecting the same fix even while Review keeps accepting it.
+    const externalRejections = (prior?.externalRejections ?? 0) + Number(external.has(key));
+    const repeat = external.has(key) && externalRejections > 1;
+    if (!bindingIds && (repeat || (status === 'open' && prior?.status === 'open'))) disputes.push(key);
+    const decided = !!prior?.decided || !!bindingIds?.includes(key);
+    current.set(key, { ...item, id: key, lap, externalRejections, decided, binding: status === 'open' && decided });
   }
-  for (const issue of issues) {
-    check(issue.status !== 'open' || seen.has(issue.id), `Missing resolution for ${issue.id}`);
-  }
+  for (const id of required) check(seen.has(id), `Missing resolution for ${id}`);
   const open = [...current.values()].some(issue => issue.status === 'open');
   check(verdict.decision === (open ? 'rework' : 'accept'), 'Decision must match open issues');
   return { issues: [...current.values()], disputes };
@@ -92,12 +111,23 @@ function route() {
   const final = env.WF_VAR_OPINION_LAP === String(lap);
   const file = `verdict-${lap}${final ? '-final' : ''}.json`;
   const verdict = JSON.parse(read(file));
+  const directive = env.WF_VAR_DIRECTIVE;
+  let repair;
+  if (!final && directive) {
+    const match = /^repair-([1-9]\d*)\.json$/.exec(directive);
+    check(phase === 'whole' && match && Number(match[1]) < lap, 'Invalid repair directive');
+    if (Number(match[1]) === lap - 1) {
+      repair = JSON.parse(read(directive));
+      check(Array.isArray(repair?.issues) && repair.issues.length, `Expected issues in ${directive}`);
+    }
+  }
   const ledger = resolve(dir, 'review-ledger.json');
   const state = existsSync(ledger) ? JSON.parse(read('review-ledger.json')) : { issues: [], reviews: [] };
   const prior = state.reviews.at(-1);
   // A restart may replay the script after the ledger was committed but before Rails saved VARS.
   if (prior?.lap === lap && prior.final === final) {
     check(isDeepStrictEqual(prior.verdict, verdict), `Already recorded a different ${file}`);
+    check(isDeepStrictEqual(prior.repair, repair), 'Already recorded a different repair directive');
     return prior.result;
   }
   const pendingOpinion = prior?.result[0] === 'OPINION';
@@ -110,11 +140,11 @@ function route() {
     'Changing pending_ends requires adjust');
   bounds(pending_ends);
   const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
-  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file);
+  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file, repair);
   const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
   const result = [outcome, { ledger, dispute_ids: disputes.join(','), plan_check, pending_ends }];
   state.issues = issues;
-  state.reviews.push({ lap, final, verdict, result });
+  state.reviews.push({ lap, final, repair, verdict, result });
   const tmp = ledger + '.tmp';
   writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
   renameSync(tmp, ledger);
