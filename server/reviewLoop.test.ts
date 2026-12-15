@@ -44,11 +44,21 @@ for (const mode of ['feature', 'fixes', 'review']) {
     const agents: string[] = [];
     const repair = {id:'lost-work', outcome:'work is lost', evidence:'repro', directive:'keep prior work'};
     let consumed = 0;
+    let verificationAttempts = 0;
+    const implementationLaps: number[] = [];
     for (let tick = 0; tick < 100; tick++) {
       await engine.tick();
       const run = (await store.runs.get(id))!;
       assert.notEqual(run.status, 'failed', run.error);
       if (run.status === 'done') break;
+      if (run.status === 'waiting') {
+        assert.equal(mode, 'feature');
+        assert.equal(verificationAttempts, 2);
+        assert.equal(run.requests.length, 1);
+        assert.deepEqual(implementationLaps, [1]);
+        await engine.answer(run.requests[0].id, { text:'The fixture is available again.' });
+        continue;
+      }
       while (consumed < executor.steps.length) {
         const step = executor.steps[consumed++];
         const record = run.history[step.stepIndex];
@@ -73,43 +83,63 @@ for (const mode of ['feature', 'fixes', 'review']) {
               await put('design.md');
               await put('brief.md');
               await put('unit-1.md');
-              await put('plan.json', JSON.stringify({units:1, pending_ends:'1', contested:mode === 'fixes'}));
+              await put('plan.json', JSON.stringify({units:1, pending_ends:'1', contested:mode === 'fixes',
+                ...(mode === 'fixes' && {finding_ids:['F1']})}));
               break;
             case 'challenge': await put('challenge.md'); break;
             case 'implement':
+              implementationLaps.push(lap);
               git(step.cwd, 'commit', '--allow-empty', '-qm', 'lap ' + lap);
               await put('handoff-' + lap + '.md');
               break;
             case 'review':
             case 'final': {
-              const unresolved = mode === 'fixes' && lap < 3;
-              if (lap === 4) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
-              const issues = mode === 'fixes' || vars.directive ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
+              const unresolved = mode === 'fixes' ? lap < 3 : key === 'final';
+              if (mode === 'fixes' && lap === 4) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
+              const issues = mode === 'fixes' || lap > 1 ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
               await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
                 JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues}));
               break;
             }
-            case 'opinion': await put('opinion-' + lap + '.md'); break;
+            case 'opinion':
+              if (mode === 'feature') {
+                assert.equal(lap, 3);
+                assert.equal(vars.directive, 'repair-2.json');
+                assert.deepEqual(implementationLaps, [1, 2]);
+              }
+              await put('opinion-' + lap + '.md');
+              break;
             case 'designSeat':
             case 'behaviorSeat': {
               const seat = key === 'designSeat' ? '1' : '2';
               assert.equal(step.cwd, vars['wt_' + seat]);
               await put('seat-' + seat + '.md');
+              await put('seat-' + seat + '-result.log');
+              await put('seat-' + seat + '.json', JSON.stringify({probes:['seat-' + seat + '-result.log']}));
               break;
             }
             case 'reconcile':
+              if (mode === 'feature') {
+                message = 'OUTCOME: CLEAR';
+                break;
+              }
               await put('repair-' + lap + '.json', JSON.stringify({issues:[{...repair, id:'new-problem',outcome:'another problem'}]}));
               message = 'OUTCOME: REPAIR';
               break;
             case 'clean': message = 'OUTCOME: CLEAN'; break;
             case 'verify':
-              if (mode === 'feature' && lap === 1) {
-                await put('repair-1.json', JSON.stringify({issues:[repair]}));
-                message = 'OUTCOME: REPAIR';
+              verificationAttempts++;
+              if (mode === 'feature' && verificationAttempts <= 2) {
+                await put('inconclusive-' + lap + '.md', 'Test fixture unavailable');
+                message = 'OUTCOME: INCONCLUSIVE';
+              } else if (mode === 'feature' && lap <= 2) {
+                await put('repair-' + lap + '.json', JSON.stringify({issues:[repair]}));
+                message = 'OUTCOME: DEFECT';
               } else {
                 const report = 'verify-' + lap + '.md';
                 await put(report);
-                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:[report]}));
+                const findings = mode === 'fixes' ? [{id:'F1', expected:'once', actual:'once', evidence:report}] : [];
+                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:[report],findings}));
                 message = 'OUTCOME: PASS';
               }
               break;
@@ -125,7 +155,13 @@ for (const mode of ['feature', 'fixes', 'review']) {
     assert.equal(saved.status, 'done', JSON.stringify(agents));
     assert.equal(git(repo, 'rev-parse','HEAD'), source);
     if (mode === 'review') assert.deepEqual(agents, ['frame','designSeat','behaviorSeat','engineering']);
-    if (mode === 'feature') assert.equal(agents.filter(x => x === 'verify').length, 2);
+    if (mode === 'feature') {
+      assert.equal(verificationAttempts, 5);
+      assert.deepEqual(implementationLaps, [1, 2, 4]);
+      assert.deepEqual(agents.slice(agents.indexOf('opinion') - 1, agents.indexOf('opinion') + 3),
+        ['verify', 'opinion', 'final', 'implement']);
+      assert.equal(saved.requests.length, 1);
+    }
     if (mode === 'fixes') {
       assert.equal(agents.filter(x => x === 'opinion').length, 1);
       assert.equal(agents.filter(x => x === 'designSeat').length, 1);
