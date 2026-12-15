@@ -4,12 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "workflow:install": "node workflows/review-loop/install.mjs",
     "dev": "concurrently -n api,broker,web -c blue,magenta,green \"npm:dev:api\" \"npm:dev:broker\" \"npm:dev:web\"",
     "dev:api": "tsx watch server/index.ts",
     "dev:broker": "tsx watch broker/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
-    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test \"server/**/*.test.ts\" \"broker/**/*.test.ts\" \"shared/**/*.test.ts\" \"web/src/**/*.test.ts\" \"web/src/**/*.test.tsx\""
+    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test \"workflows/review-loop/*.test.mjs\" \"server/**/*.test.ts\" \"broker/**/*.test.ts\" \"shared/**/*.test.ts\" \"web/src/**/*.test.ts\" \"web/src/**/*.test.tsx\""
   },
   "dependencies": {
     "@xyflow/react": "^12.3.0",
