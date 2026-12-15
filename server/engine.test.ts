@@ -2813,6 +2813,67 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.doesNotMatch(h.executor.launched(run.id, 2)?.command ?? '', /--resume/);
   });
 
+  test('R8-1: Switch now on a step with an error edge waits for the same login when nothing else is free, then resumes the session there; an unattended fresh attempt still takes the edge', async () => {
+    const h = await quotaHarness({ quotaAskAfterMs: 0 });
+    const wf = await h.addWorkflow(
+      [agentStep('second', { model: 'fable' }), agentStep('settle')],
+      [edge('second', 'settle'), { ...edge('second', 'settle', onError), id: 'second->settle:error' }],
+    );
+    let run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.session = 'second-session';
+    const reset = h.at(3_600_000);
+    h.broker.outUntil.set('claude-personal', h.at(7_200_000)).set('chatgpt', h.at(86_400_000));
+    await failUsage(h, run.id, 0, { resetAt: reset });
+    let r = await h.getRun(run.id);
+    await h.engine.answer(r.requests[0].id, { option: 'Switch now', text: '' });
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.status, r.history.length, r.pending.map((p) => [p.retry, p.selection?.kind === 'waiting' && p.selection.notBefore])],
+      ['running', 1, [[{ kind: 'fresh', stepIndex: 0 }, reset]]],
+      'the owner chose to keep the step going, so it waits for the reset and does not take the error edge',
+    );
+    h.advance(3_600_000);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.history.map((x) => x.stepId), r.history[1].runner?.account, r.history[1].runner?.model, r.history[1].retry],
+      [['second', 'second'], 'claude-work', 'fable', { kind: 'fresh', of: 0, resumed: true }],
+    );
+    assert.equal(h.claude.resumes.at(-1)?.session, 'second-session');
+
+    h.config.quotaAskAfterMs = 600_000;
+    run = await h.start(wf);
+    await h.engine.tick();
+    await quiet(() => failUsage(h, run.id, 0, { resetAt: h.at(3_600_000) }));
+    r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.requests.length, r.pending, r.history.map((x) => [x.stepId, x.status, x.retry])],
+      [0, [], [['second', 'failed', undefined], ['second', 'failed', { kind: 'fresh', of: 0, resumed: false }], ['settle', 'running', undefined]]],
+      'a short session asks nothing, and its fresh attempt takes the error edge when nothing can run it now',
+    );
+    assert.match(r.history[1].error ?? '', /^no runner: /);
+
+    run = await h.start(wf);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await h.finishAt(run.id, 0, 1, 'Stopped.');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    r.pending = [restartEntry(r.history[0], 'fresh')];
+    await h.store.runs.put(r);
+    refuseFor(h, 3_600_000);
+    await h.engine.resume(run.id);
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.history.map((x) => [x.stepId, x.status, x.retry]), r.pending.map((p) => p.stepId)],
+      [[['second', 'failed', undefined], ['second', 'failed', { kind: 'fresh', of: 0, resumed: false }]], ['settle']],
+      'a fresh restart of an ordinary failure (a stopped sibling on Resume) is no quota choice, so it takes the edge too',
+    );
+  });
+
   test('I7-4: a long session whose retry the step limit stopped asks the quota question on Resume once the limit is raised; an answered Switch now is not asked again', async () => {
     let h = await quotaHarness({ maxStepsPerRun: 1, quotaAskAfterMs: 0 });
     let run = await h.start(await h.addWorkflow([agentStep('review')], []));
