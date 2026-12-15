@@ -98,8 +98,12 @@ export async function fakeTwg(t: TestContext, source: string, dirName = 'fake tw
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+// Load the scenario before recording the call: a test that rewrites the scenario as soon as it sees the
+// call must not change what this child runs.
+const scenario = require(path.join(__dirname, 'scenario.cjs'));
+const lib = require(path.join(__dirname, 'lib.cjs'));
 fs.appendFileSync(path.join(__dirname, 'calls.jsonl'), JSON.stringify({ args, env: process.env, pid: process.pid }) + '\\n');
-require(path.join(__dirname, 'scenario.cjs'))(args, require(path.join(__dirname, 'lib.cjs')));
+scenario(args, lib);
 `,
   );
   chmodSync(bin, 0o755);
