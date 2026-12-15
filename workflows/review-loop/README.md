@@ -7,9 +7,19 @@ Set `RAILS_URL` for a different local port. Generate a portable API payload with
 `node workflows/review-loop/build.mjs`. It embeds the scripts and selected pstack guidance
 for each role. Agents need neither this source checkout nor a local pstack installation.
 
-Select **pstack · Review loop** in Runs and choose a Git project as the context. The default
-models are Opus, GPT-6.3 Astra and Fable. Choose a different model for an independent opinion
-than for the reviewer. The project needs Git, Bash, Node 22 and the project's own test tools.
+Select **pstack · Review loop** in Runs and choose a Git project as the context.
+Each role has its own model selector. Changing `builder` leaves planning and both review
+seats unchanged.
+
+| Variable | Default | Work |
+|---|---|---|
+| `architect` | Opus | Frame the request, triage findings, design the change and plan the units |
+| `builder` | Opus | Implement, test, raise concerns, check commits, report results and write the optional guide |
+| `reviewer` | GPT-6.3 Astra | Settle and revise the plan, check design, decide disputes and verify the integrated change |
+| `independent` | Fable | Challenge assumptions, check behavior and failures, give second opinions and reconcile standalone reviews |
+
+For an independent check, choose a model for `independent` that differs from both
+`builder` and `reviewer`. The project needs Git, Bash, Node 22 and the project's own test tools.
 Allow enough run steps for retries and multiple batches. A contested change with two batches
 and a panel can exceed a 30-step limit. The installer never changes that limit.
 

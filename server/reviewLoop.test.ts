@@ -38,7 +38,11 @@ for (const mode of ['feature', 'fixes', 'review']) {
       store, broker, executor, harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 120, maxParallel: 2, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
-    const { id } = await engine.start({ workflowId: workflow.id, contextId: 'project', request: 'Test', variables: {mode} });
+    // Override one of the two Opus defaults at a time to catch coupled model bindings.
+    const override = mode === 'feature' ? 'architect' : 'builder';
+    const { id } = await engine.start({
+      workflowId: workflow.id, contextId: 'project', request: 'Test', variables: { mode, [override]: 'gpt-6-luna' },
+    });
     const a = store.artifactsDir(id);
     const put = (file: string, value = 'evidence') => writeFile(join(a, file), value);
     const agents: string[] = [];
@@ -72,6 +76,14 @@ for (const mode of ['feature', 'fixes', 'review']) {
           assert.equal(result.status, 0, key + '\n' + result.stdout + result.stderr);
         } else {
           agents.push(key);
+          if (key === 'frame' || key === 'plan') {
+            assert.equal(record.runner?.model, override === 'architect' ? 'gpt-6-luna' : 'opus', key);
+          }
+          if (key === 'implement' || key === 'clean') {
+            assert.equal(record.runner?.model, override === 'builder' ? 'gpt-6-luna' : 'opus', key);
+          }
+          if (key === 'behaviorSeat') assert.equal(record.runner?.model, 'fable', key);
+          if (key === 'designSeat' || key === 'final') assert.equal(record.runner?.model, 'gpt-6-astra', key);
           let message = 'done';
           switch (key) {
             case 'frame':

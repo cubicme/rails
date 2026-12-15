@@ -26,9 +26,10 @@ const variables = [
   { name: 'interrogate', type: 'enum', options: ['auto', 'always', 'never'], default: 'auto',
     description: 'Run the independent panel once for contested work, for every change, or skip. Review mode always runs it.' },
   { name: 'guide', type: 'boolean', default: 'false', description: 'In review mode add a guide after the engineering verdict.' },
-  { name: 'builder', type: 'model', default: 'opus', description: 'Implementation and planning.' },
+  { name: 'architect', type: 'model', default: 'opus', description: 'Frames the request, designs the change and plans the work.' },
+  { name: 'builder', type: 'model', default: 'opus', description: 'Implements and tests changes, checks commits and reports results.' },
   { name: 'reviewer', type: 'model', default: 'gpt-6.3-astra', description: 'Owns plan changes and final decisions.' },
-  { name: 'independent', type: 'model', default: 'fable', description: 'Independent second opinion. Choose a model different from the reviewer.' },
+  { name: 'independent', type: 'model', default: 'fable', description: 'Challenges plans, checks behavior and gives second opinions. Choose a model different from the builder and reviewer.' },
   ...['wt_1', 'wt_2'].map(name => ({ name, type: 'string', default: '', description: 'Set by the panel. Leave empty.' })),
 ];
 
@@ -51,9 +52,9 @@ export function build() {
     for (const [label, to] of Object.entries(targets)) link(from, to, label);
   }
 
-  agent('frame', 'Frame', 0, 0, 'builder', true);
+  agent('frame', 'Frame', 0, 0, 'architect', true);
   script('prepare', 'Pin inputs and resume planning', 1, 0);
-  agent('plan', 'Plan or triage', 2, 0, 'builder', true);
+  agent('plan', 'Plan or triage', 2, 0, 'architect', true);
   script('draft', 'Check draft', 3, 0);
   agent('challenge', 'Challenge risky assumptions', 3, -1, 'independent');
   script('challenged', 'Save challenge', 4, -1);
@@ -88,7 +89,7 @@ export function build() {
   script('panel', 'Prepare independent checks', 7, 0);
   node('split', 'Parallel reviewers', 8, 0, {kind:'split'});
   agent('designSeat', 'Check design and contracts', 9, -1, 'reviewer', false, 'wt_1');
-  agent('behaviorSeat', 'Check behavior and failures', 9, 1, 'builder', false, 'wt_2');
+  agent('behaviorSeat', 'Check behavior and failures', 9, 1, 'independent', false, 'wt_2');
   node('join', 'Collect both reviews', 10, 0, {kind:'join'});
   script('collect', 'Validate panel evidence', 11, 0);
   agent('reconcile', 'Verify panel findings', 11, 1, 'reviewer');
