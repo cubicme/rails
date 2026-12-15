@@ -5699,20 +5699,20 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }]);
   });
 
-  test('F1.C: Rails dies before it saves the failure; the restart reads the exits again and saves the point', async () => {
+  test('F1.C, R25-F3: Rails dies before it saves the failure; nothing was killed, and the restart reaches the same end', async () => {
     const h = await clocked();
-    const run = await branches(h, ['a', 'b'], { join: false });
-    await h.finishAt(run.id, 1, 1, 'Broke.');
+    const run = await aFailsWhileBRuns(h);
     const put = h.store.runs.put.bind(h.store.runs);
     h.store.runs.put = async () => { throw new Error('rails died'); };
     await quiet(() => h.engine.tick());
     h.store.runs.put = put;
     let r = await h.getRun(run.id);
     assert.deepEqual([r.status, r.resumePoint, r.history.map((x) => x.status)], ['running', undefined, ['succeeded', 'running', 'running']]);
+    assert.equal(await h.executor.isSessionAlive(run.id), true, 'the session is not killed before the failure is saved');
     await quiet(() => createEngine(h.deps).tick());
     r = await h.getRun(run.id);
-    assert.deepEqual([r.status, r.error, r.history[2].error], ['failed', 'step exited 1', 'session ended before the step wrote an exit code']);
-    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }]);
+    assert.deepEqual([r.status, r.error, r.history[2].error], ['failed', 'step exited 1', 'run failed: step exited 1']);
+    assert.deepEqual(r.resumePoint?.pending, bothAgain);
   });
 
   test('F1.W: a failure and a Cancel take the lock in turn; each order ends in one terminal state', async () => {
@@ -6188,6 +6188,240 @@ describe('engine resume after a failure (unit 4)', () => {
       assert.deepEqual([r.status, r.error, r.failedStep], ['failed', 'step exited 1', 0], `write ${rejected} rejected`);
       assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', retry: freshOf(0) }], `write ${rejected} rejected`);
     }
+  });
+
+  const rollback = {
+    steps: [gateway('split', 'split'), agentStep('a'), agentStep('b'), agentStep('rollback')],
+    edges: [edge('split', 'a'), edge('split', 'b'), edge('b', 'rollback', onError)],
+  };
+  const splitAB = { steps: [gateway('split', 'split'), agentStep('a'), agentStep('b')], edges: [edge('split', 'a'), edge('split', 'b')] };
+  const bothAgain = [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, retry: freshOf(2) }];
+  const statusOf = (p: Promise<unknown>) => p.then(() => 'resolved', (err: unknown) => (err instanceof EngineError ? err.status : String(err)));
+  const launchedFrom = (h: Clocked, runId: string, index: number) =>
+    h.executor.steps.filter((s) => s.runId === runId && s.stepIndex >= index).map((s) => s.stepName);
+  const failsWhenEnded = (put: (run: Run) => Promise<void>) =>
+    async (x: Run) => { if (x.status === 'failed') throw new Error('rails died'); return put(x); };
+
+  async function aFailsWhileBRuns(h: Clocked, wf: { steps: Step[]; edges: Edge[] } = rollback) {
+    const run = await h.start(await h.addWorkflow(wf.steps, wf.edges, 'split'));
+    await h.engine.tick();
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    return run;
+  }
+
+  async function diesAfterKill(h: Clocked) {
+    const run = await aFailsWhileBRuns(h);
+    const put = h.store.runs.put.bind(h.store.runs);
+    const kill = h.executor.killSession.bind(h.executor);
+    let dead = false;
+    h.executor.killSession = async (id) => { await kill(id); dead = true; };
+    h.store.runs.put = async (x: Run) => { if (dead) throw new Error('rails died'); return put(x); };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    h.executor.killSession = kill;
+    return run;
+  }
+
+  async function diesBeforeKill(h: Clocked, wf: { steps: Step[]; edges: Edge[] } = rollback) {
+    const run = await aFailsWhileBRuns(h, wf);
+    const held = holdKill(h);
+    const tick = quiet(() => h.engine.tick());
+    await held.entered;
+    const stored = structuredClone(h.store.runs.items.get(run.id)!);
+    held.release();
+    await tick;
+    assert.deepEqual([stored.status, stored.error, stored.failedStep], ['running', 'step exited 1', 1], 'the failure is saved before the session is killed');
+    h.store.runs.items.set(run.id, stored);
+    h.executor.sessions.add(run.id);
+    return run;
+  }
+
+  async function lateSuccess(wf: { steps: Step[]; edges: Edge[] }, output: string, opts: Parameters<typeof harness>[0] = {}) {
+    const h = await clocked(opts);
+    const run = await diesBeforeKill(h, wf);
+    await h.finishAt(run.id, 2, 0, output);
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    const failed = await h.getRun(run.id);
+    await resumed(h, run.id, restarted);
+    await quiet(() => restarted.tick());
+    return { h, run, failed, after: await h.getRun(run.id), launched: launchedFrom(h, run.id, failed.history.length) };
+  }
+
+  test('R25-F3: Rails dies right after it killed the session; the restart stops the branch and queues it again, not its error edge', async () => {
+    const h = await clocked();
+    const run = await diesAfterKill(h);
+    await quiet(() => createEngine(h.deps).tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.resumePoint?.pending, bothAgain, 'Resume runs A and B again, not the rollback');
+    assert.deepEqual([r.status, r.error, r.failedStep], ['failed', 'step exited 1', 1]);
+    assert.deepEqual([r.history[2].status, r.history[2].exitCode, r.history[2].error], ['failed', undefined, 'run failed: step exited 1'], 'B is stopped, not given an exit code');
+  });
+
+  test('R25-F3 T3: Cancel, Pause and Resume that meet a saved failure finish it first and answer 409', async () => {
+    for (const op of ['cancel', 'pause', 'resume'] as const) {
+      const h = await clocked();
+      const run = await diesAfterKill(h);
+      const stored = await h.getRun(run.id);
+      const engine = createEngine(h.deps);
+      const call = op === 'resume' ? () => engine.resume(run.id, { expectedUpdatedAt: stored.updatedAt }) : () => engine[op](run.id);
+      assert.equal(await quiet(() => statusOf(call())), 409, op);
+      const r = await h.getRun(run.id);
+      assert.deepEqual([r.status, r.error, r.history[2].error, r.resumePoint?.pending], ['failed', 'step exited 1', 'run failed: step exited 1', bothAgain], op);
+    }
+  });
+
+  test('R25-F3 P5: the restart finds the failure saved and the session alive; it kills the session and Resume starts both again; a kill that fails saves no point', async () => {
+    let h = await clocked();
+    let run = await diesBeforeKill(h);
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    let r = await h.getRun(run.id);
+    assert.equal(await h.executor.isSessionAlive(run.id), false, 'the restart killed the session');
+    assert.deepEqual([r.status, r.error, r.history[2].error, r.resumePoint?.pending], ['failed', 'step exited 1', 'run failed: step exited 1', bothAgain]);
+    const from = r.history.length;
+    await resumed(h, run.id, restarted);
+    await restarted.tick();
+    assert.deepEqual(launchedFrom(h, run.id, from), ['A', 'B']);
+
+    h = await clocked();
+    run = await diesBeforeKill(h);
+    h.executor.killSession = async () => { throw new Error('tmux is gone'); };
+    await quiet(() => createEngine(h.deps).tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.resumePoint], ['failed', "step exited 1 (could not kill the run's session: tmux is gone)", null]);
+  });
+
+  for (const [name, next] of [['a last step', false], ['a step with a next step', true]] as const) {
+    test(`R25-F3 P4, ${name}: a step that exits 0 after the failure was saved is recorded as it ended, and Resume does not run it again`, async () => {
+      const wf = { steps: [...rollback.steps, agentStep('c')], edges: [...rollback.edges, ...(next ? [edge('b', 'c')] : [])] };
+      const { failed, launched } = await lateSuccess(wf, 'Sent.');
+      assert.deepEqual([failed.history[2].status, failed.history[2].exitCode, failed.history[2].error], ['succeeded', 0, undefined], 'B is recorded as it ended');
+      assert.deepEqual([failed.status, failed.error, failed.failedStep], ['failed', 'step exited 1', 1], 'the first failure is kept');
+      assert.deepEqual(failed.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, ...(next ? [{ stepId: 'c', from: 2 }] : [])]);
+      assert.deepEqual(launched, next ? ['A', 'C'] : ['A'], 'Resume starts A again and what follows B, never B or its error edge');
+    });
+  }
+
+  test('R25-F3 P4, join: a step that exits 0 after the failure was saved arrives at its join, and after Resume the join fires with its record', async () => {
+    const wf = {
+      steps: [gateway('split', 'split'), agentStep('a'), agentStep('b'), gateway('join', 'join'), agentStep('solve')],
+      edges: [edge('split', 'a'), edge('split', 'b'), edge('a', 'join'), edge('b', 'join'), edge('join', 'solve')],
+    };
+    const { h, run, after, launched } = await lateSuccess(wf, 'B.');
+    assert.deepEqual(launched, ['A'], 'only A runs again');
+    assert.deepEqual(after.joins, { join: { 'b->join:always': 2 } }, "B's record waits at the join");
+    await h.finishAt(run.id, 3, 0, 'A.');
+    await createEngine(h.deps).tick();
+    const r = await h.getRun(run.id);
+    assert.deepEqual(r.history.slice(4).map((x) => [x.stepId, x.joined]), [['join', [3, 2]], ['solve', undefined]]);
+  });
+
+  test('R25-F3 P4, ask: a step that asks after the failure was saved has its question closed and never announced; Resume asks it again and does not run the step', async () => {
+    const { h, failed, after, launched } = await lateSuccess(splitAB, 'ASK: {"title":"Go?","options":["yes","no"]}', { onRequest: 'notify' });
+    assert.deepEqual(failed.requests.map((q) => q.status), ['cancelled']);
+    assert.deepEqual(launched, ['A']);
+    assert.deepEqual(after.requests.map((q) => [q.status, q.stepIndex]), [['cancelled', 2], ['open', 2]]);
+    assert.deepEqual(h.notified.map((n) => n.env.WF_REQUEST_ID), [after.requests[1].id], 'only the question asked again is announced');
+  });
+
+  test('R25-F3 P4, no edge: a step that exits 0 after the failure was saved with an outcome no edge takes keeps its fresh attempt, and the first failure names the run', async () => {
+    const wf = {
+      steps: [gateway('split', 'split'), agentStep('a'), agentStep('b'), agentStep('c'), agentStep('d')],
+      edges: [edge('split', 'a'), edge('split', 'b'), edge('b', 'c', on('PASS')), edge('b', 'd', on('FAIL'))],
+    };
+    const { failed, launched } = await lateSuccess(wf, 'OUTCOME: MAYBE');
+    assert.deepEqual([failed.error, failed.failedStep], ['step exited 1', 1], 'the first failure is kept');
+    assert.deepEqual(launched, ['A', 'B']);
+  });
+
+  test('R25-F3 P1: a question raised in the tick that fails the run is never stored open, so the Inbox never gets it', async () => {
+    const h = await clocked();
+    const published: string[] = [];
+    const reviews: ReviewInbox = {
+      async publish(_run, request) { published.push(request.id); return { threadId: 'thread', messageId: `ask-${request.id}` }; },
+      async read() { return []; },
+      async withdraw() {},
+      async url() { return 'http://localhost:9999/#thread=thread'; },
+    };
+    const first = createEngine({ ...h.deps, reviews });
+    const run = await h.start(await h.addWorkflow(splitAB.steps, splitAB.edges, 'split'));
+    await first.tick();
+    await h.finishAt(run.id, 1, 0, 'ASK: {"title":"Go?","options":["yes","no"]}');
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = failsWhenEnded(put);
+    await quiet(() => first.tick());
+    h.store.runs.put = put;
+    const stored = await h.getRun(run.id);
+    const restarted = createEngine({ ...h.deps, reviews });
+    await restarted.syncReviews();
+    await quiet(() => restarted.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([stored.status, stored.error], ['running', 'step exited 1'], 'the failure is saved before the run ends');
+    assert.deepEqual(stored.requests.map((q) => q.status), ['cancelled'], 'no stored run shows the question as open');
+    assert.deepEqual(published, [], 'the Inbox gets nothing');
+    assert.deepEqual([r.status, r.resumePoint?.reopen], ['failed', [stored.requests[0].id]], 'the point asks it again on Resume');
+  });
+
+  test('R25-F3 P2: Rails dies after a Decline was saved and before the run ended; the restart ends it as declined', async () => {
+    const h = await clocked();
+    const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'ASK: Go?');
+    await h.engine.tick();
+    const asked = (await h.getRun(run.id)).requests[0].id;
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = failsWhenEnded(put);
+    await quiet(() => assert.rejects(h.engine.decline(asked), /rails died/));
+    h.store.runs.put = put;
+    const stored = await h.getRun(run.id);
+    await quiet(() => createEngine(h.deps).tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([stored.status, stored.error, stored.resumePoint, stored.requests[0].status], ['waiting', 'request declined: Go?', null, 'cancelled'], 'the Decline is saved and the run has not ended');
+    assert.deepEqual([r.status, r.error, r.resumePoint], ['failed', 'request declined: Go?', null]);
+  });
+
+  test('R25-F3 P8: an answer, a decline or an Inbox reply cannot change a run whose failure is saved and not finished; the next tick finishes it', async () => {
+    const h = await clocked();
+    const inbox = { messages: [] as Awaited<ReturnType<ReviewInbox['read']>> };
+    const reviews: ReviewInbox = {
+      async publish(_run, request) { return { threadId: 'thread', messageId: `ask-${request.id}` }; },
+      async read() { return inbox.messages; },
+      async withdraw() {},
+      async url() { return 'http://localhost:9999/#thread=thread'; },
+    };
+    const first = createEngine({ ...h.deps, reviews });
+    const run = await h.start(await h.addWorkflow(splitAB.steps, splitAB.edges, 'split'));
+    await first.tick();
+    await h.finishAt(run.id, 1, 0, 'ASK: {"title":"Go?","options":["yes","no"]}');
+    await first.tick();
+    await first.syncReviews();
+    const asked = (await h.getRun(run.id)).requests[0];
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = failsWhenEnded(put);
+    await quiet(() => first.tick());
+    h.store.runs.put = put;
+    const stored = await h.getRun(run.id);
+    assert.deepEqual([stored.status, stored.error], ['running', 'step exited 1'], 'the failure is saved and the run has not ended');
+
+    const restarted = createEngine({ ...h.deps, reviews });
+    await rejectsWithStatus(restarted.answer(asked.id, { option: 'yes', text: '' }), 409);
+    await rejectsWithStatus(restarted.decline(asked.id), 409);
+    assert.deepEqual(await h.getRun(run.id), stored, 'neither changes the stored run');
+    inbox.messages = [
+      { id: `ask-${asked.id}`, author: { kind: 'agent' }, reply_to: null, body: '', questions: [{ state: 'sent', kind: 'single', key: 'q1', choices: asked.options.map((l) => ({ label: l })), answer: { selected: ['yes'] }, sent_reply_id: `reply-${asked.id}` }] },
+      { id: `reply-${asked.id}`, author: { kind: 'person' }, reply_to: `ask-${asked.id}`, body: `Answered 1 question.\n\n## Answers to your questions\n\n1 of 1 question answered.\n\n### Q1. ${asked.title}\nAnswer: yes` },
+    ] as typeof inbox.messages;
+    await quiet(() => restarted.syncReviews());
+    const seen = (x: Run) => [x.status, x.error, x.pending, x.requests.map((q) => [q.status, q.answer]), x.history.map((y) => y.status)];
+    assert.deepEqual(seen(await h.getRun(run.id)), seen(stored), 'an Inbox reply answers nothing');
+
+    await quiet(() => restarted.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.resumePoint?.reopen], ['failed', 'step exited 1', [asked.id]]);
+    assert.deepEqual(r.resumePoint?.pending.map((p) => p.stepId), ['b'], 'only the failed step runs again; the question is asked again');
   });
 
   test('I7-1, F1.C, F2.C: an error before a step starts keeps the pending work, with its saved lookup, also when Resume meets it again', async () => {

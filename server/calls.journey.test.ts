@@ -334,6 +334,38 @@ test('R25-F5: a caller that failed before recovery points existed resumes with t
   assert.match(JSON.parse(h.env(caller.id, 2).WF_CALL_JSON).result.error, /released/);
 });
 
+test('R25-F3 P1: a caller never gets a question from a tool run that fails in the same tick, also when Rails dies before that run ended', async () => {
+  const pairTool: Tool = { name: 'pair', workflowId: 'tool-pair', fixed: {} };
+  const h = await harness([pairTool]);
+  await h.workflow('tool-pair', 3, {
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('A'), script('B')],
+    edges: ['A', 'B'].map((to) => ({ id: to, from: 's1', to, rule: { kind: 'always' } })),
+    outputs: [{ name: 'url' }],
+  });
+  const caller = await h.start(await h.workflow('caller', 2));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "pair", "input": {}}');
+  const working = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts');
+  const childId = h.callOf(working).childRunId!;
+  await h.until(childId, h.running(2), 'both branches of the child run');
+  await h.finish(childId, 1, HOLD);
+  await h.finish(childId, 2, 'B failed', 1);
+  const put = h.store.runs.put.bind(h.store.runs);
+  h.store.runs.put = async (x: Run) => { if (x.id === childId && x.status === 'failed') throw new Error('rails died'); return put(x); };
+  await quiet(() => h.engine.tick());
+  h.store.runs.put = put;
+  const stored = await h.getRun(childId);
+  assert.deepEqual([stored.status, stored.error], ['running', 'step exited 1'], 'the failure of the tool run is saved before it ends');
+  assert.deepEqual(stored.requests.map((q) => [q.to, q.status]), [['caller', 'cancelled']], 'its question is closed in that save');
+  h.restart();
+  const seen: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    await quiet(() => h.engine.tick());
+    seen.push((await h.getRun(caller.id)).history[1] ? h.env(caller.id, 1).WF_CALL_STATE : 'not launched');
+  }
+  assert.deepEqual(seen, ['not launched', 'failed'], 'the caller waits one tick, then continues with the failure');
+});
+
 test('an automatic quota retry stays inside the child and its caller sees only the final result', async () => {
   const h = await harness([echoTool]);
   await h.workflow('tool-echo', 1, { steps: [agent('s1')], outputs: [{ name: 'reply' }] });
