@@ -384,6 +384,37 @@ test('I7-7, R25-F9: the confirmation says a step tries to resume its session onl
   assert.match(shown.textContent ?? '', /has no answer to a quota question\. If its session worked long, Rails asks you how to go on/);
 });
 
+test('R25-F9 I1-3: for a retry whose lookup was sent, the confirmation judges its session by the directory saved with the lookup, where it runs, not the directory the run moved to', async () => {
+  const limit = { kind: 'usage_limit' as const, message: "You've hit your limit", resetAt: reset };
+  const cwd = (dir: string) => ({ vars: { cwd: dir }, artifacts: [] });
+  const sent = (retry: NonNullable<PendingStep['retry']>) => runOf({
+    status: 'failed',
+    error: 'connection reset',
+    current: cwd('/work/next'),
+    history: [
+      rec(0, 'plan', { context: cwd('/work/rails') }),
+      rec(1, 'fan', { from: 0, context: cwd('/work/rails') }),
+      rec(2, 'd', { from: 1, status: 'failed', exitCode: 1, failure: limit, session: 's-d', context: cwd('/work/rails') }),
+    ],
+    resumePoint: {
+      pending: [{ stepId: 'd', from: 1, retry, selection: { kind: 'asking', request: { key: 'r1/3', model: 'fable' }, context: cwd('/work/rails') } }],
+      joins: {},
+      reopen: [],
+    },
+  });
+  const cases = [
+    [{ kind: 'wait', stepIndex: 2 }, '#2 Tone (failed): waits for claude-work, then tries to resume its session'],
+    [{ kind: 'fresh', stepIndex: 2 }, '#2 Tone (failed): a fresh session, or its own session again if its login is the first with room'],
+  ] as const;
+  for (const [retry, line] of cases) {
+    serve({ r1: () => sent(retry) });
+    app = await mountApp('/runs/r1');
+    assert.deepEqual(items(await openResume(), 'Runs again'), [line], `a ${retry.kind} attempt`);
+    app.unmount();
+    app = undefined;
+  }
+});
+
 test('R25-F1: a usage-limit retry whose lookup was sent or refused for now keeps its place, so the confirmation promises no quota question', async () => {
   const limit = { kind: 'usage_limit' as const, message: "You've hit your limit", resetAt: reset };
   const begun = runOf({
