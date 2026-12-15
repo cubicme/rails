@@ -459,7 +459,16 @@ test("a paused agent caller whose child holds and is then cancelled: after Resum
   assert.ok(!prompt.split('\n').includes('# Open calls'), 'no open call is offered');
 });
 
-async function questionWaitsForRetry(h: Awaited<ReturnType<typeof harness>>) {
+async function questionWaitsForRetry(
+  h: Awaited<ReturnType<typeof harness>>,
+  child: { holds?: (childId: string) => Promise<void>; whileAsked?: (callerId: string, childId: string) => Promise<void> } = {},
+) {
+  const {
+    holds = async (childId: string) => {
+      await h.until(childId, h.running(0), 'the child runs');
+      await h.finish(childId, 0, HOLD);
+    },
+  } = child;
   const { id } = await h.start(
     await h.workflow('caller', 3, {
       steps: [{ ...script('s1'), kind: 'split', script: '' }, agent('A'), script('B')],
@@ -471,9 +480,9 @@ async function questionWaitsForRetry(h: Awaited<ReturnType<typeof harness>>) {
   await writeFile(path.join(h.store.stepDir(id, 1), 'last.md'), 'CALL: {"tool": "hold"}');
   await h.executor.finish(h.store.stepDir(id, 1), 0);
   const childId = h.callOf(await h.until(id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
-  await h.until(childId, h.running(0), 'the child runs');
-  await h.finish(childId, 0, HOLD);
+  await holds(childId);
   const call = h.callOf(await h.until(id, h.running(3), 'A continues with the question'));
+  await child.whileAsked?.(id, childId);
   const claude = h.harnesses.get('claude');
   claude.failure = { kind: 'capacity', message: 'at capacity' };
   await h.executor.finish(h.store.stepDir(id, 3), 1);
@@ -517,6 +526,106 @@ test("a question queued for a capacity retry that another step answers: that ste
   assert.equal(retried.history[5].stepId, 'A');
   const result = JSON.parse(h.env(id, 5).WF_CALL_JSON).result;
   assert.deepEqual([h.env(id, 5).WF_CALL_STATE, result.requestId, result.messageArtifact], ['ready', request, '1-hold.result.md']);
+});
+
+const DISK_FULL = 'Deploy failed: the disk is full.';
+
+async function holdAndFailTool(h: Awaited<ReturnType<typeof harness>>) {
+  await h.workflow('tool-hold', 3, {
+    outputs: [{ name: 'url' }],
+    release: 'stop',
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('X'), script('Y')],
+    edges: ['X', 'Y'].map((to) => ({ id: `to${to}`, from: 's1', to, rule: { kind: 'always' } })),
+  });
+}
+
+async function xHolds(h: Awaited<ReturnType<typeof harness>>, childId: string) {
+  const child = await h.until(childId, (r) => r.history.filter((rec) => rec.status === 'running').length === 2, 'X and Y run');
+  assert.deepEqual(child.history.map((r) => r.stepId), ['s1', 'X', 'Y']);
+  await h.finish(childId, 1, HOLD);
+}
+
+async function yFails(h: Awaited<ReturnType<typeof harness>>, callerId: string, childId: string) {
+  await h.finish(childId, 2, DISK_FULL, 1);
+  await h.until(childId, (r) => r.status === 'failed', 'the child fails');
+  await h.until(callerId, (r) => r.calls?.[0]?.status === 'failed', "the call takes the child's end");
+}
+
+async function endWithDiskFull(h: Awaited<ReturnType<typeof harness>>, runId: string, index: number): Promise<string> {
+  const result = JSON.parse(h.env(runId, index).WF_CALL_JSON).result as CallResult;
+  assert.equal(result.state, 'failed');
+  assert.ok(result.messageArtifact, `the end names the tool's final message: ${JSON.stringify(result)}`);
+  assert.equal(await h.artifact(runId, result.messageArtifact), DISK_FULL);
+  return result.messageArtifact;
+}
+
+test("a paused agent caller whose child holds and then fails in another branch: after Resume its prompt gives the failed step's message", async () => {
+  const h = await harness([holdTool]);
+  await holdAndFailTool(h);
+  const { id } = await h.start(await h.workflow('caller', 1, { steps: [agent('s1')] }));
+  await h.until(id, h.running(0), 'the caller runs');
+  await writeFile(path.join(h.store.stepDir(id, 0), 'last.md'), 'CALL: {"tool": "hold"}');
+  await h.executor.finish(h.store.stepDir(id, 0), 0);
+  const childId = h.callOf(await h.until(id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await h.engine.pause(id);
+  await xHolds(h, childId);
+  await h.until(id, (r) => r.calls?.[0]?.status === 'ready' && r.pending.length === 1, 'the caller queues the question');
+  await yFails(h, id, childId);
+  await h.engine.resume(id);
+  await h.until(id, h.running(1), 'the caller continues');
+  const message = await endWithDiskFull(h, id, 1);
+  const prompt = (await readFile(path.join(h.store.stepDir(id, 1), 'prompt.md'), 'utf8')).split('\n');
+  assert.ok(prompt.some((l) => l.startsWith(`Message: artifact ${message} at `)), prompt.join('\n'));
+});
+
+test("a question queued for a capacity retry whose child then fails in another branch: the retry gets the failed step's message", async () => {
+  const h = await harness([holdTool]);
+  await holdAndFailTool(h);
+  const { id, childId } = await questionWaitsForRetry(h, { holds: (childId) => xHolds(h, childId) });
+  await yFails(h, id, childId);
+  h.advance(30_000);
+  const retried = await h.until(id, h.running(4), 'A retries');
+  assert.equal(retried.history[4].stepId, 'A');
+  await endWithDiskFull(h, id, 4);
+});
+
+test("a child that fails in another branch while the asked step runs: that step's capacity retry gets the failed step's message", async () => {
+  const h = await harness([holdTool]);
+  await holdAndFailTool(h);
+  const { id } = await questionWaitsForRetry(h, {
+    holds: (childId) => xHolds(h, childId),
+    whileAsked: async (callerId, childId) => {
+      await yFails(h, callerId, childId);
+      assert.equal((await h.getRun(callerId)).history[3].status, 'running', 'A still runs when the call takes the end');
+    },
+  });
+  h.advance(30_000);
+  const retried = await h.until(id, h.running(4), 'A retries');
+  assert.equal(retried.history[4].stepId, 'A');
+  await endWithDiskFull(h, id, 4);
+});
+
+test("a question that went to the step that answered the call: when the child then fails, its message is filed under that step", async () => {
+  const h = await harness([holdTool]);
+  await holdAndFailTool(h);
+  const { id } = await h.start(await h.workflow('caller'));
+  await h.until(id, h.running(0), 'the caller runs');
+  await h.finish(id, 0, 'CALL: {"tool": "hold"}');
+  const childId = h.callOf(await h.until(id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+  await xHolds(h, childId);
+  const call = h.callOf(await h.until(id, h.running(1), 'the caller continues with the question'));
+  await h.finish(id, 1, 'ANSWER: ' + JSON.stringify({ call: call.id, request: requestOf(call), option: 'stop' }));
+  await h.until(id, (r) => r.calls?.[0]?.status === 'working', 'the caller answers');
+  await h.engine.pause(id);
+  await h.until(childId, h.running(3), 'X continues with the answer');
+  await h.finish(childId, 3, HOLD);
+  await h.until(id, (r) => r.calls?.[0]?.status === 'ready' && r.pending.length === 1, 'the next question waits for the answering step');
+  await yFails(h, id, childId);
+  await h.engine.resume(id);
+  const continued = await h.until(id, h.running(2), 'the answering step continues');
+  assert.equal(continued.history[2].from, 1);
+  const message = await endWithDiskFull(h, id, 2);
+  assert.deepEqual(continued.current.artifacts.find((a) => a.name === message)?.producedBy, { stepIndex: 1, stepName: 's1' });
 });
 
 test('a grouped ASK to the caller reaches it with every question and its options', async () => {
