@@ -452,6 +452,37 @@ test('resuming a failed child before or after delivery gives the caller the orig
   }
 });
 
+test('a delayed caller gets the original failure even when the resumed child replaces its message', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { id } = await h.start(await h.workflow('caller'));
+  await h.until(id, h.running(0), 'the caller runs');
+  await h.finish(id, 0, 'CALL: {"tool":"hold"}');
+  const call = h.callOf(await h.until(id, (r) => !!r.calls?.[0]?.childRunId, 'the child starts'));
+  const child = call.childRunId!;
+  await h.until(child, h.running(0), 'the child runs');
+  const original = 'Startup failed. ' + 'evidence '.repeat(20_000).trim();
+  await h.finish(child, 0, original, 1);
+  const failed = await quiet(() => h.until(child, (r) => r.status === 'failed', 'the child fails'));
+  assert.equal(h.callOf(await h.getRun(id)).status, 'working');
+  const resumed = await h.engine.resume(child, { expectedUpdatedAt: failed.updatedAt });
+  assert.ok(JSON.stringify(resumed.parent).length < 1024, 'the full message stays out of the run record');
+  h.restart();
+  const list = h.store.runs.list.bind(h.store.runs);
+  h.store.runs.list = async () => (await list()).filter((run) => run.id !== id);
+  await h.engine.tick();
+  h.store.runs.list = list;
+  assert.ok(h.running(1)(await h.getRun(child)));
+  const file = path.join(h.env(child, 1).WF_ARTIFACTS_DIR, failed.history[0].messageArtifact!);
+  await writeFile(file, 'Replaced by the resumed script.');
+  const caller = await h.until(id, h.running(1), 'the caller reads the original failure');
+  const result = h.callOf(caller).result!;
+  assert.equal(result.state, 'failed');
+  const text = await h.artifact(id, result.messageArtifact!);
+  assert.equal(text.slice(0, 15), 'Startup failed.');
+  assert.equal(text, original);
+});
+
 test('a tool input and output named __proto__ pass like any other: the child gets the value the caller gave, and the caller gets it back', async () => {
   const h = await harness([{ name: 'paint', workflowId: 'tool-paint', fixed: {} }]);
   await h.workflow('tool-paint', 1, { variables: [{ name: '__proto__', type: 'string', default: 'red' }], outputs: [{ name: '__proto__' }] });
