@@ -248,9 +248,11 @@ What it does depends on how long the session worked, over all its attempts in th
 
 A fresh or Wait attempt may find no runner yet. When the broker says when to try again (`retryAt`), the
 attempt waits in place. A step with an error edge does not wait unless you chose Wait: it takes the edge (see
-[When the broker has no runner](#when-the-broker-has-no-runner)). It writes no record and does not count toward `maxStepsPerRun`. The run page shows
-each wait with its step, the broker's reason and the local time. When no reset time is known, the time is
-marked as an estimate. Pause holds every wait. Cancel clears them. The history record of each new attempt
+[When the broker has no runner](#when-the-broker-has-no-runner)). It writes no record and does not count toward
+`maxStepsPerRun`. The run page shows each wait with its step, the broker's reason and the local time. It says
+"when the login resets" only when the time is the reset the provider gave for the source's login. It marks the
+check 5 minutes after a limit with no reset time as an estimate. Any other time the broker named makes no claim.
+Pause holds every wait. Cancel clears them. The history record of each new attempt
 shows the login, the model and the broker's reason. The reason of a fallback starts with `fallback to <model>:`.
 
 ### Resume a failed run
@@ -263,7 +265,9 @@ finished:
 - The inputs that had arrived at a join that had not fired.
 - The questions the failure closed.
 
-Press **Resume** on the run's page to see this list: each step by number and name, and each question. Nothing
+Press **Resume** on the run's page to see this list: each step by number and name, and each question. For an agent
+that waits for its login, the list says whether it resumes its session or starts a fresh one there: it resumes only
+when the step saved a session token and its directory has not moved, as the server checks. Nothing
 is sent until you press **Resume run**. **Not now** closes the list. Resume then restores the point in the
 same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A step that
 stopped on a usage limit, and whose quota question was never answered, follows [Usage limits](#usage-limits)
@@ -279,7 +283,10 @@ and not to repeat completed actions. Rails cannot make an effect happen only onc
 Resume is disabled, and the page says why, in these cases:
 
 - The failure was saved as not safe to resume: the run's session could not be killed, a question was declined,
-  the error came from outside a step, a join could not fire, or the run used all `maxStepsPerRun` steps.
+  an error came while Rails applied a step's result, the broker gave a runner that does not fit or never starts,
+  a join could not fire, or the run used all `maxStepsPerRun` steps. An error before a step starts (the broker
+  cannot be reached, its answer is lost, the working directory is missing) keeps a recovery point, also when it
+  comes right after Resume or at the end of a wait you chose. Resume then starts that step again.
 - The run still has live work, or the owner chose Stop on a quota question.
 - The run failed before Rails saved recovery points, and its history is not simple enough. For such a run,
   Resume runs its last step again only when that step is a failed agent or script step, and every other step
@@ -526,7 +533,8 @@ once, as before, and the run does not wait for days. It is never retried as a ca
 Saving a workflow and starting a run answer 503 `broker unavailable: ...` when the workflow has an agent
 step or a model or effort variable. A workflow of script steps with string variables never asks the
 broker, so it saves, starts and runs. In a running run, an agent step that is due fails the run when the
-broker cannot be reached; script steps keep running.
+broker cannot be reached; script steps keep running. The failed run keeps a recovery point, so **Resume** starts
+that step again once the broker is back (see [Resume a failed run](#resume-a-failed-run)).
 
 ### Token usage and the run page
 
