@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
+import { createBrokerClient } from '../../server/brokerClient';
 import type { AssignmentRecord, AttemptReport, Runner } from '../../shared/broker';
 import { createBroker } from '../application/broker';
 import type { AssignmentStore } from '../application/ports';
@@ -393,3 +394,17 @@ describe('the broker on a sqlite file', () => {
     assert.match(refused.kind === 'none' ? refused.reason : '', /fallback to gpt-6-astra/);
   });
 });
+
+const STORES: [string, () => AssignmentStore][] = [['memory', () => new MemoryAssignmentStore()], ['sqlite', () => createAssignmentStore(':memory:')]];
+for (const [name, open] of STORES) {
+  test(`R25-F6, ${name} store: a refusal stored with the provider's spelling of its reset time is replayed in UTC, and the server accepts it`, async () => {
+    const reason = 'no account can run opus on pinned account claude-work now';
+    const request = { key: 'run-1/3', model: 'opus', pin: { harness: 'claude', account: 'claude-work' } };
+    const store = open();
+    await store.add({ key: request.key, request, requestedAt: TEST_NOW, assignment: { kind: 'none', reason, retryAt: '2026-11-02T10:10:00.246246+00:00' } });
+    const broker = createBroker({ config: testConfig(), usage: new FakeUsageReader(), assignments: store, clock: new FixedClock(), ids: new SequenceIds() });
+    const client = createBrokerClient('http://broker.test', { fetch: (async () => Response.json(await broker.requestRunner(request))) as typeof fetch });
+
+    assert.deepEqual(await client.requestRunner(request), { kind: 'none', reason, retryAt: '2026-11-02T10:10:00.246Z' });
+  });
+}
