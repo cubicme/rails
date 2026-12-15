@@ -492,13 +492,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   async function finishLate(run: Run, point: ResumePoint): Promise<void> {
     const late: StepRecord[] = [];
-    for (const rec of running(run)) if ((await executor.stepExit(store.stepDir(run.id, rec.index))) === 0) late.push(rec);
+    for (const rec of running(run)) {
+      const exit = await executor.stepExit(store.stepDir(run.id, rec.index));
+      if (exit === undefined) continue;
+      // A nonzero exit alone may be the kill. Only a provider refusal proves the login is spent.
+      const limit = await unclassifiedLimit(run, rec, exit);
+      if (exit !== 0 && !limit) continue;
+      await finishStep(run, rec, exit, false, limit);
+      late.push(rec);
+    }
     if (late.length === 0) return;
     const queued = run.pending.length;
-    for (const rec of late) {
-      await finishStep(run, rec, 0, false);
-      await afterStep(run, rec);
-    }
+    for (const rec of late) await afterStep(run, rec);
     const again = fatal.get(run)?.sources ?? [];
     fatal.delete(run);
     const done = new Set(late.filter((rec) => !again.includes(rec)).map((rec) => rec.index));
@@ -572,7 +577,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- step completion -------------------------------------------------------
 
-  async function finishStep(run: Run, rec: StepRecord, exitCode: number, lostSession: boolean): Promise<void> {
+  async function finishStep(run: Run, rec: StepRecord, exitCode: number, lostSession: boolean, knownFailure?: StepRecord['failure']): Promise<void> {
     // Where the step ran: a relative cwd it reports resolves against it.
     const stepCwd = attemptCwd(rec);
     const inv: AgentInvocation = { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: stepCwd };
@@ -601,7 +606,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
     if (adapter !== undefined && exitCode !== 0 && !lostSession) {
       try {
-        const failure = await adapter.readFailure?.(inv);
+        const failure = knownFailure ?? await adapter.readFailure?.(inv);
         if (failure) {
           rec.failure = failure;
           errors.push(failure.message);
@@ -1512,8 +1517,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return run;
   }
 
-  async function unclassifiedLimit(run: Run, rec: StepRecord): Promise<StepRecord['failure']> {
-    if (rec.failure !== undefined || rec.exitCode === undefined || rec.exitCode === 0 || rec.exitCode === LOST_SESSION_EXIT_CODE) return undefined;
+  async function unclassifiedLimit(run: Run, rec: StepRecord, exit = rec.exitCode): Promise<StepRecord['failure']> {
+    if (rec.failure !== undefined || exit === undefined || exit === 0 || exit === LOST_SESSION_EXIT_CODE) return undefined;
     try {
       const failure = await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
       return failure?.kind === 'usage_limit' ? failure : undefined;

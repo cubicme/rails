@@ -6857,3 +6857,73 @@ test('a capacity retry that started a fresh session while its tool could not be 
   assert.equal(call.status, 'working');
   assert.deepEqual(call.children, [{ target: 'production' }]);
 });
+
+describe('failure cleanup with a live sibling', () => {
+  const start = Date.parse('2026-12-15T09:00:00.000Z');
+
+  async function failOne(workedMs = 0) {
+    let now = start;
+    const h = await harness({ now: () => now });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('a', 'exit 1'), agentStep('b'), agentStep('rollback')],
+      [edge('split', 'a'), edge('split', 'b'), edge('b', 'rollback', onError)],
+    );
+    const { id } = await h.start(wf);
+    await h.engine.tick();
+    now += workedMs;
+    await h.finishAt(id, 1, 1, 'A failed.');
+    return { h, id };
+  }
+
+  async function lateExit(workedMs: number, limited: boolean, restart: boolean) {
+    const { h, id } = await failOne(workedMs);
+    h.claude.readFailure = createHarnessAdapters().get('claude').readFailure!;
+    const held = holdKill(h);
+    const tick = quiet(() => h.engine.tick());
+    await held.entered;
+    const saved = await h.getRun(id);
+    if (limited) {
+      const resetsAt = start / 1000 + 3600;
+      await writeFile(path.join(h.store.stepDir(id, 2), 'log.txt'), claudeLog('b-session', { limit: { resetsAt } }));
+    }
+    await h.finishAt(id, 2, 1, 'VARS: {"leak":"yes"}');
+    held.release();
+    await tick;
+    const engine = createEngine(h.deps);
+    if (restart) {
+      h.store.runs.items.set(id, saved);
+      h.executor.sessions.add(id);
+      h.broker.reports.length = 0;
+      await quiet(() => engine.tick());
+    }
+    const failed = await h.getRun(id);
+    const resumed = await engine.resume(id, { expectedUpdatedAt: failed.updatedAt });
+    await quiet(() => engine.tick());
+    return { h, failed, resumed, next: await h.getRun(id) };
+  }
+
+  for (const restart of [false, true]) {
+    test(`a late quota refusal after long work asks before retrying${restart ? ' after a restart' : ''}`, async () => {
+      const { h, failed, resumed, next } = await lateExit(20 * 60_000, true, restart);
+      const late = failed.history[2];
+      assert.deepEqual([failed.error, failed.failedStep, late.exitCode, late.failure?.kind], ['step exited 1', 1, 1, 'usage_limit']);
+      assert.equal(failed.current.vars.leak, undefined);
+      assert.deepEqual(h.broker.reports.map(({ report }) => [report.status, report.failure?.kind]), [['failed', 'usage_limit']]);
+      assert.deepEqual(resumed.requests.filter((q) => q.status === 'open').map((q) => [q.stepIndex, q.purpose]), [[2, 'quota']]);
+      assert.deepEqual(next.history.slice(3).map((r) => r.stepId), ['a']);
+    });
+  }
+
+  test('a short late quota refusal keeps the spent login blocked', async () => {
+    const { h, next } = await lateExit(60_000, true, false);
+    assert.deepEqual(h.broker.requests.at(-1)?.blocked, [{ account: 'claude-work', until: new Date(start + 3_600_000).toISOString() }]);
+    assert.equal(next.history.find((r) => r.index > 2 && r.stepId === 'b')?.runner?.account, 'claude-personal');
+  });
+
+  test('an unclassified late nonzero exit stays stopped and cannot take the error edge', async () => {
+    const { h, failed, next } = await lateExit(20 * 60_000, false, true);
+    assert.equal(failed.history[2].exitCode, undefined);
+    assert.deepEqual(h.broker.reports.map(({ report }) => report.status), ['cancelled']);
+    assert.deepEqual(next.history.slice(3).map((r) => r.stepId), ['a', 'b']);
+  });
+});
