@@ -6091,6 +6091,20 @@ describe('engine resume after a failure (unit 4)', () => {
     await h.engine.resume(run.id, { expectedUpdatedAt: again.updatedAt });
   });
 
+  test('R25-F2: a Resume that names no version, from a page drawn before the run failed, is refused and changes nothing', async () => {
+    const h = await clocked();
+    const run = await h.start(await h.addWorkflow([scriptStep('a', 'send-message')], []));
+    await h.engine.tick();
+    await h.engine.pause(run.id);
+    await h.finishAt(run.id, 0, 1, 'Sent, then broke.');
+    await quiet(() => h.engine.tick());
+    const failed = await h.getRun(run.id);
+    assert.deepEqual([failed.status, failed.error], ['failed', 'step exited 1']);
+    await rejectsWithStatus(h.engine.resume(run.id), 409);
+    assert.deepEqual(await h.getRun(run.id), failed, 'the refusal changes nothing');
+    assert.equal(h.executor.steps.length, 1, 'the script does not run again');
+  });
+
   test('I7-1, F1.C, F2.C: an error before a step starts keeps the pending work, with its saved lookup, also when Resume meets it again', async () => {
     const down = () => new Error('broker: request for runner failed: fetch failed (ECONNREFUSED)');
     let h = await clocked();

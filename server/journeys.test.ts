@@ -1526,7 +1526,10 @@ test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; 
     assert.equal(await readFile(file, 'utf8'), bytes, `${run.id}: GET and ticks leave the file as it was`);
   }
 
-  const resumed = await h.call<Run>('POST', `/runs/${review.run.id}/resume`);
+  const bare = await h.call('POST', `/runs/${review.run.id}/resume`);
+  assert.equal(bare.status, 409, `R25-F2: a Resume that names no version is refused: ${bare.text}`);
+  assert.equal(await readFile(review.file, 'utf8'), review.bytes, 'R25-F2: the refusal leaves the file as it was');
+  const resumed = await h.call<Run>('POST', `/runs/${review.run.id}/resume`, { expectedUpdatedAt: review.run.updatedAt });
   assert.equal(resumed.status, 200, resumed.text);
   let r = await h.getRun(review.run.id);
   assert.deepEqual([r.status, r.error, r.resumePoint, r.history.length], ['running', undefined, undefined, 8]);
@@ -1538,7 +1541,7 @@ test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; 
   assert.deepEqual([r.history[8].retry, r.history[8].runner?.model, r.history[8].runner?.account], [{ kind: 'fresh', of: 7, resumed: false }, 'opus', 'claude-personal']);
   assert.doesNotMatch(h.launch(review.run.id, 8).command, /--resume/);
 
-  const asked = await h.call<Run>('POST', `/runs/${settle.run.id}/resume`);
+  const asked = await h.call<Run>('POST', `/runs/${settle.run.id}/resume`, { expectedUpdatedAt: settle.run.updatedAt });
   assert.equal(asked.status, 200, asked.text);
   r = await h.getRun(settle.run.id);
   assert.deepEqual([r.status, r.pending, r.requests.length], ['waiting', [], 1]);
