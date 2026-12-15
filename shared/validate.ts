@@ -105,8 +105,6 @@ export function validateContextInput(input: ContextInput): string[] {
   return problems;
 }
 
-const CATALOG_FREE_TYPES = new Set(['string', 'enum', 'boolean']);
-
 export function toolProblems(tools: readonly Tool[], workflows: readonly Pick<Workflow, 'id' | 'name' | 'variables'>[]): string[] {
   const problems: string[] = [];
   const firstByKey = new Map<string, string>();
@@ -135,7 +133,7 @@ export function toolProblems(tools: readonly Tool[], workflows: readonly Pick<Wo
         problems.push(`${label} fixes "${name}", which workflow "${workflow.name}" does not declare.`);
         continue;
       }
-      if (!CATALOG_FREE_TYPES.has(def.type)) continue;
+      if (def.type === 'model') continue;
       const problem = variableValueProblem(def, value, { models: [], harnesses: [], accounts: [] });
       if (problem) problems.push(`${label}: ${problem}`);
     }
