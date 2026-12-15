@@ -6170,6 +6170,26 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.equal(h.executor.steps.length, 1, 'the script does not run again');
   });
 
+  test('R25-F4: one rejected write, at either write of the failure, keeps the recovery point, the failed step and the cause', async () => {
+    for (const rejected of [1, 2]) {
+      const h = await clocked();
+      const run = await h.start(await h.addWorkflow([scriptStep('a', 'exit 1'), scriptStep('b', 'true')], [edge('a', 'b')]));
+      await h.engine.tick();
+      await h.finishAt(run.id, 0, 1, 'boom');
+      const put = h.store.runs.put.bind(h.store.runs);
+      let puts = 0;
+      h.store.runs.put = async (x: Run) => {
+        if (++puts === rejected) throw new Error('disk full');
+        return put(x);
+      };
+      await quiet(() => h.engine.tick());
+      h.store.runs.put = put;
+      const r = await h.getRun(run.id);
+      assert.deepEqual([r.status, r.error, r.failedStep], ['failed', 'step exited 1', 0], `write ${rejected} rejected`);
+      assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', retry: freshOf(0) }], `write ${rejected} rejected`);
+    }
+  });
+
   test('I7-1, F1.C, F2.C: an error before a step starts keeps the pending work, with its saved lookup, also when Resume meets it again', async () => {
     const down = () => new Error('broker: request for runner failed: fetch failed (ECONNREFUSED)');
     let h = await clocked();
