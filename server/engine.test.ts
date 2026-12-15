@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -4688,7 +4688,8 @@ describe('engine quota questions (unit 3)', () => {
       ...(opts.tokens ? { tokens: opts.tokens } : {}),
     });
     await writeFile(path.join(h.store.stepDir(runId, index), 'log.txt'), log);
-    await h.finishAt(runId, index, opts.limit ? 1 : 0, opts.output);
+    const dir = await h.finishAt(runId, index, opts.limit ? 1 : 0, opts.output);
+    await utimes(path.join(dir, 'exit'), new Date(h.now()), new Date(h.now()));
     if (opts.tick !== false) await h.engine.tick();
   }
 
@@ -4890,7 +4891,7 @@ describe('engine quota questions (unit 3)', () => {
     assert.equal(r.history.length, 1);
     assert.deepEqual(r.history[0].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: RESET });
     assert.equal(r.requests.length, 1);
-    assert.match(quotaOf(r)[0].title, /^Review used 34 minutes /, 'the record counts once, to the time it was read');
+    assert.match(quotaOf(r)[0].title, /^Review used 33 minutes /, 'downtime after the exit adds no work');
 
     const lookups = h.broker.requests.length;
     const again = createEngine(h.deps);
@@ -4898,6 +4899,20 @@ describe('engine quota questions (unit 3)', () => {
     await again.tick();
     r = await h.getRun(run.id);
     assert.deepEqual([r.requests.length, r.history.length, r.pending, h.broker.requests.length], [1, 1, [], lookups]);
+  });
+
+  test('downtime past the quota threshold cannot change a two-minute refusal to a long session', async () => {
+    const h = await askHarness();
+    const run = await h.start(await h.addWorkflow([agentStep('review')], []));
+    await h.engine.tick();
+    await end(h, run.id, 0, { ms: 2 * MIN, session: 'short', limit: true, tick: false });
+    const stopped = h.iso();
+    h.advance(13 * MIN);
+    await createEngine(h.deps).tick();
+    const saved = await h.getRun(run.id);
+    assert.equal(saved.history[0].finishedAt, stopped);
+    assert.equal(quotaOf(saved).length, 0);
+    assert.equal(saved.history[1]?.runner?.account, 'claude-personal');
   });
 
   test('Q2.W, Q3.W, Q4.D: ticks that overlap classify one exit once and count its tokens once', async () => {
