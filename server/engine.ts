@@ -426,18 +426,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     releaseCalls(run, nowIso());
   }
 
-  /**
-   * Stops what still runs: kills the run's session (a failure is returned, not thrown), marks every
-   * running record failed with `error` and reports it to the broker as cancelled, and cancels every
-   * open request. Returns how many records it stopped and the kill error, if any.
-   */
-  async function stopRun(run: Run, error: string): Promise<{ stopped: number; killError?: string }> {
+  async function stopRun(run: Run, error: string, onKilled?: () => Promise<void>): Promise<{ stopped: number; killError?: string }> {
     let killError: string | undefined;
     try {
       await executor.killSession(run.id);
     } catch (err) {
       killError = `could not kill the run's session: ${errorText(err)}`;
     }
+    if (killError === undefined) await onKilled?.();
     const live = running(run);
     for (const rec of live) {
       rec.status = 'failed';
@@ -449,23 +445,52 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return { stopped: live.length, ...(killError ? { killError } : {}) };
   }
 
-  /**
-   * Fails the run at once, as cancel does with another reason: the session is killed, every running
-   * record fails with `run failed: <reason>`, every open request is cancelled, pending entries and
-   * join arrivals are dropped. `point` is what Resume may restore (pointOf, taken before this cleanup);
-   * without one, or when the session could not be killed, the run saves null: it is not resumable.
-   * One log line says why, how many running records were marked failed and, when the session could not
-   * be killed, that their processes may still run.
-   */
   async function failRun(run: Run, reason: string, { point, cause }: { point?: ResumePoint; cause?: StepRecord } = {}): Promise<void> {
     fatal.delete(run);
-    const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
-    run.resumePoint = point !== undefined && killError === undefined ? point : null;
+    if (!failing(run)) {
+      run.resumePoint = point ?? null;
+      run.error = reason;
+      run.failedStep = cause?.index ?? null;
+    }
+    cancelOpenRequests(run);
+    await save(run);
+    await finishFailure(run);
+  }
+
+  function failing(run: Run): boolean {
+    return run.resumePoint !== undefined && !TERMINAL.has(run.status);
+  }
+
+  async function finishFailure(run: Run): Promise<boolean> {
+    if (!failing(run)) return false;
+    const reason = run.error ?? 'no reason was saved';
+    const point = run.resumePoint;
+    const { stopped, killError } = await stopRun(run, `run failed: ${reason}`, async () => {
+      if (point) await finishLate(run, point);
+    });
+    if (killError !== undefined) run.resumePoint = null;
     endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
-    run.failedStep = cause?.index ?? null;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
+    return true;
+  }
+
+  async function finishLate(run: Run, point: ResumePoint): Promise<void> {
+    const late: StepRecord[] = [];
+    for (const rec of running(run)) if ((await executor.stepExit(store.stepDir(run.id, rec.index))) === 0) late.push(rec);
+    if (late.length === 0) return;
+    const queued = run.pending.length;
+    for (const rec of late) {
+      await finishStep(run, rec, 0, false);
+      await afterStep(run, rec);
+    }
+    const again = fatal.get(run)?.sources ?? [];
+    fatal.delete(run);
+    const done = new Set(late.filter((rec) => !again.includes(rec)).map((rec) => rec.index));
+    point.pending = [...point.pending.filter((e) => !(e.retry !== undefined && done.has(e.retry.stepIndex))), ...structuredClone(run.pending.slice(queued))];
+    point.joins = structuredClone(run.joins);
+    point.reopen.push(...run.requests.filter((request) => request.status === 'open').map((request) => request.id));
   }
 
   /** The record as the prompt's previous step names it; undefined when it has no message. */
@@ -1226,6 +1251,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function ticks(run: Run): boolean {
+    if (failing(run)) return true;
     if (run.status === 'running' || run.status === 'paused') return true;
     return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
   }
@@ -1235,6 +1261,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!run || !ticks(run)) return;
     announcedUpTo.set(run, run.requests.length);
     try {
+      if (await finishFailure(run)) {
+        await save(run);
+        return;
+      }
       if (await finishStop(run)) return;
       if (await advance(run)) await save(run);
     } catch (err) {
@@ -1389,6 +1419,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function pause(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      if (await finishFailure(run)) await save(run);
       await finishStop(run);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot pause a waiting run: answer the open request');
       if (run.status !== 'running') throw new EngineError(409, `cannot pause a ${run.status} run`);
@@ -1403,6 +1434,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function resume(runId: string, opts: { expectedUpdatedAt?: string } = {}): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      if (await finishFailure(run)) await save(run);
       if (opts.expectedUpdatedAt !== undefined && opts.expectedUpdatedAt !== run.updatedAt) {
         throw new EngineError(409, `run ${runId} changed since the version you saw (${opts.expectedUpdatedAt}, now ${run.updatedAt}): look at it again`);
       }
@@ -1477,6 +1509,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function cancel(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
+      if (await finishFailure(run)) await save(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
       await cancelRun(run);
       return run;

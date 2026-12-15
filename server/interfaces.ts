@@ -297,8 +297,9 @@ export interface RunService {
    */
   requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
   /**
-   * One pass over all runs with status running or paused, waiting child runs, and waiting runs with a
-   * ready call (its child may have ended). Per run, in four stages:
+   * One pass over all runs with status running or paused, waiting child runs, waiting runs with a
+   * ready call (its child may have ended), and runs with a saved failure (see failRun), which it only
+   * finishes. Per run, in four stages:
    *
    *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),
    *     in history order; the session is asked at most once per run per tick. Finishing:
@@ -463,14 +464,29 @@ export interface RunService {
    *     still waits for an incoming edge that never arrived.
    *
    *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
-   *     a decline, a stuck join, an error thrown in the tick): kill the session, as cancel does;
-   *     mark every running record failed with 'run failed: <reason>' and report it to the broker as
-   *     cancelled; cancel every open request; clear pending and joins; status failed, error
-   *     <reason>; failedStep = the index of the record whose end failed the run (a transition's fail,
-   *     a step that could not start), null otherwise; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
+   *     a decline, a stuck join, an error thrown in the tick), in this order:
+   *     1. Decide and save. error <reason>; failedStep = the index of the record whose end failed the
+   *        run (a transition's fail, a step that could not start), null otherwise; resumePoint = what
+   *        Resume may restore, or null; cancel every open request; save with the status unchanged. A run
+   *        that holds a saved failure (not ended, resumePoint set) keeps it: a second failure in the
+   *        same pass does not replace the first.
+   *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its
+   *        work: it is applied as stage 1 applies it, and the saved point queues what follows it in
+   *        place of a fresh attempt of it.
+   *     3. Mark every record that still runs failed with 'run failed: <reason>' (never exit 137) and
+   *        report it to the broker as cancelled; cancel every open request.
+   *     4. End: clear pending and joins, status failed. When the session could not be killed,
+   *        resumePoint is null and the error is '<reason> (<kill error>)'. Log one line '[engine] run
+   *        <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their
+   *        processes may still run]'.
+   *     Steps 2 to 4 read only the stored run, so a restart after step 1 ends the same way. A run with
+   *     a saved failure is finished before any tick, pause, resume or cancel acts on it; pause and
+   *     cancel then answer 409 for the failed run, and resume answers 409 because the run changed since
+   *     the version it was given. Its questions are closed, so answer and decline answer 409.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
-   * not stop the pass: catch per run, mark it failed with the error text.
+   * not stop the pass: catch per run, mark it failed with the error text. A run the pass already
+   * failed keeps that failure, and is only saved again.
    */
   tick(): Promise<void>;
   /** Tail of the raw log file for a step. */

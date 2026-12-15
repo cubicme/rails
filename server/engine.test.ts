@@ -2322,6 +2322,8 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.equal(r.status, 'failed');
     Object.assign(r, { status: 'running', pending: [restartEntry(r.history[0], 'fresh')] });
     delete r.error;
+    delete r.failedStep;
+    delete r.resumePoint;
     await h.store.runs.put(r);
     await h.engine.tick();
     const again = (await h.getRun(run.id)).history[1];

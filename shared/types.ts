@@ -524,6 +524,9 @@ export interface Run {
    * Set when the run fails. A point: what Resume restores. null: the failure is not safe to resume (a
    * session that could not be killed, a decline, an error while a step's result was applied, a runner
    * the broker gave that cannot start, a stuck join, the step limit).
+   * Set on a run that has not ended: the failure is decided and saved, with `error` and `failedStep`,
+   * and its cleanup (kill the session, stop what still runs, end the run) is not finished. The next
+   * tick, pause, resume or cancel finishes it.
    * Absent on a run that failed before points were saved: Resume then checks its last step alone.
    * Resume consumes it.
    */
@@ -531,7 +534,8 @@ export interface Run {
   /**
    * Index in history of the record whose end failed the run. Null when no record's end failed it: a
    * dispatch error, a broker refusal, the step limit, a decline, a stuck join. Absent when the run did not
-   * fail, or failed before this field was kept.
+   * fail, or failed before this field was kept. Set with `resumePoint`, also on a run whose failure is
+   * saved and not yet finished.
    */
   failedStep?: number | null;
   createdAt: string;
