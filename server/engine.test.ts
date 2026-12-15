@@ -2813,6 +2813,37 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.doesNotMatch(h.executor.launched(run.id, 2)?.command ?? '', /--resume/);
   });
 
+  test('I7-4: a long session whose retry the step limit stopped asks the quota question on Resume once the limit is raised; an answered Switch now is not asked again', async () => {
+    let h = await quotaHarness({ maxStepsPerRun: 1, quotaAskAfterMs: 0 });
+    let run = await h.start(await h.addWorkflow([agentStep('review')], []));
+    await h.engine.tick();
+    h.claude.session = 'review-session';
+    await quiet(() => failUsage(h, run.id, 0, { resetAt: h.at(3_600_000) }));
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.requests.length, r.resumePoint?.pending], ['failed', 0, [{ stepId: 'review', retry: { kind: 'fresh', stepIndex: 0 } }]]);
+    assert.match(r.error ?? '', /Retry stopped: step limit reached\.$/);
+    h.config.maxStepsPerRun = 2;
+    r = await h.engine.resume(run.id);
+    assert.deepEqual([r.status, r.pending, r.requests.map((q) => [q.purpose, q.status, q.stepIndex])], ['waiting', [], [['quota', 'open', 0]]]);
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).history.length, 1, 'nothing runs before the answer');
+    await h.engine.answer(r.requests[0].id, { option: 'Wait', text: '' });
+    assert.deepEqual((await h.getRun(run.id)).pending.map((p) => p.retry), [{ kind: 'wait', stepIndex: 0 }]);
+
+    h = await quotaHarness({ quotaAskAfterMs: 0 });
+    run = await h.start(await h.addWorkflow([gateway('split', 'split'), agentStep('a'), agentStep('b')], [edge('split', 'a'), edge('split', 'b')], 'split'));
+    await h.engine.tick();
+    await quiet(() => failUsage(h, run.id, 1, { resetAt: h.at(3_600_000) }));
+    await h.engine.pause(run.id);
+    await h.engine.answer((await h.getRun(run.id)).requests[0].id, { option: 'Switch now', text: '' });
+    await h.finishAt(run.id, 2, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint?.pending.map((p) => p.retry)], ['failed', [{ kind: 'fresh', stepIndex: 2 }, { kind: 'fresh', stepIndex: 1 }]]);
+    r = await h.engine.resume(run.id);
+    assert.deepEqual([r.status, r.pending.length, r.requests.filter((q) => q.status === 'open')], ['running', 2, []], 'the Switch now answer stands');
+  });
+
   test('I7-1: a Wait the owner chose survives a broker that is down at the reset; Resume resumes the session on the same login', async () => {
     const h = await quotaHarness();
     const run = await h.start(await h.addWorkflow([agentStep('settle', { model: 'fable' })], []));

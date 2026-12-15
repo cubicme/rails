@@ -1226,19 +1226,21 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
     if (await executor.isSessionAlive(run.id)) throw refuse('its session is still alive, so a step may still run');
-    let { pending } = plan;
-    let question: Ask | undefined;
     const tail = run.history.at(-1)!;
     const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
-    if (limit) {
-      tail.failure = limit;
-      const next = planRetry(run, tail, config, now());
-      if (next.kind === 'ask') [pending, question] = [[], quotaAsk(tail, next.workedMs)];
-      else if (next.kind === 'queue') pending = [next.entry];
-    }
+    if (limit) tail.failure = limit;
+    const questions: [StepRecord, Ask][] = [];
+    const pending = plan.pending.filter((entry) => {
+      const source = unansweredLimit(run, entry);
+      if (!source) return true;
+      const next = planRetry(run, source, config, now());
+      if (next.kind !== 'ask') return true;
+      questions.push([source, quotaAsk(source, next.workedMs)]);
+      return false;
+    });
     const before = run.requests.length;
     for (const id of plan.reopen) await reissue(run, id);
-    if (question) await raise(run, tail, question, 'quota');
+    for (const [source, question] of questions) await raise(run, source, question, 'quota');
     run.pending = pending;
     run.joins = plan.joins;
     run.pauseRequested = false;
@@ -1248,6 +1250,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await save(run);
     for (const request of run.requests.slice(before)) announce(run, request);
     return run;
+  }
+
+  /** The usage-limit source of a fresh `entry` when no answered quota question chose that attempt. */
+  function unansweredLimit(run: Run, entry: PendingStep): StepRecord | undefined {
+    const { retry } = entry;
+    if (retry === undefined || isCapacityRetry(retry) || retry.kind !== 'fresh') return undefined;
+    const source: StepRecord | undefined = run.history[retry.stepIndex];
+    if (source?.failure?.kind !== 'usage_limit') return undefined;
+    const chosen = run.requests.some((r) => r.purpose === 'quota' && r.stepIndex === source.index && r.status === 'answered');
+    return chosen ? undefined : source;
   }
 
   async function unclassifiedLimit(run: Run, rec: StepRecord): Promise<StepRecord['failure']> {

@@ -265,7 +265,10 @@ finished:
 
 Press **Resume** on the run's page to see this list: each step by number and name, and each question. Nothing
 is sent until you press **Resume run**. **Not now** closes the list. Resume then restores the point in the
-same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A join
+same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A step that
+stopped on a usage limit, and whose quota question was never answered, follows [Usage limits](#usage-limits)
+again: when its session worked long enough, Resume asks the quota question instead. This happens, for example,
+when `maxStepsPerRun` stopped its retry and you raised it. A join
 keeps its inputs and fires once the rest arrive. Each closed question is asked again under a new ID. The old
 ID answers 409.
 
