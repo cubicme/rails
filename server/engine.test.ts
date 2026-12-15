@@ -2330,7 +2330,9 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.deepEqual([again.stepId, again.status, again.retry], ['a', 'running', { kind: 'fresh', of: 0, resumed: false }]);
     assert.equal(again.runner?.account, r.history[0].runner?.account, 'the same login, with nothing blocked');
     assert.equal(h.claude.resumes.length, 0, 'a fresh attempt never resumes, even on the same login');
-    assert.match(await h.promptOf(run.id, 1), /The previous attempt \(step 0\) did not finish\./);
+    const prompt = await h.promptOf(run.id, 1);
+    assert.match(prompt, /The previous attempt \(step 0\) succeeded but no edge matched its outcome\./);
+    assert.doesNotMatch(prompt, /did not finish/);
   });
 
   test("a fresh attempt of a continuation also blocks what its asking attempt's chain ran out on, and keeps that chain's model", async () => {
