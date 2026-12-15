@@ -161,6 +161,8 @@ async function save(completion) {
       await replaceFile(at(FILES.completion), JSON.stringify(completion));
       break;
     } catch (err) {
+      // Deleted, not just moved: nobody can ever read the result.
+      if (codeOf(err) === 'ENOENT' && !existsSync(dir) && fstatSync(own).nlink === 0) break;
       waiting.save = `This step ended (${completion.kind === 'exited' ? `exit ${completion.code}` : completion.why}), but its result cannot be saved in ${dir}: ${codeOf(err) ?? messageOf(err)}. Rails tries again every second. Keep this window open.`;
       tellWhatIsMissing();
     }

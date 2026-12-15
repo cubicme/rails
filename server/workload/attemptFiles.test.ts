@@ -575,6 +575,25 @@ test('the work of a suspended supervisor can be stopped, and the result is still
   assert.deepEqual(facts(await settled(a)), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true });
 });
 
+test('a supervisor whose directory was deleted ends with its work, but waits for one that was only moved', async () => {
+  for (const deleted of [false, true]) {
+    const a = await attempt('echo $$ >> "$D/starts"; while [ -e "$D/run.sh" ]; do sleep .05; done; exit 5');
+    const p = a.launch();
+    await a.started();
+    const away = `${a.dir}.away`;
+    renameSync(a.dir, away);
+    await until(() => p.output().includes('cannot be saved'), 'the notice in the window');
+    if (deleted) rmSync(away, { recursive: true });
+    else {
+      await sleep(1200);
+      assert.equal(alive(p.pid), true);
+      renameSync(away, a.dir);
+    }
+    assert.equal(await p.done, 5);
+    if (!deleted) assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 5, stopped: false });
+  }
+});
+
 /** Makes file operations of this process fail for as long as `run` takes. */
 async function withFaults(faults: Partial<typeof fsp>, run: () => Promise<void>) {
   const kept = Object.fromEntries(Object.keys(faults).map((k) => [k, fsp[k as keyof typeof fsp]]));
