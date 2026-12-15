@@ -43,7 +43,7 @@ async function fakeTmux(dir: string): Promise<{ bin: string; calls: () => Promis
       `echo --- >> ${state}/calls`,
       'if [ "$1" = -L ]; then shift 2; fi',
       'case "$1" in',
-      `  has-session) [ -e ${state}/alive ] ;;`,
+      `  has-session) [ -e ${state}/alive ] || { echo "can't find session: $3" >&2; exit 1; } ;;`,
       `  new-session) touch ${state}/alive ;;`,
       `  kill-session) rm -f ${state}/alive ;;`,
       'esac',
@@ -198,7 +198,44 @@ describe('tmux naming and arguments', () => {
     assert.throws(() => ex.attachCommand('a b'), /invalid run id/);
     assert.equal(await ex.isSessionAlive('a:b'), false, 'no session can exist for an invalid run id');
     await assert.rejects(stat(path.join(dir, 'calls')), 'tmux was never called');
-    assert.equal(await createExecutor({ tmuxBin: '/nonexistent/tmux' }).isSessionAlive('a'), false, 'missing tmux binary reads as no session');
+    await assert.rejects(createExecutor({ tmuxBin: '/nonexistent/tmux' }).isSessionAlive('a'), /ENOENT/);
+  });
+
+  test('only a missing server or the exact missing session proves absence', async () => {
+    const dir = await tempDir();
+    const bin = path.join(dir, 'tmux');
+    const ex = createExecutor({ tmuxBin: bin, socketName: 'sock' });
+    for (const message of [
+      "can't find session: =wf-a",
+      "can't find session: wf-a",
+      'no server running on /tmp/tmux-501/sock',
+      'error connecting to /tmp/tmux-501/sock (No such file or directory)',
+    ]) {
+      await writeFile(bin, `#!/bin/sh\necho "${message}" >&2\nexit 1\n`, { mode: 0o755 });
+      assert.equal(await ex.isSessionAlive('a'), false);
+    }
+    for (const message of [
+      "can't find session: =wf-other",
+      'error connecting to /tmp/tmux-501/sock (Permission denied)',
+      'server exited unexpectedly',
+      '',
+    ]) {
+      await writeFile(bin, `#!/bin/sh\necho "${message}" >&2\nexit 1\n`);
+      await assert.rejects(ex.isSessionAlive('a'), /has-session failed/);
+      await assert.rejects(ex.killSession('a'), /has-session failed/);
+      await assert.rejects(ex.ensureSession('a', dir), /has-session failed/);
+    }
+  });
+
+  test('a timed-out probe cannot certify a kill, even if the command printed absence', async () => {
+    const dir = await tempDir();
+    const bin = path.join(dir, 'tmux');
+    await writeFile(bin, `#!/bin/sh
+echo "can't find session: =wf-a" >&2
+exec sleep 5
+`, { mode: 0o755 });
+    const ex = createExecutor({ tmuxBin: bin, timeoutMs: 100 });
+    await assert.rejects(ex.killSession('a'), /has-session failed/);
   });
 
   test('every method addresses the run by runId; runStep derives the window name', async () => {

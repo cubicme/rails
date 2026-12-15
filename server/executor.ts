@@ -111,33 +111,39 @@ export function parseExitFile(content: string): number | undefined {
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+/** A failed connection, signal or timeout can leave the step running. Only accept tmux's explicit negatives. */
+function sessionAbsent(session: string, detail: string): boolean {
+  return detail === `can't find session: ${session}` || detail === `can't find session: =${session}` ||
+    /^no server running on [^\n]+$/.test(detail) ||
+    /^error connecting to [^\n]+ \(No such file or directory\)$/.test(detail);
+}
+
 export function createExecutor(options: ExecutorOptions = {}): Executor {
   const bin = options.tmuxBin ?? 'tmux';
   const timeout = options.timeoutMs ?? 15_000;
   const prefix = options.socketName ? ['-L', options.socketName] : [];
 
-  function tmux(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  /** Only has-session can resolve false. Every other failure rejects, including an inconclusive probe. */
+  function tmux(args: string[], probe?: string): Promise<boolean> {
     return new Promise((resolve, reject) => {
-      execFile(bin, [...prefix, ...args], { timeout }, (err, stdout, stderr) => {
+      execFile(bin, [...prefix, ...args], { timeout }, (err, _stdout, stderr) => {
         if (err) {
+          if (probe && err.code === 1 && !err.killed && !err.signal && sessionAbsent(probe, stderr.trim())) {
+            resolve(false);
+            return;
+          }
           const detail = String(stderr || err.message).trim();
           reject(Object.assign(new Error(`tmux ${args[0]} failed: ${detail}`), { cause: err }));
         } else {
-          resolve({ stdout: String(stdout), stderr: String(stderr) });
+          resolve(true);
         }
       });
     });
   }
 
-  /** By validated session name. Any tmux failure, including a missing binary, reads as absent. */
-  async function hasSession(session: string): Promise<boolean> {
-    try {
-      // '=' forces an exact session-name match instead of a prefix match.
-      await tmux(['has-session', '-t', `=${session}`]);
-      return true;
-    } catch {
-      return false;
-    }
+  function hasSession(session: string): Promise<boolean> {
+    // '=' forces an exact session-name match instead of a prefix match.
+    return tmux(['has-session', '-t', `=${session}`], session);
   }
 
   return {
@@ -182,7 +188,7 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
     },
 
     async isSessionAlive(runId) {
-      // ensureSession refuses such a run id, so no session can exist for it. Never throws.
+      // ensureSession refuses such a run id, so no session can exist for it.
       if (!isValidRunId(runId)) return false;
       return hasSession(sessionName(runId));
     },

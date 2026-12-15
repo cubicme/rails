@@ -114,8 +114,9 @@ export interface Executor {
   runStep(opts: RunStepOptions): Promise<void>;
   /** Exit code once the step finished, undefined while running or not started. */
   stepExit(stepDir: string): Promise<number | undefined>;
+  /** False only for confirmed absence. Rejects when the session's state is unknown. */
   isSessionAlive(runId: string): Promise<boolean>;
-  /** Kills the run's session and everything in it. Idempotent. */
+  /** Idempotent. Rejects unless the session was killed or confirmed absent. */
   killSession(runId: string): Promise<void>;
   /** e.g. `tmux attach -t wf-abc123` */
   attachCommand(runId: string): string;

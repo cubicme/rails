@@ -146,8 +146,11 @@ export class FakeExecutor implements Executor {
   readonly killed: string[] = [];
   /** When set, runStep rejects with this message. */
   failRunStep?: string;
+  /** An inconclusive session probe must prevent both cleanup and new launches. */
+  failSessionProbe?: string;
 
   async ensureSession(runId: string, cwd: string): Promise<void> {
+    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
     this.ensured.push({ runId, cwd });
     this.sessions.add(runId);
   }
@@ -162,9 +165,11 @@ export class FakeExecutor implements Executor {
     return Number.parseInt(raw, 10);
   }
   async isSessionAlive(runId: string): Promise<boolean> {
+    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
     return this.sessions.has(runId);
   }
   async killSession(runId: string): Promise<void> {
+    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
     this.killed.push(runId);
     this.sessions.delete(runId);
   }
