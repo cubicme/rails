@@ -6337,6 +6337,42 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.deepEqual(launched, ['A', 'B']);
   });
 
+  const blockMessage = (h: Clocked, runId: string, index: number, stepId: string) =>
+    mkdir(path.join(h.store.artifactsDir(runId), messageArtifactName(index, stepId)), { recursive: true });
+
+  test('R25-F3 P9, an error that stays: a step that exits 0 after the failure was saved and whose result cannot be applied ends the run as not safe to resume', async () => {
+    const h = await clocked();
+    const run = await diesBeforeKill(h);
+    await h.finishAt(run.id, 2, 0, 'B.');
+    await blockMessage(h, run.id, 2, 'b');
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint, r.failedStep], ['failed', null, 1], 'the run ends, not safe to resume');
+    assert.match(r.error ?? '', /^step exited 1 \(EISDIR: .*2-b\.md'\)$/);
+    assert.deepEqual([r.history[2].status, r.history[2].error], ['failed', 'run failed: step exited 1']);
+    assert.equal(await h.executor.isSessionAlive(run.id), false, 'the session is killed');
+    assert.equal(await quiet(() => statusOf(restarted.cancel(run.id))), 409, 'cancel');
+  });
+
+  test('R25-F3 P9, two late steps: when the second result cannot be applied, the first is kept, and the run ends as not safe to resume', async () => {
+    const h = await clocked();
+    const run = await diesBeforeKill(h, {
+      steps: [gateway('split', 'split'), agentStep('a'), agentStep('b'), agentStep('c'), agentStep('d')],
+      edges: [edge('split', 'a'), edge('split', 'b'), edge('split', 'c'), edge('b', 'd')],
+    });
+    await h.finishAt(run.id, 2, 0, 'B.');
+    await h.finishAt(run.id, 3, 0, 'C.');
+    await blockMessage(h, run.id, 3, 'c');
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint, r.pending], ['failed', null, []], 'the run ends, not safe to resume');
+    assert.deepEqual(r.history.slice(2).map((x) => [x.stepId, x.status, x.error]), [['b', 'succeeded', undefined], ['c', 'failed', 'run failed: step exited 1']]);
+    await assert.rejects(restarted.resume(run.id, { expectedUpdatedAt: r.updatedAt }), (err: unknown) =>
+      err instanceof EngineError && err.status === 409 && /its failure is not safe to resume: step exited 1 \(EISDIR/.test(err.message));
+  });
+
   test('R25-F3 P1: a question raised in the tick that fails the run is never stored open, so the Inbox never gets it', async () => {
     const h = await clocked();
     const published: string[] = [];
