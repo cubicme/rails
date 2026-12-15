@@ -3553,3 +3553,124 @@ test('a resumed session gets the Tools section again only when the listing chang
   assert.match(changed, /Echoes, now with a reply\./);
   assert.deepEqual((await h.getRun(run.id)).history[2].tools, [{ name: 'echo', workflowId: 'tool-echo', version: 2 }]);
 });
+
+async function sessionWithTwoTools() {
+  const h = await harness();
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'deploy', workflowId: 'tool-deploy', fixed: {} }, { name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const target: VariableDef = { name: 'target', type: 'string', default: 'staging' };
+  const deploy: Workflow = { id: 'tool-deploy', name: 'deploy', version: 1, initialStepId: 't', variables: [target], steps: [scriptStep('t', '# deploy')], edges: [], createdAt: now, updatedAt: now };
+  const echo: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(deploy);
+  await h.store.workflows.put(echo);
+  h.claude.session = 'sess-1';
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  const askAndAnswer = async () => {
+    await h.finishCurrent(run.id, 0, 'ASK: Ready?');
+    await h.engine.tick();
+    await h.engine.answer((await h.getRun(run.id)).requests.at(-1)!.id, { text: 'yes' });
+    await quiet(() => h.engine.tick());
+    const resumed = (await h.getRun(run.id)).history.at(-1)!;
+    assert.ok(resumed.continues && 'request' in resumed.continues && resumed.continues.resumed, `step ${resumed.index} resumes the session`);
+  };
+  const callDeploy = async () => {
+    await h.finishCurrent(run.id, 0, 'CALL: {"tool": "deploy"}');
+    await h.engine.tick();
+    const call = (await h.getRun(run.id)).calls!.at(-1)!;
+    const children = (await h.store.runs.list()).filter((r) => r.parent?.runId === run.id).map((r) => r.variables);
+    return { status: call.status, error: (call.result as { error?: string } | undefined)?.error, children };
+  };
+  return { h, run, deploy, target, askAndAnswer, callDeploy };
+}
+
+test('a resumed session shown a listing without one tool keeps the version it saw of that tool: a call after the tool changed is refused', async () => {
+  const { h, deploy, target, askAndAnswer, callDeploy } = await sessionWithTwoTools();
+  h.store.workflows.failOn = 'tool-deploy';
+  await askAndAnswer();
+  h.store.workflows.failOn = undefined;
+  await h.store.workflows.put({ ...deploy, version: 2, variables: [{ ...target, default: 'production' }] });
+  const call = await callDeploy();
+  assert.deepEqual({ status: call.status, children: call.children }, { status: 'failed', children: [] }, 'no child ran a version the session never saw');
+  assert.match(call.error ?? '', /its workflow changed after the step was shown it \(version 1, now 2\)/);
+});
+
+test('a resumed session shown a listing without one tool can still call that tool when it did not change', async () => {
+  const { h, askAndAnswer, callDeploy } = await sessionWithTwoTools();
+  h.store.workflows.failOn = 'tool-deploy';
+  await askAndAnswer();
+  h.store.workflows.failOn = undefined;
+  const call = await callDeploy();
+  assert.equal(call.status, 'working');
+  assert.deepEqual(call.children, [{ target: 'staging' }]);
+});
+
+test('a resumed session is shown the Tools section as the listing it can read changes: full, without one tool, none, full again', async () => {
+  const { h, run, askAndAnswer } = await sessionWithTwoTools();
+  h.store.workflows.failOn = 'tool-deploy';
+  await askAndAnswer();
+  await askAndAnswer();
+  h.store.workflows.failOn = undefined;
+  await askAndAnswer();
+  const shown = (await h.getRun(run.id)).history.map((rec) => {
+    const section = rec.prompt?.sections.find((s) => s.kind === 'tools');
+    return section?.kind === 'tools' ? section.tools.map((t) => t.name).join(', ') : 'no Tools section';
+  });
+  assert.deepEqual(shown, ['deploy, echo', 'echo', 'no Tools section', 'deploy, echo']);
+});
+
+async function retryCallsChangedTool(opts: { session: string | undefined; failTwice?: boolean }) {
+  let time = Date.now();
+  const h = await harness({ now: () => time });
+  const now = new Date().toISOString();
+  await h.store.contexts.put({ ...h.context, tools: [{ name: 'echo', workflowId: 'tool-echo', fixed: {} }] });
+  const target: VariableDef = { name: 'target', type: 'string', default: 'staging' };
+  const tool: Workflow = { id: 'tool-echo', name: 'echo', version: 1, initialStepId: 't', variables: [target], steps: [scriptStep('t', '# echo')], edges: [], createdAt: now, updatedAt: now };
+  await h.store.workflows.put(tool);
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  h.claude.session = opts.session;
+  h.claude.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+  await h.finishCurrent(run.id, 1);
+  await h.engine.tick();
+  let version = 1;
+  if (opts.failTwice) {
+    version = 2;
+    await h.store.workflows.put({ ...tool, version });
+    time += 30_000;
+    await h.engine.tick();
+    await h.finishCurrent(run.id, 1);
+    await h.engine.tick();
+  }
+  h.claude.failure = undefined;
+  h.store.workflows.failOn = 'tool-echo';
+  time += 120_000;
+  await quiet(() => h.engine.tick());
+  const retry = (await h.getRun(run.id)).history.at(-1)!;
+  assert.deepEqual(retry.retry, { of: 0, attempt: opts.failTwice ? 2 : 1, resumed: opts.session !== undefined });
+  h.store.workflows.failOn = undefined;
+  await h.store.workflows.put({ ...tool, version: version + 1, variables: [{ ...target, default: 'production' }] });
+  await h.finishCurrent(run.id, 0, 'CALL: {"tool": "echo"}');
+  await h.engine.tick();
+  const call = (await h.getRun(run.id)).calls![0];
+  const children = (await h.store.runs.list()).filter((r) => r.parent?.runId === run.id).map((r) => r.variables);
+  return { status: call.status, error: (call.result as { error?: string } | undefined)?.error, children };
+}
+
+test('a capacity retry that resumed the session while its tool could not be read keeps the version the session saw: a call after the tool changed is refused', async () => {
+  const call = await retryCallsChangedTool({ session: 'failed-session' });
+  assert.deepEqual({ status: call.status, children: call.children }, { status: 'failed', children: [] }, 'no child ran a version the session never saw');
+  assert.match(call.error ?? '', /its workflow changed after the step was shown it \(version 1, now 2\)/);
+});
+
+test('a second capacity retry that resumed the session checks the version the first retry was shown, not the original one', async () => {
+  const call = await retryCallsChangedTool({ session: 'failed-session', failTwice: true });
+  assert.deepEqual({ status: call.status, children: call.children }, { status: 'failed', children: [] }, 'no child ran a version the session never saw');
+  assert.match(call.error ?? '', /its workflow changed after the step was shown it \(version 2, now 3\)/);
+});
+
+test('a capacity retry that started a fresh session while its tool could not be read calls the tool as it is now', async () => {
+  const call = await retryCallsChangedTool({ session: undefined });
+  assert.equal(call.status, 'working');
+  assert.deepEqual(call.children, [{ target: 'production' }]);
+});
