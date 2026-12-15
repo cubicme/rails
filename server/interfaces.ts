@@ -108,6 +108,8 @@ export interface RunStepOptions {
 }
 
 export interface Executor {
+  /** Named executors can reconnect to the namespace saved by a previous instance. */
+  readonly namespace?: { name: string; bind(name: string): Executor };
   /** Create the run's detached session if missing. Idempotent. */
   ensureSession(runId: string, cwd: string): Promise<void>;
   /** Start the command in a new window of the run's session and return immediately. */
@@ -302,8 +304,9 @@ export interface RunService {
    * ready call (its child may have ended), and runs with a saved failure (see failRun), which it only
    * finishes. Per run, in four stages:
    *
-   *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),
-   *     in history order; the session is asked at most once per run per tick. Finishing:
+   *  1. Finish every running record whose exit file exists, or whose session is confirmed absent
+   *     on its original server (exit 137), in history order. An inconclusive probe leaves the
+   *     record running until the next tick. Finishing:
    *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
@@ -503,7 +506,7 @@ export interface RunService {
   stepPrompt(runId: string, index: number): Promise<string>;
   /** Tail of an artifact file. 404 when the name is not registered on the run. */
   artifact(runId: string, name: string, tailBytes?: number): Promise<string>;
-  attachCommand(runId: string): string;
+  attachCommand(runId: string, sessionNamespace?: string): string;
 }
 
 // ---------------------------------------------------------------------------

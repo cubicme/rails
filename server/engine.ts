@@ -246,7 +246,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 }
 
 export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Promise<void> } {
-  const { store, broker, harnesses, scripts, executor, fsm, config } = deps;
+  const { store, broker, harnesses, scripts, executor: defaultExecutor, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
   const now = deps.now ?? Date.now;
   const nowIso = (): string => new Date(now()).toISOString();
@@ -255,6 +255,31 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   const withLock = createLocks();
   const records = terminationRecords(store);
+
+  function executorFor({ sessionNamespace }: Pick<Run, 'sessionNamespace'>): Executor {
+    const { namespace } = defaultExecutor;
+    if (sessionNamespace === undefined || sessionNamespace === namespace?.name) return defaultExecutor;
+    if (!namespace) throw new Error('cannot reach the original execution server');
+    return namespace.bind(sessionNamespace);
+  }
+
+  /** Without a saved server, an empty session list on this instance proves nothing about earlier work.
+   * Adopt the current server only if it owns the session or the steps can no longer be running. */
+  async function adoptLegacySession(run: Run): Promise<boolean> {
+    const { namespace } = defaultExecutor;
+    if (!namespace || run.sessionNamespace !== undefined) return false;
+    for (const rec of run.history) {
+      if (rec.kind !== 'agent' && rec.kind !== 'script') continue;
+      if (rec.status !== 'running' && rec.exitCode !== undefined && rec.exitCode !== LOST_SESSION_EXIT_CODE) continue;
+      if (await defaultExecutor.stepExit(store.stepDir(run.id, rec.index)) !== undefined) continue;
+      if (!(await defaultExecutor.isSessionAlive(run.id))) {
+        throw new Error(`step ${rec.index} has no exit file and its original execution server is unknown`);
+      }
+      break;
+    }
+    run.sessionNamespace = namespace.name;
+    return true;
+  }
 
   async function loadRun(runId: string): Promise<Run> {
     const run = await records.get(runId);
@@ -461,7 +486,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!intent) return false;
     let killError: string | undefined;
     try {
-      await executor.killSession(run.id);
+      await adoptLegacySession(run);
+      await executorFor(run).killSession(run.id);
     } catch (err) {
       killError = `could not kill the run's session: ${errorText(err)}`;
     }
@@ -498,6 +524,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   async function finishLate(run: Run, point: ResumePoint): Promise<void> {
+    const executor = executorFor(run);
     const late: StepRecord[] = [];
     for (const rec of running(run)) {
       const exit = await executor.stepExit(store.stepDir(run.id, rec.index));
@@ -1058,6 +1085,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       runner = assignment.runner;
     }
 
+    const executor = executorFor(run);
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
@@ -1187,14 +1215,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
   async function finishRunning(run: Run): Promise<StepRecord[]> {
     const finished: StepRecord[] = [];
-    let alive: boolean | undefined;
+    const executor = executorFor(run);
+    let alive: boolean | 'unknown' | undefined;
     for (const rec of running(run)) {
       const stepDir = store.stepDir(run.id, rec.index);
       let exitCode = await executor.stepExit(stepDir);
       let lostSession = false;
       if (exitCode === undefined) {
-        alive ??= await executor.isSessionAlive(run.id);
-        if (alive) continue;
+        alive ??= await executor.isSessionAlive(run.id).catch((err) => {
+          console.warn(`[engine] run ${run.id}: cannot check session, will retry: ${errorText(err)}`);
+          return 'unknown' as const;
+        });
+        if (alive !== false) continue;
         // The step may have finished between the two checks.
         exitCode = await executor.stepExit(stepDir);
         if (exitCode === undefined) {
@@ -1297,10 +1329,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function tickRun(runId: string): Promise<void> {
     const run = await records.get(runId);
     if (!run || !ticks(run)) return;
+    // Leave an unverified legacy run untouched. The next tick can retry if its server returns.
+    const adopted = await adoptLegacySession(run);
     announcedUpTo.set(run, run.requests.length);
     try {
       if (await terminate(run)) return;
-      if (await advance(run) && run.status !== 'failed' && run.status !== 'cancelled') await save(run);
+      if ((await advance(run) || adopted) && run.status !== 'failed' && run.status !== 'cancelled') await save(run);
     } catch (err) {
       await failFromError(run, err);
     }
@@ -1395,6 +1429,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const at = nowIso();
     const run: Run = {
       id: init.id,
+      ...(defaultExecutor.namespace ? { sessionNamespace: defaultExecutor.namespace.name } : {}),
       workflowId: workflow.id,
       workflow: structuredClone(workflow),
       contextId: context.id,
@@ -1490,7 +1525,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const plan = resumePlan(run);
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
-    if (await executor.isSessionAlive(run.id)) throw refuse('its session is still alive, so a step may still run');
+    let alive: boolean;
+    try {
+      await adoptLegacySession(run);
+      alive = await executorFor(run).isSessionAlive(run.id);
+    } catch (err) {
+      throw refuse(`cannot verify that its session ended: ${errorText(err)}`);
+    }
+    if (alive) throw refuse('its session is still alive, so a step may still run');
     // Freeze the call's result before reissuing questions or clearing the failure. The caller
     // can read it on either side of this save, and the resumed run answers to the user.
     if (run.parent) run.parent.returned ??= failedOutcome(run, run.updatedAt);
@@ -1703,8 +1745,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return readTail(path.join(store.artifactsDir(runId), name), tailSize(tailBytes, DEFAULT_ARTIFACT_TAIL_BYTES));
   }
 
-  function attachCommand(runId: string): string {
-    return executor.attachCommand(runId);
+  function attachCommand(runId: string, sessionNamespace?: string): string {
+    return executorFor({ sessionNamespace }).attachCommand(runId);
   }
 
   return { start, pause, resume, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };

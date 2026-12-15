@@ -812,7 +812,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
       runId: run.id,
       index,
       log: await runs.stepLog(run.id, index, tail),
-      attachCommand: runs.attachCommand(run.id),
+      attachCommand: runs.attachCommand(run.id, run.sessionNamespace),
     };
     res.json(body);
   }));

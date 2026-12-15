@@ -27,7 +27,7 @@ const scripts = createScriptRunner();
 const port = Number(process.env.PORT) || config.port;
 // Runs live on a tmux server of rails' own, never the user's: a step that stops "the" tmux server
 // can then end rails' runs at worst. The default name follows the port, so a second instance gets
-// a server of its own and stays the same across restarts.
+// a server of its own. Runs retain this name if the API restarts on another port.
 const executor = createExecutor({ socketName: config.tmuxSocket ?? `rails-${port}` });
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;

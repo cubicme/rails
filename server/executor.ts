@@ -15,7 +15,7 @@ import { stepLabel } from './names';
 export interface ExecutorOptions {
   /** tmux binary. Defaults to `tmux` on PATH. */
   tmuxBin?: string;
-  /** Optional `tmux -L <socket>` server name. Used by tests to stay off the user's server. */
+  /** Optional `tmux -L <socket>` server name. Rails supplies one and saves it on each run. */
   socketName?: string;
   /** Per tmux call timeout in ms. */
   timeoutMs?: number;
@@ -121,6 +121,10 @@ function sessionAbsent(session: string, detail: string): boolean {
 export function createExecutor(options: ExecutorOptions = {}): Executor {
   const bin = options.tmuxBin ?? 'tmux';
   const timeout = options.timeoutMs ?? 15_000;
+  // Saved names also reach the attach command that a user copies into a shell.
+  if (options.socketName !== undefined && (typeof options.socketName !== 'string' || !/^[A-Za-z0-9_-]+$/.test(options.socketName))) {
+    throw new Error('invalid tmux socket name');
+  }
   const prefix = options.socketName ? ['-L', options.socketName] : [];
 
   /** Only has-session can resolve false. Every other failure rejects, including an inconclusive probe. */
@@ -147,6 +151,11 @@ export function createExecutor(options: ExecutorOptions = {}): Executor {
   }
 
   return {
+    namespace: options.socketName === undefined ? undefined : {
+      name: options.socketName,
+      bind: (socketName) => createExecutor({ ...options, socketName }),
+    },
+
     async ensureSession(runId, cwd) {
       const session = sessionName(runId);
       if (!(await hasSession(session))) {
