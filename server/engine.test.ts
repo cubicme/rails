@@ -6093,6 +6093,69 @@ describe('engine resume after a failure (unit 4)', () => {
     await h.engine.resume(run.id, { expectedUpdatedAt: again.updatedAt });
   });
 
+  async function opusAndFable(h: Clocked) {
+    const run = await h.start(await h.addWorkflow([gateway('split', 'split'), agentStep('o'), agentStep('s', { model: 'fable' })], [edge('split', 'o'), edge('split', 's')], 'split'));
+    await h.engine.tick();
+    return run;
+  }
+
+  test('R25-F1: Resume sends the lookup saved for an Opus retry again unchanged, and the Fable step asks under the next key', async () => {
+    const h = await clocked();
+    const run = await opusAndFable(h);
+    h.advance(60_000);
+    h.claude.failure = { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: h.iso(3_600_000) };
+    await h.finishAt(run.id, 1, 1);
+    h.broker.afterDecide = (request) => {
+      if (request.key !== `${run.id}/3`) return;
+      h.broker.afterDecide = undefined;
+      throw new Error('connection reset');
+    };
+    await quiet(() => h.engine.tick());
+    h.claude.failure = undefined;
+    const failed = await h.getRun(run.id);
+    const lost = h.broker.requests.at(-1)!;
+    assert.deepEqual([failed.status, lost.key, lost.model], ['failed', `${run.id}/3`, 'opus'], 'the reply to the Opus retry is lost');
+    assert.equal(failed.resumePoint?.pending.find((p) => p.stepId === 'o')?.selection?.kind, 'asking', 'the point keeps the lookup that was sent');
+    const sent = h.broker.requests.length;
+    h.config.quotaAskAfterMs = 0;
+    await resumed(h, run.id, createEngine(h.deps));
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    const after = h.broker.requests.slice(sent);
+    assert.deepEqual(after[0], lost, 'the first lookup after Resume is the saved one, unchanged');
+    assert.deepEqual([after[1]?.key, after[1]?.model], [`${run.id}/4`, 'fable'], 'the Fable step asks under the next key');
+    assert.deepEqual(r.history.slice(3).map((x) => [x.stepId, x.runner?.model]), [['o', 'opus'], ['s', 'fable']]);
+    assert.deepEqual(r.requests, [], 'no quota question replaces a lookup that was sent');
+  });
+
+  test('R25-F1: a retry that waits for a login keeps its place on Resume, so another step never gets its refusal', async () => {
+    const h = await clocked();
+    const run = await opusAndFable(h);
+    h.advance(60_000);
+    const decide = h.broker.decide.bind(h.broker);
+    h.broker.decide = (request) => (request.model === 'opus' ? { kind: 'none', reason: 'every login for opus is out', retryAt: h.iso(3_600_000) } : decide(request));
+    h.claude.failure = { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: h.iso(3_600_000) };
+    await h.finishAt(run.id, 1, 1);
+    await quiet(() => h.engine.tick());
+    h.claude.failure = undefined;
+    assert.equal((await h.getRun(run.id)).pending.find((p) => p.stepId === 'o')?.selection?.kind, 'waiting', 'the Opus retry waits for a login');
+    await h.finishAt(run.id, 2, 1, 'S broke.');
+    await quiet(() => h.engine.tick());
+    const failed = await h.getRun(run.id);
+    assert.deepEqual([failed.status, failed.resumePoint?.pending.map((p) => [p.stepId, p.selection?.kind])], ['failed', [['s', undefined], ['o', 'waiting']]]);
+    const sent = h.broker.requests.length;
+    h.config.quotaAskAfterMs = 0;
+    await resumed(h, run.id, createEngine(h.deps));
+    await h.engine.tick();
+    const r = await h.getRun(run.id);
+    const [asked] = h.broker.requests.slice(sent);
+    assert.deepEqual(r.pending.filter((p) => p.stepId === 's'), [], 'the Fable step is not held by the Opus refusal');
+    assert.deepEqual([r.history[3]?.stepId, r.history[3]?.status, r.history[3]?.runner?.model], ['s', 'running', 'fable'], 'the Fable step starts again, on fable');
+    assert.notEqual(asked?.key, `${run.id}/3`, 'under a key the Opus retry never used');
+    assert.equal(r.pending.find((p) => p.stepId === 'o')?.selection?.kind, 'waiting', 'the Opus retry still waits');
+    assert.deepEqual(r.requests, [], 'no quota question replaces a retry that waits');
+  });
+
   test('R25-F2: a Resume that names no version, from a page drawn before the run failed, is refused and changes nothing', async () => {
     const h = await clocked();
     const run = await h.start(await h.addWorkflow([scriptStep('a', 'send-message')], []));

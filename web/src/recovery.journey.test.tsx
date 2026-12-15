@@ -384,6 +384,33 @@ test('I7-7: the confirmation says a step resumes its session only when the serve
   assert.match(shown.textContent ?? '', /has no answer to a quota question\. If its session worked long, Rails asks you how to go on/);
 });
 
+test('R25-F1: a usage-limit retry whose lookup was sent or refused for now keeps its place, so the confirmation promises no quota question', async () => {
+  const limit = { kind: 'usage_limit' as const, message: "You've hit your limit", resetAt: reset };
+  const begun = runOf({
+    status: 'failed',
+    error: 'step exited 1',
+    history: [
+      rec(0, 'plan'),
+      rec(1, 'fan', { from: 0 }),
+      rec(2, 'a', { from: 1, status: 'failed', exitCode: 1, failure: limit }),
+      rec(3, 'c', { from: 1, status: 'failed', exitCode: 1, failure: limit }),
+    ],
+    resumePoint: {
+      pending: [
+        { stepId: 'a', from: 1, retry: { kind: 'fresh', stepIndex: 2 }, selection: { kind: 'asking', request: { key: 'r1/4', model: 'fable' } } },
+        { stepId: 'c', from: 1, retry: { kind: 'fresh', stepIndex: 3 }, selection: { kind: 'waiting', notBefore: reset, reason: 'every login for fable is out' } },
+      ],
+      joins: {},
+      reopen: [],
+    },
+  });
+  serve({ r1: () => begun });
+  app = await mountApp('/runs/r1');
+  const shown = await openResume();
+  assert.deepEqual(items(shown, 'Runs again'), ['#2 Test A (failed): a fresh session', '#3 Docs (failed): a fresh session']);
+  assert.doesNotMatch(shown.textContent ?? '', /has no answer to a quota question/);
+});
+
 test('U5.1: a run that failed before points were saved resumes its last step, and says that Resume may ask instead', async () => {
   serve({ r2: () => legacy });
   app = await mountApp('/runs/r2');
