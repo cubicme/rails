@@ -2437,8 +2437,18 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
       assert.match(r.error ?? '', why, name);
       assert.equal(h.executor.steps.length, 1, `${name}: nothing launched`);
       assert.ok(h.broker.reports.some((x) => x.assignmentId === 'asg-2' && x.report.status === 'failed'), `${name}: the refused assignment is closed`);
-      const kept = { pending: [{ stepId: 'review', retry: { kind: 'fresh', stepIndex: 0 }, selection: { kind: 'waiting', notBefore: h.at(0), reason: r.error } }], joins: {}, reopen: [] };
-      assert.deepEqual(r.resumePoint, name === 'excluded' ? kept : null, `${name}: only a login the request blocked keeps a recovery point`);
+      if (name !== 'excluded') {
+        assert.equal(r.resumePoint, null, `${name}: only a login the request blocked keeps a recovery point`);
+        continue;
+      }
+      const sent = h.broker.requests.at(-1)!;
+      const [kept, ...more] = r.resumePoint?.pending ?? [];
+      const saved = kept?.selection?.kind === 'asking' ? kept.selection.request : undefined;
+      assert.deepEqual(
+        [r.resumePoint?.joins, r.resumePoint?.reopen, more, kept?.stepId, kept?.retry, saved?.key.replace(/[0-9a-f-]{36}$/, '<uuid>'), { ...saved, key: sent.key }],
+        [{}, [], [], 'review', { kind: 'fresh', stepIndex: 0 }, `${sent.key}/<uuid>`, sent],
+        `${name}: the blocked login keeps a recovery point that sends the same request again under a new key`,
+      );
     }
   });
 
@@ -6484,13 +6494,17 @@ describe('engine resume after a failure (unit 4)', () => {
     return { run, honours, misfit };
   }
 
-  test('R25-F7: a broker that ignores blocked and hands back the spent login fails the run with a recovery point that holds the retry as waiting', async () => {
+  test('R25-F7: a broker that ignores blocked and hands back the spent login fails the run with a recovery point that holds the request it sent, under a new key', async () => {
     const h = await clocked();
     const { run, misfit } = await limitOnWork(h);
     const r = await h.getRun(run.id);
     assert.deepEqual([r.status, r.error, r.failedStep], ['failed', misfit, null]);
+    const sent = h.broker.requests.at(-1)!;
+    const [kept] = r.resumePoint?.pending ?? [];
+    const key = kept?.selection?.kind === 'asking' ? kept.selection.request.key : '';
+    assert.match(key, new RegExp(`^${sent.key}/[0-9a-f-]{36}$`), 'the broker never answered the new key');
     assert.deepEqual(r.resumePoint, {
-      pending: [{ stepId: 'review', retry: freshOf(0), selection: { kind: 'waiting', notBefore: h.iso(), reason: misfit } }],
+      pending: [{ stepId: 'review', retry: freshOf(0), selection: { kind: 'asking', request: { ...sent, key }, context: r.current } }],
       joins: {},
       reopen: [],
     });
@@ -6520,7 +6534,7 @@ describe('engine resume after a failure (unit 4)', () => {
     await resumed(h, run.id, restarted);
     await quiet(() => restarted.tick());
     r = await h.getRun(run.id);
-    assert.deepEqual([r.status, r.error, r.resumePoint?.pending.map((p) => p.selection?.kind)], ['failed', misfit, ['waiting']], 'the same key gets the spent login again');
+    assert.deepEqual([r.status, r.error, r.resumePoint?.pending.map((p) => p.selection?.kind)], ['failed', misfit, ['asking']], 'the same key gets the spent login again');
     honours();
     await resumed(h, run.id, restarted);
     await quiet(() => restarted.tick());

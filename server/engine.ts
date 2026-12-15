@@ -957,7 +957,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   function lookupKey(run: Run, index: number): string {
     const deferred = run.pending.some((e) => e.selection?.kind === 'waiting');
-    return deferred ? `${run.id}/${index}/${randomUUID()}` : `${run.id}/${index}`;
+    return deferred ? freshKey(run, index) : `${run.id}/${index}`;
+  }
+
+  function freshKey(run: Run, index: number): string {
+    return `${run.id}/${index}/${randomUUID()}`;
   }
 
   function retryLinkOf(retry: NonNullable<PendingStep['retry']>, source: StepRecord, resumed: boolean): RetryLink {
@@ -1035,7 +1039,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
         const misfit = `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`;
         if (fitsIgnoringBlocked(request, assignment.runner, catalog)) {
-          entry.selection = { kind: 'waiting', notBefore: nowIso(), reason: misfit };
+          entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(context) };
           await failRun(run, misfit, { point: pointOf(run, []) });
         } else await failRun(run, misfit);
         return;

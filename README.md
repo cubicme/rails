@@ -316,7 +316,7 @@ Resume is disabled, and the page says why, in these cases:
   cannot be reached, its answer is lost, the working directory is missing) keeps a recovery point, also when it
   comes right after Resume or at the end of a wait you chose. Resume then starts that step again. A runner whose
   only misfit is a login the request blocked keeps a recovery point too: a broker older than the server ignores
-  the block. Resume then asks for that step again under a new key.
+  the block. Resume then sends the same request again, with its blocks, under a new key.
 - The run still has live work, or the owner chose Stop on a quota question.
 - The run failed before Rails saved recovery points, and its history is not simple enough. For such a run,
   Resume runs its last step again only when that step is a failed agent or script step, and every other step
