@@ -736,8 +736,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return a.length === b.length && a.every((k, i) => k === b[i]);
   }
 
-  async function withMessage(run: Run, call: Call, childId: string, outcome: ChildOutcome): Promise<CallResult> {
-    const waiter = call.waiter === undefined ? undefined : run.history[call.waiter];
+  async function withMessage(run: Run, call: Call, to: number | undefined, childId: string, outcome: ChildOutcome): Promise<CallResult> {
+    const waiter = to === undefined ? undefined : run.history[to];
     if (!outcome.childMessage || !waiter) return outcome.result;
     const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
     const artifactsDir = store.artifactsDir(run.id);
@@ -779,7 +779,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       if (call.status === 'ready' && call.childRunId !== undefined) {
         const outcome = childOutcome(await store.runs.get(call.childRunId), call, nowIso());
         if (outcome && outcome.result.state !== 'ready') {
-          endHold(call, outcome.result);
+          const askedStep = call.answers.at(-1)?.stepIndex ?? call.stepIndex;
+          endHold(call, await withMessage(run, call, askedStep, call.childRunId, outcome));
           changed = true;
         }
         continue;
@@ -805,7 +806,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const child = await store.runs.get(call.childRunId);
       const outcome = childOutcome(child, call, nowIso());
       if (!outcome) continue;
-      deliver(run, call, await withMessage(run, call, call.childRunId, outcome));
+      deliver(run, call, await withMessage(run, call, call.waiter, call.childRunId, outcome));
       changed = true;
     }
     return changed;
