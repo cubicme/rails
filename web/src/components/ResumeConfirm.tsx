@@ -90,7 +90,7 @@ function againLine(run: Run, entry: PendingStep): string {
   else if (source?.kind === 'script') how = 'the script runs again';
   else if (retry.kind === 'wait') {
     const login = source?.runner?.account ?? 'its login';
-    how = source && keepsSession(run, source) ? `waits for ${login}, then resumes its session` : `waits for ${login}, then starts a fresh session there`;
+    how = source && keepsSession(run, source) ? `waits for ${login}, then tries to resume its session` : `waits for ${login}, then starts a fresh session there`;
   } else if (source?.failure?.kind === 'usage_limit' && keepsSession(run, source)) {
     how = 'a fresh session, or its own session again if its login is the first with room';
   } else how = 'a fresh session';
