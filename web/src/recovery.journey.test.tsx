@@ -346,7 +346,7 @@ test('U5.1: a failure that is not safe to resume keeps Resume disabled and says 
   assert.deepEqual(writes(api), []);
 });
 
-test('I7-7: the confirmation says a step resumes its session only when the server will: a saved token, and the directory it ran in', async () => {
+test('I7-7, R25-F9: the confirmation says a step tries to resume its session only with a saved token and the directory it ran in, since the server decides the rest', async () => {
   const limit = { kind: 'usage_limit' as const, message: "You've hit your limit", resetAt: reset };
   const cwd = (dir: string) => ({ vars: { cwd: dir }, artifacts: [] });
   const sessions = runOf({
@@ -378,7 +378,7 @@ test('I7-7: the confirmation says a step resumes its session only when the serve
   assert.deepEqual(items(shown, 'Runs again'), [
     '#2 Test A (failed): waits for claude-work, then starts a fresh session there',
     '#3 Docs (failed): waits for claude-work, then starts a fresh session there',
-    '#4 Tone (failed): waits for claude-work, then resumes its session',
+    '#4 Tone (failed): waits for claude-work, then tries to resume its session',
     '#5 Notify (failed): a fresh session, or its own session again if its login is the first with room',
   ]);
   assert.match(shown.textContent ?? '', /has no answer to a quota question\. If its session worked long, Rails asks you how to go on/);
