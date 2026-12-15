@@ -15,7 +15,7 @@
 // or longer (sessionWorkMs) queues nothing: the engine asks the owner, whose Wait or Switch now queues it.
 
 import type { RunnerRequest } from '../shared/broker';
-import { againOf, resetOf, USAGE_RECHECK_MS } from '../shared/recovery';
+import { againOf, resetOf, unmatchedOutcome, USAGE_RECHECK_MS } from '../shared/recovery';
 import type { PendingRestart, PendingRetry, PendingStep, RetryLink, Run, Step, StepRecord } from '../shared/types';
 
 export const CAPACITY_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const;
@@ -149,7 +149,7 @@ function stopReason(failed: StepRecord): string {
     case 'usage_limit':
       return 'stopped because its login ran out of usage';
     default:
-      return 'did not finish';
+      return unmatchedOutcome(failed) ?? 'did not finish';
   }
 }
 

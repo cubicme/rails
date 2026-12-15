@@ -3,6 +3,13 @@ import type { PendingStep, Request, ResumePoint, Run, RunContext, RunnerSelectio
 
 export const USAGE_RECHECK_MS = 300_000;
 
+/** A completed source of a fresh recovery retry succeeded before its transition failed. */
+export function unmatchedOutcome(source: StepRecord | undefined): string | undefined {
+  return source?.status === 'succeeded' && source.exitCode === 0
+    ? 'succeeded but no edge matched its outcome'
+    : undefined;
+}
+
 export function resetOf(rec: StepRecord): string {
   if (rec.failure?.kind === 'usage_limit' && rec.failure.resetAt !== undefined) return rec.failure.resetAt;
   return new Date(Date.parse(rec.finishedAt ?? rec.startedAt) + USAGE_RECHECK_MS).toISOString();

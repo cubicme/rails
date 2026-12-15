@@ -1,4 +1,4 @@
-import { keepsSession, resumeMayAsk, type ResumePlan } from '../../../shared/recovery';
+import { keepsSession, resumeMayAsk, unmatchedOutcome, type ResumePlan } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
 import { formatDateTime } from '../format';
 
@@ -84,7 +84,7 @@ function List({ heading, items }: { heading: string; items: string[] }) {
 function againLine(run: Run, entry: PendingStep): string {
   const retry = entry.retry!;
   const source = run.history[retry.stepIndex];
-  const why = source?.error?.startsWith('run failed: ') ? 'stopped when the run failed' : 'failed';
+  const why = unmatchedOutcome(source) ?? (source?.error?.startsWith('run failed: ') ? 'stopped when the run failed' : 'failed');
   let how: string;
   if (!('kind' in retry)) how = `capacity retry ${retry.attempt} of ${retry.maxAttempts}, not before ${formatDateTime(retry.notBefore)}`;
   else if (source?.kind === 'script') how = 'the script runs again';
