@@ -469,6 +469,10 @@ describe('parseReport', () => {
     assert.deepEqual(r.vars, { n: '42', f: '1.5', t: 'true', z: 'null', o: '{"k":[1,"x"]}', arr: '[1,2]', s: 'plain' });
   });
 
+  test('a VARS key named __proto__ is a variable like any other', () => {
+    assert.deepEqual(Object.entries(parse('VARS: {"__proto__": "x", "url": "u"}').vars), [['__proto__', 'x'], ['url', 'u']]);
+  });
+
   test('the reserved cwd key stays in vars as written; applyReport resolves it', () => {
     assert.deepEqual(parse('VARS: {"cwd": "../wt", "branch": "b"}'), { vars: { cwd: '../wt', branch: 'b' } });
   });
@@ -800,6 +804,12 @@ describe('tools and calls', () => {
       call: { ok: true, tool: 'run app', input: { port: '8080', flags: '{"a":1}' } },
     });
     assert.deepEqual(parse('CALL: {"tool": "echo"}').call, { ok: true, tool: 'echo', input: {} });
+  });
+
+  test('a CALL input named __proto__ is an input like any other', () => {
+    const call = parse('CALL: {"tool": "paint", "input": {"__proto__": "blue", "size": "1"}}').call;
+    assert.equal(call?.ok, true);
+    assert.deepEqual(Object.entries((call as { input: Record<string, string> }).input), [['__proto__', 'blue'], ['size', '1']]);
   });
 
   test('a CALL line that cannot be read is kept as not ok with its reason', () => {

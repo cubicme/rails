@@ -29,10 +29,10 @@ afterEach(() => {
   app = undefined;
 });
 
-async function openContexts(contexts: Context[]) {
+async function openContexts(contexts: Context[], workflows = [hold, echo]) {
   const api = serveFakeApi({
     'GET /api/contexts': () => contexts,
-    'GET /api/workflows': () => [hold, echo],
+    'GET /api/workflows': () => workflows,
     'POST /api/contexts': (body) => ({ ...(body as object), id: 'new', createdAt: at, updatedAt: at }),
     'PUT /api/contexts/c1': (body) => ({ ...(body as object), id: 'c1', createdAt: at, updatedAt: at }),
   });
@@ -98,6 +98,25 @@ test('a tool added to a new context is saved with its workflow and the inputs it
   assert.deepEqual(api.bodiesSentTo('POST /api/contexts'), [
     { name: 'app', cwd: '/work/app', text: '', personal: false, tools: [{ name: 'echo', workflowId: 'w-echo', fixed: { word: 'hi' } }] },
   ]);
+});
+
+test('an input named __proto__ can be fixed like any other, and the context saves its value', async () => {
+  const paint: Workflow = { ...echo, id: 'w-paint', name: 'tool paint', variables: [{ name: '__proto__', type: 'string', default: 'red' }] };
+  const api = await openContexts([], [paint]);
+  await type(field<HTMLInputElement>('Name')!, 'app');
+  await type(field<HTMLInputElement>('Working directory')!, '/work/app');
+  await click(button('Add tool')!);
+  const [tool] = toolRows();
+  await type(field<HTMLInputElement>('Name', tool)!, 'paint');
+  await choose(field<HTMLSelectElement>('Workflow', tool)!, 'w-paint');
+
+  await click(fixedBox(tool, '__proto__'));
+  assert.deepEqual(inputsOf(tool), ['__proto__: fixed red'], 'ticking Fixed starts from the default');
+  await type(tool.querySelector<HTMLTextAreaElement>('.tool-input textarea')!, 'blue');
+  await click(button('Create context')!);
+  await waitFor(() => api.bodiesSentTo('POST /api/contexts').length > 0, 'the create');
+  const [sent] = api.bodiesSentTo('POST /api/contexts') as Context[];
+  assert.deepEqual(Object.entries(sent.tools![0].fixed), [['__proto__', 'blue']]);
 });
 
 const withTools: Context = {

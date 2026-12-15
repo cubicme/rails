@@ -215,6 +215,23 @@ test('a tool that ends: the caller continues with done, the outputs and the mess
   assert.equal((await h.getRun(child.id)).status, 'done');
 });
 
+test('a tool input and output named __proto__ pass like any other: the child gets the value the caller gave, and the caller gets it back', async () => {
+  const h = await harness([{ name: 'paint', workflowId: 'tool-paint', fixed: {} }]);
+  await h.workflow('tool-paint', 1, { variables: [{ name: '__proto__', type: 'string', default: 'red' }], outputs: [{ name: '__proto__' }] });
+  const caller = await h.start(await h.workflow('caller'));
+  await h.until(caller.id, h.running(0), 'the caller runs');
+  await h.finish(caller.id, 0, 'CALL: {"tool": "paint", "input": {"__proto__": "blue"}}');
+  const working = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts');
+  const child = await h.getRun(h.callOf(working).childRunId!);
+  assert.deepEqual(Object.entries(child.variables), [['__proto__', 'blue']], "the child's variable is the caller's value");
+
+  await h.until(child.id, h.running(0), 'the child runs');
+  await h.finish(child.id, 0, 'painted');
+  await h.until(caller.id, h.running(1), 'the caller continues');
+  const result = JSON.parse(h.env(caller.id, 1).WF_CALL_JSON).result;
+  assert.deepEqual([result.state, Object.entries(result.outputs)], ['done', [['__proto__', 'blue']]], 'the output reaches the caller');
+});
+
 test('a tool that holds for its caller: the caller answers, the child continues with the answer and ends, the caller gets done', async () => {
   const h = await harness([echoTool, holdTool]);
   await echoAndHold(h);
