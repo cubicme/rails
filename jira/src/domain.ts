@@ -1,0 +1,135 @@
+// Values shared by the dashboard server and its tab. Every external value is parsed into one of these
+// at the boundary that receives it; inside, the brands keep IDs of different kinds apart.
+
+declare const brand: unique symbol;
+type Brand<T, B extends string> = T & { readonly [brand]: B };
+
+/** Jira site host, such as ajdigital.atlassian.net. */
+export type Site = Brand<string, 'Site'>;
+/** Jira's numeric issue ID, as the string Jira returns. */
+export type IssueId = Brand<string, 'IssueId'>;
+/** Jira issue key, such as UMP-123. */
+export type IssueKey = Brand<string, 'IssueKey'>;
+/** Opaque continuation a provider returned with a page. */
+export type Cursor = Brand<string, 'Cursor'>;
+/** Atlassian account ID. Server only: the tab sees an AccountTag instead. */
+export type AccountId = Brand<string, 'AccountId'>;
+/** Opaque digest of site and account. Two owners differ when either part differs. */
+export type AccountTag = Brand<string, 'AccountTag'>;
+/** A query the server composed. Never taken from a client. */
+export type Jql = Brand<string, 'Jql'>;
+/** Jira project key, such as UMP. */
+export type ProjectKey = Brand<string, 'ProjectKey'>;
+export type ContextId = Brand<string, 'ContextId'>;
+export type WorkflowId = Brand<string, 'WorkflowId'>;
+
+export interface Ticket {
+  site: Site;
+  id: IssueId;
+  key: IssueKey;
+  summary: string;
+  /** Status name as Jira shows it. Visibility is decided by category and resolution, never by this. */
+  status: string;
+  /** ISO instant in UTC. */
+  created: string;
+  /** ISO instant in UTC. */
+  updated: string;
+}
+
+export interface Project {
+  key: ProjectKey;
+  name: string;
+}
+
+/** Which issues a view covers. Board scope arrives with unit 9. */
+export type Scope = { kind: 'all' } | { kind: 'projects'; keys: ProjectKey[] };
+export type Relationship = 'creator' | 'assignee' | 'unassigned';
+export type SortField = 'created' | 'updated';
+
+/** What a view asks for, in the dashboard's own terms. The reader translates it; a client never sends JQL. */
+export interface IssueQuery {
+  scope: Scope;
+  relationship: Relationship;
+  sort: SortField;
+  /** Hide the Done category and issues with a resolution. */
+  hideFinished: boolean;
+}
+
+/**
+ * One page of tickets. `next` continues the same query from where this page ended: the reader's closure
+ * holds the composed query and the cursor together, so a cursor can never be used with another query.
+ */
+export interface IssuePage {
+  items: Ticket[];
+  /** Absent on the last page. */
+  next?: (signal?: AbortSignal) => Promise<IssuePage>;
+}
+
+export interface Identity {
+  site: Site;
+  accountId: AccountId;
+  tag: AccountTag;
+}
+
+/** Jira reads, and no writes. The adapter alone turns an IssueQuery into Jira's query language. */
+export interface JiraReader {
+  identity(signal?: AbortSignal): Promise<Identity>;
+  /** Every project the account can browse. */
+  projects(signal?: AbortSignal): Promise<Project[]>;
+  /** The first page. Later pages come from `next`. */
+  search(query: IssueQuery, signal?: AbortSignal): Promise<IssuePage>;
+}
+
+export type RailsList = 'contexts' | 'workflows';
+export type Operation = 'identity' | 'projects' | 'search' | RailsList;
+
+export type FailureCode =
+  | 'cli_missing'
+  | 'signed_out'
+  | 'forbidden'
+  | 'throttled'
+  | 'offline'
+  | 'timeout'
+  | 'malformed'
+  | 'account_changed'
+  /** A selected project is not visible to the account: Jira would answer that with an empty page. */
+  | 'scope_unavailable'
+  | 'failed';
+
+/**
+ * A read that failed. It carries only fixed tokens and a delay, so logging or returning it can never
+ * leak a credential, a profile field or ticket text.
+ */
+export class Failure extends Error {
+  constructor(
+    readonly operation: Operation,
+    readonly code: FailureCode,
+    readonly retryAfterSeconds?: number,
+  ) {
+    super(`${operation} ${code}`);
+    this.name = 'Failure';
+  }
+}
+
+const KEY = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
+const PROJECT_KEY = /^[A-Z][A-Z0-9_]{0,49}$/;
+const ISSUE_ID = /^[1-9][0-9]{0,18}$/;
+const CURSOR = /^[A-Za-z0-9+/=_-]{1,4096}$/;
+
+/** A fresh identity that is not the expected account is a changed login. */
+export function requireAccount(identity: Identity, expected: AccountTag): Identity {
+  if (identity.tag !== expected) throw new Failure('identity', 'account_changed');
+  return identity;
+}
+
+export const parseIssueKey = (v: unknown): IssueKey | undefined =>
+  typeof v === 'string' && KEY.test(v) ? (v as IssueKey) : undefined;
+export const parseProjectKey = (v: unknown): ProjectKey | undefined =>
+  typeof v === 'string' && PROJECT_KEY.test(v) ? (v as ProjectKey) : undefined;
+export const parseIssueId = (v: unknown): IssueId | undefined =>
+  typeof v === 'string' && ISSUE_ID.test(v) ? (v as IssueId) : undefined;
+export const parseCursor = (v: unknown): Cursor | undefined =>
+  typeof v === 'string' && CURSOR.test(v) ? (v as Cursor) : undefined;
+
+/** The canonical browse URL, the only Jira address the dashboard hands on. */
+export const browseUrl = (site: Site, key: IssueKey): string => `https://${site}/browse/${key}`;
