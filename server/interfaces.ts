@@ -546,8 +546,8 @@ export interface AppConfig {
 
 /** Rails's view of the broker (output port). Implemented over HTTP in server/brokerClient.ts. */
 export interface BrokerClient {
-  /** Cached for a minute. Throws `broker: ...` when the broker cannot be read and nothing is cached. */
-  catalog(): Promise<Catalog>;
+  /** Cached for a minute. A refresh requests a new snapshot, even during another read. Throws on a failed read. */
+  catalog(options?: { refresh?: boolean }): Promise<Catalog>;
   /**
    * The broker's answer, runner or none, as given. A request the broker refuses (400) throws a
    * BrokerRequestError carrying its problems; an unreachable broker throws `broker: request for runner <key> failed: ...`.

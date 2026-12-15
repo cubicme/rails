@@ -113,6 +113,35 @@ describe('createBrokerClient', () => {
     assert.equal(net.calls.length, 2);
   });
 
+  it('a refresh bypasses the TTL and replaces the cached snapshot only on success', async () => {
+    const net = fakeFetch(() => json(200, catalogA));
+    const client = createBrokerClient(BASE, { fetch: net.fetch });
+    assert.deepEqual(await client.catalog(), catalogA);
+    net.handler = () => json(503, { error: 'reloading' });
+    await assert.rejects(client.catalog({ refresh: true }), /catalog read failed: HTTP 503/);
+    assert.deepEqual(await client.catalog(), catalogA);
+    net.handler = () => json(200, catalogB);
+    const updated = await client.catalog({ refresh: true });
+    assert.deepEqual(updated, catalogB);
+    updated.models.length = 0;
+    assert.deepEqual(await client.catalog(), catalogB);
+    assert.equal(net.calls.length, 3);
+  });
+
+  it('a refresh after assignment gets a newer snapshot even if an older read finishes last', async () => {
+    let finish!: (response: Response) => void;
+    const net = fakeFetch(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const client = createBrokerClient(BASE, { fetch: net.fetch });
+    const older = client.catalog();
+    net.handler = () => json(200, catalogB);
+    const newer = client.catalog({ refresh: true });
+    finish(json(200, catalogA));
+    assert.deepEqual(await newer, catalogB);
+    assert.deepEqual(await older, catalogA);
+    assert.deepEqual(await client.catalog(), catalogB);
+    assert.equal(net.calls.length, 2);
+  });
+
   it('two callers during a catalog read share one request, and neither can change the cache', async () => {
     let answer: (r: Response) => void = () => {};
     const net = fakeFetch(() => new Promise<Response>((resolve) => (answer = resolve)));

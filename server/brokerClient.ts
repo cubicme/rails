@@ -179,20 +179,25 @@ export function createBrokerClient(url: string, options: BrokerClientOptions = {
     if (answer.status !== 200) throw failed(httpReason(answer));
     if (answer.body === NOT_JSON) throw failed('the answer is not JSON');
     if (!isCatalog(answer.body)) throw failed('the answer is not a catalog');
-    cached = { catalog: answer.body, readAt: now().getTime() };
     return answer.body;
   }
 
   return {
-    async catalog(): Promise<Catalog> {
-      if (cached !== undefined && now().getTime() - cached.readAt < catalogTtlMs) return structuredClone(cached.catalog);
-      if (reading === undefined) {
-        reading = readCatalog().finally(() => {
-          reading = undefined;
-        });
+    async catalog({ refresh = false } = {}): Promise<Catalog> {
+      if (!refresh) {
+        if (cached !== undefined && now().getTime() - cached.readAt < catalogTtlMs) return structuredClone(cached.catalog);
+        if (reading) return structuredClone(await reading);
       }
-      // Every caller gets its own copy, so none can change the cached catalog.
-      return structuredClone(await reading);
+      // An earlier read may predate the assignment we need to validate. Only the newest read may populate the cache.
+      const request = readCatalog();
+      reading = request;
+      try {
+        const catalog = await request;
+        if (reading === request) cached = { catalog, readAt: now().getTime() };
+        return structuredClone(catalog);
+      } finally {
+        if (reading === request) reading = undefined;
+      }
     },
 
     async requestRunner(request: RunnerRequest): Promise<Assignment> {
