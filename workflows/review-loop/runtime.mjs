@@ -92,10 +92,19 @@ function prepare() {
     lap: '0', panel_done: 'no', dispute_ids: '', opinion_lap: '', directive: '',
   });
 }
+function findingIds(ids, units) {
+  if (!Array.isArray(ids) || Boolean(ids.length) !== Boolean(units) ||
+      ids.some(id => typeof id !== 'string' || !id || id.trim() !== id) || new Set(ids).size !== ids.length) {
+    throw Error('Expected unique, nonempty finding_ids for planned fixes or [] for zero units');
+  }
+  return ids;
+}
 function plan() {
-  const { units, pending_ends, contested } = read('plan.json');
+  const { units, pending_ends, contested, finding_ids } = read('plan.json');
   if (!Number.isSafeInteger(units) || units < 0 || units > 100 || typeof pending_ends !== 'string' ||
       typeof contested !== 'boolean' || (!units && (v('mode') !== 'fixes' || pending_ends))) throw Error('Invalid plan.json');
+  const fixes = v('mode') === 'fixes';
+  if (fixes) findingIds(finding_ids, units);
   if (units) {
     const ends = pending_ends.split(',');
     if (ends.at(-1) !== String(units) || ends.some((n, i) => !/^[1-9]\d*$/.test(n) || (i && +n <= +ends[i - 1]))) {
@@ -110,7 +119,10 @@ function plan() {
     report('CHALLENGE');
   } else {
     checkpoint('ready');
-    report(units ? 'READY' : 'NONE', { units: String(units), pending_ends, contested: contested ? 'yes' : 'no' });
+    report(units ? 'READY' : 'NONE', {
+      units: String(units), pending_ends, contested: contested ? 'yes' : 'no',
+      ...(fixes && { finding_ids: JSON.stringify(finding_ids) }),
+    });
   }
 }
 function panel() {
@@ -122,13 +134,42 @@ function panel() {
   report('RUN', { wt_1: work(1), wt_2: work(2), panel_head: sha });
 }
 function collect() {
+  // Check both sets of evidence before releasing either checkout. A retry may find a seat already gone.
+  if (cleanHead() !== v('panel_head')) throw Error('Checkout changed during independent review');
   for (const n of [1, 2]) {
-    text('seat-' + n + '.md');
+    const seat = 'seat-' + n;
+    const wt = join(runDir, seat);
+    if (existsSync(wt)) checkout(wt, v('panel_head'));
+    text(seat + '.md');
+    const { probes } = read(seat + '.json');
+    const pattern = new RegExp('^' + seat + '-[a-zA-Z0-9_.-]+$');
+    if (!Array.isArray(probes) || probes.some(name => typeof name !== 'string' || !pattern.test(name))) {
+      throw Error('Expected a list of flat ' + seat + '-* probe files');
+    }
+    for (const name of probes) text(name);
+  }
+  for (const n of [1, 2]) {
     const wt = join(runDir, 'seat-' + n);
     if (existsSync(wt)) git('worktree', 'remove', wt);
   }
-  if (cleanHead() !== v('panel_head')) throw Error('Checkout changed during independent review');
   report(v('mode') === 'review' ? 'REVIEW' : 'PANEL', { panel_done: 'yes' });
+}
+function evidence(name) {
+  if (typeof name !== 'string' || !/^[\w-][\w.-]*$/.test(name)) throw Error('Expected an evidence filename');
+  text(name);
+}
+function verifyFindings(findings) {
+  // Use the accepted plan's IDs even if a later handoff or edit loses a finding.
+  const pending = new Set(findingIds(JSON.parse(v('finding_ids')), Number(v('units'))));
+  if (!Array.isArray(findings)) throw Error('Missing findings in verification');
+  for (const finding of findings) {
+    if (!pending.delete(finding?.id) ||
+        ![finding.expected, finding.actual].every(value => typeof value === 'string' && value.trim())) {
+      throw Error('Expected one finding with expected and actual observations per planned ID');
+    }
+    evidence(finding.evidence);
+  }
+  if (pending.size) throw Error('Missing evidence for findings ' + [...pending].join(', '));
 }
 function dispatch() {
   switch (action) {
@@ -150,25 +191,29 @@ function dispatch() {
       return report('FINAL', { opinion_lap: v('lap') });
     case 'panel': return panel();
     case 'collect': return collect();
-    case 'rework': {
-      const directive = 'repair-' + v('lap') + '.json';
-      const { issues } = read(directive);
-      if (!Array.isArray(issues) || !issues.length ||
-          issues.some(i => !['outcome','evidence','directive','id'].every(k => typeof i[k] === 'string' && i[k].trim()))) {
-        throw Error('Every repair needs a stable issue, observable outcome, evidence and directive');
-      }
-      return report('BUILD', { phase: 'whole', batch_base: head(), directive });
-    }
     case 'pin': return report('VERIFY', { verify_sha: cleanHead() });
+    case 'inconclusive': {
+      const lap = v('lap');
+      const document = 'inconclusive-' + lap + '.md';
+      text(document);
+      if (cleanHead() !== v('verify_sha')) throw Error('Checkout changed during verification');
+      if (v('verify_retry') === lap && !env.WF_REQUEST_JSON) {
+        console.log('ASK: ' + JSON.stringify({
+          title: 'Verification still blocked. Restore the missing prerequisite and retry the check.',
+          document, options: ['Retry verification'],
+        }));
+        return;
+      }
+      return report('RETRY', { verify_retry: lap });
+    }
     case 'checked': {
       const proof = read('verification-' + v('lap') + '.json');
-      if (cleanHead() !== v('verify_sha') || proof.head !== head() || proof.pass !== true ||
+      if (proof.head !== v('verify_sha') || proof.pass !== true ||
           !Array.isArray(proof.evidence) || !proof.evidence.includes('verify-' + v('lap') + '.md')) throw Error('Missing verification on the final clean head');
-      for (const name of proof.evidence) {
-        if (!/^[\w-][\w.-]*$/.test(name)) throw Error('Expected an evidence filename');
-        text(name);
-      }
-      return report('VERIFIED', { verified_sha: head() });
+      for (const name of proof.evidence) evidence(name);
+      if (v('mode') === 'fixes') verifyFindings(proof.findings);
+      if (cleanHead() !== proof.head) throw Error('Checkout changed during verification');
+      return report('VERIFIED', { verified_sha: proof.head });
     }
     case 'verdict':
       text('engineering.md');
