@@ -134,6 +134,14 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
     return untilAborted(cached.read, signal);
   };
 
+  // The account the list was read for. A different login drops the list, including a read still in flight,
+  // so a project the new account cannot see is never confirmed from the old account's answer. Owner: this reader.
+  let lastTag: AccountTag | undefined;
+  const noteAccount = (tag: AccountTag) => {
+    if (lastTag !== undefined && lastTag !== tag) cached = undefined;
+    lastTag = tag;
+  };
+
   const confirmScope = async (scope: Scope, signal?: AbortSignal): Promise<void> => {
     if (scope.kind === 'all') return;
     const visible = new Set((await projects(signal)).map((p) => p.key));
@@ -166,7 +174,9 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
 
   return {
     async identity(signal) {
-      return parseIdentity(await run('identity', identityArgs(config.site), signal), config.site);
+      const identity = parseIdentity(await run('identity', identityArgs(config.site), signal), config.site);
+      noteAccount(identity.tag);
+      return identity;
     },
     projects,
     search: (query, signal) => page(query, toJql(query), undefined, signal),
