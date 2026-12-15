@@ -8,7 +8,7 @@ const runtime = read('./runtime.mjs');
 const control = read('./control.mjs');
 
 function shell(action) {
-  const body = ['next', 'route'].includes(action) ? control : runtime;
+  const body = ['next', 'route', 'rework'].includes(action) ? control : runtime;
   if (action === 'opinionReady') action = 'opinion';
   const install = action === 'prepare'
     ? 'cat > "$WF_ARTIFACTS_DIR/rails-proof.mjs" <<\'END_PROOF\'\n' + proof + '\nEND_PROOF\n' : '';
@@ -92,7 +92,7 @@ export function build() {
   node('join', 'Collect both reviews', 10, 0, {kind:'join'});
   script('collect', 'Validate panel evidence', 11, 0);
   agent('reconcile', 'Verify panel findings', 11, 1, 'reviewer');
-  script('rework', 'Scope required repairs', 8, 2);
+  script('rework', 'Check for repeated repairs', 8, 2);
   branch('panel', { SKIP:'clean', RUN:'split' });
   for (const seat of ['designSeat','behaviorSeat']) {
     link('split', seat);
@@ -101,16 +101,18 @@ export function build() {
   link('join','collect');
   branch('collect',{ REVIEW:'engineering', PANEL:'reconcile' });
   branch('reconcile',{ CLEAR:'clean', REPAIR:'rework' });
-  link('rework','lap');
+  branch('rework',{ BUILD:'lap', OPINION:'opinion' });
 
   agent('clean', 'Check scope and commit hygiene', 10, 2, 'builder');
   script('pin', 'Pin final commit', 10, 3);
   agent('verify', 'Verify integrated behavior', 9, 3, 'reviewer');
+  script('inconclusive', 'Retry blocked verification', 9, 4);
   script('checked', 'Match evidence to final commit', 8, 3);
   agent('report', 'Report results', 7, 3, 'builder');
   branch('clean',{ CLEAN:'pin', REPAIR:'rework' });
   link('pin','verify');
-  branch('verify',{ PASS:'checked', REPAIR:'rework' });
+  branch('verify',{ PASS:'checked', DEFECT:'rework', INCONCLUSIVE:'inconclusive' });
+  branch('inconclusive',{ RETRY:'verify' });
   link('checked','report');
 
   agent('engineering', 'Reconcile engineering verdict', 11, -1, 'independent');
