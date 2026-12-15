@@ -82,7 +82,25 @@ const fail = (statusCode, code, message, exit = 1) =>
   emit({ ok: false, error: { code, kind: 'twg', statusCode, message, feedback: { url: 'https://example.test/?email=person%40example.test' } } }, exit);
 const arg = (args, name) => { const hit = args.find((a) => a.startsWith(name + '=')); return hit && hit.slice(name.length + 1); };
 const hang = () => setInterval(() => {}, 1000);
-module.exports = { SITE, emit, me, issue, page, spaces, fail, arg, hang };
+// Run the callback once as many search children as project-list children have recorded their call. The
+// parent aborts the search the moment the project list answers, so a test that needs the search child to
+// exist makes the list wait for it. A list child has recorded its own call already, so it counts itself.
+const afterSearchStarted = (then) => {
+  const file = require('node:path').join(__dirname, 'calls.jsonl');
+  const started = () => {
+    try {
+      const lines = require('node:fs').readFileSync(file, 'utf8').split('\n');
+      lines.pop();
+      const count = (word) => lines.filter((line) => JSON.parse(line).args[1] === word).length;
+      return count('workitem') >= count('space');
+    } catch {
+      return false;
+    }
+  };
+  const poll = () => (started() ? then() : setTimeout(poll, 10));
+  poll();
+};
+module.exports = { SITE, emit, me, issue, page, spaces, fail, arg, hang, afterSearchStarted };
 `;
 
 export async function fakeTwg(t: TestContext, source: string, dirName = 'fake twg'): Promise<FakeTwg> {

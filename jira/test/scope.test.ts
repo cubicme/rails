@@ -9,10 +9,14 @@ import { ALL_CREATED, reader, UMP_CREATED } from './queries';
 
 const EMPTY = `h.emit(h.page([], undefined))`;
 const projectsQuery = (...keys: string[]): IssueQuery => ({ ...UMP_CREATED, scope: { kind: 'projects', keys: keys as ProjectKey[] } });
+/** A search scenario that answers the project list only after the search child has recorded its call. */
+const listAfterSearchStarted = (projects: string, search: string) =>
+  `(args, h) => args[1] === 'space' ? h.afterSearchStarted(() => h.emit(h.spaces(${projects}, args))) : ${search}`;
 const spaceCalls = (fake: FakeTwg) => fake.calls().filter((c) => c.args[1] === 'space');
 
 test('U01.2 a selected key missing from the project list is scope_unavailable even when the search returns an empty page', async (t) => {
-  const fake = await fakeTwg(t, world(EMPTY));
+  // The list answers once the search child exists, so the search always ran: the list is what rejected it.
+  const fake = await fakeTwg(t, listAfterSearchStarted(`['AJNOW', 'OTHER', 'UMP']`, EMPTY));
   // Jira answers a query on a project the account cannot see with exit 0 and no rows. Only the list tells them apart.
   await assert.rejects(reader(fake).search(projectsQuery('SECRET')), failure('search', 'scope_unavailable'));
   await assert.rejects(reader(fake).search(projectsQuery('UMP', 'SECRET')), failure('search', 'scope_unavailable'), 'one missing key of several');
@@ -49,7 +53,7 @@ test('U01.2 the confirmation runs beside the search, not after it, and a page ne
 });
 
 test('U01.2 a refused scope stops the search child that runs beside it', async (t) => {
-  const fake = await fakeTwg(t, `(args, h) => args[1] === 'space' ? h.emit(h.spaces(['AJNOW'], args)) : h.hang()`);
+  const fake = await fakeTwg(t, listAfterSearchStarted(`['AJNOW']`, `h.hang()`));
   await assert.rejects(reader(fake).search(UMP_CREATED), failure('search', 'scope_unavailable'));
   const [search] = fake.calls().filter((c) => c.args[1] === 'workitem');
   assert.ok(await gone(search.pid), 'the search child was ended');
