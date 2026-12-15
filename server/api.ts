@@ -49,6 +49,7 @@ import { gatewayStep, isGateway } from '../shared/variables';
 import type { ReviewInbox } from './plannotator';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
+import { createLocks } from './locks';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -703,18 +704,23 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     res.status(201).json(workflow);
   }));
 
+  const withWorkflowLock = createLocks();
+
   router.put('/workflows/:id', wrap(async (req, res) => {
-    const existing = await mustGet(store.workflows, req.params.id, 'Workflow');
-    const input = await workflowInput(req.body, existing);
-    const workflow: Workflow = {
-      ...input,
-      id: existing.id,
-      version: existing.version + 1,
-      createdAt: existing.createdAt,
-      updatedAt: now(),
-    };
-    await store.workflows.put(workflow);
-    res.json(workflow);
+    const { id: storedId } = await mustGet(store.workflows, req.params.id, 'Workflow');
+    res.json(await withWorkflowLock(storedId, async () => {
+      const existing = await mustGet(store.workflows, storedId, 'Workflow');
+      const input = await workflowInput(req.body, existing);
+      const workflow: Workflow = {
+        ...input,
+        id: existing.id,
+        version: existing.version + 1,
+        createdAt: existing.createdAt,
+        updatedAt: now(),
+      };
+      await store.workflows.put(workflow);
+      return workflow;
+    }));
   }));
 
   router.post('/workflows/:id/duplicate', wrap(async (req, res) => {
