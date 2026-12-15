@@ -1,7 +1,7 @@
-import type { Edge, EdgeRule, Step, VariableDef } from './types';
+import type { Edge, EdgeRule, Step, Tool, VariableDef } from './types';
 import type { Catalog } from './broker';
 import type { ContextInput, WorkflowInput } from './api';
-import { validateContextInput, validateStep, validateWorkflow } from './validate';
+import { toolProblems, validateContextInput, validateStep, validateWorkflow } from './validate';
 
 // web/tsconfig.json includes ../shared without Node types, so a static `node:test`
 // import would fail the web typecheck. Loading by a non-literal specifier keeps this
@@ -708,6 +708,30 @@ describe('validateContextInput', () => {
         `The context's working directory (cwd) must be an absolute path such as /home/me/project, not "${cwd}".`,
       ]);
     }
+  });
+});
+
+describe('toolProblems', () => {
+  const paint = {
+    id: 'w-paint',
+    name: 'paint',
+    variables: [
+      { name: 'level', type: 'effort', default: '' },
+      { name: 'model', type: 'model', default: '' },
+    ] satisfies VariableDef[],
+  };
+  const fixing = (fixed: Tool['fixed']): Tool[] => [{ name: 'paint', workflowId: 'w-paint', fixed }];
+
+  it('refuses a fixed effort that is no effort level, without a catalog', () => {
+    assert.deepEqual(toolProblems(fixing({ level: 'turbo' }), [paint]), [
+      'Tool "paint": Variable "level" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
+    ]);
+    assert.deepEqual(toolProblems(fixing({ level: '' }), [paint]), []);
+    assert.deepEqual(toolProblems(fixing({ level: 'high' }), [paint]), []);
+  });
+
+  it('leaves a fixed model to the start of the call, where the catalog is read', () => {
+    assert.deepEqual(toolProblems(fixing({ model: 'no-such-model' }), [paint]), []);
   });
 });
 

@@ -1,0 +1,207 @@
+import type { AnswerInput } from '../shared/api';
+import { callableTools, findTool, holdQuestion, nestingProblem, toolKey } from '../shared/calls';
+import type { AnswerLine, Call, CallLine, CallResult, Run, ShownTool, StepRecord, Tool, Vars } from '../shared/types';
+import { EngineError } from './errors';
+import { answerInputFor } from './requests';
+
+export function failedResult(error: string, at: string): CallResult {
+  return { state: 'failed', error, outputs: {}, at };
+}
+
+function refusal(run: Run, line: CallLine): string | undefined {
+  if (!line.ok) return line.problem;
+  const tool = findTool(run.context.tools, line.tool);
+  if (!tool) {
+    const names = callableTools(run).map((t) => `"${t.name}"`);
+    return `no tool is called "${line.tool}" in this run's context (tools: ${names.length ? names.join(', ') : 'none'})`;
+  }
+  const fixed = Object.keys(line.input).filter((k) => Object.hasOwn(tool.fixed, k));
+  if (fixed.length) return `tool "${tool.name}" fixes ${fixed.map((k) => `"${k}"`).join(', ')}; a caller may not set ${fixed.length > 1 ? 'them' : 'it'}`;
+  return nestingProblem(run, tool);
+}
+
+function continueWith(run: Run, index: number, callId: string, result: CallResult): void {
+  const waiting = run.history[index];
+  if (!waiting) throw new Error(`call ${callId} names step ${index}, which the run does not have`);
+  run.pending.push({ stepId: waiting.stepId, from: index, call: { id: callId, result } });
+}
+
+export function deliver(run: Run, call: Call, result: CallResult): void {
+  if (call.waiter === undefined) throw new Error(`call ${call.id} has no waiting step`);
+  const waiter = call.waiter;
+  call.result = result;
+  call.status = result.state;
+  delete call.waiter;
+  continueWith(run, waiter, call.id, result);
+}
+
+export function makeCall(run: Run, rec: StepRecord, line: CallLine, opts: { id: string; at: string }): Call {
+  const tool = line.ok ? findTool(run.context.tools, line.tool) : undefined;
+  const call: Call = {
+    id: opts.id,
+    tool: line.tool,
+    ...(tool ? { workflowId: tool.workflowId } : {}),
+    input: line.ok ? { ...line.input } : {},
+    stepIndex: rec.index,
+    stepName: rec.stepName,
+    status: 'working',
+    waiter: rec.index,
+    answers: [],
+    createdAt: opts.at,
+  };
+  (run.calls ??= []).push(call);
+  rec.called = call.id;
+  const refused = refusal(run, line);
+  if (refused !== undefined) deliver(run, call, failedResult(refused, opts.at));
+  return call;
+}
+
+function answerOf(run: Run, line: AnswerLine): { call: Call; requestId: string; input: AnswerInput } | { error: string } {
+  if (!line.ok) return { error: line.problem };
+  const call = run.calls?.find((c) => c.id === line.call);
+  if (!call) return { error: `this run has no call ${line.call}` };
+  if (call.status !== 'ready' || call.result?.state !== 'ready') {
+    const why = call.result?.state === 'failed' ? ` (${call.result.error})` : '';
+    return { error: `call ${call.id} of tool "${call.tool}" is ${call.status}${why}; only a call whose tool holds can be answered` };
+  }
+  if (line.request !== call.result.requestId) {
+    return {
+      error:
+        `call ${call.id} of tool "${call.tool}" now asks request ${call.result.requestId} ("${call.result.question.title}"); ` +
+        `this answer names request ${line.request}, which it no longer asks`,
+    };
+  }
+  const input: AnswerInput = { ...(line.option !== undefined ? { option: line.option } : {}), text: line.text };
+  try {
+    return { call, requestId: call.result.requestId, input: answerInputFor(call.result.question, input) };
+  } catch (err) {
+    if (err instanceof EngineError) return { error: err.message };
+    throw err;
+  }
+}
+
+export function answerCall(run: Run, rec: StepRecord, line: AnswerLine, at: string): void {
+  const found = answerOf(run, line);
+  if ('error' in found) {
+    rec.answered = { call: line.call, error: found.error };
+    continueWith(run, rec.index, line.call, failedResult(found.error, at));
+    return;
+  }
+  const { call, requestId, input } = found;
+  call.answers.push({ stepIndex: rec.index, requestId, ...input, at });
+  call.status = 'working';
+  call.waiter = rec.index;
+  rec.answered = { call: call.id };
+}
+
+export interface ChildOutcome {
+  result: CallResult;
+  childMessage?: string;
+}
+
+function outputsOf(child: Run): Vars {
+  const declared = (child.workflow.outputs ?? []).filter(({ name }) => Object.hasOwn(child.current.vars, name));
+  return Object.fromEntries(declared.map(({ name }) => [name, child.current.vars[name]]));
+}
+
+function lastMessage(records: StepRecord[]): string | undefined {
+  return records
+    .filter((r) => r.messageArtifact !== undefined)
+    .sort((a, b) => (a.finishedAt ?? '').localeCompare(b.finishedAt ?? ''))
+    .at(-1)?.messageArtifact;
+}
+
+function endMessage(child: Run): string | undefined {
+  if (child.status !== 'failed') return lastMessage(child.history);
+  if (child.failedStep === undefined) return lastMessage(child.history.filter((r) => r.status === 'failed'));
+  return child.failedStep === null ? undefined : child.history[child.failedStep]?.messageArtifact;
+}
+
+export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {
+  if (!child) return { result: failedResult("the tool's run is gone", at) };
+  const outputs = outputsOf(child);
+  const message = endMessage(child);
+  const withMessage = message !== undefined ? { childMessage: message } : {};
+  if (child.status === 'done') return { result: { state: 'done', outputs, at }, ...withMessage };
+  if (child.status === 'failed') {
+    return { result: { state: 'failed', error: child.error ?? "the tool's run failed", outputs, at }, ...withMessage };
+  }
+  if (child.status === 'cancelled') {
+    return { result: { state: 'failed', error: "the tool's run was cancelled", outputs, at }, ...withMessage };
+  }
+  const answered = new Set(call.answers.map((a) => a.requestId));
+  const hold = child.requests.find((r) => r.status === 'open' && r.to === 'caller' && !answered.has(r.id));
+  if (!hold) return undefined;
+  const asking = child.history[hold.stepIndex]?.messageArtifact;
+  return {
+    result: { state: 'ready', requestId: hold.id, question: holdQuestion(hold), outputs, at },
+    ...(asking !== undefined ? { childMessage: asking } : {}),
+  };
+}
+
+export function endHold(call: Call, result: CallResult): void {
+  call.result = result;
+  call.status = result.state;
+}
+
+export function releaseCalls(run: Run): void {
+  for (const call of run.calls ?? []) {
+    if (call.status !== 'ready' && call.status !== 'working') continue;
+    call.status = 'released';
+    delete call.waiter;
+  }
+}
+
+export type CallerAction =
+  | { kind: 'cancel'; reason: string }
+  | { kind: 'answer'; answers: { requestId: string; input: AnswerInput }[] };
+
+function releaseInput(release: string, options: string[]): AnswerInput {
+  const option = options.find((o) => o.toLowerCase() === release.trim().toLowerCase());
+  return option !== undefined ? { option, text: '' } : { text: release };
+}
+
+export function callerAction(child: Run, parent: Run | undefined): CallerAction | undefined {
+  const ref = child.parent;
+  if (!ref) return undefined;
+  const call = parent?.calls?.find((c) => c.id === ref.callId);
+  if (!call) return { kind: 'cancel', reason: 'released: the calling run or its call is gone' };
+  const holds = child.requests.filter((r) => r.status === 'open' && r.to === 'caller');
+  if (call.status === 'released') {
+    const reason = `released: the calling run is ${parent?.status ?? 'gone'}`;
+    if (!holds.length) return child.requests.some((r) => r.to === 'caller') ? undefined : { kind: 'cancel', reason };
+    const release = child.workflow.release?.trim();
+    if (!release) return { kind: 'cancel', reason: `${reason}, and the tool has no release answer` };
+    return { kind: 'answer', answers: holds.map((r) => ({ requestId: r.id, input: releaseInput(release, r.options) })) };
+  }
+  const answers = holds.flatMap((r) => {
+    const given = call.answers.find((a) => a.requestId === r.id);
+    return given ? [{ requestId: r.id, input: { ...(given.option !== undefined ? { option: given.option } : {}), text: given.text } }] : [];
+  });
+  return answers.length ? { kind: 'answer', answers } : undefined;
+}
+
+export function lastShownTool(history: StepRecord[], index: number, tool: Tool): ShownTool | undefined {
+  for (const rec of sessionRecords(history, index)) {
+    const shown = rec.tools?.find((t) => t.workflowId === tool.workflowId && toolKey(t.name) === toolKey(tool.name));
+    if (shown) return shown;
+  }
+  return undefined;
+}
+
+function* sessionRecords(history: StepRecord[], index: number): Generator<StepRecord> {
+  let rec: StepRecord | undefined = history[index];
+  while (rec) {
+    yield rec;
+    if (!(rec.retry ?? rec.continues)?.resumed) return;
+    const earlier = resumedIndex(history, rec);
+    rec = earlier !== undefined && earlier < rec.index ? history[earlier] : undefined;
+  }
+}
+
+function resumedIndex(history: StepRecord[], rec: StepRecord): number | undefined {
+  const { retry } = rec;
+  if (!retry) return rec.from;
+  if (retry.attempt === 1) return retry.of;
+  return history.find((r) => r.retry?.of === retry.of && r.retry.attempt === retry.attempt - 1)?.index;
+}

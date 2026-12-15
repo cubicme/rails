@@ -74,12 +74,14 @@ alone uses the ask-for-feedback flag (see
   personal steps, never on a work-only account. Starting a run in a personal context checks that each
   agent step has such an account for its model and needs, and refuses the run (409) when one has not.
   A run keeps the context it started with, so changing the flag later does not change a started run.
+  A context also lists the **tools** it offers its steps. See [Tools and calls](#tools-and-calls).
 - **Step kinds**: an `agent` step hands its dispatch to a model; a `script` step runs bash. A `split` and
   a `join` are **gateways**: they run nothing. See [Parallel steps](#parallel-steps-split-and-join).
 - **Workflow**: steps and edges. An edge has a rule: `always` (the step's only edge),
   `outcome` with a label, `fallback` when no outcome matched, or `error` when the step exited
   non-zero. Saving validates the workflow against the broker's catalog: the model exists, the effort
-  is one the model accepts, and one harness that runs the model has every need.
+  is one the model accepts, and one harness that runs the model has every need. A workflow that is used
+  as a tool also has a description, outputs and a release answer.
 - **Run variable**: an input a workflow declares (name, type, default). A step field can be
   bound to one. See [Run variables](#run-variables).
 - **Run**: snapshots of the workflow and context, the request, the variable values it started
@@ -89,6 +91,9 @@ alone uses the ask-for-feedback flag (see
 - **Request**: what a step asked for when it ended with an `ASK:` line. It lives on its run. The run is
   `waiting` while nothing else runs or is pending and a request is open. The answer goes back to the
   step that asked.
+- **Call**: what a step did when it ended with a `CALL:` line: it used a tool of the run's context. The
+  call starts a **child run** of the tool's workflow, and lives on the calling run. A call and a request
+  are separate records that continue a step in the same way.
 
 ## How steps talk to each other
 
@@ -97,13 +102,21 @@ name, outcome and message, the variables, the artifacts so far, and the reportin
 steps get all of this as a prompt; script steps get it as environment variables
 (`WF_REQUEST`, `WF_CWD`, `WF_VAR_<KEY>`, `WF_VARS_JSON`, `WF_ARTIFACTS_DIR`, `WF_ARTIFACTS_JSON`).
 
-A step answers with up to three lines at the very end of its output:
+A step answers with lines at the very end of its output:
 
 ```
 OUTCOME: <label>          # which outcome edge to take; required when a step has 2+ outcome edges
 VARS: {"pr": "431"}       # variables for later steps
 ASK: <question>           # instead of OUTCOME: wait for an answer, then continue this step
+CALL: {"tool": "run app", "input": {}}            # instead of OUTCOME: call a tool, then continue
+ANSWER: {"call": "<id>", "request": "<id>", "option": "stop"}  # instead of OUTCOME: answer an open call
 ```
+
+`CALL` and `ANSWER` are in [Tools and calls](#tools-and-calls). Of `ASK`, `CALL` and `ANSWER`, only the
+last one in the closing block counts. A blank one is absent, so it does not cancel the line before it.
+Before upgrading to a version with tools, check stored scripts and dispatch texts for a closing `CALL:` or
+`ANSWER:` line: every step reads these lines now, so a step that ends with `ANSWER: 42` gets a `failed`
+result and runs again instead of taking its outcome edge.
 
 `ASK` is only for steps that may ask for feedback (the default). An agent step with the flag off is
 not told about `ASK`, and an `ASK:` line in its message is ignored.
@@ -126,7 +139,8 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   are registered and listed for every later step. Each step's final message is saved there too,
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary: nothing more starts, and the run is paused once no step
-  runs. Cancel kills the tmux session and cancels every open request.
+  runs. A tool's run that a step called and that has not started does not start until Resume; one that
+  already runs goes on. Cancel kills the tmux session and cancels every open request.
 - A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
   output stays in its log (the Log button). A run that ends done keeps its session.
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
@@ -281,7 +295,9 @@ instead of `OUTCOME:`. Then:
    goes to `waiting`; other branches keep running meanwhile.
 2. The **Inbox** page (open count in the nav) lists every open request across runs, newest first:
    workflow, context, step, question, age, and the asking step's message. The run page shows the
-   same form in a "Waiting for you" banner.
+   same form in a "Waiting for you" banner. A request of a child run is shown under the run a person
+   started. A request addressed to a calling run (`"to": "caller"`) never reaches the Inbox: only the
+   calling run answers it (see [Tools and calls](#tools-and-calls)).
 3. **Answer** picks an option (when the step offered some) and optionally adds text, or gives the
    free text. A step that offered options also takes your own text with no option; in Plannotator,
    that is **Other**. The continuation then gets no chosen option (`WF_ANSWER_OPTION` is empty).
@@ -354,13 +370,103 @@ the original output, including the reporting lines.
 
 **Other responders and notifications.** `POST /api/requests/:id/answer` with `{ "option": "works", "text": "" }`
 answers from anywhere. `GET /api/requests?status=open|answered|all` lists requests. The optional top-level
-`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with `WF_RUN_ID`,
-`WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the run is
-saved, so it can read the request through the API. A failing hook is logged and never fails the run.
+`onRequest` in config.json is a bash line that runs detached once for each request a step raises, with
+`WF_RUN_ID`, `WF_REQUEST_ID`, `WF_REQUEST_TITLE`, `WF_STEP_NAME` and `WF_WORKFLOW_NAME`. It runs after the
+run is saved, so it can read the request through the API, and not for a request that is no longer open by
+then. A failing hook is logged and never fails the run.
 
 ```json
 "onRequest": "terminal-notifier -title \"$WF_WORKFLOW_NAME\" -message \"$WF_REQUEST_TITLE\" -open http://localhost:5173/inbox"
 ```
+
+## Tools and calls
+
+A **tool** is a workflow that a context offers to every step of its runs. A generic workflow (such as
+"pstack - feature") can then ask the project how to run its app, and does not hard-code one project.
+
+**Set up.** On the Contexts page, the Tools section has one row per tool: a name (free text, unique in
+the context ignoring case), a workflow, and for each of the workflow's variables either a fixed value or
+"left to the caller". In the workflow editor, the "Used as a tool" panel holds what a caller sees: a
+description (what it does, when to use it, when not), the **outputs** (the variables a run of it returns)
+and the **release answer** (the answer a holding run gets when its caller ends). A save from an older
+editor that does not send these fields keeps them; an empty value clears one.
+
+**What a step sees.** Every agent step of a run gets a `# Tools` section in its prompt: each tool's name,
+description, the inputs it may set (type, options, default, description; fixed inputs are left out) and
+its outputs, then how to call. A script step gets the same as JSON in `WF_TOOLS_JSON`. A step can call
+only the tools of its run's context. There is no per-step switch.
+
+**Call.** A step ends its turn with one line:
+
+```
+CALL: {"tool": "run app", "input": {"platform": "ios"}}
+```
+
+The engine checks the name and the input and starts a child run of the tool's workflow in the same
+context, with the same checks as the normal start of a run. The child starts from the calling run's
+snapshot of the context (its directory, personal flag and tools), so an edit of the context after the
+caller started does not reach it. The child starts in the context's directory, never in the calling step's. It gets only the inputs: no request, no variables, no artifacts of the caller. While only
+the child works, the calling run stays `running`; the runs list shows `in tool: <name>`.
+
+**Result.** The calling step continues, in the same way as after `ASK` (same runner, resumed session when
+it can), with a `# Call result` section. A script step runs again with `WF_CALL_ID`, `WF_CALL_TOOL`,
+`WF_CALL_STATE`, `WF_CALL_JSON` and `WF_CALL_OUT_<NAME>` per output. The result has a state:
+
+- `done`: the child ended done. The step gets its declared outputs and its final message, saved in the
+  caller's artifacts as `<index>-<tool>.result.md` with the reporting lines removed (the tool part is cut
+  to 60 characters). When the caller already has a file of that name, the copy takes the next free name,
+  `<index>-<tool>.result-2.md` and so on, and the result names it. The final message is the message of the child's step that ended last.
+- `failed`: the child failed or was cancelled, or the call was refused. For a failed child, the message is
+  of the step whose end failed the run. There is none when no step's end did, for example when the broker
+  refused a step. A refused call starts no child.
+  It is refused for an unknown tool, an unreadable line, an input the tool fixes, an input the workflow
+  does not take or a value it refuses, a fourth level of nesting (calls nest at most three levels), a
+  tool whose workflow already runs above the caller (it would call itself), a tool whose workflow is
+  gone or cannot be read (such a tool is also left out of the tool list, with a line in the log), or a
+  tool whose workflow changed after the step was shown it. The step then continues with the current
+  listing: a resumed session gets the Tools section again whenever the listing changed since it saw it. A failed result does not fail
+  the step: the step continues and decides.
+- `ready`: the child **holds** and asks its caller a question. The step gets the question, its options
+  (or, for an `ASK` with several `questions`, each question with its options), the outputs so far and the
+  child's message.
+
+**Hold and answer.** A step of a child run asks its caller instead of the person with `"to": "caller"`:
+
+```
+ASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}
+```
+
+The call is then **open**: every later step of the calling run lists it under `# Open calls`
+(`WF_CALLS_JSON` for scripts). Any step answers it with one line; `option` and `text` follow the Inbox
+rules:
+
+```
+ANSWER: {"call": "<call id>", "request": "<request id>", "option": "stop", "text": ""}
+```
+
+`request` is the id of the question the answer is for, as `# Open calls`, the `# Call result` of a hold
+and `WF_CALLS_JSON` give it. An answer to a question the tool no longer asks is refused.
+
+The answering step continues when the child ends or asks its caller again. When the child ends while it
+holds (a person cancels it, or another of its branches fails), the call takes that end and is no longer
+open. A step that still waits to be given the question (its run is paused, or it waits for a retry)
+continues with that end. A refused answer (an unknown
+call, a call that does not hold, a request the call no longer asks, an option it does not offer) leaves the call open, and the step continues
+with a `failed` result. A call can stay open across steps for as long as the calling run lives. In a run
+a person started, `"to": "caller"` goes to the person. A plain `ASK` in a child run goes to the person's
+Inbox as usual, shown under the name of the run the person started.
+
+**Release.** When the calling run ends (done, failed or cancelled) with a call still open, a child that
+holds gets the workflow's release answer, and a child that has not reached its hold is cancelled. A
+workflow without a release answer is cancelled at its hold too. The child decides from its own requests,
+not from what the caller last saw: a child that asked its caller and works on the answer goes on, and
+gets the release answer when it holds again.
+
+**How it is stored.** The calls are stored on the calling run, and a child run names its caller. Each run
+writes only its own record: on every tick the calling run reads its child to get a result, and the child
+reads its caller to get an answer or its release. So an open call survives a restart of the API, and no
+lock spans two runs. A child run's id is its call's id, and the calling run is saved with the call before
+the child starts, so a restart never starts a second child for one call. A child's tokens are not added to its caller's total.
 
 ## Models, harnesses and accounts
 
@@ -548,6 +654,7 @@ shared/broker.ts       the broker contract: models, harnesses, accounts, windows
 shared/api.ts          HTTP contract
 shared/validate.ts     workflow and context validation against the broker's catalog, used by API, engine and UI
 shared/variables.ts    run variables: start values, step bindings, value checks and choices
+shared/calls.ts        which tools a step may call, and how a step is shown tools and open calls
 broker/                the broker service (see broker/README.md)
 broker.json            the broker's models, harnesses and accounts (no secrets)
 server/interfaces.ts   module contracts
@@ -560,7 +667,8 @@ server/executor.ts     tmux
 server/fsm.ts          prompt, protocol, report parsing, transitions
 server/engine.ts       run lifecycle, artifacts, tick; asks the broker for every agent step
 server/requests.ts     the request rules of a run that asks (raise, answer, decline, cancel)
-server/continuation.ts how an answered step runs again: pinned runner, resumed or fresh
+server/calls.ts        the call rules of a step that uses a tool (make, answer, child outcome, release, caller action)
+server/continuation.ts how an answered or called-back step runs again: pinned runner, resumed or fresh
 server/retries.ts      the capacity retry policy
 server/hooks.ts        onRequest, run detached
 server/api.ts          Express routes

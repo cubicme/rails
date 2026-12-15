@@ -1,5 +1,5 @@
 // Reporting lines belong to the runner. Keep the original artifact available in the raw view.
-export const REPORT_LINE = /^[\s>#*_`~-]*(OUTCOME|VARS|ASK)\s*[*_`~]*\s*:(.*)$/;
+export const REPORT_LINE = /^[\s>#*_`~-]*(OUTCOME|VARS|ASK|CALL|ANSWER)\s*[*_`~]*\s*:(.*)$/;
 
 export function decisionBrief(message: string): string {
   const lines = message.trimEnd().split(/\r?\n/);
