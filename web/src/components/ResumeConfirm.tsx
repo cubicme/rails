@@ -1,4 +1,4 @@
-import { keepsSession, unansweredLimit, type ResumePlan } from '../../../shared/recovery';
+import { keepsSession, resumeMayAsk, type ResumePlan } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
 import { formatDateTime } from '../format';
 
@@ -45,7 +45,7 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
           usage limit, Rails may ask you how to go on instead.
         </p>
       )}
-      {!plan.legacy && plan.pending.some((entry) => unansweredLimit(run, entry)) && (
+      {!plan.legacy && plan.pending.some((entry) => resumeMayAsk(run, entry)) && (
         <p>
           A step that stopped on a usage limit has no answer to a quota question. If its session worked long, Rails asks
           you how to go on instead of starting it again.

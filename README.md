@@ -285,10 +285,11 @@ that waits for its login, the list says whether it resumes its session or starts
 when the step saved a session token and its directory has not moved, as the server checks. Nothing
 is sent until you press **Resume run**. **Not now** closes the list. Resume then restores the point in the
 same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A step that
-stopped on a usage limit, and whose quota question was never answered, follows [Usage limits](#usage-limits)
-again: when its session worked long enough, Resume asks the quota question instead. This happens, for example,
-when `maxStepsPerRun` stopped its retry and you raised it. A join
-keeps its inputs and fires once the rest arrive. Each closed question is asked again under a new ID. The old
+stopped on a usage limit, whose quota question was never answered, and whose retry had not yet asked the broker
+for a login, follows [Usage limits](#usage-limits) again: when its session worked long enough, Resume asks the
+quota question instead. This happens, for example, when `maxStepsPerRun` stopped its retry and you raised it. A
+retry that had asked the broker keeps its place and sends the same request again, and one that waits for a login
+keeps waiting. A join keeps its inputs and fires once the rest arrive. Each closed question is asked again under a new ID. The old
 ID answers 409.
 
 **Tool calls.** A retry keeps the tool result the step was using. If the run failed while a tool

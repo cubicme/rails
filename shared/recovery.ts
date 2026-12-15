@@ -29,6 +29,11 @@ export function unansweredLimit(run: Run, entry: PendingStep): StepRecord | unde
   return chosen ? undefined : source;
 }
 
+export function resumeMayAsk(run: Run, entry: PendingStep): StepRecord | undefined {
+  const holdsBrokerKey = entry.selection !== undefined;
+  return holdsBrokerKey ? undefined : unansweredLimit(run, entry);
+}
+
 export function waitEnd(run: Run, entry: PendingStep): 'reset' | 'check' | undefined {
   const { retry, selection } = entry;
   if (selection?.kind !== 'waiting' || retry === undefined || !('kind' in retry)) return undefined;

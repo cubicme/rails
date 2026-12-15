@@ -14,7 +14,7 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { attemptCwd, isQuotaStop, resumePlan, unansweredLimit } from '../shared/recovery';
+import { attemptCwd, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -1435,7 +1435,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (limit) tail.failure = limit;
     const questions: [StepRecord, Ask][] = [];
     const pending = plan.pending.filter((entry) => {
-      const source = unansweredLimit(run, entry);
+      const source = resumeMayAsk(run, entry);
       if (!source) return true;
       const next = planRetry(run, source, config, now());
       if (next.kind !== 'ask') return true;
