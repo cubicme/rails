@@ -430,7 +430,8 @@ export interface Run {
   error?: string;
   /**
    * Set when the run fails. A point: what Resume restores. null: the failure is not safe to resume (a
-   * session that could not be killed, a decline, an error outside a step, a stuck join, the step limit).
+   * session that could not be killed, a decline, an error while a step's result was applied, a runner
+   * the broker gave that cannot start, a stuck join, the step limit).
    * Absent on a run that failed before points were saved: Resume then checks its last step alone.
    * Resume consumes it.
    */

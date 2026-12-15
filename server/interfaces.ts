@@ -352,10 +352,12 @@ export interface RunService {
    *        asks for the model and effort its chain first resolved to and blocks the logins that ran
    *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
-   *          an unreachable broker fails the run with the client's error; other runs go on;
+   *          an unreachable broker fails the run with the client's error; other runs go on; both
+   *          save a recovery point that keeps the entry with its saved request, as any error before
+   *          a step starts does (a missing directory, a file that cannot be written);
    *        a runner that does not fit the request (continuation.ts, runnerProblems) closes its
    *          assignment and fails the run with 'broker gave step "X" a runner that does not fit its
-   *          request: <why>';
+   *          request: <why>', with no recovery point: the broker answers that key the same way again;
    *        `none` with retryAt, for any entry but a capacity retry: the entry stays where it is with
    *          selection { kind: 'waiting', notBefore: retryAt, reason }; no record, report, slot or step;
    *        any other `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,

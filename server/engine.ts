@@ -830,7 +830,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const problems = runnerProblems(request, assignment.runner, catalog);
       if (problems.length > 0) {
         sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
-        throw new Error(`broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`);
+        await failRun(run, `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`);
+        return;
       }
       runner = assignment.runner;
     }
@@ -861,9 +862,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       }
       await executor.ensureSession(run.id, cwd);
     } catch (err) {
-      // The broker assigned a runner that never runs: close its assignment, then fail the run.
-      if (runner !== undefined) sendReport(run.id, index, runnerRecordOf(runner), { status: 'failed', finishedAt: nowIso() });
-      throw err;
+      if (runner === undefined) throw err;
+      sendReport(run.id, index, runnerRecordOf(runner), { status: 'failed', finishedAt: nowIso() });
+      await failRun(run, errorText(err));
+      return;
     }
 
     const rec: StepRecord = {
@@ -979,7 +981,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
     if (reserved && open()) {
       tried.add(reserved);
-      await dispatch(run, reserved);
+      await dispatchOrFail(run, reserved);
     }
     let i = 0;
     while (i < run.pending.length && open()) {
@@ -990,10 +992,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         continue;
       }
       tried.add(entry);
-      await dispatch(run, entry);
+      await dispatchOrFail(run, entry);
       if (run.pending[i] === entry) i++;
     }
     return tried.size > 0;
+  }
+
+  async function dispatchOrFail(run: Run, entry: PendingStep): Promise<void> {
+    try {
+      await dispatch(run, entry);
+    } catch (err) {
+      await failRun(run, errorText(err), pointOf(run, []));
+    }
   }
 
   /**

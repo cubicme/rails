@@ -2741,6 +2741,26 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.equal(r.history[1].runner?.account, 'claude-work');
   });
 
+  test('I7-1: a Wait the owner chose survives a broker that is down at the reset; Resume resumes the session on the same login', async () => {
+    const h = await quotaHarness();
+    const run = await h.start(await h.addWorkflow([agentStep('settle', { model: 'fable' })], []));
+    await h.engine.tick();
+    h.claude.session = 'settle-session';
+    await choose(h, run.id, 0, 'wait', { resetAt: h.at(3_600_000) });
+    await h.engine.tick();
+    assert.equal((await h.getRun(run.id)).pending[0].selection?.kind, 'waiting');
+    h.advance(3_600_000);
+    h.broker.down = new Error('broker: request for runner failed: fetch failed');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint?.pending.map((p) => p.retry)], ['failed', [{ kind: 'wait', stepIndex: 0 }]]);
+    h.broker.down = undefined;
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[1].retry, r.history[1].runner?.account, r.history[1].runner?.model], [{ kind: 'wait', of: 0, resumed: true }, 'claude-work', 'fable']);
+  });
+
   test('U2.3: a permanent none, a refusal (400) and a broker that cannot be reached stay distinct, and none of them waits', async () => {
     const outcomes: string[] = [];
     for (const kind of ['none', '400', 'down'] as const) {
@@ -5864,5 +5884,84 @@ describe('engine resume after a failure (unit 4)', () => {
     await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: back.updatedAt }), /changed since the version you saw/);
     assert.deepEqual(await h.getRun(run.id), again);
     await h.engine.resume(run.id, { expectedUpdatedAt: again.updatedAt });
+  });
+
+  test('I7-1, F1.C, F2.C: an error before a step starts keeps the pending work, with its saved lookup, also when Resume meets it again', async () => {
+    const down = () => new Error('broker: request for runner failed: fetch failed (ECONNREFUSED)');
+    let h = await clocked();
+    let run = await line(h);
+    await h.finishAt(run.id, 1, 0, 'B.');
+    h.broker.down = down();
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    const between = { pending: [{ stepId: 'c', from: 1 }], joins: {}, reopen: [] };
+    assert.deepEqual([r.status, r.error, r.history.length, r.resumePoint], ['failed', down().message, 2, between], 'the broker is down between two steps');
+    await resumed(h, run.id);
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.resumePoint], ['failed', between], 'a Resume that meets the same error keeps its work');
+    h.broker.down = undefined;
+    await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[2].stepId, r.history[2].from, r.history[2].status], ['c', 1, 'running']);
+
+    h = await clocked();
+    run = await line(h);
+    await h.finishAt(run.id, 1, 1, 'Broke.');
+    await quiet(() => h.engine.tick());
+    await resumed(h, run.id);
+    h.broker.afterDecide = () => {
+      h.broker.afterDecide = undefined;
+      throw down();
+    };
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    const [saved] = r.resumePoint?.pending ?? [];
+    const lookup = h.broker.requests.at(-1)!;
+    assert.deepEqual([r.status, saved.stepId, saved.retry, saved.selection?.kind === 'asking' && saved.selection.request], ['failed', 'b', freshOf(1), lookup], 'the answer to the lookup never came back');
+    await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([h.broker.requests.at(-1), r.history[2].retry, r.history[2].status], [lookup, { kind: 'fresh', of: 1, resumed: false }, 'running'], 'the same lookup is sent again');
+
+    h = await clocked();
+    const away = path.join(h.projectDir, 'away');
+    run = await h.start(await h.addWorkflow([agentStep('a'), agentStep('d', { cwd: away })], [edge('a', 'd')]));
+    await h.engine.tick();
+    await h.finishAt(run.id, 0, 0, 'A.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.error, r.resumePoint], [`working directory of step "D" does not exist: ${away}`, { pending: [{ stepId: 'd', from: 0 }], joins: {}, reopen: [] }]);
+    await mkdir(away);
+    await resumed(h, run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history[1].stepId, r.history[1].cwd, r.history[1].status], ['d', away, 'running']);
+  });
+
+  test('I7-1: a step the error stops runs again fresh; a runner that does not fit, or one that never starts, still saves no point', async () => {
+    let h = await clocked();
+    let run = await h.start(await h.addWorkflow(
+      [gateway('split', 'split'), agentStep('e'), agentStep('f'), agentStep('g')], [edge('split', 'e'), edge('split', 'f'), edge('e', 'g')], 'split',
+    ));
+    await h.engine.tick();
+    h.broker.down = new Error('broker: down');
+    await h.finishAt(run.id, 1, 0, 'E.');
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.history[2].error, r.resumePoint?.pending], [
+      'failed', 'run failed: broker: down', [{ stepId: 'f', from: 0, retry: freshOf(2) }, { stepId: 'g', from: 1 }],
+    ]);
+
+    h = await clocked();
+    run = await line(h);
+    h.executor.ensureSession = async () => {
+      throw new Error('tmux: no server');
+    };
+    await h.finishAt(run.id, 1, 0, 'B.');
+    await quiet(() => h.engine.tick());
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.error, r.resumePoint, h.broker.reports.at(-1)?.report.status], ['tmux: no server', null, 'failed']);
   });
 });
