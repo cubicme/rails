@@ -5394,6 +5394,26 @@ describe('engine quota questions (unit 3)', () => {
     assert.deepEqual([r.status, r.requests[0].answer?.option, r.pending.length, r.requests[0].review?.settled], ['running', 'Wait', 1, true]);
   });
 
+  for (const channel of ['Rails', 'Inbox']) test(channel + ' Stop saves only the answer and final cancellation', async () => {
+    const h = await askHarness();
+    const inbox = withInbox(h);
+    const { run, question } = await stopScene(h);
+    if (channel === 'Inbox') await h.engine.syncReviews();
+    const put = h.store.runs.put.bind(h.store.runs);
+    const statuses: string[] = [];
+    h.store.runs.put = async stored => {
+      statuses.push(stored.status);
+      if (statuses.length > 2) throw new Error('unexpected write after cancellation');
+      await put(stored);
+    };
+    if (channel === 'Inbox') {
+      inbox.messages = picked(question, 'Stop');
+      await h.engine.syncReviews();
+    } else await h.engine.answer(question.id, { option: 'Stop', text: '' });
+    assert.deepEqual(statuses, ['running', 'cancelled']);
+    assert.equal((await h.getRun(run.id)).status, 'cancelled');
+  });
+
   test('U3.3: an Inbox Stop cancels the run as a Rails Stop does', async () => {
     const h = await askHarness();
     const inbox = withInbox(h);
@@ -5553,6 +5573,7 @@ describe('engine resume after a failure (unit 4)', () => {
     await resumed(h, run.id);
     await h.engine.tick();
     assert.deepEqual((await h.getRun(run.id)).history[2].retry, { kind: 'fresh', of: 1, resumed: false });
+    assert.match(await h.promptOf(run.id, 2), /succeeded but no edge matched its outcome/);
 
     h = await clocked();
     run = await h.start(await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]));

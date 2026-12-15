@@ -180,6 +180,16 @@ async function openResume(): Promise<HTMLElement> {
   return waitFor(panel, 'the Resume confirmation');
 }
 
+test('Resume distinguishes a successful step with no matching edge from a failed step', async () => {
+  const run = structuredClone(withPoint);
+  Object.assign(run.history[4], { status: 'succeeded', exitCode: 0, report: { vars: {}, outcome: 'MAYBE' } });
+  run.error = 'no edge for outcome MAYBE';
+  serve({ r1: () => run });
+  app = await mountApp('/runs/r1');
+  const [first] = items(await openResume(), 'Runs again');
+  assert.match(first, /succeeded but no edge matched its outcome/);
+});
+
 test('U5.1, V1.C: Resume on a failed run lists what runs again, what waits, the join inputs and the questions; Not now and a reload send nothing', async () => {
   const api = serve({ r1: () => withPoint });
   app = await mountApp('/runs/r1');
