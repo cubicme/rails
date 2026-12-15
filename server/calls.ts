@@ -8,6 +8,10 @@ export function failedResult(error: string, at: string): CallResult {
   return { state: 'failed', error, outputs: {}, at };
 }
 
+function releasedResult(at: string): CallResult {
+  return failedResult('the calling run released this tool when it failed', at);
+}
+
 function refusal(run: Run, line: CallLine): string | undefined {
   if (!line.ok) return line.problem;
   const tool = findTool(run.context.tools, line.tool);
@@ -157,12 +161,16 @@ export function releaseCalls(run: Run, at: string): void {
     // A working call still owes its branch a result. A held call already queued one, and
     // continuationOf will replace its unanswered question with this final result.
     if (run.resumePoint) {
-      call.result = failedResult('the calling run released this tool when it failed', at);
+      call.result = releasedResult(at);
       if (call.waiter !== undefined) run.resumePoint.pending.push(resultEntry(run, call.waiter, call.id, call.result));
     }
     call.status = 'released';
     delete call.waiter;
   }
+}
+
+export function upgradeLegacyReleases(run: Run): void {
+  for (const call of run.calls ?? []) if (call.status === 'released' && call.result?.state === 'ready') call.result = releasedResult(run.updatedAt);
 }
 
 export type CallerAction =

@@ -42,7 +42,7 @@ import type {
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { answerCall, callerAction, childOutcome, deliver, endHold, failedOutcome, failedResult, lastShownTool, makeCall, releaseCalls, type ChildOutcome } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedOutcome, failedResult, lastShownTool, makeCall, releaseCalls, type ChildOutcome, upgradeLegacyReleases } from './calls';
 import {
   commandForSession,
   continuationCommand,
@@ -1433,6 +1433,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const tail = run.history.at(-1)!;
     const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
     if (limit) tail.failure = limit;
+    if (plan.legacy) upgradeLegacyReleases(run);
     const questions: [StepRecord, Ask][] = [];
     const pending = plan.pending.filter((entry) => {
       const source = resumeMayAsk(run, entry);
