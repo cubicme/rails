@@ -6,12 +6,12 @@
 // The engine keeps the step's own directory when it had one, otherwise it uses the run's cwd.
 // Resuming requires the same directory, harness, account and model, a session token and a resume
 // template. A fresh prompt still carries the answer or tool result. The engine checks every
-// assignment against the request before it runs (runnerProblems).
+// assignment against the request before it runs (checkAssignedRunner).
 
 import type { Capability, Catalog, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { resumableIn } from '../shared/recovery';
 import type { Answer, Call, CallResult, Context, PendingStep, Request, Run, Step, StepRecord } from '../shared/types';
-import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
+import type { AgentInvocation, BrokerClient, HarnessAdapter, PromptInput } from './interfaces';
 
 /** What the next dispatch continues: the record it continues (`asking`) and what came back to it. */
 export type Continuation =
@@ -113,7 +113,7 @@ export function runnerRequest(
   };
 }
 
-export function runnerProblems(request: RunnerRequest, runner: Runner, catalog: Catalog): string[] {
+function inspectRunner(request: RunnerRequest, runner: Runner, catalog: Catalog) {
   const problems: string[] = [];
   if (runner.key !== request.key) problems.push(`it answers key ${runner.key}`);
   const { pin } = request;
@@ -122,19 +122,32 @@ export function runnerProblems(request: RunnerRequest, runner: Runner, catalog: 
   }
   if (pin && runner.model !== request.model) problems.push(`it runs ${runner.model}, not the pinned ${request.model}`);
   if (runner.effort !== request.effort) problems.push(`its effort is ${runner.effort ?? 'the default'}, not ${request.effort ?? 'the default'}`);
+  const wrongDriver = request.needs?.includes('interactive') && runner.driver !== 'interactive';
+  const assignmentMismatch = problems.length > 0 || wrongDriver;
   const harness = catalog.harnesses.find((h) => h.id === runner.harness);
   const missing = (request.needs ?? []).filter(
-    (need) => !harness?.capabilities.includes(need) || (need === 'interactive' && runner.driver !== 'interactive'),
+    (need) => !harness?.capabilities.includes(need) || (need === 'interactive' && wrongDriver),
   );
   if (missing.length > 0) problems.push(`its harness ${runner.harness} lacks ${missing.join(', ')}`);
   if (request.personal && !catalog.accounts.find((a) => a.id === runner.account)?.serves.includes('personal')) {
     problems.push(`${runner.account} does not serve personal steps`);
   }
   const block = request.blocked?.find((b) => b.account === runner.account);
-  if (block && !(Date.parse(runner.assignedAt) >= Date.parse(block.until))) {
-    problems.push(`${runner.account} is blocked until ${block.until}`);
-  }
-  return problems;
+  const blocked = block && !(Date.parse(runner.assignedAt) >= Date.parse(block.until));
+  const blockedOnly = !!blocked && problems.length === 0;
+  if (blocked) problems.push(`${runner.account} is blocked until ${block.until}`);
+  return { problems, blockedOnly, catalogOnly: problems.length > 0 && !assignmentMismatch && !blocked };
+}
+
+export function runnerProblems(request: RunnerRequest, runner: Runner, catalog: Catalog): string[] {
+  return inspectRunner(request, runner, catalog).problems;
+}
+
+/** The broker may have reloaded since the catalog read. Recheck that assignment once. A failed
+ * read propagates so Resume can replay the saved lookup without closing its reservation. */
+export async function checkAssignedRunner(request: RunnerRequest, runner: Runner, catalog: Catalog, broker: Pick<BrokerClient, 'catalog'>) {
+  const check = inspectRunner(request, runner, catalog);
+  return check.catalogOnly ? inspectRunner(request, runner, await broker.catalog({ refresh: true })) : check;
 }
 
 /**

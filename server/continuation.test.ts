@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import type { Runner } from '../shared/broker';
 import type { Request, Step, StepRecord } from '../shared/types';
 import { attemptCwd } from '../shared/recovery';
-import { commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptContinuation, runnerProblems, runnerRequest } from './continuation';
+import { checkAssignedRunner, commandForSession, continuationCommand, continuationEnv, pinOf, pinStep, promptContinuation, runnerProblems, runnerRequest } from './continuation';
 import type { Continuation } from './continuation';
 import { runnerRecordOf } from './engine';
 import type { AgentInvocation } from './interfaces';
@@ -204,6 +204,31 @@ describe('runnerProblems', () => {
   test('a runner that fits its request has none; an unpinned request may run the fallback model', () => {
     assert.deepEqual(runnerProblems(request, codexRunner(), FAKE_CATALOG), []);
     assert.deepEqual(runnerProblems({ ...request, model: 'opus' }, codexRunner(), FAKE_CATALOG), []);
+  });
+
+  test('recheck a required capability once, but never reread for an invalid assignment even with stale catalog data', async () => {
+    const stale = { ...FAKE_CATALOG, harnesses: [] };
+    const runner = codexRunner();
+    let refreshes = 0;
+    const broker = { catalog: async () => { refreshes++; return FAKE_CATALOG; } };
+    assert.deepEqual((await checkAssignedRunner(request, runner, stale, broker)).problems, []);
+    assert.equal(refreshes, 1);
+    const pin = { harness: 'codex', account: 'chatgpt' };
+    const blocked = [{ account: 'chatgpt', until: '2099-01-01T00:00:00.000Z' }];
+    for (const invalid of [
+      { ...request, key: 'another' },
+      { ...request, pin: { ...pin, account: 'elsewhere' } },
+      { ...request, pin, model: 'another' },
+      { ...request, effort: 'low' as const },
+      { ...request, needs: ['interactive' as const] },
+      { ...request, blocked },
+    ]) {
+      const check = await checkAssignedRunner(invalid, runner, stale, broker);
+      assert.ok(check.problems.length > 0);
+      assert.equal(check.blockedOnly, false);
+    }
+    assert.equal((await checkAssignedRunner({ ...request, blocked }, runner, FAKE_CATALOG, broker)).blockedOnly, true);
+    assert.equal(refreshes, 1);
   });
 
   test('another key, a left pin or pinned model, another effort, a missing need, a work-only login for a personal step', () => {
