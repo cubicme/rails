@@ -264,6 +264,8 @@ export interface RunService {
    * A waiting step receives a failed result for a tool the run released. A resumed child keeps the
    * original failure for its caller and directs further questions to the user.
    * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.
+   * A failed run needs it: without it the answer is 409 and nothing changes, so a request that meant to lift a
+   * pause never restarts a run that failed meanwhile. A paused run needs none.
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**

@@ -287,7 +287,7 @@ test('a released call returns a failure to its waiting branch on Resume, even if
     const failed = await quiet(() => h.until(id, (r) => r.status === 'failed', 'B fails the run'));
     assert.equal(h.callOf(failed).status, 'released');
     h.restart();
-    await h.engine.resume(id);
+    await h.engine.resume(id, { expectedUpdatedAt: failed.updatedAt });
     const resumed = await h.until(id, h.running(4), 'both branches continue');
     assert.deepEqual(resumed.history.slice(3).map((r) => r.stepId), ['B', 'A']);
     assert.equal(h.env(id, 4).WF_CALL_STATE, 'failed');
@@ -304,8 +304,8 @@ test('a failed caller resumes with the release of a held tool instead of its sta
   await echoAndHold(h);
   const { caller, childId } = await holdOpen(h);
   await h.finish(caller.id, 1, 'failed while answering', 1);
-  await quiet(() => h.until(caller.id, (r) => r.status === 'failed', 'the caller fails'));
-  await h.engine.resume(caller.id);
+  const failed = await quiet(() => h.until(caller.id, (r) => r.status === 'failed', 'the caller fails'));
+  await h.engine.resume(caller.id, { expectedUpdatedAt: failed.updatedAt });
   await h.until(caller.id, h.running(2), 'the caller retries');
   assert.equal(h.env(caller.id, 2).WF_CALL_STATE, 'failed');
   assert.deepEqual(JSON.parse(h.env(caller.id, 2).WF_CALLS_JSON), []);
@@ -351,7 +351,7 @@ test('resuming a failed child before or after delivery gives the caller the orig
     await quiet(() => h.until(child, (r) => r.status === 'failed', 'the child fails'));
     if (delivered) await h.until(id, h.running(1), 'the caller reads the failure');
     else assert.equal(h.callOf(await h.getRun(id)).status, 'working');
-    await h.engine.resume(child);
+    await h.engine.resume(child, { expectedUpdatedAt: (await h.getRun(child)).updatedAt });
     h.restart();
     await h.until(child, h.running(1), 'the child runs again');
     await h.finish(child, 1, HOLD);

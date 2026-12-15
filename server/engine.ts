@@ -1407,6 +1407,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         throw new EngineError(409, `run ${runId} changed since the version you saw (${opts.expectedUpdatedAt}, now ${run.updatedAt}): look at it again`);
       }
       await finishStop(run);
+      if (run.status === 'failed' && opts.expectedUpdatedAt === undefined) {
+        throw new EngineError(409, `run ${runId} has failed: look at it again and send the version you saw (expectedUpdatedAt) to resume it`);
+      }
       if (run.status === 'failed') return recover(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');

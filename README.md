@@ -322,7 +322,9 @@ or its session is still alive. The page sends the version of the run it showed
 (`POST /api/runs/:id/resume` with `{ "expectedUpdatedAt": "<updatedAt>" }`). When the run changed since, for
 example because another tab resumed it, the answer is 409 and nothing changes. The page shows the reason and
 reads the run again. When the run changes while the list is open, the page asks you to press Resume again.
-Resume of a paused run sends its version too. **Re-run** stays available to start a new run instead.
+A failed run is resumed only by a request that sends its version. A request with no version, such as one from a
+page drawn before the run failed that meant to lift a pause, answers 409 and changes nothing. Resume of a paused
+run sends its version too, but does not need it. **Re-run** stays available to start a new run instead.
 
 ## Run variables
 

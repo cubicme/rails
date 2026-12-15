@@ -28,8 +28,9 @@
 //   POST   /runs/:id/pause                -> Run
 //   POST   /runs/:id/resume  ResumeInput? -> Run                (a failed run resumes in place when
 //                                                                shared/recovery.ts resumePlan allows it; 409 with
-//                                                                the reason when not, or when expectedUpdatedAt is
-//                                                                not the run's updatedAt; 400 on a malformed body)
+//                                                                the reason when not, when expectedUpdatedAt is
+//                                                                not the run's updatedAt, or when a failed run is
+//                                                                sent no expectedUpdatedAt; 400 on a malformed body)
 //   POST   /runs/:id/cancel               -> Run
 //   GET    /runs/:id/steps/:index/log?tail=<bytes>      -> StepLog
 //   GET    /runs/:id/steps/:index/prompt                -> PromptText   (rendered prompt as sent)
@@ -102,7 +103,7 @@ export interface RequestSummary {
   topRun?: { id: string; workflowName: string };
 }
 
-/** Optional body of POST /runs/:id/resume. `expectedUpdatedAt`: the run's updatedAt as the client showed it; a newer run is not touched. */
+/** Body of POST /runs/:id/resume, optional for a paused run. `expectedUpdatedAt`: the run's updatedAt as the client showed it; a newer run is not touched. A failed run is resumed only when it is given. */
 export interface ResumeInput {
   expectedUpdatedAt?: string;
 }

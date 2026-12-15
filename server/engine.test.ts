@@ -2890,7 +2890,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.deepEqual([r.status, r.requests.length, r.resumePoint?.pending], ['failed', 0, [{ stepId: 'review', retry: { kind: 'fresh', stepIndex: 0 } }]]);
     assert.match(r.error ?? '', /Retry stopped: step limit reached\.$/);
     h.config.maxStepsPerRun = 2;
-    r = await h.engine.resume(run.id);
+    r = await h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt });
     assert.deepEqual([r.status, r.pending, r.requests.map((q) => [q.purpose, q.status, q.stepIndex])], ['waiting', [], [['quota', 'open', 0]]]);
     await h.engine.tick();
     assert.equal((await h.getRun(run.id)).history.length, 1, 'nothing runs before the answer');
@@ -2907,7 +2907,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     await quiet(() => h.engine.tick());
     r = await h.getRun(run.id);
     assert.deepEqual([r.status, r.resumePoint?.pending.map((p) => p.retry)], ['failed', [{ kind: 'fresh', stepIndex: 2 }, { kind: 'fresh', stepIndex: 1 }]]);
-    r = await h.engine.resume(run.id);
+    r = await h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt });
     assert.deepEqual([r.status, r.pending.length, r.requests.filter((q) => q.status === 'open')], ['running', 2, []], 'the Switch now answer stands');
   });
 
@@ -2960,7 +2960,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     let r = await h.getRun(run.id);
     assert.deepEqual([r.status, r.resumePoint?.pending.map((p) => p.retry)], ['failed', [{ kind: 'wait', stepIndex: 0 }]]);
     h.broker.down = undefined;
-    await h.engine.resume(run.id);
+    await h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt });
     await h.engine.tick();
     r = await h.getRun(run.id);
     assert.deepEqual([r.history[1].retry, r.history[1].runner?.account, r.history[1].runner?.model], [{ kind: 'wait', of: 0, resumed: true }, 'claude-work', 'fable']);
@@ -5455,7 +5455,7 @@ describe('engine resume after a failure (unit 4)', () => {
   }
 
   async function resumed(h: Clocked, runId: string, engine = h.engine) {
-    const back = await engine.resume(runId);
+    const back = await engine.resume(runId, { expectedUpdatedAt: (await h.getRun(runId)).updatedAt });
     assert.deepEqual([back.status, back.error, back.resumePoint, back.pauseRequested], ['running', undefined, undefined, false]);
     return h.getRun(runId);
   }
@@ -5558,33 +5558,35 @@ describe('engine resume after a failure (unit 4)', () => {
     await h.engine.tick();
     const declined = (await h.getRun(run.id)).requests[0].id;
     await quiet(() => h.engine.decline(declined));
-    assert.equal((await h.getRun(run.id)).resumePoint, null);
-    await rejectsWithStatus(h.engine.resume(run.id), 409);
+    let r = await h.getRun(run.id);
+    assert.equal(r.resumePoint, null);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt }), /cannot resume this failed run: its failure is not safe to resume: request declined/);
 
     h = await clocked();
     run = await line(h);
     h.answer(`${run.id}/2`, { model: 'opus' }, (a) => { a.runner.effort = 'max'; });
     await h.finishAt(run.id, 1, 0, 'B.');
     await quiet(() => h.engine.tick());
-    let r = await h.getRun(run.id);
+    r = await h.getRun(run.id);
     assert.match(r.error ?? '', /does not fit its request/);
     assert.equal(r.resumePoint, null);
-    await assert.rejects(h.engine.resume(run.id), /cannot resume this failed run: its failure is not safe to resume: broker gave step "C"/);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt }), /cannot resume this failed run: its failure is not safe to resume: broker gave step "C"/);
 
     h = await clocked({ maxStepsPerRun: 2 });
     run = await line(h);
     await h.finishAt(run.id, 1, 1);
     await quiet(() => h.engine.tick());
     const failed = await h.getRun(run.id);
-    await assert.rejects(h.engine.resume(run.id), /cannot resume this failed run: it has used its 2 steps/);
+    const shown = { expectedUpdatedAt: failed.updatedAt };
+    await assert.rejects(h.engine.resume(run.id, shown), /cannot resume this failed run: it has used its 2 steps/);
     h.config.maxStepsPerRun = 30;
     h.executor.sessions.add(run.id);
-    await assert.rejects(h.engine.resume(run.id), /its session is still alive/);
+    await assert.rejects(h.engine.resume(run.id, shown), /its session is still alive/);
     h.executor.sessions.delete(run.id);
     const bad = structuredClone(failed);
     bad.resumePoint!.pending[0].stepId = 'gone';
     await h.store.runs.put(bad);
-    await assert.rejects(h.engine.resume(run.id), /its saved recovery point queues step "gone"/);
+    await assert.rejects(h.engine.resume(run.id, shown), /its saved recovery point queues step "gone"/);
     assert.deepEqual(await h.getRun(run.id), bad, 'a refusal changes nothing');
     await h.store.runs.put(failed);
     await resumed(h, run.id);
@@ -5596,7 +5598,7 @@ describe('engine resume after a failure (unit 4)', () => {
     await quiet(() => h.engine.tick());
     r = await h.getRun(run.id);
     assert.deepEqual([r.error, r.resumePoint], ["step exited 1 (could not kill the run's session: tmux is gone)", null]);
-    await rejectsWithStatus(h.engine.resume(run.id), 409);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: r.updatedAt }), /cannot resume this failed run: its failure is not safe to resume: step exited 1 \(could not kill/);
 
     h = await clocked({ maxStepsPerRun: 1 });
     run = await line(h);
@@ -5881,7 +5883,7 @@ describe('engine resume after a failure (unit 4)', () => {
     const failed = await h.getRun(run.id);
     const put = h.store.runs.put.bind(h.store.runs);
     h.store.runs.put = async () => { throw new Error('rails died'); };
-    await assert.rejects(h.engine.resume(run.id), /rails died/);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: failed.updatedAt }), /rails died/);
     assert.deepEqual(await h.getRun(run.id), failed, 'the old failed file, never a half restored one');
     const writes: Run[] = [];
     h.store.runs.put = async (saved: Run) => { writes.push(structuredClone(saved)); return put(saved); };
