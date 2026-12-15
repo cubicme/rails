@@ -80,6 +80,19 @@ function review(t) {
   return f;
 }
 
+test('the reviewer must explicitly decide a raised concern and a changed plan gets a panel', t => {
+  const { run, write, ledger, vars } = review(t);
+  write('concerns-1.json', [{ id: open.id, outcome: open.outcome, evidence: open.evidence }]);
+  write('verdict-1.json', verdict());
+  run('route', /Missing resolution for duplicate-work/);
+  write('verdict-1.json', verdict({ ...open, status:'risk' }));
+  run('route', /Cannot defer/);
+  write('verdict-1.json', { ...verdict(open), plan_check:'adjust' });
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(vars.contested, 'yes');
+  assert.equal(ledger().reviews[0].concerns[0].evidence, open.evidence);
+});
+
 test('repeated outcome escalates once even if renamed, final review binds the next correction', t => {
   const { vars, run, write, ledger } = review(t);
   write('verdict-1.json', verdict(open, risk));

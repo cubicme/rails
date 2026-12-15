@@ -62,10 +62,15 @@ function issueKey(current, { id, outcome, evidence }) {
   return same?.id ?? id;
 }
 
-function assess(issues, verdict, lap, bindingIds, file, repair) {
+function assess(issues, verdict, lap, bindingIds, file, repair, concerns) {
   const current = new Map(issues.map(issue => [issue.id, issue]));
   const required = new Set(issues.filter(issue => issue.status === 'open').map(issue => issue.id));
   for (const id of bindingIds ?? []) required.add(id);
+  for (const item of concerns) {
+    const key = issueKey(current, item);
+    if (!current.has(key)) current.set(key, { id: key, outcome: item.outcome });
+    required.add(key);
+  }
   const external = new Set();
   for (const item of repair?.issues ?? []) {
     const key = issueKey(current, item);
@@ -111,6 +116,9 @@ function route() {
   const final = env.WF_VAR_OPINION_LAP === String(lap);
   const file = `verdict-${lap}${final ? '-final' : ''}.json`;
   const verdict = JSON.parse(read(file));
+  const concernsFile = `concerns-${lap}.json`;
+  const concerns = existsSync(resolve(dir, concernsFile)) ? JSON.parse(read(concernsFile)) : [];
+  check(Array.isArray(concerns), 'Expected an array of implementation concerns');
   const directive = env.WF_VAR_DIRECTIVE;
   let repair;
   if (!final && directive) {
@@ -128,6 +136,7 @@ function route() {
   if (prior?.lap === lap && prior.final === final) {
     check(isDeepStrictEqual(prior.verdict, verdict), `Already recorded a different ${file}`);
     check(isDeepStrictEqual(prior.repair, repair), 'Already recorded a different repair directive');
+    check(isDeepStrictEqual(prior.concerns, concerns), 'Already recorded different implementation concerns');
     return prior.result;
   }
   const pendingOpinion = prior?.result[0] === 'OPINION';
@@ -140,11 +149,13 @@ function route() {
     'Changing pending_ends requires adjust');
   bounds(pending_ends);
   const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
-  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file, repair);
+  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file, repair, concerns);
   const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
-  const result = [outcome, { ledger, dispute_ids: disputes.join(','), plan_check, pending_ends }];
+  const changed = plan_check === 'adjust' || disputes.length > 0;
+  const result = [outcome, { ledger, dispute_ids: disputes.join(','), plan_check, pending_ends,
+    ...(changed && { contested: 'yes' }) }];
   state.issues = issues;
-  state.reviews.push({ lap, final, repair, verdict, result });
+  state.reviews.push({ lap, final, repair, concerns, verdict, result });
   const tmp = ledger + '.tmp';
   writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
   renameSync(tmp, ledger);
