@@ -248,12 +248,19 @@ interface Reply<T = any> {
   headers: Headers;
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, opts: { onRequest?: (req: express.Request) => void } = {}) {
   const store = new FakeStore();
   const broker = new FakeBrokerClient();
   const runs = new FakeRuns(store);
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  const { onRequest } = opts;
+  if (onRequest) {
+    app.use((req, _res, next) => {
+      onRequest(req);
+      next();
+    });
+  }
   app.use('/api', createApi({ store, broker, runs }));
   app.use(apiErrorHandler);
 
@@ -664,6 +671,139 @@ test('workflows: POST starts at version 1, PUT bumps version and preserves creat
   assertError(await call('PUT', '/workflows/missing', input), 404);
   assert.equal((await call('DELETE', `/workflows/${created.body.id}`)).status, 204);
   assert.deepEqual((await call('GET', '/workflows')).body, []);
+});
+
+function toolBodies() {
+  const target = { name: 'target', type: 'string' as const, default: 'dev' };
+  const { initialStepId, steps, edges } = makeWorkflow();
+  const agentBody = { name: 'tool', initialStepId, steps, edges, variables: [{ ...target, default: 'production' }] };
+  const script = { id: 's', name: 'S', kind: 'script', model: '', dispatch: '', script: 'echo hi', position: { x: 0, y: 0 } };
+  const scriptBody = { name: 'tool', initialStepId: 's', steps: [script], edges: [], variables: [{ ...target, default: 'staging' }] };
+  return { stored: makeWorkflow({ id: 'wf-tool', version: 1, variables: [target] }), agentBody, scriptBody };
+}
+
+function holdCatalog(broker: FakeBrokerClient) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let asked!: () => void;
+  const reached = new Promise<void>((resolve) => (asked = resolve));
+  const read = broker.catalog.bind(broker);
+  let held = false;
+  broker.catalog = async () => {
+    if (!held) {
+      held = true;
+      asked();
+      await gate;
+    }
+    return read();
+  };
+  return { release, reached };
+}
+
+function nthPut(n: number) {
+  let seen = 0;
+  let received!: () => void;
+  const nthHasRun = new Promise<void>((resolve) => (received = resolve)).then(() => new Promise((resolve) => setImmediate(resolve)));
+  return {
+    onRequest: (req: express.Request) => {
+      if (req.method === 'PUT' && ++seen === n) received();
+    },
+    nthHasRun,
+  };
+}
+
+function readIdsIgnoringCase(store: FakeStore) {
+  const get = store.workflows.get.bind(store.workflows);
+  store.workflows.get = (id) => get(id.toLowerCase());
+}
+
+async function overlappingSaves(t: TestContext, secondId: string, prepare: (store: FakeStore) => void = () => {}) {
+  const { onRequest, nthHasRun: secondHasRun } = nthPut(2);
+  const { call, store, broker } = await setup(t, { onRequest });
+  const { stored, agentBody, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  prepare(store);
+  const { release, reached } = holdCatalog(broker);
+  const first = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const second = call<Workflow>('PUT', `/workflows/${secondId}`, scriptBody);
+  await secondHasRun;
+  release();
+  return { first: await first, second: await second, end: await call<Workflow>('GET', '/workflows/wf-tool') };
+}
+
+test('workflows: two saves of one workflow that overlap get the next versions in turn, and the later one is stored', async (t) => {
+  const { first, second, end } = await overlappingSaves(t, 'wf-tool');
+  assert.equal(first.status, 200, first.text);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual([first.body.version, second.body.version], [2, 3]);
+  assert.equal(first.body.variables[0].default, 'production');
+  assert.deepEqual(end.body, second.body);
+});
+
+test('workflows: two overlapping saves that spell one stored id two ways get the next versions in turn', async (t) => {
+  const { first, second, end } = await overlappingSaves(t, 'WF-TOOL', readIdsIgnoringCase);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual([first.body.version, second.body.version], [2, 3]);
+  assert.equal(second.body.id, 'wf-tool');
+  assert.deepEqual(end.body, second.body);
+});
+
+test('workflows: a save of another workflow does not wait for a save that waits on the broker', async (t) => {
+  const { onRequest, nthHasRun: otherHasRun } = nthPut(2);
+  const { call, store, broker } = await setup(t, { onRequest });
+  const { stored, agentBody, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  await store.workflows.put({ ...stored, id: 'wf-other' });
+  const { release, reached } = holdCatalog(broker);
+  const first = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const other = call<Workflow>('PUT', '/workflows/wf-other', scriptBody);
+  await otherHasRun;
+  const versionsBeforeTheBrokerAnswers = [(await store.workflows.get('wf-tool'))?.version, (await store.workflows.get('wf-other'))?.version];
+  release();
+  assert.deepEqual(versionsBeforeTheBrokerAnswers, [1, 2]);
+  assert.equal((await other).body.version, 2);
+  assert.equal((await first).body.version, 2);
+});
+
+test('workflows: a refused save does not hold back the next save of the same workflow', async (t) => {
+  const { call, store } = await setup(t);
+  const { stored, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  assertInvalid(await call('PUT', '/workflows/wf-tool', { ...scriptBody, name: ' ' }), 400, 'blank name');
+  const next = await call<Workflow>('PUT', '/workflows/wf-tool', scriptBody);
+  assert.equal(next.status, 200, next.text);
+  assert.equal(next.body.version, 2);
+});
+
+async function inTime<T>(reply: Promise<T>): Promise<T | 'no reply within 2 s'> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<'no reply within 2 s'>((resolve) => {
+    timer = setTimeout(() => resolve('no reply within 2 s'), 2000);
+  });
+  try {
+    return await Promise.race([reply, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('workflows: reads of a workflow answer while a save of it waits on the broker', async (t) => {
+  const { call, store, broker } = await setup(t);
+  const { stored, agentBody } = toolBodies();
+  await store.workflows.put(stored);
+  const { release, reached } = holdCatalog(broker);
+  const save = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const one = await inTime(call<Workflow>('GET', '/workflows/wf-tool').then((r) => ({ status: r.status, version: r.body?.version })));
+  const all = await inTime(call<Workflow[]>('GET', '/workflows').then((r) => ({ status: r.status, versions: r.body?.map((w) => [w.id, w.version]) })));
+  release();
+  const saved = await save;
+  assert.deepEqual(one, { status: 200, version: 1 });
+  assert.deepEqual(all, { status: 200, versions: [['wf-tool', 1]] });
+  assert.equal(saved.body.version, 2);
 });
 
 test('workflows: variables and bindings are saved trimmed, with blank bindings dropped', async (t) => {
