@@ -260,7 +260,7 @@ function renderResult(s: Extract<PromptSection, { kind: 'result' }>, artifactsDi
     if (grouped) lines.push(grouped);
     lines.push(`The call stays open: answer it with ANSWER, naming call ${call.id} and request ${result.requestId} (see Open calls).`);
   }
-  lines.push('', 'Continue your task from there and finish as usual, or call, answer or ask again.');
+  lines.push('', 'Continue your task from there and finish as usual.');
   return lines.join('\n');
 }
 
