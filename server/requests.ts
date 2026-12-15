@@ -6,18 +6,21 @@
 // A run may hold any number of open requests: a step that asks stops only its own branch, its
 // siblings go on. The run is `waiting` only while nothing runs or waits for dispatch and a request
 // is open (the engine settles the status). Answering queues a pending entry for the asking step that
-// carries the answer, so its dispatch is a continuation of that step (see continuationOf). A quota question
+// carries the answer, so its dispatch is a continuation of that step (see continuation.ts). A quota question
 // (purpose 'quota', raised by the engine after a usage limit) queues another attempt of the stopped record instead,
 // or nothing for Stop. The engine owns everything else: failing the run on decline, cancelling it on a quota Stop,
 // persisting, and announcing a new request.
 
 import type { AnswerInput } from '../shared/api';
-import type { Answer, Ask, PendingStep, Request, Run, StepRecord } from '../shared/types';
-import { EngineError } from './errors';
+import { activeCaller } from '../shared/calls';
 import { resetOf } from '../shared/recovery';
+import type { Answer, Ask, DecisionQuestion, Request, Run, StepRecord } from '../shared/types';
+import { EngineError } from './errors';
 import { restartEntry } from './retries';
 
 export const QUOTA_OPTIONS = ['Wait', 'Switch now', 'Stop'] as const;
+
+export const CALLER = 'caller';
 
 /** The run's oldest open request, if any. */
 export function openRequestOf(run: Run): Request | undefined {
@@ -30,12 +33,14 @@ export function openRequestOf(run: Run): Request | undefined {
  * passes `purpose`: a step's ASK never has one, whatever its words.
  */
 export function raiseRequest(run: Run, rec: StepRecord, ask: Ask, opts: { id: string; at: string; purpose?: 'quota' }): Request {
+  const toCaller = ask.to.trim().toLowerCase() === CALLER;
   const request: Request = {
     id: opts.id,
     runId: run.id,
     stepIndex: rec.index,
     stepName: rec.stepName,
     ...ask,
+    ...(toCaller ? { to: activeCaller(run) ? CALLER : 'user' } : {}),
     options: [...ask.options],
     ...(opts.purpose ? { purpose: opts.purpose } : {}),
     status: 'open',
@@ -46,43 +51,40 @@ export function raiseRequest(run: Run, rec: StepRecord, ask: Ask, opts: { id: st
   return request;
 }
 
-/** 404 unknown id; 409 when the request is not open or the run has ended. */
-function openRequest(run: Run, requestId: string): Request {
+/** 404 unknown id; 409 when the request is not open, the run has ended, or it is the caller's and `by` is not. */
+function openRequest(run: Run, requestId: string, by: string): Request {
   const request = run.requests.find((r) => r.id === requestId);
   if (!request) throw new EngineError(404, `request ${requestId} not found`);
   if (request.status !== 'open') throw new EngineError(409, `request "${request.title}" is ${request.status}`);
+  if (request.to === CALLER && by !== CALLER) {
+    throw new EngineError(409, `request "${request.title}" is addressed to the calling run; only its caller answers it`);
+  }
   if (run.status !== 'running' && run.status !== 'waiting' && run.status !== 'paused') {
     throw new EngineError(409, `run ${run.id} is ${run.status}`);
   }
   return request;
 }
 
-/**
- * The answer `input` gives to `request`, or 400. With options, a given `option` matches one of them
- * trimmed and ignoring case (the canonical spelling is kept) and the text may be empty; without an
- * option the text is the user's own answer and must be non-blank. Without options, `option` must be
- * absent and the text non-blank. The text is kept as given.
- */
-function answerFor(request: Request, input: AnswerInput, at: string): Answer {
-  if (request.options.length && input.option !== undefined) {
+export function answerInputFor(question: DecisionQuestion, input: AnswerInput): AnswerInput {
+  if (question.options.length && input.option !== undefined) {
     const wanted = input.option.trim().toLowerCase();
-    const option = request.options.find((o) => o.toLowerCase() === wanted);
+    const option = question.options.find((o) => o.toLowerCase() === wanted);
     if (!option) {
-      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or answer with text only`);
+      throw new EngineError(400, `answer to "${question.title}" must choose one of: ${question.options.join(', ')}, or answer with text only`);
     }
-    return { option, text: input.text, by: 'user', at };
+    return { option, text: input.text };
   }
-  if (request.options.length) {
+  if (question.options.length) {
     if (!input.text.trim()) {
-      throw new EngineError(400, `answer to "${request.title}" must choose one of: ${request.options.join(', ')}, or give its own text`);
+      throw new EngineError(400, `answer to "${question.title}" must choose one of: ${question.options.join(', ')}, or give its own text`);
     }
-    return { text: input.text, by: 'user', at };
+    return { text: input.text };
   }
   if (input.option !== undefined) {
-    throw new EngineError(400, `request "${request.title}" has no options; answer with text only`);
+    throw new EngineError(400, `request "${question.title}" has no options; answer with text only`);
   }
-  if (!input.text.trim()) throw new EngineError(400, `answer to "${request.title}" is invalid: the text is blank`);
-  return { text: input.text, by: 'user', at };
+  if (!input.text.trim()) throw new EngineError(400, `answer to "${question.title}" is invalid: the text is blank`);
+  return { text: input.text };
 }
 
 function quotaAnswerFor(request: Request, input: AnswerInput, at: string): Answer {
@@ -101,16 +103,15 @@ function quotaSource(run: Run, request: Request): StepRecord {
 }
 
 /**
- * Answers the open request `requestId` of `run`. A step's request queues a pending entry { asking step,
- * from: the asking record, answer: requestId }. A quota question queues another attempt of its usage-limit
- * record instead: Wait the same login at its reset (restartEntry 'wait'), Switch now a fresh one; Stop
- * queues nothing (the engine cancels the run, isQuotaStop). A waiting run runs again; a running or paused
- * run keeps its status. Throws 400/404/409.
+ * Answers the open request `requestId` of `run` on behalf of the user or the calling run.
+ * An ordinary answer continues the asking step. A quota answer queues a retry on the same login
+ * after reset (Wait) or a fresh attempt (Switch now). Stop lets the engine cancel the run.
+ * A waiting run runs again. A running or paused run keeps its status. Throws 400/404/409.
  */
-export function answerRequest(run: Run, requestId: string, input: AnswerInput, at: string): Request {
-  const request = openRequest(run, requestId);
+export function answerRequest(run: Run, requestId: string, input: AnswerInput, at: string, by = 'user'): Request {
+  const request = openRequest(run, requestId, by);
   const quota = request.purpose === 'quota';
-  const answer = quota ? quotaAnswerFor(request, input, at) : answerFor(request, input, at);
+  const answer = quota ? quotaAnswerFor(request, input, at) : { ...answerInputFor(request, input), by, at };
   const asking = quota ? quotaSource(run, request) : run.history[request.stepIndex];
   if (!asking) throw new Error(`request ${request.id} names step ${request.stepIndex}, which the run does not have`);
   request.answer = answer;
@@ -123,7 +124,7 @@ export function answerRequest(run: Run, requestId: string, input: AnswerInput, a
 
 /** Cancels the open request `requestId` of `run` and returns it. Same 404/409 as answerRequest; 409 for a quota question, which only its options close. */
 export function declineRequest(run: Run, requestId: string): Request {
-  const request = openRequest(run, requestId);
+  const request = openRequest(run, requestId, 'user');
   if (request.purpose === 'quota') {
     throw new EngineError(409, `request "${request.title}" cannot be declined: choose ${QUOTA_OPTIONS.join(', ')}`);
   }
@@ -162,26 +163,4 @@ export function quotaAsk(rec: StepRecord, workedMs: number | undefined): Ask {
 /** Cancels every open request of the run. */
 export function cancelOpenRequests(run: Run): void {
   for (const request of run.requests) if (request.status === 'open') request.status = 'cancelled';
-}
-
-/** What the next dispatch continues: the answered request, its answer and the record that asked. */
-export interface Continuation {
-  request: Request;
-  answer: Answer;
-  asking: StepRecord;
-}
-
-/**
- * The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. Throws
- * unless the answer is an answered request a record of the entry's own step raised; an engine question
- * about quota (purpose `quota`) is never a step's answer.
- */
-export function continuationOf(run: Run, entry: PendingStep): Continuation | undefined {
-  if (!entry.answer) return undefined;
-  const request = run.requests.find((r) => r.id === entry.answer);
-  const asking = request && run.history[request.stepIndex];
-  if (!request || request.status !== 'answered' || !request.answer || !asking || asking.stepId !== entry.stepId || request.purpose !== undefined) {
-    throw new Error(`pending answer ${entry.answer} is not an answered request of this run`);
-  }
-  return { request, answer: request.answer, asking };
 }

@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { REPORT_LINE } from '../shared/decisionBrief';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Ask, Edge, Prompt, PromptSection, Protocol, Report, RunContext, Workflow } from '../shared/types';
+import type { AnswerLine, Artifact, Ask, CallLine, Edge, HoldQuestion, Prompt, PromptSection, Protocol, Report, RunContext, Vars, Workflow } from '../shared/types';
 import type { Fsm, PromptInput, Transition } from './interfaces';
 
 const CWD = RESERVED_VARS.cwd;
@@ -54,11 +54,19 @@ function answerSection({ request, answer, askedAt }: NonNullable<PromptInput['an
   };
 }
 
+function resultSection({ call, result, how, askedAt }: NonNullable<PromptInput['result']>): PromptSection {
+  return { kind: 'result', call: { ...call }, result: structuredClone(result), how, askedAt: { ...askedAt } };
+}
+
 function composePrompt(input: PromptInput): Prompt {
-  const { step, project, request, context, protocol, previous, answer } = input;
+  const { step, project, request, context, protocol, previous, answer, result } = input;
   const protocolSection: PromptSection = { kind: 'protocol', protocol: { ...protocol, outcomes: [...protocol.outcomes] } };
-  // A resumed agent already holds the rest of the prompt in its session.
-  if (answer && input.resumed) return { sections: [answerSection(answer), protocolSection] };
+  const continued: PromptSection[] = answer ? [answerSection(answer)] : result ? [resultSection(result)] : [];
+  const calls: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
+  const tools: PromptSection[] = input.tools?.length
+    ? [{ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) }]
+    : [];
+  if (continued.length && input.resumed) return { sections: [...continued, ...tools, ...calls, protocolSection] };
 
   const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
   if (request.trim()) sections.push({ kind: 'request', text: request });
@@ -71,7 +79,9 @@ function composePrompt(input: PromptInput): Prompt {
       messageArtifact: previous.messageArtifact,
     });
   }
-  if (answer) sections.push(answerSection(answer));
+  sections.push(...continued);
+  sections.push(...tools, ...calls);
+  if (input.caller) sections.push({ kind: 'askCaller' });
   // The reserved cwd is the project section's working directory; list only the other vars.
   const { [CWD]: _cwd, ...vars } = context.vars;
   if (Object.keys(vars).length) sections.push({ kind: 'variables', vars });
@@ -155,6 +165,113 @@ function renderAnswer(s: Extract<PromptSection, { kind: 'answer' }>, artifactsDi
   else lines.push('Answer: (no text)');
   lines.push('', 'Continue your task from there and finish as usual, or ask again.');
   return lines.join('\n');
+}
+
+function pairs(vars: Vars): string {
+  const entries = Object.entries(vars);
+  return entries.length ? entries.map(([k, v]) => `${k}=${varValue(v)}`).join(', ') : 'none';
+}
+
+function messageWhere(name: string | undefined, artifactsDir: string): string | undefined {
+  if (!name) return undefined;
+  return artifactsDir ? `artifact ${name} at ${inDir(artifactsDir, name)}` : `artifact ${name}`;
+}
+
+function renderInput(v: Extract<PromptSection, { kind: 'tools' }>['tools'][number]['inputs'][number]): string {
+  const options = v.type === 'enum' && v.options?.length ? `: ${v.options.join(', ')}` : '';
+  const fallback = v.default === '' ? 'empty' : varValue(v.default);
+  const description = v.description?.trim() ? `: ${v.description.trim()}` : '';
+  return `- ${v.name} (${v.type}${options}, default ${fallback})${description}`;
+}
+
+function renderTools(s: Extract<PromptSection, { kind: 'tools' }>): string {
+  const tools = s.tools.map((tool) => {
+    const lines = [`## ${tool.name}`, tool.description.trim() || '(no description)', ''];
+    if (tool.inputs.length) lines.push('Inputs you may set (an input you leave out takes its default):', ...tool.inputs.map(renderInput));
+    else lines.push('Inputs you may set: none.');
+    const outputs = tool.outputs.map((o) => (o.description?.trim() ? `${o.name}: ${o.description.trim()}` : o.name));
+    lines.push(`Returns: ${outputs.length ? outputs.join(', ') : 'nothing'}`);
+    return lines.join('\n');
+  });
+  const where = s.cwd
+    ? ` A tool's run starts in ${s.cwd}, the project's directory, whatever directory you work in. ` +
+      'To point a tool elsewhere, pass the directory as an input when the tool takes one.'
+    : '';
+  return [
+    '# Tools',
+    'Workflows this project provides. Call one when your task needs what it does. A call starts a run of the ' +
+      `tool's workflow; your step continues with the result when the tool ends or holds.${where}`,
+    ...tools,
+    [
+      'To call a tool, end your message with this line among the reporting lines:',
+      'CALL: {"tool": "<name>", "input": {"<input>": "<value>"}}',
+      'OUTCOME is then ignored; VARS still apply. You continue with the result:',
+      '- done: the tool finished. You get its outputs and its final message.',
+      '- failed: the tool failed, or the call was refused (unknown tool, an input it does not take or that is fixed, ' +
+        'too deep). You get the reason. Decide what to do.',
+      '- ready: the tool holds and asks you a question; it keeps what it started (an app, a server). Answer it now ' +
+        'or in a later step with ANSWER (see Open calls). When this run ends, the tool is released.',
+    ].join('\n'),
+  ].join('\n\n');
+}
+
+function groupedQuestions(q: HoldQuestion): string | undefined {
+  if (!q.questions?.length) return undefined;
+  const items = q.questions.map((d, i) => `${i + 1}. ${d.title.trim()}${d.options.length ? ` (${codeList(d.options)})` : ''}`);
+  return `Questions, answer each one in the text: ${items.join(' ')}`;
+}
+
+function renderCalls(s: Extract<PromptSection, { kind: 'calls' }>, artifactsDir: string): string {
+  const items = s.calls.map((c) => {
+    const parts = [`- Call ${c.id}, tool "${c.tool}", input ${JSON.stringify(c.input)}.`, `Request ${c.requestId} asks: ${c.question.title.trim()}.`];
+    if (c.question.options.length) parts.push(`Options: ${codeList(c.question.options)}.`);
+    const grouped = groupedQuestions(c.question);
+    if (grouped) parts.push(`${grouped}.`);
+    parts.push(`Outputs: ${pairs(c.outputs)}.`);
+    const where = messageWhere(c.messageArtifact, artifactsDir);
+    if (where) parts.push(`Message: ${where}.`);
+    return parts.join(' ');
+  });
+  return [
+    '# Open calls',
+    'Calls of this run whose tool holds and waits for an answer. Any step may answer one.',
+    items.join('\n'),
+    [
+      'To answer, end your message with this line among the reporting lines:',
+      'ANSWER: {"call": "<call id>", "request": "<request id>", "option": "<one of the options>", "text": "<optional text>"}',
+      'The request id names the question you answer. Without options, give the text. You continue when the tool ends or asks again.',
+    ].join('\n'),
+  ].join('\n\n');
+}
+
+function renderResult(s: Extract<PromptSection, { kind: 'result' }>, artifactsDir: string): string {
+  const { call, result, how, askedAt } = s;
+  const did = how === 'called' ? `which called tool "${call.tool}" (call ${call.id})` : `which answered call ${call.id} of tool "${call.tool}"`;
+  const lines = ['# Call result', '', `You continue step ${askedAt.stepIndex} "${askedAt.stepName}", ${did}.`, '', `State: ${result.state}`];
+  lines.push(`Outputs: ${pairs(result.outputs)}`);
+  const where = messageWhere(result.messageArtifact, artifactsDir);
+  if (result.state === 'failed') lines.push(`Reason: ${result.error}`);
+  if (where) lines.push(`Message: ${where} (the tool's ${result.state === 'ready' ? 'message with its question' : 'final message'})`);
+  if (result.state === 'ready') {
+    lines.push(`Request: ${result.requestId}`);
+    lines.push(`Question: ${result.question.title.trim()}`);
+    if (result.question.options.length) lines.push(`Options: ${codeList(result.question.options)}`);
+    const grouped = groupedQuestions(result.question);
+    if (grouped) lines.push(grouped);
+    lines.push(`The call stays open: answer it with ANSWER, naming call ${call.id} and request ${result.requestId} (see Open calls).`);
+  }
+  lines.push('', 'Continue your task from there and finish as usual.');
+  return lines.join('\n');
+}
+
+function renderAskCaller(): string {
+  return [
+    '# Your caller',
+    'A step of another run called this run as a tool. To ask that step instead of the person, add ' +
+      '"to": "caller" to the ASK object, for example ASK: {"title": "Stop the app?", "options": ["stop"], "to": "caller"}. ' +
+      'The caller gets your question, your message and the outputs set so far, and answers when it is ready. ' +
+      "A plain ASK goes to the person's inbox.",
+  ].join('\n\n');
 }
 
 function renderVariables(s: Extract<PromptSection, { kind: 'variables' }>): string {
@@ -254,6 +371,14 @@ function renderPrompt(prompt: Prompt): string {
         return renderPrevious(s, artifactsDir);
       case 'answer':
         return renderAnswer(s, artifactsDir);
+      case 'result':
+        return renderResult(s, artifactsDir);
+      case 'tools':
+        return renderTools(s);
+      case 'calls':
+        return renderCalls(s, artifactsDir);
+      case 'askCaller':
+        return renderAskCaller();
       case 'variables':
         return renderVariables(s);
       case 'artifacts':
@@ -349,6 +474,40 @@ function parseAsk(raw: string): Ask | undefined {
   return { title: value, options: [], to: 'user' };
 }
 
+function parseCall(raw: string): CallLine {
+  const value = stripDecoration(raw);
+  const obj = value.startsWith('{') ? tryParseObject(value) : undefined;
+  if (!obj) return { ok: false, tool: '', problem: 'the CALL line is not a one-line JSON object such as {"tool": "<name>", "input": {}}' };
+  const tool = typeof obj.tool === 'string' ? obj.tool.trim() : '';
+  if (!tool) return { ok: false, tool: '', problem: 'the CALL line names no tool: "tool" must be a non-blank string' };
+  const given = obj.input;
+  if (given !== undefined && (given === null || typeof given !== 'object' || Array.isArray(given))) {
+    return { ok: false, tool, problem: 'the CALL line\'s "input" must be a JSON object' };
+  }
+  const input: Vars = Object.fromEntries(Object.entries((given ?? {}) as Record<string, unknown>).map(([k, v]) => [k, coerce(v)]));
+  return { ok: true, tool, input };
+}
+
+function parseAnswer(raw: string): AnswerLine {
+  const value = stripDecoration(raw);
+  const obj = value.startsWith('{') ? tryParseObject(value) : undefined;
+  if (!obj) {
+    return { ok: false, call: '', problem: 'the ANSWER line is not a one-line JSON object such as {"call": "<id>", "request": "<request id>", "option": "<option>"}' };
+  }
+  const call = typeof obj.call === 'string' ? obj.call.trim() : '';
+  if (!call) return { ok: false, call: '', problem: 'the ANSWER line names no call: "call" must be a non-blank string' };
+  const request = typeof obj.request === 'string' ? obj.request.trim() : '';
+  if (!request) {
+    return { ok: false, call, problem: 'the ANSWER line names no request: "request" must be the request id of the question you answer (see Open calls)' };
+  }
+  if (obj.option !== undefined && typeof obj.option !== 'string') return { ok: false, call, problem: 'the ANSWER line\'s "option" must be a string' };
+  if (obj.text !== undefined && typeof obj.text !== 'string') return { ok: false, call, problem: 'the ANSWER line\'s "text" must be a string' };
+  const option = typeof obj.option === 'string' && obj.option.trim() ? obj.option : undefined;
+  return { ok: true, call, request, ...(option !== undefined ? { option } : {}), text: (obj.text as string | undefined) ?? '' };
+}
+
+const FENCE = /^\s*(`{3,}|~{3,})\s*\w*\s*$/;
+
 /**
  * Index of the first line of the message's closing block: the reporting lines at its very end, with
  * the blank lines, code fences and pretty-printed VARS objects between them. Any other line ends the
@@ -372,10 +531,36 @@ function closingBlockStart(lines: string[]): number {
       }
       continue;
     }
-    if (lines[i].trim() === '' || /^\s*(`{3,}|~{3,})\s*\w*\s*$/.test(lines[i])) continue;
+    if (lines[i].trim() === '' || FENCE.test(lines[i])) continue;
     start = i + 1;
   }
   return start;
+}
+
+const FENCE_MARK = /^\s*(`{3,}|~{3,})(.*)$/;
+
+function fenceAfter(open: string | undefined, line: string): string | undefined {
+  const mark = FENCE_MARK.exec(line);
+  if (!mark) return open;
+  if (open === undefined) return mark[1];
+  return mark[1].startsWith(open) && mark[2].trim() === '' ? undefined : open;
+}
+
+function blankAndFenceLinesUntilClosed(lines: string[], open: string | undefined): string[] {
+  const kept: string[] = [];
+  for (let i = 0; open !== undefined && i < lines.length; i++) {
+    if (lines[i].trim() === '' || FENCE_MARK.test(lines[i])) kept.push(lines[i]);
+    open = fenceAfter(open, lines[i]);
+  }
+  return kept;
+}
+
+export function messageBody(message: string): string {
+  const lines = message.split(/\r?\n/);
+  const start = closingBlockStart(lines);
+  const body = lines.slice(0, start);
+  const open = body.reduce(fenceAfter, undefined);
+  return [...body, ...blankAndFenceLinesUntilClosed(lines.slice(start), open)].join('\n').trimEnd();
 }
 
 function parseReport(output: string | undefined, protocol: Protocol): Report {
@@ -383,19 +568,20 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
   if (!output) return report;
 
   const lines = output.split(/\r?\n/);
-  // An ASK parks the run, so it counts only in the closing block: a line of prose that happens to
-  // start with "ASK:" (a bullet about the ASK protocol, a quoted example) is text, not a question.
+  // ASK, CALL and ANSWER suspend the step, so they count only in the closing block: a line of prose
+  // that happens to start with "ASK:" (a bullet about the protocol, a quoted example) is text. A step
+  // that may not ask cannot park the run: its ASK line is ignored.
   const closing = closingBlockStart(lines);
   let outcomeLine: string | undefined;
   let varsLine: { index: number; value: string } | undefined;
-  let askLine: string | undefined;
+  const suspendLines: SuspendLines = {};
   lines.forEach((line, index) => {
     const m = REPORT_LINE.exec(line);
     if (!m) return;
     if (m[1] === 'OUTCOME') outcomeLine = m[2];
-    else if (m[1] === 'ASK') {
-      if (index >= closing) askLine = m[2];
-    } else varsLine = { index, value: m[2] };
+    else if (m[1] === 'VARS') varsLine = { index, value: m[2] };
+    else if (index < closing) return;
+    else if (m[1] !== 'ASK' || protocol.ask !== false) suspendLines[m[1] as keyof SuspendLines] = { index, value: m[2] };
   });
 
   if (outcomeLine !== undefined) {
@@ -403,16 +589,23 @@ function parseReport(output: string | undefined, protocol: Protocol): Report {
     if (outcome) report.outcome = outcome;
   }
   if (varsLine) {
-    for (const [k, v] of Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value))) {
-      report.vars[k] = coerce(v);
-    }
+    report.vars = Object.fromEntries(Object.entries(parseVarsObject(lines, varsLine.index, varsLine.value)).map(([k, v]) => [k, coerce(v)]));
   }
-  // A step that may not ask cannot park the run: its ASK line is ignored.
-  if (askLine !== undefined && protocol.ask !== false) {
-    const ask = parseAsk(askLine);
-    if (ask) report.ask = ask;
-  }
-  return report;
+  return { ...report, ...lastNonBlankSuspend(suspendLines) };
+}
+
+type SuspendLines = Partial<Record<'ASK' | 'CALL' | 'ANSWER', { index: number; value: string }>>;
+
+function lastNonBlankSuspend(found: SuspendLines): Pick<Report, 'ask' | 'call' | 'answer'> {
+  const [key, line] = (Object.entries(found) as [keyof SuspendLines, { index: number; value: string }][])
+    .filter(([, l]) => stripDecoration(l.value))
+    .sort(([, a], [, b]) => a.index - b.index)
+    .at(-1) ?? [];
+  if (!line) return {};
+  if (key === 'CALL') return { call: parseCall(line.value) };
+  if (key === 'ANSWER') return { answer: parseAnswer(line.value) };
+  const ask = parseAsk(line.value);
+  return ask ? { ask } : {};
 }
 
 // ---------------------------------------------------------------------------

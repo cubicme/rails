@@ -1,21 +1,51 @@
-// Continuation and retry: how a step runs again after an earlier attempt, and what the engine asks the
-// broker for. An answered step (a continuation), a capacity retry and a wait retry are pinned to the
-// earlier attempt's runner: the engine asks the broker again with that runner's harness and account as
-// the pin and its model and effort, so a fresh runner (current templates) lands on the same login and its
-// session can be resumed; the broker answers none when that account is exhausted. A fresh retry is never
-// pinned; it resumes only after a usage limit, when the broker puts it back on the source's own login. A legacy record without a runner is not pinned. An earlier attempt that ran
-// in its step's own directory keeps that directory (the engine dispatches there again); otherwise the
-// step runs in the run's cwd at dispatch. The command resumes the earlier session when the adapter
-// captured a token, the new runner has a resume template, runs the same model on the same harness and
-// account, and the cwd did not move; otherwise it starts fresh and the prompt carries the answer next to
-// the asking step's message. Both paths must work. Whatever the broker answers is checked against the
-// request before it runs (runnerProblems).
+// A continuation after an answer or tool result, a capacity retry and a wait retry all ask the
+// broker for the earlier runner's harness, account, model and effort. A fresh retry or a legacy
+// record without a runner leaves the choice to the broker. A fresh retry can resume only after
+// a usage limit, when the broker picks the source's own login and model again.
+//
+// The engine keeps the step's own directory when it had one, otherwise it uses the run's cwd.
+// Resuming requires the same directory, harness, account and model, a session token and a resume
+// template. A fresh prompt still carries the answer or tool result. The engine checks every
+// assignment against the request before it runs (runnerProblems).
 
 import type { Capability, Catalog, Driver, Runner, RunnerRequest } from '../shared/broker';
 import { resumableIn } from '../shared/recovery';
-import type { Context, Step, StepRecord } from '../shared/types';
+import type { Answer, Call, CallResult, Context, PendingStep, Request, Run, Step, StepRecord } from '../shared/types';
 import type { AgentInvocation, HarnessAdapter, PromptInput } from './interfaces';
-import type { Continuation } from './requests';
+
+/** What the next dispatch continues: the record it continues (`asking`) and what came back to it. */
+export type Continuation =
+  | { kind: 'answer'; asking: StepRecord; request: Request; answer: Answer }
+  | { kind: 'result'; asking: StepRecord; call: { id: string; tool: string }; result: CallResult; how: 'called' | 'answered' };
+
+/**
+ * The continuation the pending `entry` names, or undefined when it dispatches an ordinary step. An
+ * entry carries at most one of `answer` (the asking record is the request's) and `call` (the record is
+ * the entry's `from`). Throws when the entry names what the run does not have.
+ */
+export function continuationOf(run: Run, entry: PendingStep): Continuation | undefined {
+  if (entry.answer) {
+    const request = run.requests.find((r) => r.id === entry.answer);
+    const asking = request && run.history[request.stepIndex];
+    if (!request || request.status !== 'answered' || !request.answer || !asking || asking.stepId !== entry.stepId || request.purpose !== undefined) {
+      throw new Error(`pending answer ${entry.answer} is not an answered request of this run`);
+    }
+    return { kind: 'answer', request, answer: request.answer, asking };
+  }
+  const { call } = entry;
+  if (!call) return undefined;
+  const asking = entry.from === undefined ? undefined : run.history[entry.from];
+  if (!asking || asking.stepId !== entry.stepId) throw new Error(`pending call result ${call.id} names no step of this run`);
+  const live = run.calls?.find((c) => c.id === call.id);
+  const tool = live?.tool ?? '';
+  const how = asking.called === call.id ? 'called' : 'answered';
+  return { kind: 'result', asking, call: { id: call.id, tool }, result: unansweredEnd(call.result, live) ?? call.result, how };
+}
+
+function unansweredEnd(queued: CallResult, live: Call | undefined): CallResult | undefined {
+  if (queued.state !== 'ready' || !live?.result || live.result.state === 'ready') return undefined;
+  return live.answers.some((a) => a.requestId === queued.requestId) ? undefined : live.result;
+}
 
 /** The runner of an earlier agent attempt, when it has one. */
 function runnerOf(record: StepRecord): StepRecord['runner'] {
@@ -138,21 +168,44 @@ export function commandForSession(
   return resume !== undefined ? { command: resume, resumed: true } : { command: adapter.command(inv, runner), resumed: false };
 }
 
-/** The prompt's answer section input: the request, its answer and the asking step's message artifact. */
-export function promptAnswer(c: Continuation): NonNullable<PromptInput['answer']> {
+/**
+ * The prompt's continuation input: for an answer, the request, its answer and the asking step's
+ * message artifact; for a call result, the call, the result and the step that called or answered.
+ */
+export function promptContinuation(c: Continuation): Pick<PromptInput, 'answer' | 'result'> {
+  const messageArtifact = c.asking.messageArtifact ?? '';
+  if (c.kind === 'answer') {
+    return { answer: { request: c.request, answer: c.answer, askedAt: { stepIndex: c.asking.index, messageArtifact } } };
+  }
   return {
-    request: c.request,
-    answer: c.answer,
-    askedAt: { stepIndex: c.asking.index, messageArtifact: c.asking.messageArtifact ?? '' },
+    result: { call: c.call, result: c.result, how: c.how, askedAt: { stepIndex: c.asking.index, stepName: c.asking.stepName, messageArtifact } },
   };
+}
+
+export function callOutputEnvName(name: string): string {
+  return `WF_CALL_OUT_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
 }
 
 /** Environment a continuation (agent or script) gets on top of the usual WF_* keys. */
 export function continuationEnv(c: Continuation): Record<string, string> {
-  return {
-    WF_ANSWER: c.answer.text,
-    WF_ANSWER_OPTION: c.answer.option ?? '',
-    WF_REQUEST_TITLE: c.request.title,
-    WF_REQUEST_JSON: JSON.stringify(c.request),
+  if (c.kind === 'answer') {
+    return {
+      WF_ANSWER: c.answer.text,
+      WF_ANSWER_OPTION: c.answer.option ?? '',
+      WF_REQUEST_TITLE: c.request.title,
+      WF_REQUEST_JSON: JSON.stringify(c.request),
+    };
+  }
+  const env: Record<string, string> = {
+    WF_CALL_ID: c.call.id,
+    WF_CALL_TOOL: c.call.tool,
+    WF_CALL_STATE: c.result.state,
+    WF_CALL_JSON: JSON.stringify({ id: c.call.id, tool: c.call.tool, result: c.result }),
   };
+  for (const [name, value] of Object.entries(c.result.outputs)) env[callOutputEnvName(name)] = value;
+  return env;
+}
+
+export function continuesOf(c: Continuation, resumed: boolean): NonNullable<StepRecord['continues']> {
+  return c.kind === 'answer' ? { request: c.request.id, resumed } : { call: c.call.id, result: c.result, resumed };
 }

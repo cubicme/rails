@@ -46,10 +46,12 @@ export function isQuotaStop(request: Request): boolean {
 }
 
 export function againOf(rec: StepRecord): PendingStep {
+  const c = rec.continues;
   return {
     stepId: rec.stepId,
     ...(rec.from !== undefined ? { from: rec.from } : {}),
-    ...(rec.continues ? { answer: rec.continues.request } : {}),
+    ...(c && 'request' in c ? { answer: c.request } : {}),
+    ...(c && 'call' in c ? { call: { id: c.call, result: c.result } } : {}),
   };
 }
 
@@ -135,6 +137,15 @@ function entryProblem(run: Run, entry: PendingStep): string | undefined {
       return `${what} with an answer to no answered question of that step`;
     }
   }
+  if (entry.call !== undefined) {
+    const source = entry.from === undefined ? undefined : run.history[entry.from];
+    const call = entry.call;
+    if (entry.answer !== undefined || !isObject(call) || typeof call.id !== 'string' ||
+        !isObject(call.result) || !isObject(call.result.outputs) || source?.stepId !== entry.stepId ||
+        (source.called !== call.id && source.answered?.call !== call.id)) {
+      return `${what} with a tool result that does not match its call or answer`;
+    }
+  }
   if (entry.selection !== undefined && (step.kind !== 'agent' || !isSelection(entry.selection))) return `${what} with a malformed runner selection`;
   if (step.kind !== 'join') return entry.joined === undefined ? undefined : `${what} with join arrivals`;
   const incoming = run.workflow.edges.filter((e) => e.to === step.id);
@@ -200,6 +211,7 @@ function legacyPlan(run: Run): ResumePlan {
   if (topology) return no(topology);
   const entry: PendingStep = { ...againOf(tail), retry: { kind: 'fresh', stepIndex: tail.index } };
   if (entry.answer !== undefined && entryProblem(run, entry)) return no(`"${tail.stepName}" continues a question that is not answered`);
+  if (entry.call !== undefined && entryProblem(run, entry)) return no(`"${tail.stepName}" has no matching call or answer for its tool result`);
   return { ok: true, pending: [entry], joins: {}, reopen: [], legacy: true };
 }
 

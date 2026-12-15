@@ -85,6 +85,44 @@ test('the Tokens column shows tokens without money when a model has no price or 
   for (const html of [unpriced, noCatalog]) assert.deepEqual(cells(html)[1].filter((c) => c.includes(' in / ')), ['1.2M in / 30k out']);
 });
 
+function started(id: string, workflowName: string, minute: number, parentRunId?: string): RunSummary {
+  const createdAt = `2026-12-07T00:${String(minute).padStart(2, '0')}:00.000Z`;
+  return { ...run, id, workflowName, createdAt, updatedAt: createdAt, ...(parentRunId && { parentRunId }) };
+}
+
+function workflowCells(html: string): string[] {
+  return [...html.matchAll(/<tr class="row-link">.*?<\/tr>/g)].map((tr) => {
+    const cell = tr[0].match(/<td[^>]*>.*?<\/td>(<td([^>]*)>(.*?)<\/td>)/)!;
+    const indent = cell[2].match(/padding-left:(\d+)px/)?.[1];
+    return `${indent ? `${indent}px ` : ''}${cell[3].replace(/<[^>]+>/g, '')}`;
+  });
+}
+
+test('a run a tool call started sits under its caller, indented, oldest first; top runs keep their order', () => {
+  const runs = [
+    started('top-2', 'Review', 50),
+    started('child-b', 'run app', 40, 'top-1'),
+    started('grandchild', 'build app', 31, 'child-a'),
+    started('child-a', 'run app', 30, 'top-1'),
+    started('top-1', 'Feature', 20),
+  ];
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={runs} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  assert.deepEqual(workflowCells(html), [
+    'Review v3',
+    'Feature v3',
+    '28px ↳ run app v3',
+    '46px ↳ build app v3',
+    '28px ↳ run app v3',
+  ]);
+  assert.match(html, /<a href="\/runs\/child-a">run app<\/a>.*<a href="\/runs\/grandchild">build app<\/a>.*<a href="\/runs\/child-b">run app<\/a>/);
+});
+
+test('a run whose caller is not listed is a top row', () => {
+  const runs = [started('top-2', 'Review', 50), started('orphan', 'run app', 40, 'gone'), started('top-1', 'Feature', 20)];
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={runs} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  assert.deepEqual(workflowCells(html), ['Review v3', 'run app v3', 'Feature v3']);
+});
+
 test('the Current step column lists every running and pending step, and the waiting link next to them', () => {
   const parallel: RunSummary = { ...run, currentStepNames: ['Ideate A', 'Ideate B'] };
   const asking: RunSummary = { ...run, id: 'r4', currentStepNames: ['Ideate B'], openRequest: { id: 'q2', title: 'Which idea?' } };

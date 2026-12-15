@@ -1,9 +1,10 @@
 // Engine (RunService): owns run lifecycle. tick() advances every active run one boundary
 // at a time; start/pause/resume/cancel and answer/decline are the only other mutations. All
 // mutations of one run are serialized through a per-run lock so a tick never overwrites an API change.
-// The rules of a run that asks live in requests.ts, and how an answered or retried step runs again
-// in continuation.ts; this module orchestrates them with the store, the broker, the harness adapters
-// and the executor. Every agent step asks the broker for a runner; every attempt that ran (or was
+// The rules of a run that asks live in requests.ts, the rules of a step that calls a tool in calls.ts,
+// and how an answered, called-back or retried step runs again in continuation.ts; this module
+// orchestrates them with the store, the broker, the harness adapters and the executor. Every agent
+// step asks the broker for a runner; every attempt that ran (or was
 // assigned) is reported back to it, best effort.
 
 import { randomUUID } from 'node:crypto';
@@ -12,18 +13,54 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
+import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
 import { attemptCwd, isQuotaStop, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
-import type { Artifact, Ask, PendingStep, Prompt, Request, ResumePoint, RetryLink, Run, RunContext, RunnerRecord, Step, StepRecord, Vars, Workflow } from '../shared/types';
+import type {
+  Artifact,
+  Ask,
+  Call,
+  CallerRef,
+  CallResult,
+  Context,
+  PendingStep,
+  Prompt,
+  Request,
+  ResumePoint,
+  RetryLink,
+  Run,
+  RunContext,
+  RunnerRecord,
+  ShownTool,
+  Step,
+  StepRecord,
+  Tool,
+  ToolView,
+  Vars,
+  Workflow,
+} from '../shared/types';
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { commandForSession, continuationCommand, continuationEnv, pinStep, promptAnswer, runnerProblems, runnerRequest } from './continuation';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedOutcome, failedResult, lastShownTool, makeCall, releaseCalls, type ChildOutcome } from './calls';
+import {
+  commandForSession,
+  continuationCommand,
+  continuationEnv,
+  continuationOf,
+  continuesOf,
+  pinStep,
+  promptContinuation,
+  runnerProblems,
+  runnerRequest,
+  type Continuation,
+} from './continuation';
 import { EngineError } from './errors';
-import { resolveCwd } from './fsm';
+import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
-import { messageArtifactName } from './names';
+import { createLocks } from './locks';
+import { callResultName, messageArtifactName } from './names';
 import type {
   AgentInvocation,
   AppConfig,
@@ -39,7 +76,7 @@ import type {
   Store,
   Transition,
 } from './interfaces';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, quotaAsk, raiseRequest, type Continuation } from './requests';
+import { answerRequest, CALLER, cancelOpenRequests, declineRequest, openRequestOf, quotaAsk, raiseRequest } from './requests';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, restartEntry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -212,21 +249,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- per-run serialization ------------------------------------------------
 
-  const locks = new Map<string, Promise<void>>();
-
-  function withLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = locks.get(runId) ?? Promise.resolve();
-    const result = prev.then(fn);
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    locks.set(runId, tail);
-    void tail.then(() => {
-      if (locks.get(runId) === tail) locks.delete(runId);
-    });
-    return result;
-  }
+  const withLock = createLocks();
 
   async function loadRun(runId: string): Promise<Run> {
     const run = await store.runs.get(runId);
@@ -234,10 +257,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return run;
   }
 
+  const announcedUpTo = new WeakMap<Run, number>();
+
   async function save(run: Run): Promise<void> {
     const before = Date.parse(run.updatedAt);
     run.updatedAt = now() > before ? nowIso() : new Date(before + 1).toISOString();
     await store.runs.put(run);
+    const from = announcedUpTo.get(run);
+    if (from === undefined) return;
+    for (const request of run.requests.slice(from)) announce(run, request);
+    announcedUpTo.set(run, run.requests.length);
   }
 
   // ---- helpers ---------------------------------------------------------------
@@ -394,6 +423,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     run.joins = {};
     run.pauseRequested = false;
     if (error !== undefined) run.error = error;
+    releaseCalls(run, nowIso());
   }
 
   /**
@@ -427,11 +457,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * One log line says why, how many running records were marked failed and, when the session could not
    * be killed, that their processes may still run.
    */
-  async function failRun(run: Run, reason: string, point?: ResumePoint): Promise<void> {
+  async function failRun(run: Run, reason: string, { point, cause }: { point?: ResumePoint; cause?: StepRecord } = {}): Promise<void> {
     fatal.delete(run);
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`);
-    endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
     run.resumePoint = point !== undefined && killError === undefined ? point : null;
+    endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    run.failedStep = cause?.index ?? null;
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);
@@ -575,7 +606,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
     const exitCode = rec.exitCode ?? 1;
     const report = rec.report ?? { vars: {} };
-    // A step that asks ends its turn without an outcome: its branch waits for the answer, its siblings go on.
+    // A step that asks, calls or answers a call ends its turn without an outcome: its branch waits for
+    // what comes back, its siblings go on.
+    if (exitCode === 0 && report.call) {
+      makeCall(run, rec, report.call, { id: randomUUID(), at: nowIso() });
+      return;
+    }
+    if (exitCode === 0 && report.answer) {
+      answerCall(run, rec, report.answer, nowIso());
+      return;
+    }
     if (exitCode === 0 && report.ask) {
       await raise(run, rec, report.ask);
       return;
@@ -609,7 +649,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   const fatal = new WeakMap<Run, { reason: string; sources: StepRecord[] }>();
 
   async function failAt(run: Run, rec: StepRecord, reason: string): Promise<void> {
-    if (rec.kind !== 'agent' && rec.kind !== 'script') return failRun(run, reason);
+    if (rec.kind !== 'agent' && rec.kind !== 'script') return failRun(run, reason, { cause: rec });
     const found = fatal.get(run);
     if (found) found.sources.push(rec);
     else fatal.set(run, { reason, sources: [rec] });
@@ -618,7 +658,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function failAtPoint(run: Run): Promise<void> {
     const found = fatal.get(run);
     if (found === undefined || TERMINAL.has(run.status)) return;
-    await failRun(run, found.reason, pointOf(run, found.sources));
+    await failRun(run, found.reason, { point: pointOf(run, found.sources), cause: found.sources[0] });
   }
 
   function pointOf(run: Run, sources: StepRecord[]): ResumePoint {
@@ -723,6 +763,125 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await follow(run, rec, fsm.transition(run.workflow, step.id, { exitCode: 0, report: rec.report! }));
   }
 
+  async function toolViews(run: Run): Promise<{ views: ToolView[]; shown: ShownTool[] }> {
+    const views: ToolView[] = [];
+    const shown: ShownTool[] = [];
+    for (const tool of callableTools(run)) {
+      const left = `[engine] run ${run.id}: tool "${tool.name}" is left out of the tool list`;
+      let workflow: Workflow | undefined;
+      try {
+        workflow = await store.workflows.get(tool.workflowId);
+      } catch (err) {
+        console.error(`${left}: could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+        continue;
+      }
+      if (!workflow) {
+        console.error(`${left}: its workflow ${tool.workflowId} is gone`);
+        continue;
+      }
+      views.push(toolView(tool, workflow));
+      shown.push({ name: tool.name, workflowId: tool.workflowId, version: workflow.version });
+    }
+    return { views, shown };
+  }
+
+  function sameTools(before: ShownTool[] | undefined, shown: ShownTool[]): boolean {
+    if (before === undefined) return false;
+    const key = (t: ShownTool) => JSON.stringify([t.name, t.workflowId, t.version]);
+    const [a, b] = [before.map(key).sort(), shown.map(key).sort()];
+    return a.length === b.length && a.every((k, i) => k === b[i]);
+  }
+
+  async function withMessage(run: Run, call: Call, to: number | undefined, childId: string, outcome: ChildOutcome): Promise<CallResult> {
+    const waiter = to === undefined ? undefined : run.history[to];
+    if (!outcome.childMessage || !waiter) return outcome.result;
+    const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
+    const artifactsDir = store.artifactsDir(run.id);
+    await mkdir(artifactsDir, { recursive: true });
+    const registered = new Set(run.current.artifacts.map((a) => a.name));
+    const name = await writeNewFile(artifactsDir, (attempt) => callResultName(waiter.index, call.tool, attempt), messageBody(text), registered);
+    const message = await describeArtifact(artifactsDir, name, { stepIndex: waiter.index, stepName: waiter.stepName });
+    if (!message) return outcome.result;
+    run.current = { ...run.current, artifacts: [...run.current.artifacts.filter((a) => a.name !== name), message] };
+    return { ...outcome.result, messageArtifact: name };
+  }
+
+  async function writeNewFile(dir: string, nameOf: (attempt: number) => string, text: string, registered: ReadonlySet<string>): Promise<string> {
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const name = nameOf(attempt);
+      let file;
+      try {
+        file = await open(path.join(dir, name), 'wx');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        const leftByCrashedTick = !registered.has(name) && (await readOrEmpty(path.join(dir, name))) === text;
+        if (leftByCrashedTick) return name;
+        continue;
+      }
+      try {
+        await file.writeFile(text);
+      } finally {
+        await file.close();
+      }
+      return name;
+    }
+    throw new Error(`no free file name in ${dir} after 100 attempts at ${nameOf(1)}`);
+  }
+
+  async function syncCalls(run: Run): Promise<boolean> {
+    let changed = false;
+    for (const call of run.calls ?? []) {
+      if (TERMINAL.has(run.status)) break;
+      if (call.status === 'ready' && call.childRunId !== undefined) {
+        const outcome = childOutcome(await store.runs.get(call.childRunId), call, nowIso());
+        if (outcome && outcome.result.state !== 'ready') {
+          const askedStep = call.answers.at(-1)?.stepIndex ?? call.stepIndex;
+          endHold(call, await withMessage(run, call, askedStep, call.childRunId, outcome));
+          changed = true;
+        }
+        continue;
+      }
+      if (call.status !== 'working') continue;
+      if (call.childRunId === undefined) {
+        if (run.pauseRequested) continue;
+        changed = true;
+        const tool = findTool(run.context.tools, call.tool);
+        if (!tool || call.workflowId === undefined) {
+          deliver(run, call, failedResult(`no tool is called "${call.tool}" in this run's context`, nowIso()));
+          continue;
+        }
+        try {
+          const child = await startChild(run, call, tool);
+          call.childRunId = child.id;
+        } catch (err) {
+          if (!(err instanceof EngineError)) throw err;
+          deliver(run, call, failedResult(`tool "${tool.name}" could not start: ${err.message}`, nowIso()));
+        }
+        continue;
+      }
+      const child = await store.runs.get(call.childRunId);
+      const outcome = childOutcome(child, call, nowIso());
+      if (!outcome) continue;
+      deliver(run, call, await withMessage(run, call, call.waiter, call.childRunId, outcome));
+      changed = true;
+    }
+    return changed;
+  }
+
+  async function syncCaller(run: Run): Promise<boolean> {
+    const caller = activeCaller(run);
+    if (!caller || TERMINAL.has(run.status)) return false;
+    const action = callerAction(run, await store.runs.get(caller.runId));
+    if (!action) return false;
+    if (action.kind === 'cancel') {
+      const { killError } = await stopRun(run, 'cancelled');
+      endRun(run, 'cancelled', killError ? `${action.reason} (${killError})` : action.reason);
+      return true;
+    }
+    for (const { requestId, input } of action.answers) answerRequest(run, requestId, input, nowIso(), CALLER);
+    return true;
+  }
+
   // ---- step dispatch ---------------------------------------------------------
 
   function retrySourceOf(run: Run, entry: PendingStep): StepRecord | undefined {
@@ -744,7 +903,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   function failsRun(run: Run, rec: StepRecord): boolean {
     const report = rec.report ?? { vars: {} };
-    return !report.ask && fsm.transition(run.workflow, rec.stepId, { exitCode: rec.exitCode ?? 0, report }).kind === 'fail';
+    return !report.ask && !report.call && !report.answer && fsm.transition(run.workflow, rec.stepId, { exitCode: rec.exitCode ?? 0, report }).kind === 'fail';
   }
 
   function attemptPlan(run: Run, entry: PendingStep): AttemptPlan {
@@ -774,7 +933,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
     const gateway = findStep(run, entry.stepId);
     if (isGateway(gateway.kind)) return fireGateway(run, entry, gateway);
-    // An answered request makes this dispatch a continuation of the step that asked.
+    // An answer or tool result continues the step that asked for it.
     const plan = attemptPlan(run, entry);
     const { continuation, source } = plan;
     const saved = entry.selection?.kind === 'asking' ? entry.selection : undefined;
@@ -797,14 +956,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const context: RunContext = structuredClone(current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
+    const { views: tools, shown } = await toolViews(run);
+    const calls = openCallViews(run);
     const env = {
       ...buildEnv(run, current, index, stepDir, cwd, artifactsDir),
       // The interactive claude driver reads it to stop pointing the model at ASK.
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
+      WF_TOOLS_JSON: JSON.stringify(tools),
+      WF_CALLS_JSON: JSON.stringify(calls),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
     const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from' | 'cwd'> => ({
-      ...(continuation ? { continues: { request: continuation.request.id, resumed } } : {}),
+      ...(continuation ? { continues: continuesOf(continuation, resumed) } : {}),
       ...(entry.retry && source ? { retry: retryLinkOf(entry.retry, source, resumed) } : {}),
       ...(entry.from !== undefined ? { from: entry.from } : {}),
       ...(ownCwd !== undefined ? { cwd: ownCwd } : {}),
@@ -817,7 +980,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
           plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
       entry.selection = { kind: 'asking', request, context: structuredClone(context) };
-      await saveInTick(run);
+      await save(run);
       const assignment = await requestRunner(step, request);
       if (assignment.kind === 'none') {
         if (assignment.retryAt !== undefined && waitsForRunner(run, step, entry, plan)) {
@@ -840,6 +1003,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
+    let sessionTools = shown;
     try {
       if (runner === undefined) {
         command = await scripts.command(inv, step.script);
@@ -849,6 +1013,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         else if (source) ({ command, resumed } = commandForSession(adapter, inv, runner, source));
         else if (continuation) ({ command, resumed } = continuationCommand(adapter, inv, runner, continuation));
         else command = adapter.command(inv, runner);
+        const resumes = continuation !== undefined && !source && resumed;
+        const toolsShown = resumes && sameTools(continuation.asking.tools, shown) ? undefined : tools;
+        const keepsEarlierTools = resumes && !toolsShown?.length;
+        if (keepsEarlierTools) sessionTools = continuation.asking.tools ?? shown;
         prompt = fsm.composePrompt({
           step: source ? stepForRetry(step, source) : step,
           project: { text: run.context.text, cwd },
@@ -856,8 +1024,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
           context,
           protocol,
           previous: previousOf(run, entry, source),
-          // Retry prompts retain full context and any user answer, even when resuming a session.
-          ...(continuation ? { answer: promptAnswer(continuation), resumed: source ? false : resumed } : {}),
+          // Retry prompts retain full context and any answer or tool result, even when resuming a session.
+          ...(continuation ? { ...promptContinuation(continuation), resumed: resumes } : {}),
+          ...(toolsShown !== undefined ? { tools: toolsShown } : {}),
+          toolsCwd: run.context.cwd,
+          calls,
+          caller: activeCaller(run) !== undefined && protocol.ask !== false,
         });
         await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       }
@@ -876,6 +1048,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       kind: step.kind,
       ...(runner ? { runner: runnerRecordOf(runner) } : {}),
       ...attempt(resumed),
+      tools: sessionTools,
       context,
       protocol,
       ...(prompt ? { prompt } : {}),
@@ -934,21 +1107,23 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- tick ------------------------------------------------------------------
 
-  /**
-   * One tick of a run: finish every running record whose exit file exists (or whose session is
-   * gone), then act on each in history order, dispatch pending entries, and settle the status.
-   * Returns true if the run changed.
-   */
   async function advance(run: Run): Promise<boolean> {
     const finished = await finishRunning(run);
     for (const rec of finished) {
       if (TERMINAL.has(run.status)) break;
       await afterStep(run, rec);
     }
+    // Starting a child saves the caller. Record a sibling's failure first so it survives a crash.
+    if (fatal.has(run)) {
+      await failAtPoint(run);
+      return true;
+    }
+    const synced = await syncCaller(run);
+    const called = await syncCalls(run);
     const dispatched = await dispatchPending(run);
     await failAtPoint(run);
     const settled = await settle(run);
-    return finished.length > 0 || dispatched || settled;
+    return finished.length > 0 || synced || called || dispatched || settled;
   }
 
   /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
@@ -1010,20 +1185,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     try {
       await dispatch(run, entry);
     } catch (err) {
-      await failRun(run, errorText(err), pointOf(run, []));
+      await failRun(run, errorText(err), { point: pointOf(run, []) });
     }
   }
 
-  /**
-   * The run's status from what is left: running while anything runs or waits for dispatch (paused
-   * when a pause is requested and nothing runs), waiting while only requests are open, done when
-   * nothing is left, failed when a join still waits for a branch that will never come.
-   */
   async function settle(run: Run): Promise<boolean> {
     if (TERMINAL.has(run.status)) return false;
     const before = run.status;
-    if (running(run).length > 0) run.status = 'running';
-    else if (run.pending.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
+    const working = workingCalls(run);
+    if (running(run).length > 0 || working.some((c) => c.childRunId !== undefined)) run.status = 'running';
+    else if (run.pending.length > 0 || working.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
     else if (openRequestOf(run)) run.status = 'waiting';
     else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
     else await failRun(run, stuckReason(run));
@@ -1054,29 +1225,25 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
-  const announced = new WeakMap<Run, number>();
-
-  async function saveInTick(run: Run): Promise<void> {
-    await save(run);
-    for (const request of run.requests.slice(announced.get(run) ?? run.requests.length)) if (request.status === 'open') announce(run, request);
-    announced.set(run, run.requests.length);
+  function ticks(run: Run): boolean {
+    if (run.status === 'running' || run.status === 'paused') return true;
+    return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
   }
 
   async function tickRun(runId: string): Promise<void> {
     const run = await store.runs.get(runId);
-    if (!run || (run.status !== 'running' && run.status !== 'paused')) return;
-    announced.set(run, run.requests.length);
+    if (!run || !ticks(run)) return;
+    announcedUpTo.set(run, run.requests.length);
     try {
       if (await finishStop(run)) return;
-      if (await advance(run)) await saveInTick(run);
+      if (await advance(run)) await save(run);
     } catch (err) {
       await failFromError(run, err);
     }
   }
 
-  /** Runs config.onRequest for a request a step raised in this tick. Never fails the run. */
   function announce(run: Run, request: Request): void {
-    if (!config.onRequest) return;
+    if (!config.onRequest || request.to === CALLER || request.status !== 'open') return;
     try {
       notify(config.onRequest, {
         WF_RUN_ID: run.id,
@@ -1099,7 +1266,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       return;
     }
     for (const r of runs) {
-      if (r.status !== 'running' && r.status !== 'paused') continue;
+      if (!ticks(r)) continue;
       try {
         await withLock(r.id, () => tickRun(r.id));
       } catch (err) {
@@ -1142,17 +1309,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return vars;
   }
 
-  async function start(opts: StartRunOptions): Promise<Run> {
-    const workflow = await store.workflows.get(opts.workflowId);
-    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
-    const context = await store.contexts.get(opts.contextId);
-    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+  async function createRun(
+    workflow: Workflow,
+    context: Context,
+    init: { id: string; request: string; variables: Record<string, string>; parent?: CallerRef },
+  ): Promise<Run> {
     const catalog = needsCatalog(workflow) ? await startCatalog() : NO_CATALOG;
     const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
     }
-    const variables = startVariables(workflow, opts.variables ?? {}, catalog);
+    const variables = startVariables(workflow, init.variables, catalog);
     const contextProblems = validateWorkflow(workflow, catalog, variables, context);
     if (contextProblems.length) {
       throw new EngineError(409, `workflow ${workflow.name} cannot run in context ${context.name}: ${contextProblems.join(' ')}`, contextProblems);
@@ -1161,15 +1328,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!initial || !workflow.steps.some((s) => s.id === initial)) {
       throw new EngineError(409, `workflow ${workflow.name} has no initial step`);
     }
-    const id = randomUUID();
     const at = nowIso();
     const run: Run = {
-      id,
+      id: init.id,
       workflowId: workflow.id,
       workflow: structuredClone(workflow),
       contextId: context.id,
       context: structuredClone(context),
-      request: opts.request ?? '',
+      request: init.request,
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
       status: 'running',
@@ -1178,11 +1344,46 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       pauseRequested: false,
       history: [],
       requests: [],
+      ...(init.parent ? { parent: structuredClone(init.parent) } : {}),
       createdAt: at,
       updatedAt: at,
     };
     await store.runs.put(run);
     return run;
+  }
+
+  async function start(opts: StartRunOptions): Promise<Run> {
+    const workflow = await store.workflows.get(opts.workflowId);
+    if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
+    const context = await store.contexts.get(opts.contextId);
+    if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
+    return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} });
+  }
+
+  async function startChild(caller: Run, call: Call, tool: Tool): Promise<Run> {
+    await save(caller);
+    const existing = await store.runs.get(call.id);
+    if (existing) return existing;
+    let workflow: Workflow | undefined;
+    try {
+      workflow = await store.workflows.get(tool.workflowId);
+    } catch (err) {
+      throw new EngineError(409, `could not read workflow ${tool.workflowId}: ${errorText(err)}`);
+    }
+    if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
+    const seen = lastShownTool(caller.history, call.stepIndex, tool);
+    if (seen && seen.version !== workflow.version) {
+      throw new EngineError(
+        409,
+        `its workflow changed after the step was shown it (version ${seen.version}, now ${workflow.version}); the step sees the current listing when it continues`,
+      );
+    }
+    return createRun(workflow, caller.context, {
+      id: call.id,
+      request: '',
+      variables: { ...tool.fixed, ...call.input },
+      parent: { runId: caller.id, callId: call.id, tool: tool.name, chain: lineage(caller) },
+    });
   }
 
   function pause(runId: string): Promise<Run> {
@@ -1223,6 +1424,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
     if (await executor.isSessionAlive(run.id)) throw refuse('its session is still alive, so a step may still run');
+    // Freeze the call's result before reissuing questions or clearing the failure. The caller
+    // can read it on either side of this save, and the resumed run answers to the user.
+    if (run.parent) run.parent.returned ??= failedOutcome(run, run.updatedAt);
     const tail = run.history.at(-1)!;
     const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
     if (limit) tail.failure = limit;
@@ -1243,6 +1447,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     run.pauseRequested = false;
     run.status = pending.length > 0 ? 'running' : 'waiting';
     delete run.error;
+    delete run.failedStep;
     delete run.resumePoint;
     await save(run);
     for (const request of run.requests.slice(before)) announce(run, request);
@@ -1366,7 +1571,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  function summaryOf(run: Run, request: Request): RequestSummary {
+  function summaryOf(run: Run, request: Request, top: Run | undefined): RequestSummary {
     const messageArtifact = run.history[request.stepIndex]?.messageArtifact;
     return {
       request,
@@ -1374,17 +1579,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       contextName: run.context.name,
       runStatus: run.status,
       ...(messageArtifact !== undefined ? { messageArtifact } : {}),
+      ...(top ? { topRun: { id: top.id, workflowName: top.workflow.name } } : {}),
     };
+  }
+
+  function topRunOf(run: Run, byId: Map<string, Run>): Run | undefined {
+    let top = run;
+    const seen = new Set([run.id]);
+    for (let ref = activeCaller(top); ref && !seen.has(ref.runId); ref = activeCaller(top)) {
+      const parent = byId.get(ref.runId);
+      if (!parent) break;
+      seen.add(ref.runId);
+      top = parent;
+    }
+    return top === run ? undefined : top;
   }
 
   async function requests(status: RequestStatusFilter): Promise<RequestSummary[]> {
     if (!REQUEST_STATUS_FILTERS.includes(status)) {
       throw new EngineError(400, `unknown request status "${status}" (expected one of: ${REQUEST_STATUS_FILTERS.join(', ')})`);
     }
+    const runs = await store.runs.list();
+    const byId = new Map(runs.map((r) => [r.id, r]));
     const summaries: RequestSummary[] = [];
-    for (const run of await store.runs.list()) {
+    for (const run of runs) {
       for (const request of run.requests) {
-        if (status === 'all' || request.status === status) summaries.push(summaryOf(run, request));
+        if (request.to === CALLER) continue;
+        if (status === 'all' || request.status === status) summaries.push(summaryOf(run, request, topRunOf(run, byId)));
       }
     }
     return summaries.sort((a, b) => b.request.createdAt.localeCompare(a.request.createdAt));

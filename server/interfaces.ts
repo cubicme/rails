@@ -16,7 +16,9 @@ import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerReq
 import type {
   AgentFailure,
   Answer,
+  CallResult,
   Context,
+  OpenCallView,
   Prompt,
   Protocol,
   Report,
@@ -24,6 +26,7 @@ import type {
   Run,
   RunContext,
   Step,
+  ToolView,
   Workflow,
 } from '../shared/types';
 
@@ -135,8 +138,23 @@ export interface PromptInput {
   previous?: { stepName: string; outcome?: string; messageArtifact: string };
   /** Set on a continuation: the answered request and where the asking step's message is. */
   answer?: { request: Request; answer: Answer; askedAt: { stepIndex: number; messageArtifact: string } };
-  /** With `answer`: the agent resumes the asking session, so the prompt carries only answer + protocol. */
+  result?: {
+    call: { id: string; tool: string };
+    result: CallResult;
+    how: 'called' | 'answered';
+    askedAt: { stepIndex: number; stepName: string; messageArtifact: string };
+  };
+  /**
+   * With `answer` or `result`: the agent resumes the earlier session, so the prompt carries only that
+   * section, the tools when given (the engine gives them only when the listing changed since the
+   * session saw it), open calls and protocol.
+   */
   resumed?: boolean;
+  tools?: ToolView[];
+  /** The directory a tool's run starts in: the run's context directory (run.context.cwd). */
+  toolsCwd?: string;
+  calls?: OpenCallView[];
+  caller?: boolean;
 }
 
 export type Transition =
@@ -154,9 +172,11 @@ export interface Fsm {
   protocolFor(workflow: Workflow, stepId: string, artifactsDir: string): Protocol;
   /**
    * Sections, in order: project (project.text, project.cwd), request (omitted when blank),
-   * task, previous (omitted for the first step), answer (continuations only), variables
-   * (omitted when empty), artifacts (omitted when empty), protocol.
-   * A resumed continuation (answer and resumed) gets only answer and protocol.
+   * task, previous (omitted for the first step), answer or result (continuations only), tools,
+   * calls (each omitted when empty), caller (child runs only), variables (omitted when empty),
+   * artifacts (omitted when empty), protocol.
+   * A resumed continuation (answer or result, and resumed) gets only that section, tools (when given),
+   * calls and protocol.
    */
   composePrompt(input: PromptInput): Prompt;
   /**
@@ -168,8 +188,10 @@ export interface Fsm {
    */
   renderPrompt(prompt: Prompt): string;
   /**
-   * Reads the LAST `OUTCOME:`, `VARS:` and `ASK:` lines (keyword upper-case at line start
-   * after optional markdown decoration; backticks stripped). VARS values are
+   * Reads the LAST `OUTCOME:`, `VARS:`, `ASK:`, `CALL:` and `ANSWER:` lines (keyword upper-case at line
+   * start after optional markdown decoration; backticks stripped). ASK, CALL and ANSWER count only in the
+   * closing block, and the last of them wins. CALL is {"tool", "input"}; ANSWER is {"call", "request",
+   * "option", "text"}, and an ANSWER without a non-blank "request" is not ok. VARS values are
    * coerced with String(), objects JSON-stringified; invalid JSON yields {}.
    * Outcome is trimmed, original case, trailing '.' stripped; blank means absent.
    * ASK is a JSON object with a non-blank title, or else the whole value as a plain title;
@@ -186,7 +208,8 @@ export interface Fsm {
    */
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext;
   /**
-   * Not called for a step that asked (exit 0 and report.ask). Rules, in order. Rule 1 looks at the 'error' edge; rules 2 to 6 look only at the
+   * Not called for a step that asked, called or answered (exit 0 and report.ask, report.call or
+   * report.answer). Rules, in order. Rule 1 looks at the 'error' edge; rules 2 to 6 look only at the
    * step's other outgoing edges, so an error-only step that exits 0 is done:
    *  1. exitCode !== 0            -> 'error' edge if present, else fail("step exited <code>")
    *  2. no other edges            -> done
@@ -238,6 +261,8 @@ export interface RunService {
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
    * questions remain; nothing dispatches before the next tick. An older failure of a Claude step is classified
    * from its log first, so a usage limit asks or switches as a new one would. Done and cancelled runs: 409.
+   * A waiting step receives a failed result for a tool the run released. A resumed child keeps the
+   * original failure for its caller and directs further questions to the user.
    * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
@@ -264,10 +289,14 @@ export interface RunService {
   answer(requestId: string, input: AnswerInput): Promise<Run>;
   /** Same 404/409 as answer, and 409 for a quota question. Request cancelled; the run fails (failRun) with "request declined: <title>". */
   decline(requestId: string): Promise<Run>;
-  /** Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). */
+  /**
+   * Requests across runs, newest first. `open`, `answered`, or `all` (includes cancelled). Never a
+   * request to the caller. A request of a child run carries topRun: the run a person started.
+   */
   requests(status: RequestStatusFilter): Promise<RequestSummary[]>;
   /**
-   * One pass over all runs with status running or paused. Per run, in four stages:
+   * One pass over all runs with status running or paused, waiting child runs, and waiting runs with a
+   * ready call (its child may have ended). Per run, in four stages:
    *
    *  1. Finish every running record whose exit file exists, or whose session is dead (exit 137),
    *     in history order; the session is asked at most once per run per tick. Finishing:
@@ -296,20 +325,39 @@ export interface RunService {
    *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
-   *      a capacity failure with retries left pushes { stepId, from: record.from, retry, answer:
-   *        the record's continued request, if any }; a usage limit of a short session pushes the same
-   *        with retry { kind: 'fresh', stepIndex: record.index }; a long one, or one whose time is
+   *      a capacity failure with retries left queues the step with its retry, record.from and any
+   *        answer or call result it was continuing. A short session at its usage limit does the same
+   *        with retry { kind: 'fresh', stepIndex: record.index }. A long one, or one whose time is
    *        unknown, opens a user request with purpose 'quota' and options Wait, Switch now, Stop, linked
    *        by record.asked, even when the step may not ask: no entry, no transition, the siblings go on;
-   *      exit 0 and report.ask: push an open Request, record.asked; no entry, no transition; the
-   *        siblings go on and any number of requests may be open. After the save, run
-   *        config.onRequest detached once per request raised in this tick and still open (WF_RUN_ID,
+   *      exit 0 and report.call: calls.ts makeCall stores a working call that the record waits on,
+   *        or delivers `failed` at once when the call is refused; no transition;
+   *      exit 0 and report.answer: calls.ts answerCall logs the answer on its ready call (the
+   *        call works again and the record waits on it), or continues the record at once with
+   *        `failed` when the answer is refused; no transition;
+   *      exit 0 and report.ask (an ASK the step may make): requests.ts raiseRequest pushes an open
+   *        Request, record.asked; no entry, no transition; the
+   *        siblings go on and any number of requests may be open. After the first save that stores
+   *        the request, run config.onRequest detached once for it if it is still open (WF_RUN_ID,
    *        WF_REQUEST_ID, WF_REQUEST_TITLE, WF_STEP_NAME, WF_WORKFLOW_NAME); a failing hook is
    *        logged, never fails the run;
    *      otherwise transition: next -> each target is queued { stepId, from: record.index }; a join
    *        target records the arrival in joins[join][edgeId] and is queued with `joined` (the
    *        arrived records in incoming-edge order) once every incoming edge has arrived;
-   *        done -> only this branch ends; fail -> failRun.
+   *        done -> only this branch ends; fail -> failRun with the record as the cause
+   *        (run.failedStep).
+   *
+   *     Then the calls, in this order:
+   *      a child run reads its caller from the store (calls.ts callerAction): it takes a step's
+   *        ANSWER to its request to the caller, takes the workflow's release answer, or ends
+   *        cancelled (its caller or call is gone, it was released before it asked its caller, or it
+   *        has no release answer). It reads after its own finished records were acted on, so a hold
+   *        that just ended is already a request;
+   *      every call of the run (syncCalls): a working call with no child starts one, unless a pause
+   *        is requested: the run is saved with the call first, and the child's id is the call's id,
+   *        so a restart finds it; a start the engine refuses (EngineError) delivers `failed`. A
+   *        working call delivers its child's end or hold to the record that waits on it; a ready
+   *        call takes its child's end, and is no longer open.
    *
    *  3. Dispatch pending entries in order while the run goes on, !pauseRequested and fewer than
    *     config.maxParallel records run; entries queued meanwhile (a split's branches) go in the
@@ -326,7 +374,7 @@ export interface RunService {
    *        others go on. A capacity or wait retry is pinned to its source (see "continuation and retry"
    *        below) and resumes its session when possible; a fresh one is not pinned, and resumes only
    *        after a usage limit, when the broker puts it back on its source's own login and model.
-   *        Every retry retains any workflow answer and the full prompt. The entry leaves `pending`
+   *        Every retry retains any workflow answer or tool result and the full prompt. The entry leaves `pending`
    *        when its dispatch starts. Retries count toward maxStepsPerRun.
    *      fail if history.length >= config.maxStepsPerRun;
    *      step = resolveStep(snapshot step, current.vars), with a continuation's or retry's pinned
@@ -377,9 +425,10 @@ export interface RunService {
    *                                     request: run.request, context: current, protocol, previous });
    *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command(inv, runner);
    *      script step: scriptRunner.command; no runner;
-   *      push StepRecord(running, context = current snapshot, protocol, prompt) BEFORE executor.runStep.
+   *      push StepRecord(running, context = current snapshot, protocol, prompt, tools = the tools
+   *        shown with their workflow versions) BEFORE executor.runStep.
    *
-   *  - continuation (entry.answer set) and a capacity or wait retry (entry.retry set) are pinned to the
+   *  - continuation (entry.answer or entry.call set) and a capacity or wait retry (entry.retry set) are pinned to the
    *      earlier attempt (the asking record, or the source): the request takes model and effort from its
    *      record.runner and pin = { harness, account } of it, while needs stay the resolved step's
    *      and personal follows run.context; the broker hands out a fresh runner with current
@@ -389,8 +438,10 @@ export interface RunService {
    *      the directory the earlier attempt ran in (attemptCwd); else a fresh command. A fresh retry
    *      runs where its source ran and is not pinned. It gets the fresh command, except after a usage
    *      limit: when the broker puts it back on its source's own login and model, it resumes as above.
-   *    Continuation: prompt with `answer` (resumed: answer + protocol only); env + WF_ANSWER,
-   *      WF_ANSWER_OPTION, WF_REQUEST_TITLE, WF_REQUEST_JSON; record.continues = { request, resumed };
+   *    A continuation carries the answer or result, open calls and protocol. A resumed continuation
+   *      shows tools only when the listing changed, keeping the earlier listing on the new record
+   *      if no tools section is shown. The environment includes the answer or call variables from
+   *      continuationEnv. record.continues is { request, resumed } or { call, result, resumed }.
    *      Script continuations re-run the script with the extra env.
    *      Continuations count toward maxStepsPerRun.
    *    Retry: the prompt is the full prompt with the retry note (resumed or not); record.retry =
@@ -404,16 +455,17 @@ export interface RunService {
    *      before the dispatch, or before the first attempt a retry runs again (through its retry links).
    *      Every record keeps the entry's `from`.
    *
-   *  4. Settle: running while a record runs or an entry is pending (paused instead when
-   *     pauseRequested and nothing runs); waiting when only open requests are left; done when
-   *     nothing is left; failed 'stuck: join "<name>" waits for "<step>", ...' when a join still
-   *     waits for an incoming edge that never arrived.
+   *  4. Settle: running while a record runs or a call's child works, and while an entry is pending
+   *     or a call waits for its child to start (paused instead when pauseRequested); waiting when only open requests are left;
+   *     done when nothing is left; failed 'stuck: join "<name>" waits for "<step>", ...' when a join
+   *     still waits for an incoming edge that never arrived.
    *
    *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
    *     a decline, a stuck join, an error thrown in the tick): kill the session, as cancel does;
    *     mark every running record failed with 'run failed: <reason>' and report it to the broker as
    *     cancelled; cancel every open request; clear pending and joins; status failed, error
-   *     <reason>; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
+   *     <reason>; failedStep = the index of the record whose end failed the run (a transition's fail,
+   *     a step that could not start), null otherwise; log one line '[engine] run <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their processes may still run]'.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text.

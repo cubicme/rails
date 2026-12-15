@@ -26,7 +26,6 @@ import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
 import type {
   AgentFailure,
-  Ask,
   Context,
   Prompt,
   PromptSection,
@@ -183,17 +182,16 @@ export class FakeExecutor implements Executor {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Fsm: a small, pure implementation of the contract in server/interfaces.ts, so
-// engine tests do not depend on server/fsm.ts. Records composePrompt inputs.
-// ---------------------------------------------------------------------------
-
 const HEADINGS: Record<PromptSection['kind'], string> = {
   project: 'Project context',
   request: 'Request',
   task: 'Task',
   previous: 'Previous step',
   answer: 'Answer',
+  result: 'Call result',
+  tools: 'Tools',
+  calls: 'Open calls',
+  askCaller: 'Your caller',
   variables: 'Variables',
   artifacts: 'Artifacts',
   protocol: 'How to finish',
@@ -217,6 +215,21 @@ function renderSection(s: PromptSection): string {
         ...(s.answer.option !== undefined ? [`Chosen option: ${s.answer.option}`] : []),
         `Answer: ${s.answer.text || '(no text)'}`,
       ].join('\n');
+    case 'result':
+      return [
+        `Continues step ${s.askedAt.stepIndex} "${s.askedAt.stepName}" (${s.how} call ${s.call.id} of tool "${s.call.tool}")`,
+        `State: ${s.result.state}`,
+        `Outputs: ${JSON.stringify(s.result.outputs)}`,
+        ...(s.result.state === 'failed' ? [`Reason: ${s.result.error}`] : []),
+        ...(s.result.state === 'ready' ? [`Question: ${s.result.question.title}`] : []),
+        ...(s.result.messageArtifact ? [`Message: ${s.result.messageArtifact}`] : []),
+      ].join('\n');
+    case 'tools':
+      return s.tools.map((t) => `- ${t.name}: ${t.description} (inputs: ${t.inputs.map((v) => v.name).join(', ') || 'none'})`).join('\n');
+    case 'calls':
+      return s.calls.map((c) => `- Call ${c.id}, tool "${c.tool}", request ${c.requestId}: ${c.question.title}`).join('\n');
+    case 'askCaller':
+      return 'Add "to": "caller" to an ASK to ask the calling step.';
     case 'variables':
       return Object.entries(s.vars).map(([k, v]) => `${k}: ${v}`).join('\n');
     case 'artifacts':
@@ -234,30 +247,6 @@ function renderSection(s: PromptSection): string {
   }
 }
 
-const REPORT_LINE = /^[\s>*_#-]*(OUTCOME|VARS|ASK)[*_]*\s*:[*_\s]*(.*?)[*_\s]*$/;
-
-/** ASK value -> Ask: a JSON object with a non-blank title, else the whole value as a plain title; blank -> none. */
-function parseAsk(value: string): Ask | undefined {
-  if (!value) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const { title, options, to } = parsed as Record<string, unknown>;
-      if (typeof title === 'string' && title.trim()) {
-        const opts: string[] = [];
-        for (const o of Array.isArray(options) ? options : []) {
-          const t = typeof o === 'string' ? o.trim() : '';
-          if (t && !opts.some((x) => x.toLowerCase() === t.toLowerCase())) opts.push(t);
-        }
-        return { title: title.trim(), options: opts, to: typeof to === 'string' && to.trim() ? to.trim() : 'user' };
-      }
-    }
-  } catch {
-    // not JSON: a plain title
-  }
-  return { title: value, options: [], to: 'user' };
-}
-
 const realFsm = createFsm();
 
 export class FakeFsm implements Fsm {
@@ -273,14 +262,26 @@ export class FakeFsm implements Fsm {
 
   composePrompt(input: PromptInput): Prompt {
     this.composed.push(structuredClone(input));
-    const { step, project, request, context, protocol, previous, answer, resumed } = input;
-    const answerSection: PromptSection[] = answer ? [{ kind: 'answer', ...structuredClone(answer) }] : [];
-    if (answer && resumed) return { sections: [...answerSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+    const { step, project, request, context, protocol, previous, answer, result, resumed } = input;
+    const answerSection: PromptSection[] = answer
+      ? [{ kind: 'answer', ...structuredClone(answer) }]
+      : result
+        ? [{ kind: 'result', ...structuredClone(result) }]
+        : [];
+    const callsSection: PromptSection[] = input.calls?.length ? [{ kind: 'calls', calls: structuredClone(input.calls) }] : [];
+    const toolsSection: PromptSection[] = input.tools?.length
+      ? [{ kind: 'tools', tools: structuredClone(input.tools), ...(input.toolsCwd !== undefined ? { cwd: input.toolsCwd } : {}) }]
+      : [];
+    if (answerSection.length && resumed) {
+      return { sections: [...answerSection, ...toolsSection, ...callsSection, { kind: 'protocol', protocol: structuredClone(protocol) }] };
+    }
     const sections: PromptSection[] = [{ kind: 'project', text: project.text, cwd: project.cwd }];
     if (request.trim()) sections.push({ kind: 'request', text: request });
     sections.push({ kind: 'task', dispatch: step.dispatch });
     if (previous) sections.push({ kind: 'previous', ...previous });
     sections.push(...answerSection);
+    sections.push(...toolsSection, ...callsSection);
+    if (input.caller) sections.push({ kind: 'askCaller' });
     if (Object.keys(context.vars).length) sections.push({ kind: 'variables', vars: { ...context.vars } });
     if (context.artifacts.length) sections.push({ kind: 'artifacts', dir: protocol.artifactsDir, items: structuredClone(context.artifacts) });
     sections.push({ kind: 'protocol', protocol: structuredClone(protocol) });
@@ -292,30 +293,7 @@ export class FakeFsm implements Fsm {
   }
 
   parseReport(output: string | undefined, protocol?: Protocol): Report {
-    let outcome: string | undefined;
-    let ask: Ask | undefined;
-    let vars: Vars = {};
-    for (const raw of (output ?? '').split('\n')) {
-      const m = REPORT_LINE.exec(raw.replace(/`/g, ''));
-      if (!m) continue;
-      const value = m[2].trim();
-      if (m[1] === 'OUTCOME') {
-        outcome = value.replace(/\.$/, '').trim() || undefined;
-      } else if (m[1] === 'ASK') {
-        if (protocol?.ask !== false) ask = parseAsk(value);
-      } else {
-        vars = {};
-        try {
-          const parsed: unknown = JSON.parse(value);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            for (const [k, v] of Object.entries(parsed)) vars[k] = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
-          }
-        } catch {
-          vars = {};
-        }
-      }
-    }
-    return { ...(outcome !== undefined ? { outcome } : {}), vars, ...(ask ? { ask } : {}) };
+    return realFsm.parseReport(output, protocol ?? { outcomes: [], outcomeRequired: false, artifactsDir: '' });
   }
 
   applyReport(context: RunContext, report: Report, stepCwd: string): RunContext {

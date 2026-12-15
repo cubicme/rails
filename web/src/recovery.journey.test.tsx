@@ -207,6 +207,19 @@ test('U5.1, V1.C: Resume on a failed run lists what runs again, what waits, the 
   assert.deepEqual(writes(api), [], 'nothing is sent before Resume run');
 });
 
+test('Resume explains the result for the caller and any tools the run released', async () => {
+  serve({ r1: () => ({
+    ...withPoint,
+    parent: { runId: 'parent', callId: 'r1', tool: 'ship', chain: ['top'] },
+    calls: [{ id: 'tool', tool: 'check', stepIndex: 2, stepName: 'Docs', input: {}, status: 'released', answers: [], createdAt: at }],
+  }) });
+  app = await mountApp('/runs/r1');
+  const shown = await openResume();
+  assert.match(shown.textContent ?? '', /Its caller keeps the original failure/);
+  assert.match(shown.textContent ?? '', /Steps waiting for them receive a failed result/);
+  assert.equal(button('Resume run', shown)?.disabled, false);
+});
+
 test('U5.1, V1.C: when Resume gets no answer, the page reads the run again and shows what the server saved', async () => {
   let current = withPoint;
   const api = serve({ r1: () => current }, {

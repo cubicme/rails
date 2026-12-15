@@ -101,6 +101,7 @@ describe('resumePlan with a saved point', () => {
       [{ pending: [{ stepId: 'y', retry: { stepIndex: 3, attempt: 1, maxAttempts: 3, notBefore: AT } }] }, /capacity retry of no capacity failure/],
       [{ pending: [fresh(failed(3, 'y', { from: 1 })), fresh(failed(3, 'y', { from: 1 }))] }, /runs step 3 again twice/],
       [{ pending: [{ stepId: 'z', answer: 'q-old' }] }, /with an answer to no answered question of that step/],
+      [{ pending: [{ stepId: 'x', from: 2, call: { id: 'other', result: { state: 'done', outputs: {}, at: AT } } }] }, /tool result that does not match/],
       [{ pending: [{ stepId: 'z', selection: { kind: 'waiting', notBefore: 'soon', reason: 'x' } }] }, /malformed runner selection/],
       [{ pending: [{ stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' }, context: { vars: {} } } }] }, /malformed runner selection/],
       [{

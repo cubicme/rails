@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router-dom';
 import type { ModelPrice } from '../../../shared/broker';
-import type { StepRecord } from '../../../shared/types';
+import type { Call, StepRecord } from '../../../shared/types';
 import { CATALOG } from '../testing/fakeBroker';
 import { HistoryItem } from './HistoryItem';
 
@@ -23,12 +24,12 @@ const attempt: StepRecord = {
 };
 
 function render(record: StepRecord, price?: ModelPrice): string {
-  return renderToStaticMarkup(<HistoryItem runId="r1" record={record} requests={[]} price={price} onViewArtifact={() => {}} />);
+  return renderToStaticMarkup(<HistoryItem runId="r1" record={record} requests={[]} calls={[]} price={price} onViewArtifact={() => {}} />);
 }
 
 /** The facts of the attempt, as [term, text] pairs. */
 function facts(html: string): [string, string][] {
-  return [...html.matchAll(/<dt>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
+  return [...html.matchAll(/<dt[^>]*>([^<]*)<\/dt><dd[^>]*>(.*?)<\/dd>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]);
 }
 
 test('an attempt shows which harness, account and model ran it, the reason, and its token counts when present', () => {
@@ -168,4 +169,80 @@ test('an attempt stopped by a limit says which, and when its login resets or tha
   assert.equal(limit({ kind: 'usage_limit', message: 'limit' }), 'usage limit, no reset time is known');
   assert.equal(limit({ kind: 'capacity', message: 'overloaded' }), 'model at capacity');
   assert.equal(limit(undefined), undefined);
+});
+
+const echoCall: Call = {
+  id: 'call-1',
+  tool: 'echo',
+  workflowId: 'w-echo',
+  input: { word: 'hi' },
+  stepIndex: 0,
+  stepName: 'Implement',
+  childRunId: 'child-1',
+  status: 'done',
+  result: { state: 'done', outputs: { reply: 'hi back' }, at },
+  answers: [],
+  createdAt: at,
+};
+
+function renderWithCalls(record: StepRecord, calls: Call[]): string {
+  return renderToStaticMarkup(
+    <MemoryRouter>
+      <HistoryItem runId="r1" record={record} requests={[]} calls={calls} onViewArtifact={() => {}} />
+    </MemoryRouter>,
+  );
+}
+
+test("a record that called shows the tool, the call's status, a link to the tool's run and the inputs", () => {
+  const html = renderWithCalls({ ...attempt, called: 'call-1' }, [echoCall]);
+  const shown = new Map(facts(html));
+  assert.equal(shown.get('Called'), "echo done Open the tool&#x27;s run");
+  assert.match(html, /<a href="\/runs\/child-1">Open the tool&#x27;s run<\/a>/);
+  assert.equal(shown.get('Inputs'), 'wordhi');
+  assert.equal(shown.has('Outcome'), false, 'a call ignores the outcome');
+});
+
+test('a refused call shows why, and links to no run', () => {
+  const refused: Call = {
+    ...echoCall,
+    tool: 'nope',
+    workflowId: undefined,
+    input: {},
+    childRunId: undefined,
+    status: 'failed',
+    result: { state: 'failed', error: 'no tool is called nope', outputs: {}, at },
+  };
+  const html = renderWithCalls({ ...attempt, called: 'call-1' }, [refused]);
+  const shown = new Map(facts(html));
+  assert.equal(shown.get('Called'), 'nope failed Refused: no tool is called nope');
+  assert.equal(shown.get('Inputs'), 'None.');
+  assert.doesNotMatch(html, /<a /);
+});
+
+const holdCall: Call = {
+  ...echoCall,
+  tool: 'hold',
+  status: 'working',
+  waiter: 1,
+  answers: [{ stepIndex: 1, requestId: 'q-child', option: 'stop', text: 'we are done', at }],
+};
+
+test('a record that answered shows the call and its answer; a refused answer shows why', () => {
+  const answering: StepRecord = { ...attempt, index: 1, answered: { call: 'call-1' } };
+  const html = renderWithCalls(answering, [holdCall]);
+  assert.equal(new Map(facts(html)).get('Answered'), 'call hold Open the tool&#x27;s runstopwe are done');
+  assert.match(html, /<a href="\/runs\/child-1">/);
+  assert.equal(new Map(facts(html)).has('Outcome'), false, 'an answer ignores the outcome');
+
+  const refused = renderWithCalls({ ...answering, answered: { call: 'call-1', error: 'call call-1 is not waiting for an answer' } }, [holdCall]);
+  assert.equal(
+    new Map(facts(refused)).get('Answered'),
+    'call hold Open the tool&#x27;s runRefused: call call-1 is not waiting for an answer',
+  );
+});
+
+test("a continuation after a call names the call's tool and the result's state", () => {
+  const ready = { state: 'ready' as const, requestId: 'q-child', question: { title: 'Stop?', options: ['stop'] }, outputs: {}, at };
+  const html = renderWithCalls({ ...attempt, index: 2, continues: { call: 'call-1', result: ready, resumed: true } }, [echoCall]);
+  assert.equal(new Map(facts(html)).get('Continues'), 'call echo, ready (resumed)');
 });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { workingCalls } from '../../../shared/calls';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
 import { resumePlan, waitEnd } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
@@ -161,6 +162,16 @@ function RunDetail({ id }: { id: string }) {
           )}
         </div>
         <dl className="facts">
+          {run.parent && (
+            <>
+              <dt>Called by</dt>
+              <dd>
+                <Link to={`/runs/${run.parent.runId}`}>{run.parent.runId}</Link>
+                <span className="muted"> as tool </span>
+                <code>{run.parent.tool}</code>
+              </dd>
+            </>
+          )}
           <dt>Context</dt>
           <dd>
             {run.context.name} <code className="muted">{run.context.cwd}</code>
@@ -230,25 +241,32 @@ function RunDetail({ id }: { id: string }) {
         run.pending.map((entry, i) => (
           <PendingWait key={`wait-${i}`} run={run} entry={entry} paused={status === 'paused' || pauseRequested} />
         ))}
-      {waitingOn.map((request) => (
-        <div key={request.id} className="waiting-banner card" role="status">
-          <div className="request-title">
-            <span><strong>Waiting for you:</strong> {request.title}</span>
-            <ReviewLink request={request} />
-            <span className="spacer" />
-            <span className="muted" title={formatDateTime(request.createdAt)}>
-              asked by #{request.stepIndex} {request.stepName}, {elapsed(request.createdAt)} ago
-            </span>
+      {waitingOn.map((request) => {
+        const forCaller = request.to === 'caller';
+        return (
+          <div key={request.id} className="waiting-banner card" role="status">
+            <div className="request-title">
+              <span>
+                <strong>{forCaller ? 'Waiting for its caller:' : 'Waiting for you:'}</strong> {request.title}
+              </span>
+              {!forCaller && <ReviewLink request={request} />}
+              <span className="spacer" />
+              <span className="muted" title={formatDateTime(request.createdAt)}>
+                asked by #{request.stepIndex} {request.stepName}, {elapsed(request.createdAt)} ago
+              </span>
+            </div>
+            {!forCaller && (
+              <RequestBody
+                request={request}
+                messageArtifact={run.history[request.stepIndex]?.messageArtifact}
+                bytes={run.current.artifacts.find((a) => a.name === run.history[request.stepIndex]?.messageArtifact)?.bytes}
+                onDone={poll.setData}
+                onError={poll.refresh}
+              />
+            )}
           </div>
-          <RequestBody
-            request={request}
-            messageArtifact={run.history[request.stepIndex]?.messageArtifact}
-            bytes={run.current.artifacts.find((a) => a.name === run.history[request.stepIndex]?.messageArtifact)?.bytes}
-            onDone={poll.setData}
-            onError={poll.refresh}
-          />
-        </div>
-      ))}
+        );
+      })}
       <ErrorBanner error={actionError} onDismiss={() => setActionError(undefined)} />
       {poll.error && <ErrorBanner error={`Refresh failed: ${poll.error}`} />}
 
@@ -275,6 +293,7 @@ function RunDetail({ id }: { id: string }) {
                   runId={run.id}
                   record={record}
                   requests={run.requests}
+                  calls={run.calls ?? []}
                   price={record.runner && priceOf(record.runner.model)}
                   onViewArtifact={viewArtifact}
                   onAttachCommand={onAttachCommand}
@@ -345,11 +364,12 @@ function stepNameOf(run: Run, stepId: string): string {
   return run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
 }
 
-/** Every running step, then every pending one, then each step that waits for an answer. */
+/** Every running step, then every pending one, then each step whose tool works, then each step that waits for an answer. */
 function currentSteps(run: Run): string[] {
   return [
     ...run.history.filter((r) => r.status === 'running').map((r) => `${r.stepName} (running)`),
     ...run.pending.map((p) => `${stepNameOf(run, p.stepId)} (pending)`),
-    ...openRequests(run).map((r) => `${r.stepName} (waiting for an answer)`),
+    ...workingCalls(run).map((c) => `${run.history[c.waiter ?? c.stepIndex]?.stepName ?? c.stepName} (in tool: ${c.tool})`),
+    ...openRequests(run).map((r) => `${r.stepName} (${r.to === 'caller' ? 'waiting for its caller' : 'waiting for an answer'})`),
   ];
 }

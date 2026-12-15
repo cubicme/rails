@@ -250,16 +250,23 @@ interface Reply<T = any> {
   headers: Headers;
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, opts: { onRequest?: (req: express.Request) => void } = {}) {
   const store = new FakeStore();
   const broker = new FakeBrokerClient();
   const runs = new FakeRuns(store);
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  const { onRequest } = opts;
+  if (onRequest) {
+    app.use((req, _res, next) => {
+      onRequest(req);
+      next();
+    });
+  }
   app.use('/api', createApi({ store, broker, runs }));
   app.use(apiErrorHandler);
 
-  const server = app.listen(0);
+  const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   t.after(() => {
     server.closeAllConnections();
@@ -410,6 +417,108 @@ test('contexts: inputs that break the rules get 400 with problems', async (t) =>
   const created = await call<Context>('POST', '/contexts', { name: 'Repo', cwd: '/tmp/repo' });
   assertInvalid(await call('PUT', `/contexts/${created.body.id}`, { name: '', cwd: '/tmp/repo' }), 400, 'PUT');
   assert.equal((await call<Context[]>('GET', '/contexts')).body[0].name, 'Repo');
+});
+
+test('contexts: tools are stored with their fixed inputs; [] or no key stores none; a bad tool is refused with problems', async (t) => {
+  const { call, store } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo', variables: [{ name: 'word', type: 'string', default: '' }, { name: 'mode', type: 'enum', default: 'a', options: ['a', 'b'] }] }));
+  const created = await call<Context>('POST', '/contexts', {
+    name: 'Repo',
+    cwd: '/tmp/repo',
+    tools: [{ name: ' echo ', workflowId: 'wf-echo', fixed: { mode: 'b' } }, { name: 'echo2', workflowId: 'wf-echo' }],
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(created.body.tools, [
+    { name: 'echo', workflowId: 'wf-echo', fixed: { mode: 'b' } },
+    { name: 'echo2', workflowId: 'wf-echo', fixed: {} },
+  ]);
+  const cleared = await call<Context>('PUT', `/contexts/${created.body.id}`, { name: 'Repo', cwd: '/tmp/repo', tools: [] });
+  assert.equal(cleared.status, 200, cleared.text);
+  assert.equal('tools' in cleared.body, false);
+
+  assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', tools: {} }), /^tools must be an array$/);
+  assertMalformed(await call('POST', '/contexts', { name: 'x', cwd: '/tmp', tools: [{ name: 'a', workflowId: 'wf-echo', fixed: { word: 1 } }] }), /tools\[0\]\.fixed must be an object of strings/);
+  const problems = assertInvalid(
+    await call('POST', '/contexts', {
+      name: 'x',
+      cwd: '/tmp',
+      tools: [
+        { name: 'Echo', workflowId: 'wf-echo', fixed: { nope: '1', mode: 'c' } },
+        { name: 'echo ', workflowId: 'wf-gone' },
+        { name: ' ', workflowId: '' },
+      ],
+    }),
+  );
+  assert.deepEqual(problems, [
+    'Tool "Echo" fixes "nope", which workflow "Echo" does not declare.',
+    problems[1],
+    'Tool "echo" repeats the name "Echo" (ignoring case); tool names must be unique.',
+    'Tool "echo" names workflow wf-gone, which does not exist.',
+    'Tool 3 has no name.',
+    'Tool 3 has no workflow.',
+  ]);
+  assert.match(problems[1], /^Tool "Echo": .*mode/);
+  assert.equal(store.contexts.items.size, 1);
+});
+
+test('contexts: a fixed effort that is no effort level is refused at save; a valid one saves without asking the broker', async (t) => {
+  const { call, store, broker } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo', variables: [{ name: 'level', type: 'effort', default: '' }] }));
+  const body = (level: string) => ({ name: 'Repo', cwd: '/tmp/repo', tools: [{ name: 'echo', workflowId: 'wf-echo', fixed: { level } }] });
+  assert.deepEqual(assertInvalid(await call('POST', '/contexts', body('turbo'))), [
+    'Tool "echo": Variable "level" must be an effort level, not "turbo" (available: low, medium, high, xhigh, max).',
+  ]);
+
+  const marker = new Error('the broker was asked');
+  broker.failNext = marker;
+  const saved = await call<Context>('POST', '/contexts', body(''));
+  assert.equal(saved.status, 201, saved.text);
+  assert.equal(broker.failNext, marker, 'the save did not read the catalog');
+  assert.equal(store.contexts.items.size, 1);
+});
+
+test('a save that leaves the tool fields out keeps them; given empty, they are cleared', async (t) => {
+  const { call, store } = await setup(t);
+  await store.workflows.put(makeWorkflow({ id: 'wf-echo', name: 'Echo' }));
+  const ctx = await call<Context>('POST', '/contexts', { name: 'Repo', cwd: '/tmp/repo', tools: [{ name: 'echo', workflowId: 'wf-echo' }] });
+  const legacyContext = await call<Context>('PUT', `/contexts/${ctx.body.id}`, { name: 'Repo 2', cwd: '/tmp/repo', text: 'notes' });
+  assert.equal(legacyContext.status, 200, legacyContext.text);
+  assert.deepEqual([legacyContext.body.name, legacyContext.body.tools], ['Repo 2', [{ name: 'echo', workflowId: 'wf-echo', fixed: {} }]]);
+  const clearedContext = await call<Context>('PUT', `/contexts/${ctx.body.id}`, { name: 'Repo 2', cwd: '/tmp/repo', tools: [] });
+  assert.equal('tools' in clearedContext.body, false);
+
+  const fields = { description: 'Runs the app.', outputs: [{ name: 'url' }], release: 'stop' };
+  const wf = await call<Workflow>('POST', '/workflows', { ...validWorkflowInput(), ...fields });
+  const legacyWorkflow = await call<Workflow>('PUT', `/workflows/${wf.body.id}`, { ...validWorkflowInput(), name: 'renamed' });
+  assert.equal(legacyWorkflow.status, 200, legacyWorkflow.text);
+  assert.deepEqual([legacyWorkflow.body.name, legacyWorkflow.body.description, legacyWorkflow.body.outputs, legacyWorkflow.body.release], ['renamed', ...Object.values(fields)]);
+  const clearedWorkflow = await call<Workflow>('PUT', `/workflows/${wf.body.id}`, { ...validWorkflowInput(), description: '', outputs: [], release: '' });
+  assert.deepEqual(['description' in clearedWorkflow.body, 'outputs' in clearedWorkflow.body, 'release' in clearedWorkflow.body], [false, false, false]);
+});
+
+test('workflows: description, outputs and release are stored trimmed, dropped when blank, checked, and kept by duplicate', async (t) => {
+  const { call } = await setup(t);
+  const created = await call<Workflow>('POST', '/workflows', {
+    ...validWorkflowInput(),
+    description: '  Runs the app.  ',
+    outputs: [{ name: 'url', description: ' where it listens ' }, { name: 'pid' }],
+    release: ' stop ',
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual([created.body.description, created.body.outputs, created.body.release], ['Runs the app.', [{ name: 'url', description: 'where it listens' }, { name: 'pid' }], 'stop']);
+  const copy = await call<Workflow>('POST', `/workflows/${created.body.id}/duplicate`);
+  assert.deepEqual([copy.body.description, copy.body.outputs, copy.body.release], [created.body.description, created.body.outputs, created.body.release]);
+  const blank = await call<Workflow>('PUT', `/workflows/${created.body.id}`, { ...validWorkflowInput(), description: ' ', outputs: [], release: '' });
+  assert.equal(blank.status, 200, blank.text);
+  assert.deepEqual(['description' in blank.body, 'outputs' in blank.body, 'release' in blank.body], [false, false, false]);
+
+  assertMalformed(await call('POST', '/workflows', { ...validWorkflowInput(), outputs: 'url' }), /^outputs must be an array$/);
+  assertMalformed(await call('POST', '/workflows', { ...validWorkflowInput(), release: 1 }), /^release must be a string$/);
+  assert.deepEqual(assertInvalid(await call('POST', '/workflows', { ...validWorkflowInput(), outputs: [{ name: 'cwd' }, { name: 'a b' }, { name: 'X' }, { name: 'x' }] })), [
+    'Output "cwd" uses a reserved name.',
+    'Output "a b" has an invalid name; use letters, digits and _, starting with a letter or _.',
+    'Output "x" repeats the name "X" (ignoring case); output names must be unique.',
+  ]);
 });
 
 test('contexts: create, list, update and delete', async (t) => {
@@ -580,6 +689,139 @@ test('workflows: POST starts at version 1, PUT bumps version and preserves creat
   assertError(await call('PUT', '/workflows/missing', input), 404);
   assert.equal((await call('DELETE', `/workflows/${created.body.id}`)).status, 204);
   assert.deepEqual((await call('GET', '/workflows')).body, []);
+});
+
+function toolBodies() {
+  const target = { name: 'target', type: 'string' as const, default: 'dev' };
+  const { initialStepId, steps, edges } = makeWorkflow();
+  const agentBody = { name: 'tool', initialStepId, steps, edges, variables: [{ ...target, default: 'production' }] };
+  const script = { id: 's', name: 'S', kind: 'script', model: '', dispatch: '', script: 'echo hi', position: { x: 0, y: 0 } };
+  const scriptBody = { name: 'tool', initialStepId: 's', steps: [script], edges: [], variables: [{ ...target, default: 'staging' }] };
+  return { stored: makeWorkflow({ id: 'wf-tool', version: 1, variables: [target] }), agentBody, scriptBody };
+}
+
+function holdCatalog(broker: FakeBrokerClient) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let asked!: () => void;
+  const reached = new Promise<void>((resolve) => (asked = resolve));
+  const read = broker.catalog.bind(broker);
+  let held = false;
+  broker.catalog = async () => {
+    if (!held) {
+      held = true;
+      asked();
+      await gate;
+    }
+    return read();
+  };
+  return { release, reached };
+}
+
+function nthPut(n: number) {
+  let seen = 0;
+  let received!: () => void;
+  const nthHasRun = new Promise<void>((resolve) => (received = resolve)).then(() => new Promise((resolve) => setImmediate(resolve)));
+  return {
+    onRequest: (req: express.Request) => {
+      if (req.method === 'PUT' && ++seen === n) received();
+    },
+    nthHasRun,
+  };
+}
+
+function readIdsIgnoringCase(store: FakeStore) {
+  const get = store.workflows.get.bind(store.workflows);
+  store.workflows.get = (id) => get(id.toLowerCase());
+}
+
+async function overlappingSaves(t: TestContext, secondId: string, prepare: (store: FakeStore) => void = () => {}) {
+  const { onRequest, nthHasRun: secondHasRun } = nthPut(2);
+  const { call, store, broker } = await setup(t, { onRequest });
+  const { stored, agentBody, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  prepare(store);
+  const { release, reached } = holdCatalog(broker);
+  const first = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const second = call<Workflow>('PUT', `/workflows/${secondId}`, scriptBody);
+  await secondHasRun;
+  release();
+  return { first: await first, second: await second, end: await call<Workflow>('GET', '/workflows/wf-tool') };
+}
+
+test('workflows: two saves of one workflow that overlap get the next versions in turn, and the later one is stored', async (t) => {
+  const { first, second, end } = await overlappingSaves(t, 'wf-tool');
+  assert.equal(first.status, 200, first.text);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual([first.body.version, second.body.version], [2, 3]);
+  assert.equal(first.body.variables[0].default, 'production');
+  assert.deepEqual(end.body, second.body);
+});
+
+test('workflows: two overlapping saves that spell one stored id two ways get the next versions in turn', async (t) => {
+  const { first, second, end } = await overlappingSaves(t, 'WF-TOOL', readIdsIgnoringCase);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual([first.body.version, second.body.version], [2, 3]);
+  assert.equal(second.body.id, 'wf-tool');
+  assert.deepEqual(end.body, second.body);
+});
+
+test('workflows: a save of another workflow does not wait for a save that waits on the broker', async (t) => {
+  const { onRequest, nthHasRun: otherHasRun } = nthPut(2);
+  const { call, store, broker } = await setup(t, { onRequest });
+  const { stored, agentBody, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  await store.workflows.put({ ...stored, id: 'wf-other' });
+  const { release, reached } = holdCatalog(broker);
+  const first = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const other = call<Workflow>('PUT', '/workflows/wf-other', scriptBody);
+  await otherHasRun;
+  const versionsBeforeTheBrokerAnswers = [(await store.workflows.get('wf-tool'))?.version, (await store.workflows.get('wf-other'))?.version];
+  release();
+  assert.deepEqual(versionsBeforeTheBrokerAnswers, [1, 2]);
+  assert.equal((await other).body.version, 2);
+  assert.equal((await first).body.version, 2);
+});
+
+test('workflows: a refused save does not hold back the next save of the same workflow', async (t) => {
+  const { call, store } = await setup(t);
+  const { stored, scriptBody } = toolBodies();
+  await store.workflows.put(stored);
+  assertInvalid(await call('PUT', '/workflows/wf-tool', { ...scriptBody, name: ' ' }), 400, 'blank name');
+  const next = await call<Workflow>('PUT', '/workflows/wf-tool', scriptBody);
+  assert.equal(next.status, 200, next.text);
+  assert.equal(next.body.version, 2);
+});
+
+async function inTime<T>(reply: Promise<T>): Promise<T | 'no reply within 2 s'> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<'no reply within 2 s'>((resolve) => {
+    timer = setTimeout(() => resolve('no reply within 2 s'), 2000);
+  });
+  try {
+    return await Promise.race([reply, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('workflows: reads of a workflow answer while a save of it waits on the broker', async (t) => {
+  const { call, store, broker } = await setup(t);
+  const { stored, agentBody } = toolBodies();
+  await store.workflows.put(stored);
+  const { release, reached } = holdCatalog(broker);
+  const save = call<Workflow>('PUT', '/workflows/wf-tool', agentBody);
+  await reached;
+  const one = await inTime(call<Workflow>('GET', '/workflows/wf-tool').then((r) => ({ status: r.status, version: r.body?.version })));
+  const all = await inTime(call<Workflow[]>('GET', '/workflows').then((r) => ({ status: r.status, versions: r.body?.map((w) => [w.id, w.version]) })));
+  release();
+  const saved = await save;
+  assert.deepEqual(one, { status: 200, version: 1 });
+  assert.deepEqual(all, { status: 200, versions: [['wf-tool', 1]] });
+  assert.equal(saved.body.version, 2);
 });
 
 test('workflows: variables and bindings are saved trimmed, with blank bindings dropped', async (t) => {

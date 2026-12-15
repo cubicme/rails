@@ -26,6 +26,7 @@ import type {
   WorkflowInput,
 } from '../shared/api';
 import type { Catalog } from '../shared/broker';
+import { workingCalls } from '../shared/calls';
 import { countedByModel } from '../shared/cost';
 import type {
   Capability,
@@ -33,20 +34,23 @@ import type {
   Edge,
   EdgeRule,
   Effort,
+  OutputDef,
   Run,
   Step,
   StepBindings,
   StepKind,
   StepRecord,
+  Tool,
   VariableDef,
   VariableType,
   Workflow,
 } from '../shared/types';
-import { validateContextInput, validateWorkflow } from '../shared/validate';
+import { toolProblems, validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
 import type { ReviewInbox } from './plannotator';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
+import { createLocks } from './locks';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -277,6 +281,41 @@ function parseVariable(raw: unknown, at: string, problems: string[]): VariableDe
   };
 }
 
+function stringRecord(value: unknown, at: string, problems: string[]): Record<string, string> | undefined {
+  if (!isObject(value) || Object.values(value).some((v) => typeof v !== 'string')) {
+    problems.push(`${at} must be an object of strings`);
+    return undefined;
+  }
+  return { ...(value as Record<string, string>) };
+}
+
+function parseTool(raw: unknown, at: string, problems: string[]): Tool | undefined {
+  if (!isObject(raw)) {
+    problems.push(`${at} must be an object`);
+    return undefined;
+  }
+  const before = problems.length;
+  if (typeof raw.name !== 'string') problems.push(`${at}.name must be a string`);
+  if (typeof raw.workflowId !== 'string') problems.push(`${at}.workflowId must be a string`);
+  const fixed = raw.fixed === undefined ? {} : stringRecord(raw.fixed, `${at}.fixed`, problems);
+  if (problems.length > before || !fixed) return undefined;
+  return { name: (raw.name as string).trim(), workflowId: raw.workflowId as string, fixed };
+}
+
+function optionalTools(raw: Json, problems: string[]): Tool[] | undefined {
+  if (raw.tools === undefined) return undefined;
+  if (!Array.isArray(raw.tools)) {
+    problems.push('tools must be an array');
+    return undefined;
+  }
+  const tools: Tool[] = [];
+  raw.tools.forEach((item: unknown, i: number) => {
+    const tool = parseTool(item, `tools[${i}]`, problems);
+    if (tool) tools.push(tool);
+  });
+  return tools;
+}
+
 function parseContextInput(rawBody: unknown): ContextInput {
   const body = requireObjectBody(rawBody);
   const problems: string[] = [];
@@ -284,13 +323,50 @@ function parseContextInput(rawBody: unknown): ContextInput {
   if (typeof body.cwd !== 'string') problems.push('cwd must be a string');
   if (body.text !== undefined && typeof body.text !== 'string') problems.push('text must be a string');
   const personal = optionalPersonal(body, problems);
+  const tools = optionalTools(body, problems);
   failIfMalformed(problems);
   return {
     name: (body.name as string).trim(),
     cwd: (body.cwd as string).trim(),
     text: (body.text as string | undefined) ?? '',
     ...(personal && { personal }),
+    ...(tools && { tools }),
   };
+}
+
+function keepOmittedTools(input: ContextInput, existing?: Context): ContextInput {
+  const { tools: given, ...rest } = input;
+  const tools = given ?? existing?.tools;
+  return { ...rest, ...(tools?.length ? { tools } : {}) };
+}
+
+function optionalText(raw: Json, key: 'description' | 'release', problems: string[]): string | undefined {
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    problems.push(`${key} must be a string`);
+    return undefined;
+  }
+  return value.trim();
+}
+
+function optionalOutputs(raw: Json, problems: string[]): OutputDef[] | undefined {
+  if (raw.outputs === undefined) return undefined;
+  if (!Array.isArray(raw.outputs)) {
+    problems.push('outputs must be an array');
+    return undefined;
+  }
+  const outputs: OutputDef[] = [];
+  raw.outputs.forEach((item: unknown, i: number) => {
+    if (!isObject(item)) return void problems.push(`outputs[${i}] must be an object`);
+    if (typeof item.name !== 'string') return void problems.push(`outputs[${i}].name must be a string`);
+    if (item.description !== undefined && typeof item.description !== 'string') {
+      return void problems.push(`outputs[${i}].description must be a string`);
+    }
+    const description = (item.description as string | undefined)?.trim();
+    outputs.push({ name: item.name.trim(), ...(description && { description }) });
+  });
+  return outputs;
 }
 
 function parseStep(raw: unknown, at: string, problems: string[]): Step | undefined {
@@ -407,6 +483,9 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
   if (initial !== undefined && initial !== null && typeof initial !== 'string') {
     problems.push('initialStepId must be null or a step id');
   }
+  const description = optionalText(body, 'description', problems);
+  const outputs = optionalOutputs(body, problems);
+  const release = optionalText(body, 'release', problems);
 
   failIfMalformed(problems);
   return {
@@ -415,7 +494,18 @@ function parseWorkflowInput(rawBody: unknown): WorkflowInput {
     variables,
     steps,
     edges,
+    ...(description !== undefined && { description }),
+    ...(outputs && { outputs }),
+    ...(release !== undefined && { release }),
   };
+}
+
+function keepOmittedToolFields(input: WorkflowInput, existing?: Workflow): WorkflowInput {
+  const { description: d, outputs: o, release: r, ...rest } = input;
+  const description = d ?? existing?.description;
+  const outputs = o ?? existing?.outputs;
+  const release = r ?? existing?.release;
+  return { ...rest, ...(description ? { description } : {}), ...(outputs?.length ? { outputs } : {}), ...(release ? { release } : {}) };
 }
 
 function parseStartRunInput(rawBody: unknown): StartRunInput {
@@ -508,11 +598,15 @@ function byName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name);
 }
 
-/** The running steps in history order, then the pending ones; an unknown pending step id shows as the id. */
+/**
+ * The running steps in history order, then the pending ones, then `in tool: <name>` per working call;
+ * an unknown pending step id shows as the id.
+ */
 function currentStepNames(run: Run): string[] {
   const running = run.history.filter((r) => r.status === 'running').map((r) => r.stepName);
   const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
-  return [...running, ...pending];
+  const tools = workingCalls(run).map((c) => `in tool: ${c.tool}`);
+  return [...running, ...pending, ...tools];
 }
 
 export function toRunSummary(run: Run): RunSummary {
@@ -528,6 +622,7 @@ export function toRunSummary(run: Run): RunSummary {
     currentStepNames: currentStepNames(run),
     stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
     ...(open && { openRequest: { id: open.id, title: open.title } }),
+    ...(run.parent && { parentRunId: run.parent.runId }),
     ...(counted.length > 0 && { counted }),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
@@ -543,10 +638,12 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   const router = express.Router();
   const now = () => new Date().toISOString();
 
-  function contextInput(body: unknown): ContextInput {
+  async function contextInput(body: unknown, existing?: Context): Promise<ContextInput> {
     const input = parseContextInput(body);
-    failIfInvalid(validateContextInput(input), 'Context');
-    return input;
+    const problems = validateContextInput(input);
+    if (input.tools) problems.push(...toolProblems(input.tools, await store.workflows.list()));
+    failIfInvalid(problems, 'Context');
+    return keepOmittedTools(input, existing);
   }
 
   /**
@@ -562,9 +659,8 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     }
   }
 
-  /** Shape first (400 without asking the broker), then the rules against the catalog. */
-  async function workflowInput(body: unknown): Promise<WorkflowInput> {
-    const input = parseWorkflowInput(body);
+  async function workflowInput(body: unknown, existing?: Workflow): Promise<WorkflowInput> {
+    const input = keepOmittedToolFields(parseWorkflowInput(body), existing);
     failIfInvalid(validateWorkflow(input, await catalog(input)), 'Workflow');
     return input;
   }
@@ -577,7 +673,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   }));
 
   router.post('/contexts', wrap(async (req, res) => {
-    const input = contextInput(req.body);
+    const input = await contextInput(req.body);
     const at = now();
     const context: Context = { id: randomUUID(), ...input, createdAt: at, updatedAt: at };
     await store.contexts.put(context);
@@ -586,7 +682,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.put('/contexts/:id', wrap(async (req, res) => {
     const existing = await mustGet(store.contexts, req.params.id, 'Context');
-    const input = contextInput(req.body);
+    const input = await contextInput(req.body, existing);
     const context: Context = { ...input, id: existing.id, createdAt: existing.createdAt, updatedAt: now() };
     await store.contexts.put(context);
     res.json(context);
@@ -617,18 +713,23 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     res.status(201).json(workflow);
   }));
 
+  const withWorkflowLock = createLocks();
+
   router.put('/workflows/:id', wrap(async (req, res) => {
-    const existing = await mustGet(store.workflows, req.params.id, 'Workflow');
-    const input = await workflowInput(req.body);
-    const workflow: Workflow = {
-      ...input,
-      id: existing.id,
-      version: existing.version + 1,
-      createdAt: existing.createdAt,
-      updatedAt: now(),
-    };
-    await store.workflows.put(workflow);
-    res.json(workflow);
+    const { id: storedId } = await mustGet(store.workflows, req.params.id, 'Workflow');
+    res.json(await withWorkflowLock(storedId, async () => {
+      const existing = await mustGet(store.workflows, storedId, 'Workflow');
+      const input = await workflowInput(req.body, existing);
+      const workflow: Workflow = {
+        ...input,
+        id: existing.id,
+        version: existing.version + 1,
+        createdAt: existing.createdAt,
+        updatedAt: now(),
+      };
+      await store.workflows.put(workflow);
+      return workflow;
+    }));
   }));
 
   router.post('/workflows/:id/duplicate', wrap(async (req, res) => {
@@ -643,6 +744,9 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
       variables: structuredClone(source.variables),
       steps: structuredClone(source.steps),
       edges: structuredClone(source.edges),
+      ...(source.description !== undefined && { description: source.description }),
+      ...(source.outputs !== undefined && { outputs: structuredClone(source.outputs) }),
+      ...(source.release !== undefined && { release: source.release }),
       createdAt: at,
       updatedAt: at,
     };

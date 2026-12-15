@@ -79,7 +79,7 @@ export default function InboxPage() {
 
 /** Title and where the request comes from. */
 function RequestHead({ summary }: { summary: RequestSummary }) {
-  const { request, workflowName, contextName, runStatus } = summary;
+  const { request, workflowName, contextName, runStatus, topRun } = summary;
   return (
     <>
       <div className="request-title">
@@ -94,6 +94,11 @@ function RequestHead({ summary }: { summary: RequestSummary }) {
       <dl className="facts">
         <dt>Run</dt>
         <dd>
+          {topRun && (
+            <>
+              <Link to={`/runs/${topRun.id}`}>{topRun.workflowName}</Link> <span className="muted">/</span>{' '}
+            </>
+          )}
           <Link to={`/runs/${request.runId}`}>{workflowName}</Link> <StatusBadge status={runStatus} />
         </dd>
         <dt>Context</dt>

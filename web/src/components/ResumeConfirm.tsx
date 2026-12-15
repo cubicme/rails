@@ -29,6 +29,12 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
       <p>
         <strong>Resume this failed run?</strong> It goes on in place from where it failed. Re-run starts a new run instead.
       </p>
+      {run.parent && (
+        <p>This tool runs independently after Resume. Its caller keeps the original failure. Questions for the caller come to you.</p>
+      )}
+      {run.calls?.some((call) => call.status === 'released') && (
+        <p>Tools released when this run failed stay closed. Steps waiting for them receive a failed result.</p>
+      )}
       <List heading="Runs again" items={again} />
       <List heading="Not started yet" items={waiting} />
       <List heading="Join inputs kept" items={joins} />

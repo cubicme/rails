@@ -106,10 +106,12 @@ function linked(run: Run, rec: StepRecord, index: number): StepRecord {
 export function chainOf(run: Run, source: StepRecord): StepRecord[] {
   const chain = [source];
   for (let rec = source; ; ) {
-    const continued = rec.continues && run.requests.find((r) => r.id === rec.continues!.request);
-    const index = rec.retry ? rec.retry.of : rec.continues ? (continued ? continued.stepIndex : -1) : undefined;
-    if (index === undefined) return chain;
-    rec = linked(run, rec, index);
+    const c = rec.continues;
+    if (!rec.retry && !c) return chain;
+    const index = rec.retry ? rec.retry.of
+      : c && 'request' in c ? run.requests.find((r) => r.id === c.request)?.stepIndex
+      : rec.from;
+    rec = linked(run, rec, index ?? -1);
     chain.push(rec);
   }
 }

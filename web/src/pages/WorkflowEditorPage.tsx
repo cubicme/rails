@@ -19,6 +19,7 @@ import { api, errorMessage } from '../api';
 import { EdgePanel } from '../components/EdgePanel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { StepPanel } from '../components/StepPanel';
+import { ToolPanel, toolSideOf, type ToolSide } from '../components/ToolPanel';
 import { VariablesPanel } from '../components/VariablesPanel';
 import { extractVariable, renameVariable } from '../flow/bindings';
 import {
@@ -71,6 +72,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   const [version, setVersion] = useState<number | null>(null);
   const [initialStepId, setInitialStepId] = useState<string | null>(null);
   const [variables, setVariables] = useState<VariableDef[]>([]);
+  const [toolSide, setToolSide] = useState<ToolSide>(() => toolSideOf(null));
   const [nodes, setNodes, applyNodeChanges] = useNodesState<StepNode>([]);
   const [edges, setEdges, applyEdgeChanges] = useEdgesState<TransitionEdge>([]);
   const [saving, setSaving] = useState(false);
@@ -99,6 +101,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       setVersion(wf?.version ?? null);
       setInitialStepId(wf?.initialStepId ?? null);
       setVariables(wf?.variables ?? []);
+      setToolSide(toolSideOf(wf));
       setNodes(graph.nodes);
       setEdges(graph.edges);
       setRev(revRef.current);
@@ -221,6 +224,11 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
     markDirty();
   };
 
+  const changeToolSide = (next: ToolSide) => {
+    setToolSide(next);
+    markDirty();
+  };
+
   const commitVariableName = (index: number, name: string) => {
     const renamed = renameVariable({ variables, nodes }, index, name);
     if ('problem' in renamed) return renamed.problem;
@@ -256,7 +264,7 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
       setError('The workflow needs a name.');
       return;
     }
-    const input = flowToWorkflowInput({ name: trimmed, initialStepId, variables, nodes, edges });
+    const input = { ...flowToWorkflowInput({ name: trimmed, initialStepId, variables, nodes, edges }), ...toolSide };
     const savingRev = revRef.current;
     setSaving(true);
     setError(undefined);
@@ -287,8 +295,10 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
   // so there are no warnings until it has loaded.
   const warnings = useMemo(
     () =>
-      catalog ? validateWorkflow(flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), catalog) : [],
-    [catalog, name, initialStepId, variables, nodes, edges],
+      catalog
+        ? validateWorkflow({ ...flowToWorkflowInput({ name, initialStepId, variables, nodes, edges }), ...toolSide }, catalog)
+        : [],
+    [catalog, name, initialStepId, variables, nodes, edges, toolSide],
   );
   const steps = useMemo(() => nodes.map(nodeToStep), [nodes]);
   const selectedNode = nodes.find((n) => n.selected);
@@ -398,13 +408,16 @@ function WorkflowEditor({ routeId }: { routeId: string }) {
             onDelete={() => deleteEdge(selectedEdge.id)}
           />
         ) : (
-          <VariablesPanel
-            variables={variables}
-            catalog={catalog}
-            steps={steps}
-            onChange={changeVariables}
-            onRename={commitVariableName}
-          />
+          <div className="side-column">
+            <VariablesPanel
+              variables={variables}
+              catalog={catalog}
+              steps={steps}
+              onChange={changeVariables}
+              onRename={commitVariableName}
+            />
+            <ToolPanel value={toolSide} onChange={changeToolSide} />
+          </div>
         )}
       </div>
     </div>

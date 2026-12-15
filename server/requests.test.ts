@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { Ask, Request, Run, StepRecord } from '../shared/types';
+import type { Ask, Call, CallResult, PendingStep, Request, Run, StepRecord } from '../shared/types';
 import { EngineError } from './errors';
 import { isQuotaStop } from '../shared/recovery';
-import { answerRequest, cancelOpenRequests, continuationOf, declineRequest, openRequestOf, QUOTA_OPTIONS, quotaAsk, raiseRequest } from './requests';
+import { continuationOf } from './continuation';
+import { answerInputFor, answerRequest, cancelOpenRequests, declineRequest, openRequestOf, QUOTA_OPTIONS, quotaAsk, raiseRequest } from './requests';
 
 const AT = '2026-10-21T10:00:00.000Z';
 
@@ -156,6 +157,20 @@ describe('answerRequest', () => {
   });
 });
 
+describe('answerInputFor', () => {
+  test('returns the normalized input only: the canonical option, the text as given, no author and no time', () => {
+    const question = { title: 'Stop the app?', options: ['stop', 'Keep'] };
+    assert.deepEqual(answerInputFor(question, { option: ' STOP ', text: '' }), { option: 'stop', text: '' });
+    assert.deepEqual(answerInputFor(question, { option: 'keep', text: ' why ' }), { option: 'Keep', text: ' why ' });
+    assert.deepEqual(answerInputFor(question, { text: 'later' }), { text: 'later' });
+    assert.deepEqual(answerInputFor({ title: 'Port?', options: [] }, { text: '8080' }), { text: '8080' });
+    for (const input of [{ option: 'restart', text: '' }, { text: ' ' }]) {
+      assert.throws(() => answerInputFor(question, input), (err: unknown) => err instanceof EngineError && err.status === 400);
+    }
+    assert.throws(() => answerInputFor({ title: 'Port?', options: [] }, { option: 'x', text: '1' }), (err: unknown) => err instanceof EngineError && err.status === 400);
+  });
+});
+
 describe('declineRequest and cancelOpenRequests', () => {
   test('decline cancels the open request and returns it; the same 404/409 rules apply', () => {
     const { r, req } = waiting();
@@ -185,7 +200,7 @@ describe('continuationOf', () => {
     const { r, req } = waiting();
     answerRequest(r, 'q1', { option: 'alpha', text: '' }, AT);
     const c = continuationOf(r, r.pending[0]);
-    assert.ok(c);
+    assert.ok(c && c.kind === 'answer');
     assert.equal(c.request, req);
     assert.equal(c.answer, req.answer);
     assert.equal(c.asking, r.history[0]);
@@ -250,5 +265,48 @@ describe('quota questions (unit 3)', () => {
     forged.history[0].asked = 'another';
     assert.throws(() => answerRequest(forged, 'q1', { option: 'Stop', text: '' }, AT), /does not name the usage limit/);
     assert.deepEqual([forged.requests[0].status, forged.pending], ['open', []]);
+  });
+});
+
+describe('continuationOf a queued call result', () => {
+  const asked: CallResult = { state: 'ready', requestId: 'r1', question: { title: 'Stop the app?', options: ['stop'] }, outputs: {}, messageArtifact: '0-hold.result.md', at: AT };
+  const askedAgain: CallResult = { state: 'ready', requestId: 'r2', question: { title: 'Stop it now?', options: ['stop'] }, outputs: {}, at: AT };
+  const cancelled: CallResult = { state: 'failed', error: "the tool's run was cancelled", outputs: {}, at: AT };
+  const ended: CallResult = { state: 'done', outputs: { url: 'gone' }, messageArtifact: '1-hold.result.md', at: AT };
+  const answeredByStep1 = [{ stepIndex: 1, requestId: 'r1', option: 'stop', text: '', at: AT }];
+  const retry = { stepIndex: 2, attempt: 1, maxAttempts: 3, notBefore: AT };
+
+  function queued(call: Pick<Call, 'status' | 'result' | 'answers'>, extra: Partial<PendingStep> = {}): CallResult {
+    const c: Call = { id: 'c1', tool: 'hold', input: {}, stepIndex: 0, stepName: 'Step 0', createdAt: AT, ...call };
+    const r = run({ history: [record(0, { called: 'c1' }), record(1)], calls: [c] });
+    const continuation = continuationOf(r, { stepId: 's0', from: 0, call: { id: 'c1', result: asked }, ...extra });
+    assert.ok(continuation?.kind === 'result');
+    assert.deepEqual([continuation.call, continuation.how, continuation.asking], [{ id: 'c1', tool: 'hold' }, 'called', r.history[0]]);
+    return continuation.result;
+  }
+
+  test('a question nobody answered whose call has ended continues with the end', () => {
+    assert.deepEqual(queued({ status: 'failed', result: cancelled, answers: [] }), cancelled);
+  });
+
+  test('a capacity retry of a question nobody answered whose call has ended continues with the end', () => {
+    assert.deepEqual(queued({ status: 'failed', result: cancelled, answers: [] }, { retry }), cancelled);
+  });
+
+  test('a question whose call still holds it continues with the question', () => {
+    assert.deepEqual(queued({ status: 'ready', result: asked, answers: [] }), asked);
+  });
+
+  test('a question another step answered continues with the question while the tool works on the answer', () => {
+    assert.deepEqual(queued({ status: 'working', result: asked, answers: answeredByStep1 }), asked);
+  });
+
+  test('a question another step answered continues with the question after the call ends, with and without a retry: the end is that step\'s', () => {
+    assert.deepEqual(queued({ status: 'done', result: ended, answers: answeredByStep1 }), asked);
+    assert.deepEqual(queued({ status: 'done', result: ended, answers: answeredByStep1 }, { retry }), asked);
+  });
+
+  test('a question another step answered continues with that question when the call now holds a later one', () => {
+    assert.deepEqual(queued({ status: 'ready', result: askedAgain, answers: answeredByStep1 }), asked);
   });
 });
