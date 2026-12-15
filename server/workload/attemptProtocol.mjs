@@ -2,27 +2,33 @@
 // ended. Plain JavaScript, because bin/attempt-supervisor.mjs runs it without a compiler.
 //
 // The right to run an attempt is one file name, `claim.json`. A supervisor takes it with `started`
-// or `refused`, Rails with `revoked`. Whoever creates the name first decides, for good.
+// or `refused`, Rails with `revoked`. Whoever creates the name first decides, for good: the name is
+// never removed again, whatever fails afterwards.
+//
+// Before any work runs, the winner also writes its claim into the lock file it holds. A claim.json that
+// is lost or damaged later can then not pass for an attempt that never started.
 
 import { randomUUID } from 'node:crypto';
+import { fsyncSync, ftruncateSync, statSync, writeSync } from 'node:fs';
 import { link, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 
-/** @typedef {{ attempt: string, kind: 'started', pid: number, boot: string, treeLock: string, supervisorLock: string, pane?: string, at: string }} StartedClaim */
+/** @typedef {{ attempt: string, kind: 'started', pid: number, boot: string, mark: string, treeLock: string, supervisorLock: string, pane?: string, at: string }} StartedClaim */
 /** @typedef {{ attempt: string, kind: 'refused' | 'revoked', why: string, at: string }} ClosedClaim No work runs under it. */
 /** @typedef {StartedClaim | ClosedClaim} Claim */
 /** @typedef {{ attempt: string, kind: 'exited', code: number, signal?: string, stopped: boolean, at: string }} Exited */
 /** @typedef {{ attempt: string, kind: 'never-ran', why: string, at: string }} NeverRan The claim was won, but the command could not be started. */
 /** @typedef {Exited | NeverRan} Completion */
+/** @typedef {{ attempt: string, at: string, why?: string, ended?: Exited }} Note `why`: what keeps the supervisor from finishing. `ended`: the result, which may not be on disk anywhere else. */
 
 export const FILES = {
   script: 'run.sh',
   claim: 'claim.json',
   completion: 'completion.json',
   stop: 'stop.json',
-  /** Held by the supervisor and inherited by its command. */
+  /** Held by the supervisor until it has saved the result, and inherited by its command. Holds a copy of the claim once work may have run. */
   treeLock: 'tree.lock',
-  /** Held by the supervisor alone. */
+  /** Held by the supervisor alone, to its end. Holds its note once work may have run: it can write there even when the directory refuses new files. */
   supervisorLock: 'supervisor.lock',
 };
 
@@ -49,6 +55,21 @@ export async function syncDirectory(dir) {
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
+/** Replaces the content of an open file, not in one step. @param {number} fd @param {Claim | Note} record */
+export function writeInto(fd, record) {
+  ftruncateSync(fd, 0);
+  writeSync(fd, JSON.stringify(record), 0);
+  fsyncSync(fd);
+}
+
+/** Whether work of this attempt may have run, whatever claim.json says. @param {string} dir */
+export function hasStarted(dir) {
+  const size = (/** @type {string} */ name) => statSync(path.join(dir, name), { throwIfNoEntry: false })?.size;
+  // tree.lock is always created first, so without it the other one shows that it was removed. Hence this order.
+  const own = size(FILES.supervisorLock), tree = size(FILES.treeLock);
+  return Boolean(tree || own) || (own !== undefined && tree === undefined) || size(FILES.completion) !== undefined;
+}
+
 /** @param {import('node:fs/promises').FileHandle} handle @param {string} content */
 async function fillDurably(handle, content) {
   try {
@@ -68,15 +89,17 @@ async function publishWhole(file, content, mode, publish) {
     await fillDurably(await open(aside, 'wx', mode), content);
     await publish(aside, file);
   } finally { await rm(aside, { force: true }); }
-  await syncDirectory(path.dirname(file));
 }
 
 /** Writes or replaces `file` in one step. @param {string} file @param {string} content */
-export const replaceFile = (file, content, mode = 0o600) => publishWhole(file, content, mode, rename);
+export async function replaceFile(file, content, mode = 0o600) {
+  await publishWhole(file, content, mode, rename);
+  await syncDirectory(path.dirname(file));
+}
 
 /**
  * Claims the attempt for work. False when the claim was already taken. Needs hard links: throws
- * without them.
+ * without them. The caller must sync the directory before it starts work.
  * @param {string} dir @param {StartedClaim} claim @returns {Promise<boolean>}
  */
 export async function claimWork(dir, claim) {
@@ -91,8 +114,10 @@ export async function claimWork(dir, claim) {
 
 /**
  * Takes the claim so that the attempt can never start. False when the claim was already taken.
- * A file system without hard links still gets one winner, because creating the name is exclusive. A
- * reader can then see the name before its content, which says only that nothing is known yet.
+ *
+ * A file system without hard links still gets one winner, because creating the name is exclusive. The
+ * empty name alone already keeps every launch out, but a reader learns nothing from it until the
+ * content replaces it. If that fails the name stays, and completeClosure can finish the job.
  * @param {string} dir @param {ClosedClaim} claim @returns {Promise<boolean>}
  */
 export async function closeClaim(dir, claim) {
@@ -100,21 +125,20 @@ export async function closeClaim(dir, claim) {
   const content = JSON.stringify(claim);
   try {
     await publishWhole(file, content, 0o600, link);
+    await syncDirectory(dir);
     return true;
   } catch (err) {
     if (codeOf(err) === 'EEXIST') return false;
   }
-  let created = false;
   try {
-    const handle = await open(file, 'wx', 0o600);
-    created = true;
-    await fillDurably(handle, content);
-    await syncDirectory(dir);
-    return true;
+    await (await open(file, 'wx', 0o600)).close();
   } catch (err) {
-    if (!created && codeOf(err) === 'EEXIST') return false;
-    // An empty claim would leave the attempt unknown for good. It is ours, and we start nothing.
-    if (created) await rm(file, { force: true });
+    if (codeOf(err) === 'EEXIST') return false;
     throw err;
   }
+  await replaceFile(file, content);
+  return true;
 }
+
+/** Fills in a claim that its closer left without content. Only for an attempt that never started. @param {string} dir @param {ClosedClaim} claim */
+export const completeClosure = (dir, claim) => replaceFile(path.join(dir, FILES.claim), JSON.stringify(claim));

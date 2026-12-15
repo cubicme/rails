@@ -2,21 +2,26 @@
 // Runs one attempt's run.sh in the terminal it is started in, at most once ever, and records how it
 // ended: attempt-supervisor.mjs <attempt directory> <attempt id>. See server/workload/attemptProtocol.mjs.
 //
-// The order is the contract: hold both locks, publish the claim, run the work, publish the completion.
-// The command inherits the tree lock, so it still shows as running if this process is killed.
+// The order is the contract: hold both locks, publish the claim, run the work, publish the completion,
+// and stay until what the work left behind has ended too. The command inherits the tree lock, so it
+// still shows as running if this process is killed.
 
 import { spawn } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { claimWork, closeClaim, codeOf, fileId, FILES, PROBE_LOCK, replaceFile, TAKE_LOCK } from '../server/workload/attemptProtocol.mjs';
-import { belongsToStep, bootSession, groupOf, listProcesses, signal, treeOf } from '../server/workload/processes.mjs';
+import {
+  claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto,
+} from '../server/workload/attemptProtocol.mjs';
+import { bootSession, idOf, listProcesses, lockHoldersOf, MARK, markOf, signal, workOf } from '../server/workload/processes.mjs';
 
-/** @typedef {import('../server/workload/processes.mjs').Process} Process */
+/** @typedef {import('../server/workload/attemptProtocol.mjs').StartedClaim} StartedClaim */
+/** @typedef {import('../server/workload/attemptProtocol.mjs').Exited} Exited */
 
 const NOT_OURS = 75, REFUSED = 78;
-const STOP_POLL_MS = 200, STOP_GRACE_MS = 1000;
+const STOP_POLL_MS = 200, STOP_GRACE_MS = 1000, MAX_WAIT_MS = 2000;
 
 const [dir = '', attempt = ''] = process.argv.slice(2);
 const at = (/** @type {string} */ name) => path.join(dir, name);
@@ -56,7 +61,8 @@ for (const name of /** @type {const} */ (['SIGHUP', 'SIGTERM'])) {
 }
 
 if (!attempt || !path.isAbsolute(dir) || path.basename(dir) !== `attempt-${attempt}`) leave(`${dir || '(no directory)'} is not the directory of attempt ${attempt || '(none)'}`);
-if (existsSync(at(FILES.claim))) leave('this attempt was already started or withdrawn');
+const isTaken = () => existsSync(at(FILES.claim)) || hasStarted(dir);
+if (isTaken()) leave('this attempt was already started or withdrawn');
 if (process.platform !== 'darwin') await refuse('steps need exclusive file locks, which Rails supports on macOS only');
 // The group is how a survivor is found later, and signals are passed on to all of it.
 try { process.kill(-process.pid, 0); } catch { await refuse('its supervisor does not lead a process group. Start it as the command of a terminal window'); }
@@ -78,93 +84,169 @@ async function hold(name) {
 }
 const tree = await hold(FILES.treeLock);
 const own = await hold(FILES.supervisorLock);
+// Asked again now that nobody else can be starting it.
+if (isTaken()) leave('this attempt was already started or withdrawn');
 const boot = await bootSession().catch((err) => refuse(messageOf(err)));
 if (received.size) leave('its window was closed');
 
 const pane = process.env.TMUX_PANE;
-const claimed = await claimWork(dir, {
-  attempt, kind: 'started', pid: process.pid, boot, treeLock: fileId(fstatSync(tree, { bigint: true })), supervisorLock: fileId(fstatSync(own, { bigint: true })),
+const secret = randomBytes(16).toString('hex');
+/** @type {StartedClaim} */
+const claim = {
+  attempt, kind: 'started', pid: process.pid, boot, mark: markOf(secret),
+  treeLock: fileId(fstatSync(tree, { bigint: true })), supervisorLock: fileId(fstatSync(own, { bigint: true })),
   ...(pane && /^%\d+$/.test(pane) ? { pane } : {}), at: now(),
-}).catch((err) => refuse(`its claim cannot be published: ${messageOf(err)}. Keep the Rails data on a local disk that supports hard links`));
+};
+const claimed = await claimWork(dir, claim)
+  .catch((err) => refuse(`its claim cannot be published: ${messageOf(err)}. Keep the Rails data on a local disk that supports hard links`));
 if (!claimed) leave('this attempt was already started or withdrawn');
 
-const child = spawn('/bin/bash', [at(FILES.script)], { stdio: ['inherit', 'inherit', 'inherit', tree] });
-/** @type {{ code: number, signal?: string, at: string } | undefined} */
-let end;
-/** @type {Promise<{ failed?: string }>} */
-const over = new Promise((resolve) => {
-  child.once('error', (err) => resolve({ failed: messageOf(err) }));
-  child.once('exit', (code, name) => {
-    end = { code: code ?? 128 + os.constants.signals[/** @type {NodeJS.Signals} */ (name)], ...(name ? { signal: name } : {}), at: now() };
-    resolve({});
+/** @param {unknown} err @returns {import('../server/workload/attemptProtocol.mjs').NeverRan} */
+const neverRan = (err) => ({ attempt, kind: 'never-ran', why: `its command could not be started: ${messageOf(err)}`, at: now() });
+
+/** Runs the command. Resolves with its ending, or with why it never ran. @returns {Promise<import('../server/workload/attemptProtocol.mjs').Completion>} */
+async function runCommand() {
+  try {
+    // Both must outlive a power cut before the work can change anything.
+    writeInto(tree, claim);
+    writeInto(own, { attempt, at: now() });
+    await syncDirectory(dir);
+  } catch (err) { return neverRan(err); }
+  return new Promise((resolve) => {
+    child = spawn('/bin/bash', [at(FILES.script)], { stdio: ['inherit', 'inherit', 'inherit', tree], env: { ...process.env, [MARK]: secret } });
+    child.once('error', (err) => { if (!child?.pid) resolve(neverRan(err)); });
+    child.once('exit', (code, name) => {
+      child = undefined;
+      ended = {
+        attempt, kind: 'exited', code: code ?? 128 + os.constants.signals[/** @type {NodeJS.Signals} */ (name)], ...(name ? { signal: name } : {}),
+        stopped: stopped || (name === 'SIGKILL' && wasForced()), at: now(),
+      };
+      resolve(ended);
+    });
+    working = true;
+    for (const name of received) child.kill(name);
   });
-});
-working = true;
-for (const name of received) child.kill(name);
-
-let stopped = false;
-/** What was seen of the command's tree, by PID and start time: an orphan no longer shows whose it was. @type {Set<string>} */
-const seen = new Set();
-const key = (/** @type {Process} */ p) => `${p.pid}@${p.startedAt}`;
-
-/** Everything the command started that still runs. @param {Process[]} processes */
-function survivors(processes) {
-  const startedAt = processes.find((p) => p.pid === process.pid)?.startedAt ?? 0;
-  const ours = new Set([
-    ...groupOf(processes, process.pid, startedAt),
-    ...processes.filter((p) => seen.has(key(p)) || p.pid === child.pid || belongsToStep(p, path.dirname(dir))),
-  ].filter((p) => p.pid !== process.pid && (p.ppid !== process.pid || p.pid === child.pid)).map((p) => p.pid)); // not the ps we just ran
-  const found = treeOf(processes, ours);
-  for (const p of found) seen.add(key(p));
-  return found;
+}
+/** Whether Rails said that it kills the work itself. */
+function wasForced() {
+  try { return JSON.parse(readFileSync(at(FILES.stop), 'utf8')).forced === true; } catch { return false; }
 }
 
-/** Ends the command and everything it started. Returns without a signal if the command ended by itself. */
-async function stopTree() {
-  let signalledAt = 0;
+/** The command, until it has ended. @type {import('node:child_process').ChildProcess | undefined} */
+let child;
+/** Whether a signal of a stop reached the work while the command ran. */
+let stopped = false;
+/** @type {Exited | undefined} */
+let ended;
+const run = runCommand();
+
+/** What keeps this process from finishing, for Rails and for the window. */
+const waiting = { save: '', work: '' };
+let noted = '';
+function tellWhatIsMissing() {
+  const why = [waiting.save, waiting.work].filter(Boolean).join(' ');
+  if (why === noted) return;
+  noted = why;
+  if (why) say(why);
+  try { writeInto(own, { attempt, at: now(), ...(why ? { why } : {}), ...(ended ? { ended } : {}) }); } catch { /* The window still says it. */ }
+}
+
+/**
+ * The tree lock stays held until the result is on disk: giving up here would turn a real result into a loss.
+ * @param {import('../server/workload/attemptProtocol.mjs').Completion} completion
+ */
+async function save(completion) {
+  for (; ; await sleep(1000)) {
+    try {
+      await replaceFile(at(FILES.completion), JSON.stringify(completion));
+      break;
+    } catch (err) {
+      waiting.save = `This step ended (${completion.kind === 'exited' ? `exit ${completion.code}` : completion.why}), but its result cannot be saved in ${dir}: ${codeOf(err) ?? messageOf(err)}. Rails tries again every second. Keep this window open.`;
+      tellWhatIsMissing();
+    }
+  }
+  waiting.save = '';
+  closeSync(tree);
+  released = true;
+}
+let released = false;
+
+/** Whether something still holds the tree lock that this process has let go. */
+function isInherited() {
+  try { closeSync(openSync(at(FILES.treeLock), PROBE_LOCK)); } catch (err) {
+    if (codeOf(err) === 'EAGAIN') return fileId(statSync(at(FILES.treeLock), { bigint: true })) === claim.treeLock;
+    if (codeOf(err) !== 'ENOENT') throw err;
+  }
+  return false;
+}
+
+/** What was seen of the work: an orphan no longer shows whose it was. @type {Set<string>} */
+const seen = new Set();
+
+/** What the command started that still runs, itself included. Rejects when that cannot be told. @returns {Promise<number[]>} */
+async function remaining() {
+  const processes = await listProcesses();
+  const holders = released && isInherited() ? await lockHoldersOf(at(FILES.treeLock)) : [];
+  const { ours } = workOf(processes, { leader: process.pid, claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir: path.dirname(dir) },
+    (p) => seen.has(idOf(p)) || holders.includes(p.pid) || p.pid === child?.pid);
+  for (const p of ours) seen.add(idOf(p));
+  return [...new Set([...ours.map((p) => p.pid), ...holders])];
+}
+
+/** Stays until all work has ended, and ends it when Rails asks for that. */
+async function attend() {
+  let stopping = false, firstAsked = 0, pause = STOP_POLL_MS;
   /** Asked to end. Once each: some programs take a second request as an order to skip their cleanup. @type {Set<number>} */
   const asked = new Set();
-  for (let told = false; ; await sleep(100)) {
-    /** @type {number[] | undefined} */
+  for (; ;) {
+    if (!stopping && existsSync(at(FILES.stop))) { say('Stopping this step.'); stopping = true; }
+    if (!stopping && !ended) {
+      const result = await Promise.race([run, sleep(STOP_POLL_MS)]);
+      if (result?.kind === 'never-ran') return;
+      continue;
+    }
+    /** @type {number[]} */
     let left;
     try {
-      left = survivors(await listProcesses()).map((p) => p.pid);
+      left = await remaining();
+      if (ended && !left.length) {
+        waiting.work = '';
+        await saved;
+        if (!isInherited()) return;
+        continue;
+      }
+      waiting.work = ended
+        ? `This step ended (exit ${ended.code}), but it is not over while something it started still runs: ${describe(left)}. Stop the step or end ${left.length > 1 ? 'them' : 'it'}.`
+        : firstAsked && Date.now() - firstAsked > 2 * STOP_GRACE_MS ? `Stopping, but ${describe(left)} still runs.` : '';
     } catch (err) {
-      if (!told) say(`Stopping, but what this step started cannot be listed: ${messageOf(err)}. Trying again.`);
-      told = true;
+      waiting.work = `Cannot tell whether something this step started still runs: ${messageOf(err)}. Trying again.`;
+      left = child?.pid ? [child.pid] : []; // our own child, whatever the lookup says
     }
-    if (end && (!stopped || left?.length === 0)) return;
-    stopped = true;
-    signalledAt ||= Date.now();
-    for (const pid of left ?? (end || !child.pid ? [] : [child.pid])) {
-      if (Date.now() - signalledAt >= STOP_GRACE_MS) signal(pid, 'SIGKILL');
-      else if (!asked.has(pid)) for (const name of /** @type {const} */ (['SIGTERM', 'SIGHUP', 'SIGCONT'])) signal(pid, name);
-      asked.add(pid);
+    tellWhatIsMissing();
+    if (stopping) {
+      firstAsked ||= Date.now();
+      for (const pid of left) {
+        const force = Date.now() - firstAsked >= STOP_GRACE_MS;
+        if (!force && asked.has(pid)) continue;
+        const reached = force ? signal(pid, 'SIGKILL') : [signal(pid, 'SIGTERM'), signal(pid, 'SIGHUP')].includes(true);
+        if (!reached) continue;
+        asked.add(pid);
+        if (!ended) stopped = true;
+        if (!force) signal(pid, 'SIGCONT');
+      }
+      await sleep(STOP_POLL_MS / 2);
+    } else {
+      for (let waited = 0; waited < pause && !existsSync(at(FILES.stop)); waited += STOP_POLL_MS) await sleep(STOP_POLL_MS);
+      pause = Math.min(pause * 2, MAX_WAIT_MS);
     }
   }
 }
-/** @type {Promise<void> | undefined} */
-let stopping;
-const poll = setInterval(() => {
-  if (!stopping && existsSync(at(FILES.stop))) { say('Stopping this step.'); stopping = stopTree(); }
-}, STOP_POLL_MS);
+/** @param {number[]} pids */
+const describe = (pids) => `process ${pids.slice(0, 5).join(', ')}${pids.length > 5 ? ` and ${pids.length - 5} more` : ''}`;
 
-const { failed } = await over;
-clearInterval(poll);
-if (!failed) await stopping;
-
-/** @type {import('../server/workload/attemptProtocol.mjs').Completion} */
-const completion = end
-  ? { attempt, kind: 'exited', ...end, stopped }
-  : { attempt, kind: 'never-ran', why: `its command could not be started: ${failed}`, at: now() };
-// The locks stay held until the result is on disk: giving up here would turn a real result into a loss.
-for (let told = false; ; await sleep(1000)) {
-  try {
-    await replaceFile(at(FILES.completion), JSON.stringify(completion));
-    break;
-  } catch (err) {
-    if (!told) say(`This step ended (${end ? `exit ${end.code}` : failed}), but its result cannot be saved: ${messageOf(err)}. Keep this window open. Trying again.`);
-    told = true;
-  }
-}
-process.exit(end ? end.code : REFUSED);
+const saved = run.then(save);
+const attended = attend();
+const result = await run;
+await saved;
+if (result.kind === 'exited') await attended;
+process.exit(result.kind === 'exited' ? result.code : REFUSED);

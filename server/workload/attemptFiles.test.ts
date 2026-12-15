@@ -5,6 +5,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test as nodeTest } from 'node:test';
@@ -86,6 +88,14 @@ function facts(found: Observation) {
   const { claimedAt: _c, at: _a, ...rest } = found as Observation & { claimedAt?: string; at?: string };
   return rest;
 }
+/** The first look that does not find it alive: a supervisor needs a moment to see that all work has ended. */
+async function settled(a: AttemptRef): Promise<Observation> {
+  let found!: Observation;
+  await until(async () => (found = await files.observe(a)).kind !== 'alive', 'the attempt to end');
+  return found;
+}
+const ANOTHER_BOOT = '00000000-1111-2222-3333-444444444444';
+const reasonOf = (found: Observation) => ('reason' in found && found.reason) || assert.fail(`no reason: ${JSON.stringify(found)}`);
 const RELEASED = { kind: 'dead', evidence: 'released' };
 
 // Faults inside the supervisor, as a module loaded before it.
@@ -94,12 +104,12 @@ const FAULT = (code: string) => `
   const fail = code => Object.assign(new Error(code + ': injected'), { code });
   ${code}
   syncBuiltinESMExports();`;
-const DIE_BEFORE_WORK = FAULT(`cp.spawn = () => process.kill(process.pid, 'SIGKILL');`);
+const DIE_BEFORE_WORK = FAULT(`const spawn = cp.spawn; cp.spawn = (f, ...rest) => f === '/bin/bash' ? process.kill(process.pid, 'SIGKILL') : spawn(f, ...rest);`);
 const DIE_BEFORE_RESULT = FAULT(`const rename = fsp.rename; fsp.rename = (a, b) => b.endsWith('completion.json') ? process.kill(process.pid, 'SIGKILL') : rename(a, b);`);
 const NO_LINKS = FAULT(`fsp.link = async () => { throw fail('ENOTSUP'); };`);
 const LOCKS_FAIL = FAULT(`const open = fs.openSync; fs.openSync = (f, flags, mode) => { if (String(f).endsWith('.lock')) throw fail('ENOTSUP'); return open(f, flags, mode); };`);
 const LOCKS_IGNORED = FAULT(`const open = fs.openSync; fs.openSync = (f, flags, mode) => open(f, typeof flags === 'number' ? flags & ~0x30 : flags, mode);`);
-const CANNOT_SPAWN = FAULT(`const spawn = cp.spawn; cp.spawn = (f, ...rest) => spawn('/no/such/shell', ...rest);`);
+const CANNOT_SPAWN = FAULT(`const spawn = cp.spawn; cp.spawn = (f, ...rest) => spawn(f === '/bin/bash' ? '/no/such/shell' : f, ...rest);`);
 
 test('a healthy attempt: unclaimed, alive, then its real exit', async () => {
   const from = Date.now();
@@ -198,9 +208,10 @@ test('a killed supervisor leaves its command visible until that is gone too', as
   assert.equal(alive(worker), true);
   assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: true });
 
-  const rebooted = withLookups({ bootSession: async () => 'another boot' });
-  assert.deepEqual(facts(await rebooted.observe(a)), { kind: 'dead', evidence: 'reboot' });
-  assert.deepEqual(facts(await rebooted.forceStop(a)), { kind: 'dead', evidence: 'reboot' });
+  // Nothing survives a restart, so a lock that is held contradicts another boot.
+  const rebooted = withLookups({ bootSession: async () => ANOTHER_BOOT });
+  assert.match(reasonOf(await rebooted.observe(a)), /before the last restart.*still runs/);
+  assert.equal((await rebooted.forceStop(a)).kind, 'unknown');
   assert.equal(alive(worker), true, 'PIDs of another boot are never signalled');
 
   await files.requestStop(a);
@@ -209,6 +220,7 @@ test('a killed supervisor leaves its command visible until that is gone too', as
   assert.equal(alive(worker), false);
   assert.equal(alive(bystander.pid), true);
   assert.equal(alive(reader.pid), true);
+  assert.deepEqual(facts(await rebooted.observe(a)), { kind: 'dead', evidence: 'reboot' }, 'control: a restart is a proven end');
 });
 
 for (const [signal, code] of [['SIGHUP', 129], ['SIGTERM', 143]] as const) {
@@ -284,22 +296,25 @@ test('a lock file that is replaced or missing never confirms an end', async () =
   const p = a.launch();
   const worker = await a.started();
   renameSync(a.at('tree.lock'), a.at('moved'));
-  assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: false }, 'the process list still shows it');
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: false }, 'the supervisor still shows it');
   writeFileSync(a.at('tree.lock'), '');
   assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: false });
   const blind = withLookups({ listProcesses: async () => { throw new Error('ps failed'); } });
-  assert.deepEqual(await blind.observe(a), { kind: 'unknown', reason: 'tree.lock was replaced. ps failed' });
+  renameSync(a.at('supervisor.lock'), a.at('moved too'));
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: false }, 'the process list still shows it');
+  assert.deepEqual(await blind.observe(a), { kind: 'unknown', reason: 'tree.lock is missing or was replaced. ps failed' });
   assert.equal(alive(worker), true);
 
+  renameSync(a.at('moved too'), a.at('supervisor.lock'));
   kill(p.pid);
   kill(worker);
   await p.done;
   await until(() => !alive(worker), 'the worker to end');
   await until(async () => (await files.observe(a)).kind !== 'alive', 'its last sleep to end');
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'tree.lock was replaced' });
+  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'tree.lock is missing or was replaced' });
   rmSync(a.at('tree.lock'));
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'tree.lock is missing' });
-  assert.deepEqual(await files.forceStop(a), { kind: 'unknown', reason: 'tree.lock is missing' });
+  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'tree.lock is missing or was replaced' });
+  assert.deepEqual(await files.forceStop(a), { kind: 'unknown', reason: 'tree.lock is missing or was replaced' });
   assert.equal(await a.launch().done, 75, 'the attempt stays claimed');
   assert.equal(a.starts().length, 1);
 });
@@ -375,10 +390,330 @@ test('a result that cannot be saved is kept until it can', async () => {
   try {
     await until(() => p.output().includes('cannot be saved'), 'the notice in the window');
     assert.match(p.output(), /exit 7/);
-    assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: false });
+    await sleep(1500);
+    assert.equal(p.output().split('cannot be saved').length, 2, 'it is said once, not at every try');
+    const found = await files.observe(a);
+    assertTimes(found, 0);
+    assert.ok(found.kind === 'alive' && found.ended?.code === 7 && !found.orphaned, JSON.stringify(found));
+    assert.match(reasonOf(found), /exit 7.*cannot be saved in .*: EACCES.*tries again/);
   } finally { chmodSync(a.dir, 0o700); }
   assert.equal(await p.done, 7);
   assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false });
+});
+
+/** Writes a line to `$D/writes` every 50 ms until `$D/end` exists, deaf to TERM and HUP. */
+const WRITER = `trap '' TERM HUP; for ((n = 0; n < 1200; n++)); do echo x >> "$D/writes"; [ -e "$D/end" ] && exit; sleep .05; done`;
+const NODE_WRITER = `for (const s of ['SIGTERM', 'SIGHUP']) process.on(s, () => {}); const fs = require('fs'); fs.appendFileSync('$D/worker', String(process.pid));
+  let n = 0; setInterval(() => { fs.appendFileSync('$D/writes', 'x\\n'); if (fs.existsSync('$D/end') || n++ > 1200) process.exit(); }, 50)`;
+const byNode = (detached: boolean) => `"${process.execPath}" "$D/starter.cjs" ${detached ? 'detached' : ''}`;
+const STARTER = `require('child_process').spawn(process.execPath, [__dirname + '/writer.cjs'], { stdio: 'ignore', detached: process.argv[2] === 'detached' }).unref()`;
+
+/** Exits 7 and leaves a worker writing. */
+async function leavesWriter(start: string) {
+  const a = await attempt(`${start}\nuntil [ -s "$D/worker" ]; do sleep .02; done; exit 7`);
+  writeFileSync(a.at('writer.cjs'), NODE_WRITER.replaceAll('$D', a.dir));
+  writeFileSync(a.at('starter.cjs'), STARTER);
+  const p = a.launch();
+  await until(() => existsSync(a.at('completion.json')), 'the result');
+  const worker = Number(readFileSync(a.at('worker'), 'utf8'));
+  const row = (await macProcesses.listProcesses()).find((q) => q.pid === worker);
+  assert.ok(row, 'the worker is counted independently');
+  if (row.pgid === worker) groups.add(worker);
+  const writes = () => readFileSync(a.at('writes'), 'utf8').length;
+  const assertWriting = async () => { const before = writes(); await until(() => writes() > before, 'another write', 2000); assert.equal(alive(worker), true); };
+  await assertWriting();
+  const { at } = JSON.parse(readFileSync(a.at('completion.json'), 'utf8')) as { at: string };
+  return { a, p, worker, sameGroup: row.pgid === p.pid, assertWriting, ended: { at, code: 7, stopped: false } };
+}
+function assertUnfinished(found: Observation, ended: object, why: RegExp) {
+  assert.ok(found.kind === 'alive' || found.kind === 'unknown', JSON.stringify(found));
+  assert.deepEqual(found.ended, ended, 'the real result is kept');
+  assert.match(reasonOf(found), why);
+}
+
+// Who still holds the lock, and who shows only in the process list.
+const LEFT_BEHIND = {
+  'in the group, with the lock': [`(${WRITER}) < /dev/null > /dev/null 2>&1 & echo $! > "$D/worker"`, true, true],
+  'in the group, without the lock': [byNode(false), true, false],
+  'detached, without the lock': [byNode(true), false, false],
+  'detached, with the lock but no visible environment': [`/usr/bin/perl -MPOSIX -e 'setsid; $SIG{TERM} = $SIG{HUP} = "IGNORE"; system "echo $$ > \\"$D/worker\\""; for (1..1200) { system "echo x >> \\"$D/writes\\""; exit if -e "$D/end"; select undef, undef, undef, .05 }' &`, false, true],
+} as const;
+for (const [name, [start, inGroup, holdsLock]] of Object.entries(LEFT_BEHIND)) {
+  test(`a command's exit does not end the attempt while its worker writes: ${name}`, async () => {
+    const { a, p, worker, sameGroup, assertWriting, ended } = await leavesWriter(start);
+    assert.equal(sameGroup, inGroup);
+    assert.equal((await macProcesses.lockHoldersOf(a.at('tree.lock'))).includes(worker), holdsLock);
+    await until(() => p.output().includes(`process ${worker}`), 'the notice in the window');
+    assertUnfinished(await files.observe(a), ended, new RegExp(`exit 7.*process ${worker}`));
+    await assertWriting();
+    a.finish();
+    const over = await settled(a);
+    assert.ok(over.kind === 'completed');
+    assert.equal(over.at, ended.at);
+    assert.deepEqual(facts(over), { kind: 'completed', code: 7, stopped: false });
+    assert.equal(alive(worker), false);
+    assert.equal(await p.done, 7);
+    assert.deepEqual(await files.observe(a), over, 'it stays that way');
+  });
+
+  test(`a stop ends the worker a command left behind, and its result stays: ${name}`, async () => {
+    const { a, worker, ended } = await leavesWriter(start);
+    await files.requestStop(a);
+    const over = await settled(a);
+    assert.ok(over.kind === 'completed');
+    assert.deepEqual({ ...facts(over), at: over.at }, { kind: 'completed', ...ended });
+    assert.equal(alive(worker), false);
+  });
+
+  test(`the same once its supervisor is killed: ${name}`, async () => {
+    const { a, p, worker, assertWriting, ended } = await leavesWriter(start);
+    kill(p.pid);
+    await p.done;
+    assertUnfinished(await files.observe(a), ended, /still runs/);
+    if (!holdsLock) assertUnfinished(await withLookups({ listProcesses: async () => { throw new Error('ps failed'); } }).observe(a), ended, /ps failed/);
+    await assertWriting();
+    const over = await files.forceStop(a);
+    assert.ok(over.kind === 'completed', JSON.stringify(over));
+    assert.equal(over.at, ended.at);
+    assert.equal(alive(worker), false);
+  });
+}
+
+test('only proven work is stopped: not a process that quotes the step or opens its lock file', async () => {
+  const a = await attempt(LOOP);
+  const bystander = (code: string, env: Record<string, string> = {}) =>
+    tracked(spawn(process.execPath, ['-e', `${code}; setTimeout(() => {}, 60_000)`], { detached: true, stdio: 'ignore', env: { PATH: '/usr/bin:/bin', ...env } }));
+  const p = a.launch();
+  const worker = await a.started();
+  const claim = readFileSync(a.at('claim.json'), 'utf8');
+  const quoting = bystander('', { WF_REQUEST: `look at WF_STEP_DIR=${a.stepDir} please` });
+  const quotingClaim = bystander('', { WF_REQUEST: `look at ${claim} and WF_ATTEMPT=${(JSON.parse(claim) as { mark: string }).mark}` });
+  const opener = bystander(`require('fs').openSync(${JSON.stringify(a.at('tree.lock'))}, 'r+'); require('fs').writeFileSync(${JSON.stringify(a.at('opened'))}, '')`);
+  const innocents = [quoting, quotingClaim, opener].map((q) => q.pid);
+  await until(() => existsSync(a.at('opened')), 'the lock file to be opened');
+  await until(async () => (await macProcesses.listProcesses()).some((q) => q.pid === quoting.pid && macProcesses.mentionsStep(q, a.stepDir)), 'the quote to show');
+  assert.deepEqual((await macProcesses.lockHoldersOf(a.at('tree.lock'))).filter((pid) => innocents.includes(pid)), []);
+  assert.ok((await macProcesses.lockHoldersOf(a.at('tree.lock'))).includes(worker), 'control: the command inherited it');
+
+  await files.requestStop(a);
+  await p.done;
+  assert.equal(alive(worker), false);
+  assert.deepEqual(innocents.map(alive), [true, true, true]);
+  const held = await files.forceStop(a);
+  assert.ok(held.kind === 'unknown' && held.ended?.code === 143, JSON.stringify(held));
+  assert.match(reasonOf(held), new RegExp(`process ${quoting.pid} names this step.*does not stop it`));
+  assert.deepEqual(innocents.map(alive), [true, true, true]);
+  kill(quoting.pid);
+  await quoting.done;
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 143, signal: 'SIGTERM', stopped: true }, 'the others are no evidence at all');
+
+  // The same for a forced stop, with the supervisor gone.
+  const b = await attempt(LOOP);
+  const q = b.launch();
+  const orphan = await b.started();
+  const reader = bystander(`require('fs').openSync(${JSON.stringify(b.at('tree.lock'))}, 'r+'); require('fs').writeFileSync(${JSON.stringify(b.at('opened'))}, '')`);
+  await until(() => existsSync(b.at('opened')), 'the lock file to be opened');
+  kill(q.pid);
+  await q.done;
+  const blind = withLookups({ listProcesses: async () => { throw new Error('ps failed'); } });
+  await blind.forceStop(b);
+  assert.equal(alive(orphan), true, 'a failed lookup gives no right to signal');
+  assert.deepEqual(facts(await files.forceStop(b)), RELEASED);
+  assert.equal(alive(orphan), false);
+  assert.deepEqual([reader.pid, opener.pid].map(alive), [true, true]);
+});
+
+test('a process left in the group of a dead supervisor blocks the end, but is not signalled without proof', async () => {
+  // An Apple shell started by Node: no lock, no visible environment, only the group number.
+  const { a, worker } = await survivor('/bin/zsh', ['-c', `echo $$ >> '$D/starts'; for n in {1..1200}; do [ -e '$D/end' ] && exit; /bin/sleep .05; done`], false);
+  for (const found of [await files.observe(a), await files.forceStop(a)]) {
+    assert.ok(found.kind === 'alive' && found.orphaned, JSON.stringify(found));
+    assert.match(reasonOf(found), /cannot be proven.*end it yourself/);
+  }
+  assert.equal(alive(worker), true);
+  a.finish();
+  assert.deepEqual(facts(await settled(a)), RELEASED);
+});
+
+test('neither a forced stop nor the death of its supervisor costs a result that waits to be saved', async () => {
+  for (const supervisorDies of [false, true]) {
+    const a = await attempt(LOOP);
+    const p = a.launch();
+    const worker = await a.started();
+    await files.requestStop(a);
+    chmodSync(a.dir, 0o500);
+    let waiting: Observation;
+    try {
+      await until(() => p.output().includes('cannot be saved'), 'the notice in the window');
+      waiting = await (supervisorDies ? files.observe(a) : files.forceStop(a));
+      assert.ok(waiting.kind === 'alive' && waiting.ended, JSON.stringify(waiting));
+      assert.deepEqual([waiting.ended.code, waiting.ended.signal, waiting.ended.stopped, waiting.orphaned], [143, 'SIGTERM', true, false]);
+      assert.match(reasonOf(waiting), /exit 143.*cannot be saved in .*: EACCES.*tries again/);
+      assert.equal(alive(worker), false);
+      assert.equal(alive(p.pid), true, 'the only one that could save it');
+      if (supervisorDies) { kill(p.pid); await p.done; }
+    } finally { chmodSync(a.dir, 0o700); }
+    if (!supervisorDies) assert.equal(await p.done, 143);
+    assert.equal(existsSync(a.at('completion.json')), !supervisorDies);
+    const over = await settled(a); // the killed loop's last sleep can take a moment
+    assert.ok(over.kind === 'completed', JSON.stringify(over));
+    assert.deepEqual({ ...facts(over), at: over.at }, { kind: 'completed', ...waiting.ended });
+  }
+});
+
+test('the work of a suspended supervisor can be stopped, and the result is still its own', async () => {
+  const a = await attempt(LOOP);
+  const p = a.launch();
+  const worker = await a.started();
+  process.kill(p.pid, 'SIGSTOP');
+  await files.requestStop(a);
+  await sleep(500);
+  assert.equal(alive(worker), true, 'it does not act');
+  await files.forceStop(a);
+  assert.equal(alive(worker), false);
+  assert.equal(await p.done, 137);
+  assert.deepEqual(facts(await settled(a)), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true });
+});
+
+/** Makes file operations of this process fail for as long as `run` takes. */
+async function withFaults(faults: Partial<typeof fsp>, run: () => Promise<void>) {
+  const kept = Object.fromEntries(Object.keys(faults).map((k) => [k, fsp[k as keyof typeof fsp]]));
+  Object.assign(fsp, faults);
+  syncBuiltinESMExports();
+  try { await run(); } finally { Object.assign(fsp, kept); syncBuiltinESMExports(); }
+}
+const EIO = () => { throw Object.assign(new Error('EIO: injected'), { code: 'EIO' }); };
+
+test('a withdrawal that fails halfway never lets the attempt start, and can be finished', async () => {
+  const { open } = fsp;
+  const link = async () => EIO();
+  /** Which of our own writes fails to reach the disk. */
+  const unsynced = (fails: (file: string) => boolean) => (async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (fails(String(args[0]))) handle.sync = async () => EIO();
+    return handle;
+  }) as typeof open;
+  const faults: [string, (a: Attempt) => Partial<typeof fsp>][] = [
+    ['its content', () => ({ link, open: unsynced((f) => path.basename(f).startsWith('.claim.json')) })],
+    ['its place', () => ({ link, rename: async () => EIO() })],
+    ['the directory', (a) => ({ link, open: unsynced((f) => f === a.dir) })],
+    ['the directory, with links', (a) => ({ open: unsynced((f) => f === a.dir) })],
+  ];
+  for (const [name, fault] of faults) {
+    const a = await attempt(LOOP);
+    const seen: Observation[] = [];
+    await withFaults(fault(a), async () => {
+      let done = false;
+      const reader = (async () => { while (!done) { seen.push(await files.observe(a)); await sleep(0); } })();
+      seen.push(await files.revoke(a, 'cancelled'));
+      done = true;
+      await reader;
+    });
+    seen.push(await files.observe(a));
+    const first = seen.findIndex((o) => o.kind === 'never-started');
+    if (first >= 0) assert.deepEqual(seen.slice(first).filter((o) => o.kind === 'unclaimed'), [], `${name}: what was seen closed stays closed`);
+    assert.equal(await a.launch().done, 75, name);
+    assert.deepEqual(a.starts(), [], name);
+    assert.deepEqual(await files.revoke(a, 'cancelled'), { kind: 'never-started', why: 'cancelled' }, name);
+    assert.equal(await a.launch().done, 75, name);
+    assert.deepEqual(a.starts(), [], name);
+  }
+});
+
+test('an incomplete claim is completed only when nothing had started', async () => {
+  const a = await attempt(LOOP);
+  writeFileSync(a.at('claim.json'), '{"attempt":"a1","kind":"rev');
+  assert.equal((await files.observe(a)).kind, 'unknown');
+  assert.equal(await a.launch().done, 75);
+  assert.equal((await files.revoke(a, 'cancelled')).kind, 'never-started');
+
+  const b = await attempt(LOOP);
+  await b.launch({ preload: DIE_BEFORE_WORK }).done;
+  writeFileSync(b.at('claim.json'), '');
+  assert.deepEqual(await files.revoke(b, 'cancelled'), { kind: 'unknown', reason: 'claim.json is incomplete or damaged' });
+});
+
+test('losing or damaging the claim of running work neither withdraws nor repeats it', async () => {
+  const damage: [string, (a: Attempt, claim: string) => void][] = [
+    ['lost', () => {}],
+    ['empty', (a) => writeFileSync(a.at('claim.json'), '')],
+    ['another boot text', (a, claim) => writeFileSync(a.at('claim.json'), claim.replace(/"boot":"[^"]+"/, '"boot":"broken"'))],
+    ['a withdrawal', (a) => writeFileSync(a.at('claim.json'), '{"attempt":"a1","kind":"revoked","why":"cancelled","at":"2026-01-01T00:00:00.000Z"}')],
+  ];
+  for (const [name, spoil] of damage) {
+    const a = await attempt(LOOP);
+    const p = a.launch();
+    const worker = await a.started();
+    const claim = readFileSync(a.at('claim.json'), 'utf8');
+    const before = await files.observe(a);
+    renameSync(a.at('claim.json'), a.at('claim.away'));
+    spoil(a, claim);
+    assert.deepEqual(await files.observe(a), before, name);
+    assert.deepEqual(await files.revoke(a, 'cancelled'), before, name);
+    assert.equal(await a.launch().done, 75, name);
+    assert.equal(alive(worker), true);
+    assert.equal((await macProcesses.lockHoldersOf(a.at('tree.lock'))).includes(worker), true);
+    a.finish();
+    assert.equal(await p.done, 7);
+    assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false }, `${name}: the real exit is not hidden`);
+    assert.equal(await a.launch().done, 75, `${name}: nor can it run again once its locks are free`);
+    renameSync(a.at('claim.away'), a.at('claim.json'));
+    assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false });
+    assert.equal(a.starts().length, 1);
+  }
+});
+
+test('without its claim a lost attempt is not confirmed as lost', async () => {
+  const a = await attempt(LOOP);
+  await a.launch({ preload: DIE_BEFORE_WORK }).done;
+  renameSync(a.at('claim.json'), a.at('claim.away'));
+  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'claim.json is missing, but this attempt was started' });
+  for (const name of ['tree.lock', 'supervisor.lock']) {
+    renameSync(a.at(name), a.at('lock.away'));
+    assert.equal((await files.revoke(a, 'cancelled')).kind, 'unknown', `the rest still shows it without ${name}`);
+    assert.equal(await a.launch().done, 75);
+    rmSync(a.at(name), { force: true });
+    renameSync(a.at('lock.away'), a.at(name));
+  }
+  renameSync(a.at('claim.away'), a.at('claim.json'));
+  assert.deepEqual(facts(await files.observe(a)), RELEASED);
+  assert.deepEqual(a.starts(), []);
+});
+
+test('a supervisor that died before its claim leaves the attempt free to start', async () => {
+  const a = await attempt(LOOP);
+  await a.launch({ preload: FAULT(`fsp.link = async () => process.kill(process.pid, 'SIGKILL');`) }).done;
+  assert.equal(existsSync(a.at('tree.lock')), true);
+  assert.deepEqual(await files.observe(a), { kind: 'unclaimed' });
+  const p = a.launch();
+  await a.started();
+  a.finish();
+  assert.equal(await p.done, 7);
+});
+
+test('only another valid boot name proves a restart', async () => {
+  const a = await attempt(LOOP);
+  await a.launch({ preload: DIE_BEFORE_WORK }).done;
+  const claim = readFileSync(a.at('claim.json'), 'utf8');
+  const named = (boot: string) => writeFileSync(a.at('claim.json'), claim.replace(/"boot":"[^"]+"/, `"boot":"${boot}"`));
+  assert.deepEqual(facts(await files.observe(a)), RELEASED, 'the same boot');
+  named(ANOTHER_BOOT);
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'dead', evidence: 'reboot' });
+  named('broken');
+  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'claim.json is damaged' });
+  writeFileSync(a.at('claim.json'), claim);
+  assert.equal((await withLookups({ bootSession: async () => 'broken' }).observe(a)).kind, 'unknown');
+});
+
+test('a stop that reached nobody leaves the command its own exit 0', async () => {
+  const deny = FAULT(`const kill = process.kill.bind(process); process.kill = (pid, name) => { if (name === 0) return kill(pid, name); fs.appendFileSync(process.argv[2] + '/denied', name + ' '); throw fail('EPERM'); };`);
+  const a = await attempt('echo $$ >> "$D/starts"; for ((n = 0; n < 1200; n++)); do [ -s "$D/denied" ] && sleep .3 && exit 0; sleep .05; done; exit 98');
+  const p = a.launch({ preload: deny });
+  await a.started();
+  await files.requestStop(a);
+  assert.equal(await p.done, 0);
+  assert.match(readFileSync(a.at('denied'), 'utf8'), /SIGTERM/);
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 0, stopped: false });
 });
 
 /** A Node command whose child outlives it. Node does not pass the inherited lock on. */
@@ -400,11 +735,12 @@ const NODE_WORK = `process.on('SIGHUP', () => {}); require('fs').appendFileSync(
 for (const detached of [false, true]) {
   test(`a ${detached ? 'detached' : 'same-group'} grandchild without the lock still counts as alive, and can be stopped`, async () => {
     const { a, p, worker } = await survivor(process.execPath, ['-e', NODE_WORK], detached);
-    assert.deepEqual(await macProcesses.writersOf(a.at('tree.lock')), [], 'the lock does not show it');
-    const group = macProcesses.groupOf(await macProcesses.listProcesses(), p.pid, Date.now());
-    assert.equal(group.some((q) => q.pid === worker), !detached);
+    assert.deepEqual(await macProcesses.lockHoldersOf(a.at('tree.lock')), [], 'the lock does not show it');
+    assert.equal((await macProcesses.listProcesses()).find((q) => q.pid === worker)?.pgid, detached ? worker : p.pid);
     assert.equal(alive(worker), true);
-    assert.deepEqual(facts(await files.observe(a)), { kind: 'alive', orphaned: true });
+    const found = await files.observe(a);
+    assert.ok(found.kind === 'alive' && found.orphaned);
+    assert.match(reasonOf(found), new RegExp(`process ${worker} .*still runs`));
     assert.deepEqual(facts(await files.forceStop(a)), RELEASED);
     assert.equal(alive(worker), false);
   });
@@ -418,8 +754,8 @@ test('R1-detached-survivor: a detached Apple shell outlives a confirmed loss uns
   const tool = processes.find((q) => q.pid === worker);
   assert.ok(tool, 'it is in the process list');
   assert.equal(tool.pgid, worker, 'in a group of its own');
-  assert.equal(macProcesses.mayBelongToStep(tool, a.stepDir), false, 'without a visible environment');
-  assert.deepEqual(macProcesses.groupOf(processes, p.pid, Date.now()), []);
+  assert.equal(tool.environment, '', 'without a visible environment');
+  assert.equal(processes.some((q) => q.pgid === p.pid), false);
   assert.deepEqual(facts(await files.observe(a)), RELEASED);
   assert.equal(alive(worker), true, 'it still runs after the loss is confirmed');
   assert.equal(await a.launch().done, 75, 'the claim keeps this attempt from running twice all the same');
@@ -492,14 +828,14 @@ test('inside a real terminal: the command owns it, a closed window is a real end
     assert.deepEqual(facts(running), { kind: 'alive', orphaned: false, pane });
     tmux('send-keys', '-t', pane, 'typed', 'Enter');
     await until(() => existsSync(typed.at('completion.json')), 'the typed line');
-    assert.deepEqual(facts(await files.observe(typed)), { kind: 'completed', code: 3, stopped: false });
+    assert.deepEqual(facts(await settled(typed)), { kind: 'completed', code: 3, stopped: false });
 
     const closed = await attempt(LOOP);
     const [window] = open(closed).stdout.trim().split(' ');
     const worker = await closed.started();
     tmux('kill-window', '-t', window);
     await until(() => existsSync(closed.at('completion.json')), 'the result of the closed window');
-    assert.deepEqual(facts(await files.observe(closed)), { kind: 'completed', code: 129, signal: 'SIGHUP', stopped: false });
+    assert.deepEqual(facts(await settled(closed)), { kind: 'completed', code: 129, signal: 'SIGHUP', stopped: false });
     assert.equal(alive(worker), false);
 
     const withdrawn = await attempt(LOOP);

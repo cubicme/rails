@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { asListed, belongsToStep, bootSession, groupOf, listProcesses, mayBelongToStep, treeOf, type Process } from './processes.mjs';
+import { asListed, bootSession, listProcesses, MARK, markOf, mentionsStep, treeOf, workOf, type Process } from './processes.mjs';
 
 const proc = (p: Partial<Process>): Process => ({ pid: 10, ppid: 1, pgid: 10, startedAt: 0, args: 'node', environment: '', ...p });
 
@@ -27,8 +27,8 @@ test('a real process is listed with its arguments apart from its environment', a
     assert.equal(found.pgid, child.pid);
     assert.ok(Math.abs(found.startedAt - before) < 3000, 'its start time is in UTC');
     assert.match(found.args, /WF_STEP_DIR=\/in\/args$/);
-    assert.equal(belongsToStep(found, stepDir), true);
-    assert.equal(mayBelongToStep(found, '/in/args'), false, 'an argument is not the environment');
+    assert.equal(mentionsStep(found, stepDir), true);
+    assert.equal(mentionsStep(found, '/in/args'), false, 'an argument is not the environment');
   } finally { child.kill('SIGKILL'); }
 });
 
@@ -48,27 +48,37 @@ test('a path is searched for the way ps lists it, whatever its characters', asyn
 
 test('a step directory matches as a whole', () => {
   const p = proc({ environment: 'A=1 WF_STEP_DIR=/runs/r/steps/1 B=2' });
-  assert.equal(mayBelongToStep(p, '/runs/r/steps/1'), true);
-  assert.equal(mayBelongToStep(p, '/runs/r/steps/10'), false);
-  assert.equal(mayBelongToStep(p, '/runs/r/steps'), false);
-  assert.equal(mayBelongToStep(proc({ environment: 'OLD_WF_STEP_DIR=/runs/r/steps/1' }), '/runs/r/steps/1'), false);
+  assert.equal(mentionsStep(p, '/runs/r/steps/1'), true);
+  assert.equal(mentionsStep(p, '/runs/r/steps/10'), false);
+  assert.equal(mentionsStep(p, '/runs/r/steps'), false);
+  assert.equal(mentionsStep(proc({ environment: 'OLD_WF_STEP_DIR=/runs/r/steps/1' }), '/runs/r/steps/1'), false);
 });
 
-test('a process that only quotes the step keeps the step in doubt, but is never signalled', () => {
-  const quoting = proc({ environment: 'WF_REQUEST=look at WF_STEP_DIR=/old/1 please WF_STEP_DIR=/new/2' });
-  assert.equal(mayBelongToStep(quoting, '/old/1'), true);
-  assert.equal(belongsToStep(quoting, '/old/1'), false);
-  const unseparated = proc({ args: 'node WF_STEP_DIR=/old/1', environment: undefined });
-  assert.equal(mayBelongToStep(unseparated, '/old/1'), true);
-  assert.equal(belongsToStep(unseparated, '/old/1'), false);
+const SECRET = 'a'.repeat(32), OTHER = 'b'.repeat(32);
+const sorted = (processes: Process[]) => {
+  const { supervisor, ours, orphans, mentions } = workOf(processes, { leader: 10, claimedAt: 5000, mark: markOf(SECRET), stepDir: '/runs/1' });
+  const pids = (list: Process[]) => list.map((p) => p.pid);
+  return { supervisor: supervisor?.pid, ours: pids(ours), orphans: pids(orphans), mentions: pids(mentions) };
+};
+const NONE = { supervisor: undefined, ours: [], orphans: [], mentions: [] };
+const other = (environment: string | undefined, args = 'node') => proc({ pid: 20, pgid: 20, environment, args });
+
+test('only the mark proves that a process belongs to the attempt, never a quoted path', () => {
+  assert.deepEqual(sorted([other(`A=1 ${MARK}=${SECRET} B=2`)]), { ...NONE, ours: [20] });
+  assert.deepEqual(sorted([other('WF_REQUEST=look at WF_STEP_DIR=/runs/1 please')]), { ...NONE, mentions: [20] });
+  assert.deepEqual(sorted([other('WF_STEP_DIR=/runs/1')]), { ...NONE, mentions: [20] });
+  assert.deepEqual(sorted([other(`WF_REQUEST=had ${MARK}=${SECRET} set ${MARK}=${OTHER}`)]), { ...NONE, mentions: [20] }, 'a step that quotes the mark has its own');
+  assert.deepEqual(sorted([other(undefined, `node ${MARK}=${SECRET}`)]), { ...NONE, mentions: [20] }, 'it could be an argument');
+  assert.deepEqual(sorted([other(`WF_REQUEST=WF_STEP_DIR=/runs/1 ${MARK}=${OTHER}`)]), NONE, 'it works for another attempt');
+  assert.deepEqual(sorted([other(`WF_REQUEST=the claim says ${MARK}=${markOf(SECRET)}`)]), NONE, 'our files do not hold the mark');
 });
 
-test('a group whose number was given out again is not the old group', () => {
-  const claimedAt = 5000;
-  const member = proc({ pid: 11, pgid: 10, startedAt: 6000 });
-  assert.deepEqual(groupOf([proc({ startedAt: 4000 }), member], 10, claimedAt).map((p) => p.pid), [10, 11]);
-  assert.deepEqual(groupOf([member], 10, claimedAt).map((p) => p.pid), [11], 'the leader ended, the group did not');
-  assert.deepEqual(groupOf([proc({ startedAt: 6000 }), member], 10, claimedAt), []);
+test('a group proves it only while its supervisor leads it', () => {
+  const leader = proc({ startedAt: 4000 }), member = proc({ pid: 11, startedAt: 6000 }), child = proc({ pid: 12, ppid: 11, pgid: 12 });
+  assert.deepEqual(sorted([leader, member, child]), { ...NONE, supervisor: 10, ours: [11, 12] });
+  assert.deepEqual(sorted([member]), { ...NONE, orphans: [11] }, 'its number could have been given out twice since');
+  assert.deepEqual(sorted([proc({ startedAt: 6000 }), member]), NONE, 'it was given out again, so the old group has ended');
+  assert.deepEqual(sorted([proc({ pid: 13, environment: `${MARK}=${SECRET}` }), member]), { ...NONE, ours: [13], orphans: [11] });
 });
 
 test('a tree holds every generation, in any listing order', () => {
