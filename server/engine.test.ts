@@ -1565,6 +1565,18 @@ describe('engine capacity retries', () => {
     assert.deepEqual(r.pending, []);
   });
 
+  test('a capacity retry whose pinned login ran out fails the run at once without an error edge, even when the broker names an opening', async () => {
+    const h = await capacityHarness();
+    const run = await h.start(await h.addWorkflow([codexStep('review')], []));
+    await h.engine.tick();
+    await failCapacity(h, run.id);
+    h.broker.answers.set(`${run.id}/1`, { kind: 'none', reason: 'chatgpt: Week exhausted', retryAt: new Date(h.now() + 3_600_000).toISOString() });
+    h.advance(30_000);
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(run.id);
+    assert.deepEqual([r.status, r.error, r.history.length], ['failed', 'no runner: chatgpt: Week exhausted', 2]);
+  });
+
   test('a capacity retry whose pinned account has no room takes the error edge and is not retried again', async () => {
     const h = await capacityHarness();
     const wf = await h.addWorkflow([codexStep('review'), agentStep('recover')], [edge('review', 'recover', onError)]);
@@ -2739,6 +2751,36 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     r = await h.getRun(run.id);
     assert.equal(h.broker.requests[2].blocked, undefined, 'the passed reset blocks nothing on a recheck');
     assert.equal(r.history[1].runner?.account, 'claude-work');
+  });
+
+  test('I7-2: a step with an error edge that no login can run for now takes the edge at once; a Wait the owner chose still waits', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [agentStep('second', { model: 'fable' }), agentStep('settle')],
+      [edge('second', 'settle'), { ...edge('second', 'settle', onError), id: 'second->settle:error' }],
+    );
+    let run = await h.start(wf);
+    h.broker.answers.set(`${run.id}/0`, { kind: 'none', reason: 'every login for fable is out', retryAt: h.at(5 * 86_400_000) });
+    await quiet(() => h.engine.tick());
+    let r = await h.getRun(run.id);
+    assert.deepEqual(
+      [r.status, r.history.map((x) => [x.stepId, x.status, x.error]), r.pending],
+      ['running', [['second', 'failed', 'no runner: every login for fable is out'], ['settle', 'running', undefined]], []],
+    );
+    assert.equal(r.requests.length, 0);
+
+    run = await h.start(wf);
+    await h.engine.tick();
+    h.claude.session = 'second-session';
+    await choose(h, run.id, 0, 'wait', { resetAt: h.at(3_600_000) });
+    h.advance(3_600_000);
+    const later = h.at(600_000);
+    h.broker.outUntil.set('claude-work', later);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    const [waiting] = r.pending;
+    assert.deepEqual([r.status, r.history.length, waiting.retry], ['running', 1, { kind: 'wait', stepIndex: 0 }]);
+    assert.equal(waiting.selection?.kind === 'waiting' && waiting.selection.notBefore, later, 'the broker said the login is still out');
   });
 
   test('I7-1: a Wait the owner chose survives a broker that is down at the reset; Resume resumes the session on the same login', async () => {

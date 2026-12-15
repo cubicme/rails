@@ -358,7 +358,8 @@ export interface RunService {
    *        a runner that does not fit the request (continuation.ts, runnerProblems) closes its
    *          assignment and fails the run with 'broker gave step "X" a runner that does not fit its
    *          request: <why>', with no recovery point: the broker answers that key the same way again;
-   *        `none` with retryAt, for any entry but a capacity retry: the entry stays where it is with
+   *        `none` with retryAt, for a Wait the owner chose, and for any other entry but a capacity
+   *          retry whose failure would fail the run: the entry stays where it is with
    *          selection { kind: 'waiting', notBefore: retryAt, reason }; no record, report, slot or step;
    *        any other `none`: push StepRecord(failed, exitCode 1, error 'no runner: <reason>', no runner,
    *          startedAt = finishedAt, context, protocol) without starting a process, then

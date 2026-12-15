@@ -246,7 +246,8 @@ What it does depends on how long the session worked, over all its attempts in th
   Set `quotaAskAfterMs` to 0 to always ask.
 
 A fresh or Wait attempt may find no runner yet. When the broker says when to try again (`retryAt`), the
-attempt waits in place. It writes no record and does not count toward `maxStepsPerRun`. The run page shows
+attempt waits in place. A step with an error edge does not wait unless you chose Wait: it takes the edge (see
+[When the broker has no runner](#when-the-broker-has-no-runner)). It writes no record and does not count toward `maxStepsPerRun`. The run page shows
 each wait with its step, the broker's reason and the local time. When no reset time is known, the time is
 marked as an estimate. Pause holds every wait. Cancel clears them. The history record of each new attempt
 shows the login, the model and the broker's reason. The reason of a fallback starts with `fallback to <model>:`.
@@ -509,11 +510,12 @@ The broker answers **none** when no account can run the model or its fallback, o
 model with these needs and this effort. The broker has already tried the model's one fallback when the
 request has no pin (see [broker/README.md](broker/README.md#how-a-runner-is-picked)).
 
-When the answer says when to try again (`retryAt`), the step waits in place until then, and the run page shows
-the wait (see [Usage limits](#usage-limits)). A capacity retry does not wait. Otherwise Rails records the attempt
-as failed without starting a process, with the error `no runner: <reason>`. The run moves on as after any
-failed step: it takes the step's error edge when there is one, else the run fails. It is never retried as a
-capacity failure.
+When the answer says when to try again (`retryAt`), and the step's failure would fail the run, the step waits in
+place until then, and the run page shows the wait (see [Usage limits](#usage-limits)). A Wait you chose on a quota
+question always waits. A capacity retry does not wait. Otherwise Rails records the attempt as failed without
+starting a process, with the error `no runner: <reason>`. The run moves on as after any failed step: it takes the
+step's error edge when there is one, else the run fails. So an optional step with an error edge is skipped at
+once, as before, and the run does not wait for days. It is never retried as a capacity failure.
 
 ### When the broker is down
 

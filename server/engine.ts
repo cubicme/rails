@@ -819,7 +819,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await saveInTick(run);
       const assignment = await requestRunner(step, request);
       if (assignment.kind === 'none') {
-        if (assignment.retryAt !== undefined && plan.kind !== 'capacity') {
+        if (assignment.retryAt !== undefined && waitsForRunner(run, step, plan.kind)) {
           entry.selection = { kind: 'waiting', notBefore: assignment.retryAt, reason: assignment.reason };
           return;
         }
@@ -897,6 +897,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await reportAttempt(run, rec, 'failed');
       await failAt(run, rec, rec.error);
     }
+  }
+
+  /**
+   * Whether an entry the broker refused until `retryAt` waits for it: a Wait the owner chose always
+   * does; a capacity retry never does; any other waits only when its failure would fail the run. A step
+   * whose failure has an edge (an error edge) takes it at once, as when nothing can ever run it.
+   */
+  function waitsForRunner(run: Run, step: Step, kind: AttemptPlan['kind']): boolean {
+    if (kind === 'wait') return true;
+    if (kind === 'capacity') return false;
+    return fsm.transition(run.workflow, step.id, { exitCode: 1, report: { vars: {} } }).kind === 'fail';
   }
 
   /**
