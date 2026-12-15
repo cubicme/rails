@@ -594,7 +594,7 @@ export interface CallerRef {
   tool: string;
   chain: string[];
   /** On manual Resume, preserve the original result even if the caller has yet to read it. */
-  returned?: { result: Extract<CallResult, { state: 'failed' }>; childMessage?: string };
+  returned?: { result: Extract<CallResult, { state: 'failed' }>; childMessage?: string; messageSha256?: string };
 }
 
 export type CallResult =

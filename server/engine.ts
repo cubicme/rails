@@ -42,7 +42,7 @@ import type {
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { answerCall, callerAction, childOutcome, deliver, endHold, failedOutcome, failedResult, lastShownTool, makeCall, releaseCalls, type ChildOutcome, upgradeLegacyReleases } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, freezeFailedOutcome, readChildMessage, lastShownTool, makeCall, releaseCalls, type ChildOutcome, upgradeLegacyReleases } from './calls';
 import {
   commandForSession,
   continuationCommand,
@@ -868,7 +868,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function withMessage(run: Run, call: Call, to: number | undefined, childId: string, outcome: ChildOutcome): Promise<CallResult> {
     const waiter = to === undefined ? undefined : run.history[to];
     if (!outcome.childMessage || !waiter) return outcome.result;
-    const text = await readOrEmpty(path.join(store.artifactsDir(childId), outcome.childMessage));
+    const text = await readChildMessage(store, childId, outcome);
     const artifactsDir = store.artifactsDir(run.id);
     await mkdir(artifactsDir, { recursive: true });
     const registered = new Set(run.current.artifacts.map((a) => a.name));
@@ -1530,7 +1530,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (alive) throw refuse('its session is still alive, so a step may still run');
     // Freeze the call's result before reissuing questions or clearing the failure. The caller
     // can read it on either side of this save, and the resumed run answers to the user.
-    if (run.parent) run.parent.returned ??= failedOutcome(run, run.updatedAt);
+    if (run.parent) run.parent.returned ??= await freezeFailedOutcome(store, run);
     const tail = run.history.at(-1)!;
     const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
     if (limit) tail.failure = limit;

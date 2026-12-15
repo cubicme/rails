@@ -1,8 +1,14 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import path from 'node:path';
 import type { AnswerInput } from '../shared/api';
 import { activeCaller, callableTools, findTool, holdQuestion, nestingProblem, toolKey } from '../shared/calls';
 import type { AnswerLine, Call, CallerRef, CallLine, CallResult, PendingStep, Run, ShownTool, StepRecord, Tool, Vars } from '../shared/types';
 import { EngineError } from './errors';
+import type { Store } from './interfaces';
 import { answerInputFor } from './requests';
+import { writeJsonAtomic } from './store';
 
 export function failedResult(error: string, at: string): CallResult {
   return { state: 'failed', error, outputs: {}, at };
@@ -101,6 +107,7 @@ export function answerCall(run: Run, rec: StepRecord, line: AnswerLine, at: stri
 export interface ChildOutcome {
   result: CallResult;
   childMessage?: string;
+  messageSha256?: string;
 }
 
 function outputsOf(child: Run): Vars {
@@ -127,6 +134,59 @@ export function failedOutcome(child: Run, at: string): NonNullable<CallerRef['re
     result: { state: 'failed', error: child.error ?? "the tool's run failed", outputs: outputsOf(child), at },
     ...(childMessage !== undefined ? { childMessage } : {}),
   };
+}
+
+function snapshotFile(store: Store, childId: string): string {
+  return path.join(store.runDir(childId), '.returned-message.json');
+}
+
+function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+async function readMessageFile(file: string): Promise<string> {
+  try {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return (await handle.stat()).isFile() ? await handle.readFile('utf8') : '';
+    } finally {
+      await handle.close();
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ELOOP') return '';
+    throw err;
+  }
+}
+
+async function childArtifact(store: Store, childId: string, name: string): Promise<string> {
+  if (name === '.' || name === '..' || /[/\\\0]/.test(name)) return '';
+  return readMessageFile(path.join(store.artifactsDir(childId), name));
+}
+
+export async function freezeFailedOutcome(store: Store, child: Run): Promise<NonNullable<CallerRef['returned']>> {
+  const outcome = failedOutcome(child, child.updatedAt);
+  if (!outcome.childMessage) return outcome;
+  const text = await childArtifact(store, child.id, outcome.childMessage);
+  await writeJsonAtomic(snapshotFile(store, child.id), text);
+  return { ...outcome, messageSha256: digest(text) };
+}
+
+export async function readChildMessage(store: Store, childId: string, outcome: ChildOutcome): Promise<string> {
+  if (!outcome.childMessage) return '';
+  let expected = outcome.messageSha256;
+  if (!expected) {
+    const text = await childArtifact(store, childId, outcome.childMessage);
+    if (outcome.result.state !== 'failed') return text;
+    // Resume may have committed between reading the child record and opening its old artifact.
+    const returned = (await store.runs.get(childId))?.parent?.returned;
+    if (!returned?.messageSha256 || returned.childMessage !== outcome.childMessage) return text;
+    expected = returned.messageSha256;
+  }
+  const raw = await readMessageFile(snapshotFile(store, childId));
+  const text: unknown = raw && JSON.parse(raw);
+  if (typeof text !== 'string' || digest(text) !== expected) throw new Error(`the saved failure message of child ${childId} is missing or changed`);
+  return text;
 }
 
 export function childOutcome(child: Run | undefined, call: Call, at: string): ChildOutcome | undefined {
