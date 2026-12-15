@@ -366,6 +366,34 @@ test('R25-F3 P1: a caller never gets a question from a tool run that fails in th
   assert.deepEqual(seen, ['not launched', 'failed'], 'the caller waits one tick, then continues with the failure');
 });
 
+test('R25-F3 I1-1: a held tool gets its release answer, not the answer its caller gave in the tick that failed it, also when the write that ends the caller is rejected', async () => {
+  for (const rejected of [false, true]) {
+    const h = await harness([holdTool]);
+    await echoAndHold(h);
+    const caller = await h.start(await h.workflow('caller', 3, {
+      steps: [{ ...script('s1'), kind: 'split', script: '' }, script('A'), script('B')],
+      edges: ['A', 'B'].map((to) => ({ id: to, from: 's1', to, rule: { kind: 'always' } })),
+    }));
+    await h.until(caller.id, h.running(2), 'both branches of the caller run');
+    await h.finish(caller.id, 1, 'CALL: {"tool": "hold", "input": {}}');
+    const working = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts');
+    const childId = h.callOf(working).childRunId!;
+    await h.until(childId, h.running(0), 'the child runs');
+    await h.finish(childId, 0, 'ASK: {"title": "Server action?", "options": ["stop", "restart"], "to": "caller"}');
+    const call = h.callOf(await h.until(caller.id, h.running(3), 'the caller continues with the hold'));
+    await h.finish(caller.id, 3, `ANSWER: ${JSON.stringify({ call: call.id, request: requestOf(call), option: 'restart' })}`);
+    await h.finish(caller.id, 2, 'B failed', 1);
+    const put = h.store.runs.put.bind(h.store.runs);
+    if (rejected) h.store.runs.put = async (x: Run) => { if (x.id === caller.id && x.status === 'failed') throw new Error('disk full'); return put(x); };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    const failed = await quiet(() => h.until(caller.id, (r) => r.status === 'failed', 'the caller fails'));
+    assert.equal(h.callOf(failed).status, 'released');
+    await h.until(childId, h.running(1), 'the child goes on');
+    assert.equal(h.env(childId, 1).WF_ANSWER_OPTION, 'stop', rejected ? 'the end of the caller was rejected once' : 'every write went through');
+  }
+});
+
 test('an automatic quota retry stays inside the child and its caller sees only the final result', async () => {
   const h = await harness([echoTool]);
   await h.workflow('tool-echo', 1, { steps: [agent('s1')], outputs: [{ name: 'reply' }] });
