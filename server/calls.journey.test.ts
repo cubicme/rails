@@ -313,6 +313,27 @@ test('a failed caller resumes with the release of a held tool instead of its sta
   assert.equal(h.env(childId, 1).WF_ANSWER_OPTION, 'stop');
 });
 
+function asFailedBeforeRecoveryPoints(run: Run, heldResult: CallResult | undefined): Run {
+  delete run.resumePoint;
+  delete run.failedStep;
+  run.calls![0].result = heldResult;
+  return run;
+}
+
+test('R25-F5: a caller that failed before recovery points existed resumes with the release of its held tool, not the closed question', async () => {
+  const h = await harness([holdTool]);
+  await echoAndHold(h);
+  const { caller } = await holdOpen(h);
+  const held = structuredClone(h.callOf(await h.getRun(caller.id)).result);
+  await h.finish(caller.id, 1, 'failed while answering', 1);
+  const failed = await quiet(() => h.until(caller.id, (r) => r.status === 'failed', 'the caller fails'));
+  await h.store.runs.put(asFailedBeforeRecoveryPoints(failed, held));
+  await h.engine.resume(caller.id, { expectedUpdatedAt: failed.updatedAt });
+  await h.until(caller.id, h.running(2), 'the caller retries');
+  assert.equal(h.env(caller.id, 2).WF_CALL_STATE, 'failed');
+  assert.match(JSON.parse(h.env(caller.id, 2).WF_CALL_JSON).result.error, /released/);
+});
+
 test('an automatic quota retry stays inside the child and its caller sees only the final result', async () => {
   const h = await harness([echoTool]);
   await h.workflow('tool-echo', 1, { steps: [agent('s1')], outputs: [{ name: 'reply' }] });
