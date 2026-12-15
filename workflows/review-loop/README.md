@@ -4,8 +4,8 @@ Run `npm run workflow:install` with the local Rails API and broker running. The 
 a workflow beside the existing definitions. An identical installation is a no-op. To replace a
 changed definition, pass its ID explicitly with `npm run workflow:install -- <workflow-id>`.
 Set `RAILS_URL` for a different local port. Generate a portable API payload with
-`node workflows/review-loop/build.mjs`. It embeds the scripts so agents need no access to this
-source checkout.
+`node workflows/review-loop/build.mjs`. It embeds the scripts and selected pstack guidance
+for each role. Agents need neither this source checkout nor a local pstack installation.
 
 Select **pstack · Review loop** in Runs and choose a Git project as the context. The default
 models are Opus, GPT-6.3 Astra and Fable. Choose a different model for an independent opinion
@@ -16,11 +16,12 @@ and a panel can exceed a 30-step limit. The installer never changes that limit.
 | Mode | What to supply | Result |
 |---|---|---|
 | feature | Requested behavior and optional starting revision | A local branch with verified commits |
-| fixes | The review text, report path or readable review link and the PR or branch | A local branch based on the reviewed head and a disposition for each finding |
-| review | Head and target revisions, optionally a prior review | An independent engineering verdict in `engineering.md`, followed by `guide.md` if requested |
+| fixes | The review text, report path or readable review link and the PR or branch | A local branch based on the reviewed head or requested revision and a disposition for each finding |
+| review | A local `BASE..HEAD` range or head and target revisions, optionally a prior review | An independent engineering verdict in `engineering.md`, followed by `guide.md` if requested |
 
-Frame pins the revisions. Setup creates a Git worktree at `data/runs/<id>/checkout` under
-the Rails data directory. It leaves the project checkout alone. The branch for changes is
+Frame pins the revisions. Review compares the merge base with the selected head. Use an
+ancestor as BASE to review exactly that range. Setup creates a Git worktree at
+`data/runs/<id>/checkout` in Rails. It leaves the project checkout alone. The branch for changes is
 `rails-loop-<run-id>`. Review mode uses a detached checkout. Each independent reviewer works
 in a separate temporary worktree. Review output is local. No automatic push, PR creation or
 external posting occurs. Preserve the checkout until the work has been collected.
@@ -31,6 +32,9 @@ The planner writes one design with short cards, numbered from 1. Adjacent low-ri
 can share a batch. Plans involving uncertain external observations, shared state or recovery
 get an independent challenge. Settlement changes only affected decisions. A simple plan
 can go straight to implementation. `fix_level` defaults to blocking and important findings.
+For a change in ownership or state, compare extending the current design with removing
+duplicated decisions. Check what other readers observe when an operation stops halfway.
+For risky tests, try a plausible broken implementation to see whether the test detects it.
 
 - The builder can submit `concerns-N.json` with a stable issue ID, observable consequence
   and evidence. It records the implementation summary in `handoff-N.md`.
@@ -39,13 +43,33 @@ can go straight to implementation. `fix_level` defaults to blocking and importan
   A reviewer can reject a claim with evidence. A required change cannot be silently deferred.
 - The controller keeps unresolved risks in `review-ledger.json`. The second unresolved exchange
   on one issue, or a second external rejection even across accepted fixes, triggers an
-  independent opinion. Matching uses the stable ID or the same outcome after normalizing
-  whitespace and case. The reviewer gives the binding decision. A binding fix gets one pass.
+  independent opinion before further implementation. Matching uses the stable ID or the same
+  outcome after normalizing whitespace and case. The independent agent tests the premise
+  shared by the attempts. The reviewer gives the binding decision. A binding fix gets one pass.
   The workflow stops for owner resolution if that decision still fails.
 - A plan adjustment or dispute activates the automatic panel. `interrogate` selects whether
   to run the panel once for contested changes, for every change, or never. Standalone review
   always uses both seats. Cleanup and final integrated verification follow panel repairs.
   The final check requires a clean checkout, the verified commit and the current round's report.
+
+## Evidence and blocked checks
+
+Each reviewer saves a report and a list of reproducible probes in `seat-N.md` and
+`seat-N.json`. Scripts, patches and logs live in the artifacts directory with a `seat-N-`
+prefix. Both reports and all listed files must exist before Rails releases either worktree.
+The reviewer who reconciles the findings can then rerun consequential claims.
+
+Verify reports one of three outcomes.
+
+| Outcome | What happens |
+|---|---|
+| PASS | Rails checks the commit and evidence files. In fixes mode the report must cover each active ID from the settled plan exactly once, with expected and actual observations. |
+| DEFECT | A demonstrated failure enters the review ledger. Repeated failures go straight to the independent opinion. |
+| INCONCLUSIVE | The verifier records the missing prerequisite in `inconclusive-N.md` and retries once on the same commit. Another inconclusive result waits for an owner response. The response retries verification and cannot waive it. |
+
+The scripts check coverage and file integrity. The reviewer judges whether the observations
+prove the claimed behavior. Unchanged baseline issues outside the request stay in the report
+as notes.
 
 ## Interrupted work
 
