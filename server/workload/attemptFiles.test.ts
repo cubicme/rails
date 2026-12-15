@@ -420,7 +420,7 @@ async function leavesWriter(start: string) {
   assert.ok(row, 'the worker is counted independently');
   if (row.pgid === worker) groups.add(worker);
   const writes = () => readFileSync(a.at('writes'), 'utf8').length;
-  const assertWriting = async () => { const before = writes(); await until(() => writes() > before, 'another write', 2000); assert.equal(alive(worker), true); };
+  const assertWriting = async () => { const before = writes(); await until(() => writes() > before, 'another write'); assert.equal(alive(worker), true); };
   await assertWriting();
   const { at } = JSON.parse(readFileSync(a.at('completion.json'), 'utf8')) as { at: string };
   return { a, p, worker, sameGroup: row.pgid === p.pid, assertWriting, ended: { at, code: 7, stopped: false } };
@@ -669,6 +669,7 @@ test('losing or damaging the claim of running work neither withdraws nor repeats
     spoil(a, claim);
     assert.deepEqual(await files.observe(a), before, name);
     assert.deepEqual(await files.revoke(a, 'cancelled'), before, name);
+    assert.equal(existsSync(a.at('claim.json')), name !== 'lost', 'a withdrawal that came too late leaves no record of one');
     assert.equal(await a.launch().done, 75, name);
     assert.equal(alive(worker), true);
     assert.equal((await macProcesses.lockHoldersOf(a.at('tree.lock'))).includes(worker), true);
