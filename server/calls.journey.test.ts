@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import type { Call, CallResult, Context, Run, Step, Tool, VariableDef, Workflow } from '../shared/types';
 import { toRunSummary } from './api';
 import { BrokerRequestError } from './brokerClient';
+import { readChildMessage } from './calls';
 import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import { createStore } from './store';
@@ -452,7 +453,7 @@ test('resuming a failed child before or after delivery gives the caller the orig
   }
 });
 
-test('a delayed caller gets the original failure even when the resumed child replaces its message', async () => {
+async function delayedFailure(staleRead: boolean) {
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { id } = await h.start(await h.workflow('caller'));
@@ -475,12 +476,39 @@ test('a delayed caller gets the original failure even when the resumed child rep
   assert.ok(h.running(1)(await h.getRun(child)));
   const file = path.join(h.env(child, 1).WF_ARTIFACTS_DIR, failed.history[0].messageArtifact!);
   await writeFile(file, 'Replaced by the resumed script.');
+  if (staleRead) {
+    // A caller read the failed record before Resume but only opens its message after the retry.
+    const get = h.store.runs.get.bind(h.store.runs);
+    h.store.runs.get = async (key) => {
+      if (key !== child) return get(key);
+      h.store.runs.get = get;
+      return structuredClone(failed);
+    };
+  }
   const caller = await h.until(id, h.running(1), 'the caller reads the original failure');
   const result = h.callOf(caller).result!;
   assert.equal(result.state, 'failed');
   const text = await h.artifact(id, result.messageArtifact!);
   assert.equal(text.slice(0, 15), 'Startup failed.');
   assert.equal(text, original);
+}
+
+test('a delayed caller gets the original failure even when the resumed child replaces its message', () => delayedFailure(false));
+test('a caller already reading the failed child gets the same message across Resume', () => delayedFailure(true));
+
+test('an older returned result reads its child artifact and refuses paths outside that directory', async () => {
+  const h = await harness();
+  const child = await h.start(await h.workflow('child'));
+  const result = { state: 'failed' as const, error: 'Startup failed', outputs: {}, at: T0 };
+  const read = (childMessage: string) => readChildMessage(h.store, child.id, { result, childMessage });
+  const dir = h.store.artifactsDir(child.id);
+  await writeFile(path.join(dir, '0-s1.md'), 'Original message');
+  const privateFile = path.join(h.store.runDir(child.id), 'private');
+  await writeFile(privateFile, 'Not a message');
+  await symlink(privateFile, path.join(dir, '1-s2.md'));
+  assert.equal(await read('0-s1.md'), 'Original message');
+  assert.equal(await read('../private'), '');
+  assert.equal(await read('1-s2.md'), '');
 });
 
 test('a tool input and output named __proto__ pass like any other: the child gets the value the caller gave, and the caller gets it back', async () => {
