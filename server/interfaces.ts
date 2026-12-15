@@ -470,7 +470,9 @@ export interface RunService {
    *     a decline, a stuck join, an error thrown in the tick), in this order:
    *     1. Decide and save. error <reason>; failedStep = the index of the record whose end failed the
    *        run (a transition's fail, a step that could not start), null otherwise; resumePoint = what
-   *        Resume may restore, or null; cancel every open request; save with the status unchanged. A run
+   *        Resume may restore, or null; cancel every open request; release every open call
+   *        (calls.ts releaseCalls), so a child that holds reads the release and never an answer of
+   *        this pass; save with the status unchanged. A run
    *        that holds a saved failure (not ended, resumePoint set) keeps it: a second failure in the
    *        same pass does not replace the first.
    *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its

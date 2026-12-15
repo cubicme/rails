@@ -458,6 +458,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       run.failedStep = cause?.index ?? null;
     }
     cancelOpenRequests(run);
+    releaseCalls(run, nowIso());
     await save(run);
     await finishFailure(run);
   }
