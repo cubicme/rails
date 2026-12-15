@@ -953,6 +953,25 @@ describe('tools and calls', () => {
     assert.match(grouped, /^Question: Choose settings\nQuestions, answer each one in the text: 1\. Platform\? \(`iOS`, `Android`\) 2\. Build\?$/m);
   });
 
+  const mayAsk = protocol(['yes', 'no']);
+  const mayNotAsk: Protocol = { ...mayAsk, ask: false };
+  const resultPrompt = (p: Protocol, resumed: boolean) =>
+    fsm.renderPrompt(fsm.composePrompt(input({ result: result({ state: 'done', outputs: {}, at: now }), resumed, tools: [tool], protocol: p })));
+
+  test('# Call result of a step that may not ask says to finish as usual, and no line of its prompt mentions asking', () => {
+    for (const resumed of [true, false]) {
+      const text = resultPrompt(mayNotAsk, resumed);
+      assert.match(section(text, 'Call result'), /\nContinue your task from there and finish as usual\.\s*$/, `resumed=${resumed}`);
+      assert.deepEqual(text.split('\n').filter((line) => /ask again|\bASK\b/.test(line)), [], `resumed=${resumed}`);
+    }
+  });
+
+  test('a step that may ask is still told how to ASK after a call result', () => {
+    for (const resumed of [true, false]) {
+      assert.match(section(resultPrompt(mayAsk, resumed), 'How to finish'), /^- ASK \(optional\)/m, `resumed=${resumed}`);
+    }
+  });
+
   test('# Your caller says how to ask the calling step', () => {
     const text = section(fsm.renderPrompt(fsm.composePrompt(input({ caller: true }))), 'Your caller');
     assert.match(text, /"to": "caller"/);
