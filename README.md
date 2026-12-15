@@ -49,6 +49,9 @@ tmux -L rails-3001 attach -t wf-<run id>
 Runs live on a tmux server of rails' own, not on yours: `tmux ls` in your own terminal does not list
 them, and `tmux -L rails-3001 ls` does. The server is named `rails-<port>`, so a second instance on
 another port gets its own. `tmuxSocket` in config.json sets another name.
+Each new run saves its server name for monitoring, cleanup and retries across port or configuration
+changes. Restart under the same user with the same tmux socket directory (`TMUX_TMPDIR`).
+If a session check times out, Rails leaves steps without exit files running and checks again next tick.
 
 ## Domain
 
@@ -173,13 +176,14 @@ sees the join; the branch messages are still in the artifacts list.
 
 The rules while steps run in parallel:
 
-- **A branch that fails fails the run at once** (a non-zero exit with no error edge, no runner with no
-  error edge, a step that cannot be dispatched). Rails saves the failure and its recovery point first.
-  Then the session is killed, every running step is marked failed with `run failed: <reason>`, and
-  pending steps are dropped. It is the same as Cancel, with another reason. When the failure keeps a
-  recovery point, a step that ends with exit 0 before the kill keeps its result, and Resume does not run it
-  again. When the failure is not safe to resume, that step is marked failed too. If Rails stops in the middle, it
-  finishes the failure when it starts again, so a stopped step never takes its error edge.
+- **An unhandled branch failure ends the run.** Rails saves the failure before stopping the session.
+  If two writes to `run.json` fail while siblings run, Rails records the decision in
+  `.pending-failure.json` for that exact run version. The next tick can finish cleanup even after a
+  restart. If neither file can be written, Rails warns and retries with the session still live.
+- **Steps may finish during cleanup.** With a recovery point, Rails keeps each late success and applies
+  [Usage limits](#usage-limits) to a late refusal the provider confirms. Rails marks remaining siblings
+  failed with `run failed: <reason>` and skips their error edges. If Rails cannot confirm that the
+  session stopped, processes may still run and Resume is disabled.
 - **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
   `waiting` only while nothing runs, nothing is pending and a request is open. Answering continues the
   asking step, even while others run; declining fails the run.
@@ -327,8 +331,12 @@ Resume is disabled, and the page says why, in these cases:
   A usage limit found there goes on as in [Usage limits](#usage-limits), so Resume may ask the quota question
   instead. The list says that it may ask.
 
-Rails checks again when you press Resume run. It answers 409 with the reason when the run used all its steps
-or its session is still alive. The page sends the version of the run it showed
+Rails checks again when you press Resume run. It answers 409 if the run used all its steps or Rails cannot
+confirm that its tmux session ended. For older runs without a saved server name, a missing session on a
+new port cannot prove a step ended. If an exit file is missing for a running step or a reported exit 137,
+restart Rails with its original `PORT` or `tmuxSocket` setting to check the session.
+
+The page sends the version of the run it showed
 (`POST /api/runs/:id/resume` with `{ "expectedUpdatedAt": "<updatedAt>" }`). When the run changed since, for
 example because another tab resumed it, the answer is 409 and nothing changes. The page shows the reason and
 reads the run again. When the run changes while the list is open, the page asks you to press Resume again.
