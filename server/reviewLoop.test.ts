@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { WorkflowInput } from '../shared/api';
+import { createEngine } from './engine';
+import { createFsm } from './fsm';
+import { createScriptRunner } from './harness';
+import { createStore } from './store';
+import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
+
+const modulePath = '../workflows/review-loop/build.mjs';
+
+for (const mode of ['feature', 'fixes', 'review']) {
+  test('review loop in Rails with real script steps and scripted agent responses — ' + mode, async t => {
+    const { build } = await import(modulePath) as {build: () => WorkflowInput};
+    const root = await mkdtemp(join(tmpdir(), 'rails-loop-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const repo = join(root, 'project');
+    execFileSync('git', ['init', '-q', repo]);
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-c','user.name=Test','-c','user.email=test@example.org', ...args], { cwd, encoding: 'utf8' }).trim();
+    git(repo, 'commit', '-qm', 'base', '--allow-empty');
+    const base = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'commit', '-qm', 'source', '--allow-empty');
+    const source = git(repo, 'rev-parse', 'HEAD');
+    const store = createStore(join(root, 'data'));
+    const executor = new FakeExecutor();
+    const broker = new FakeBrokerClient();
+    const dates = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    const workflow = { ...build(), ...dates, id: 'review-loop', version: 1 };
+    workflow.variables!.find(v => v.name === 'reviewer')!.default = 'gpt-6-astra';
+    await store.workflows.put(workflow);
+    await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
+    const engine = createEngine({
+      store, broker, executor, harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
+      config: { port: 0, tickMs: 1, maxStepsPerRun: 120, maxParallel: 2, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
+    });
+    const { id } = await engine.start({ workflowId: workflow.id, contextId: 'project', request: 'Test', variables: {mode} });
+    const a = store.artifactsDir(id);
+    const put = (file: string, value = 'evidence') => writeFile(join(a, file), value);
+    const agents: string[] = [];
+    let consumed = 0;
+    for (let tick = 0; tick < 100; tick++) {
+      await engine.tick();
+      const run = (await store.runs.get(id))!;
+      assert.notEqual(run.status, 'failed', run.error);
+      if (run.status === 'done') break;
+      while (consumed < executor.steps.length) {
+        const step = executor.steps[consumed++];
+        const record = run.history[step.stepIndex];
+        const key = record.stepId;
+        const vars = record.context.vars;
+        const lap = Number(vars.lap);
+        if (record.kind === 'script') {
+          const result = spawnSync('bash', ['-o','pipefail','-c',step.command], {
+            env: { ...process.env, ...step.env }, cwd: step.cwd, encoding: 'utf8',
+          });
+          assert.equal(result.status, 0, key + '\n' + result.stdout + result.stderr);
+        } else {
+          agents.push(key);
+          let message = 'done';
+          switch (key) {
+            case 'frame':
+              await put('goal.md');
+              if (mode === 'fixes') await put('findings.md');
+              message = 'VARS: ' + JSON.stringify({source_ref:source, target_ref:base});
+              break;
+            case 'plan':
+              await put('design.md');
+              await put('brief.md');
+              await put('unit-1.md');
+              await put('plan.json', JSON.stringify({units:1, pending_ends:'1', contested:mode === 'fixes'}));
+              break;
+            case 'challenge': await put('challenge.md'); break;
+            case 'implement':
+              git(step.cwd, 'commit', '--allow-empty', '-qm', 'lap ' + lap);
+              await put('handoff-' + lap + '.md');
+              break;
+            case 'review':
+            case 'final': {
+              const unresolved = mode === 'fixes' && lap < 3;
+              const issues = mode === 'fixes' ? [{id:'lost-work', outcome:'work is lost', evidence:'repro',
+                status: unresolved ? 'open' : 'fixed', directive:'keep prior work'}] : [];
+              await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
+                JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues}));
+              break;
+            }
+            case 'opinion': await put('opinion-' + lap + '.md'); break;
+            case 'designSeat':
+            case 'behaviorSeat': {
+              const seat = key === 'designSeat' ? '1' : '2';
+              assert.equal(step.cwd, vars['wt_' + seat]);
+              await put('seat-' + seat + '.md');
+              break;
+            }
+            case 'reconcile':
+              await put('repair-' + lap + '.md');
+              message = 'OUTCOME: REPAIR';
+              break;
+            case 'clean': message = 'OUTCOME: CLEAN'; break;
+            case 'verify':
+              if (mode === 'feature' && lap === 1) {
+                await put('repair-1.md');
+                message = 'OUTCOME: REPAIR';
+              } else {
+                await put('verify.md');
+                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:['verify.md']}));
+                message = 'OUTCOME: PASS';
+              }
+              break;
+            case 'report': assert.equal(vars.verified_sha, git(step.cwd, 'rev-parse','HEAD')); break;
+            case 'engineering': await put('engineering.md'); break;
+          }
+          await writeFile(join(step.stepDir, 'last.md'), message);
+        }
+        await executor.finish(step.stepDir, 0);
+      }
+    }
+    const saved = (await store.runs.get(id))!;
+    assert.equal(saved.status, 'done', JSON.stringify(agents));
+    assert.equal(git(repo, 'rev-parse','HEAD'), source);
+    if (mode === 'review') assert.deepEqual(agents, ['frame','designSeat','behaviorSeat','engineering']);
+    if (mode === 'feature') assert.equal(agents.filter(x => x === 'verify').length, 2);
+    if (mode === 'fixes') {
+      assert.equal(agents.filter(x => x === 'opinion').length, 1);
+      assert.equal(agents.filter(x => x === 'designSeat').length, 1);
+      assert.ok(agents.indexOf('final') < agents.indexOf('reconcile'));
+      assert.ok(agents.indexOf('reconcile') < agents.indexOf('clean'));
+      const ledger = JSON.parse(await readFile(join(a,'review-ledger.json'), 'utf8'));
+      assert.equal(ledger.issues[0].status, 'fixed');
+    }
+  });
+}
