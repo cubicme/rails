@@ -135,10 +135,11 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
   };
 
   // The account the list was read for. A different login drops the list, including a read still in flight,
-  // so a project the new account cannot see is never confirmed from the old account's answer. Owner: this reader.
+  // so a project the new account cannot see is never confirmed from the old account's answer. A list read
+  // before any login was known belongs to no account, so the first identity() drops it too. Owner: this reader.
   let lastTag: AccountTag | undefined;
   const noteAccount = (tag: AccountTag) => {
-    if (lastTag !== undefined && lastTag !== tag) cached = undefined;
+    if (lastTag !== tag) cached = undefined;
     lastTag = tag;
   };
 

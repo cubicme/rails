@@ -150,6 +150,29 @@ test('U01.2 a project read started before a login change and finished after it i
   await assert.rejects(r.search(UMP_CREATED), failure('search', 'scope_unavailable'), 'the late answer did not become the new account\'s list');
 });
 
+test('U01.2 a project list read before any login was known belongs to no account, so the first identity() after a login change drops it', async (t) => {
+  const fake = await fakeTwg(t, accountWorld('acct-fictional-1', ['UMP']));
+  let clock = 1_000_000;
+  const r = reader(fake, { now: () => clock });
+  assert.deepEqual((await r.search(UMP_CREATED)).items, [], 'account 1 sees UMP, and no identity() has been read yet');
+  fake.scenario(accountWorld('acct-fictional-2', ['AJNOW']));
+  clock += 5_000;
+  await r.identity();
+  await assert.rejects(r.search(UMP_CREATED), failure('search', 'scope_unavailable'), 'within the 60 s the list of an unknown login is not reused');
+  assert.equal(spaceCalls(fake).length, 2, 'the list was read again for the new account');
+});
+
+test('U01.2 a project read still in flight at the first identity() is not kept either, and its own caller still gets its answer', async (t) => {
+  const fake = await fakeTwg(t, accountWorld('acct-fictional-1', ['UMP'], 300));
+  const r = reader(fake);
+  const before = r.projects();
+  await calledTimes(fake, 1);
+  fake.scenario(accountWorld('acct-fictional-2', ['AJNOW']));
+  await r.identity();
+  assert.deepEqual((await before).map((p) => p.key), ['UMP'], 'the read that began under an unknown login still answers its own caller');
+  await assert.rejects(r.search(UMP_CREATED), failure('search', 'scope_unavailable'), 'the late answer did not become the new account\'s list');
+});
+
 test('U01.2 one caller aborting does not end the shared read for the other', async (t) => {
   const fake = await fakeTwg(t, `(args, h) => setTimeout(() => h.emit(h.spaces(['UMP'], args)), 300)`);
   const r = reader(fake);
