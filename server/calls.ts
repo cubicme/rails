@@ -1,6 +1,6 @@
 import type { AnswerInput } from '../shared/api';
-import { callableTools, findTool, holdQuestion, nestingProblem } from '../shared/calls';
-import type { AnswerLine, Call, CallLine, CallResult, Run, StepRecord, Vars } from '../shared/types';
+import { callableTools, findTool, holdQuestion, nestingProblem, toolKey } from '../shared/calls';
+import type { AnswerLine, Call, CallLine, CallResult, Run, ShownTool, StepRecord, Tool, Vars } from '../shared/types';
 import { EngineError } from './errors';
 import { answerInputFor } from './requests';
 
@@ -182,4 +182,29 @@ export function callerAction(child: Run, parent: Run | undefined): CallerAction 
     return given ? [{ requestId: r.id, input: { ...(given.option !== undefined ? { option: given.option } : {}), text: given.text } }] : [];
   });
   return answers.length ? { kind: 'answer', answers } : undefined;
+}
+
+export function lastShownTool(history: StepRecord[], index: number, tool: Tool): ShownTool | undefined {
+  for (const rec of sessionRecords(history, index)) {
+    const shown = rec.tools?.find((t) => t.workflowId === tool.workflowId && toolKey(t.name) === toolKey(tool.name));
+    if (shown) return shown;
+  }
+  return undefined;
+}
+
+function* sessionRecords(history: StepRecord[], index: number): Generator<StepRecord> {
+  let rec: StepRecord | undefined = history[index];
+  while (rec) {
+    yield rec;
+    if (!(rec.retry ?? rec.continues)?.resumed) return;
+    const earlier = resumedIndex(history, rec);
+    rec = earlier !== undefined && earlier < rec.index ? history[earlier] : undefined;
+  }
+}
+
+function resumedIndex(history: StepRecord[], rec: StepRecord): number | undefined {
+  const { retry } = rec;
+  if (!retry) return rec.from;
+  if (retry.attempt === 1) return retry.of;
+  return history.find((r) => r.retry?.of === retry.of && r.retry.attempt === retry.attempt - 1)?.index;
 }

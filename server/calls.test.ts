@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { Call, CallResult, Context, Request, Run, StepRecord, Workflow } from '../shared/types';
+import type { Call, CallResult, Context, Request, Run, ShownTool, StepRecord, Workflow } from '../shared/types';
 import { callableTools } from '../shared/calls';
-import { answerCall, callerAction, childOutcome, deliver, makeCall, releaseCalls } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, lastShownTool, makeCall, releaseCalls } from './calls';
 
 const AT = '2026-12-07T10:00:00.000Z';
 
@@ -279,5 +279,63 @@ describe('callerAction', () => {
     assert.equal(callerAction(child(), run({ calls: [holdingCall()] })), undefined);
     assert.equal(callerAction(child({ requests: [request({ to: 'user' })] }), answered), undefined);
     assert.equal(callerAction(run(), answered), undefined, 'a run without a caller has nothing to do');
+  });
+});
+
+describe('lastShownTool', () => {
+  const echo = context.tools![0];
+  const shown = (version: number, name = 'echo'): ShownTool => ({ name, workflowId: 'wf-echo', version });
+  const answered = (resumed: boolean): Partial<StepRecord> => ({ continues: { request: 'q1', resumed } });
+
+  test("finds the tool in the record's own listing by workflow and by name, ignoring case and outer spaces", () => {
+    const history = [record(0, { tools: [shown(5, 'echo-fixed'), shown(3, ' Echo ')] })];
+    assert.deepEqual(lastShownTool(history, 0, echo), shown(3, ' Echo '));
+  });
+
+  test('finds the tool in the record whose session a continuation resumed', () => {
+    const history = [record(0, { tools: [shown(1)] }), record(1, { tools: [], from: 0, ...answered(true) })];
+    assert.deepEqual(lastShownTool(history, 1, echo), shown(1));
+  });
+
+  test('finds the tool in the original attempt of a first retry that resumed its session', () => {
+    const history = [record(0, { tools: [shown(1)] }), record(1, { tools: [], retry: { of: 0, attempt: 1, resumed: true } })];
+    assert.deepEqual(lastShownTool(history, 1, echo), shown(1));
+  });
+
+  test('finds the tool in the attempt before a later retry that resumed its session, not in the original attempt', () => {
+    const history = [
+      record(0, { tools: [shown(1)] }),
+      record(1, { tools: [shown(2)], retry: { of: 0, attempt: 1, resumed: true } }),
+      record(2, { tools: [], retry: { of: 0, attempt: 2, resumed: true } }),
+    ];
+    assert.deepEqual(lastShownTool(history, 2, echo), shown(2));
+  });
+
+  test('the newer listing of a session wins over an older one', () => {
+    const history = [
+      record(0, { tools: [shown(1)] }),
+      record(1, { tools: [shown(2)], from: 0, ...answered(true) }),
+      record(2, { tools: [], from: 1, ...answered(true) }),
+    ];
+    assert.deepEqual(lastShownTool(history, 2, echo), shown(2));
+  });
+
+  test('passes a resumed record that has no listing', () => {
+    const history = [record(0, { tools: [shown(1)] }), record(1, { from: 0, ...answered(true) })];
+    assert.deepEqual(lastShownTool(history, 1, echo), shown(1));
+  });
+
+  test('stops at a record that started a fresh session', () => {
+    const continued = [record(0, { tools: [shown(1)] }), record(1, { tools: [], from: 0, ...answered(false) })];
+    assert.equal(lastShownTool(continued, 1, echo), undefined);
+    const retried = [record(0, { tools: [shown(1)] }), record(1, { tools: [], retry: { of: 0, attempt: 1, resumed: false } })];
+    assert.equal(lastShownTool(retried, 1, echo), undefined);
+  });
+
+  test('stops at a resumed record with no link to an earlier record', () => {
+    const noFrom = [record(0, { tools: [shown(1)] }), record(1, { tools: [], ...answered(true) })];
+    assert.equal(lastShownTool(noFrom, 1, echo), undefined);
+    const notEarlier = [record(0, { tools: [shown(1)] }), record(1, { tools: [], from: 1, ...answered(true) })];
+    assert.equal(lastShownTool(notEarlier, 1, echo), undefined);
   });
 });

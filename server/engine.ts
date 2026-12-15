@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { callableTools, findTool, lineage, openCalls, openCallViews, toolKey, toolView, workingCalls } from '../shared/calls';
+import { callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -38,7 +38,7 @@ import type {
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, makeCall, releaseCalls, type ChildOutcome } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, lastShownTool, makeCall, releaseCalls, type ChildOutcome } from './calls';
 import {
   attemptCwd,
   commandForSession,
@@ -1239,7 +1239,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       throw new EngineError(409, `could not read workflow ${tool.workflowId}: ${errorText(err)}`);
     }
     if (!workflow) throw new EngineError(404, `workflow ${tool.workflowId} not found`);
-    const seen = caller.history[call.stepIndex]?.tools?.find((t) => t.workflowId === tool.workflowId && toolKey(t.name) === toolKey(tool.name));
+    const seen = lastShownTool(caller.history, call.stepIndex, tool);
     if (seen && seen.version !== workflow.version) {
       throw new EngineError(
         409,

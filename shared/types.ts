@@ -425,8 +425,8 @@ export interface StepRecord {
   /**
    * The tools the step was shown, in its prompt's Tools section or in WF_TOOLS_JSON, each with the
    * version of the workflow its listing came from. A resumed session whose prompt has no Tools section
-   * keeps the listing it was shown before. Set on every record that dispatch launches. A call is
-   * refused when its tool's workflow is no longer at the version shown. Absent on older records.
+   * keeps the listing it was shown before. Set on every record that dispatch launches. Absent on older
+   * records.
    */
   tools?: ShownTool[];
   /** The run context this step was dispatched with. */
