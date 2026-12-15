@@ -78,6 +78,12 @@ test('resumes at the last complete planning stage and pins the exact review inpu
   const moved = make('fixes', three.id);
   moved.vars.source_ref = moved.target;
   moved.run('prepare',/Cannot import/);
+  const revised = make('fixes', three.id);
+  revised.write('../run.json', {id:revised.id, contextId:'test', context:{text:'new rules'}, workflow:{id:'loop', version:1}});
+  revised.run('prepare',/Cannot import/);
+  const answer = make('fixes', three.id);
+  answer.write('../run.json', {id:answer.id, contextId:'test', requests:[{title:'scope',answer:{text:'changed'}}], workflow:{id:'loop', version:1}});
+  answer.run('prepare',/Cannot import/);
 });
 
 test('panel requires both reports, runs once and checks the final commit independently', t => {
@@ -93,7 +99,9 @@ test('panel requires both reports, runs once and checks the final commit indepen
   assert.equal(run('collect'),'PANEL');
   assert.ok(!existsSync(vars.wt_2));
   assert.equal(run('panel'),'SKIP');
-  write('repair-0.md', 'issue');
+  write('repair-0.json', {issues:[]});
+  run('rework',/Every repair/);
+  write('repair-0.json', {issues:[{id:'lost-work', outcome:'work lost', evidence:'log', directive:'fix recovery'}]});
   run('rework');
   assert.equal(vars.phase, 'whole');
   run('lap');
@@ -101,9 +109,11 @@ test('panel requires both reports, runs once and checks the final commit indepen
   run('pin');
   write('verification-1.json', {head:'prior', pass:true, evidence:['check.log']});
   run('checked',/Missing verification/);
-  write('verification-1.json', {head:source, pass:true, evidence:['check.log']});
-  run('checked',/check.log/);
-  write('check.log', 'integration passed');
+  write('verification-1.json', {head:source, pass:true, evidence:['goal.md']});
+  run('checked',/Missing verification/);
+  write('verification-1.json', {head:source, pass:true, evidence:['verify-1.md']});
+  run('checked',/verify-1.md/);
+  write('verify-1.md', 'integration passed');
   run('checked');
   assert.equal(vars.verified_sha, source);
   writeFileSync(join(vars.cwd,'uncommitted'), 'oops');

@@ -42,6 +42,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
     const a = store.artifactsDir(id);
     const put = (file: string, value = 'evidence') => writeFile(join(a, file), value);
     const agents: string[] = [];
+    const repair = {id:'lost-work', outcome:'work is lost', evidence:'repro', directive:'keep prior work'};
     let consumed = 0;
     for (let tick = 0; tick < 100; tick++) {
       await engine.tick();
@@ -82,8 +83,8 @@ for (const mode of ['feature', 'fixes', 'review']) {
             case 'review':
             case 'final': {
               const unresolved = mode === 'fixes' && lap < 3;
-              const issues = mode === 'fixes' ? [{id:'lost-work', outcome:'work is lost', evidence:'repro',
-                status: unresolved ? 'open' : 'fixed', directive:'keep prior work'}] : [];
+              if (lap === 4) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
+              const issues = mode === 'fixes' || vars.directive ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
               await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
                 JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues}));
               break;
@@ -97,17 +98,18 @@ for (const mode of ['feature', 'fixes', 'review']) {
               break;
             }
             case 'reconcile':
-              await put('repair-' + lap + '.md');
+              await put('repair-' + lap + '.json', JSON.stringify({issues:[{...repair, id:'new-problem',outcome:'another problem'}]}));
               message = 'OUTCOME: REPAIR';
               break;
             case 'clean': message = 'OUTCOME: CLEAN'; break;
             case 'verify':
               if (mode === 'feature' && lap === 1) {
-                await put('repair-1.md');
+                await put('repair-1.json', JSON.stringify({issues:[repair]}));
                 message = 'OUTCOME: REPAIR';
               } else {
-                await put('verify.md');
-                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:['verify.md']}));
+                const report = 'verify-' + lap + '.md';
+                await put(report);
+                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:[report]}));
                 message = 'OUTCOME: PASS';
               }
               break;

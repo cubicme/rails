@@ -62,7 +62,9 @@ function prepare() {
   const base = mode === 'feature' ? sha : git('merge-base', sha, commit(v('target_ref')));
   const branch = mode === 'review' ? '' : 'rails-loop-' + runId;
   const seed = read('run.json', runDir);
-  const key = digest(JSON.stringify([repo, sha, base, mode, v('fix_level'), env.WF_REQUEST, seed.contextId,
+  const decisions = run => (run.requests ?? []).filter(r => r.purpose !== 'quota').map(r => [r.title, r.answer?.option, r.answer?.text]);
+  const key = digest(JSON.stringify([repo, sha, base, mode, v('fix_level'), env.WF_REQUEST, seed.contextId, seed.context,
+    decisions(seed),
     seed.workflow.id, seed.workflow.version, mode === 'fixes' ? digest(text('findings.md')) : null]));
   text('goal.md');
   let restored;
@@ -73,6 +75,7 @@ function prepare() {
     const source = read('run.json', prior);
     restored = read('planning-checkpoint.json', join(prior, 'artifacts'));
     if (source.id !== id || !['done','failed','cancelled'].includes(source.status) ||
+        JSON.stringify(decisions(seed)) !== JSON.stringify(decisions(source)) ||
         restored.key !== key || !stages.includes(restored.stage)) {
       throw Error('Cannot import planning. Check the previous run status, project, request, refs, findings and workflow version.');
     }
@@ -148,15 +151,19 @@ function dispatch() {
     case 'panel': return panel();
     case 'collect': return collect();
     case 'rework': {
-      const directive = 'repair-' + v('lap') + '.md';
-      text(directive);
+      const directive = 'repair-' + v('lap') + '.json';
+      const { issues } = read(directive);
+      if (!Array.isArray(issues) || !issues.length ||
+          issues.some(i => !['outcome','evidence','directive','id'].every(k => typeof i[k] === 'string' && i[k].trim()))) {
+        throw Error('Every repair needs a stable issue, observable outcome, evidence and directive');
+      }
       return report('BUILD', { phase: 'whole', batch_base: head(), directive });
     }
     case 'pin': return report('VERIFY', { verify_sha: cleanHead() });
     case 'checked': {
       const proof = read('verification-' + v('lap') + '.json');
       if (cleanHead() !== v('verify_sha') || proof.head !== head() || proof.pass !== true ||
-          !Array.isArray(proof.evidence) || !proof.evidence.length) throw Error('Missing verification on the final clean head');
+          !Array.isArray(proof.evidence) || !proof.evidence.includes('verify-' + v('lap') + '.md')) throw Error('Missing verification on the final clean head');
       for (const name of proof.evidence) {
         if (!/^[\w-][\w.-]*$/.test(name)) throw Error('Expected an evidence filename');
         text(name);
