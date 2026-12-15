@@ -285,7 +285,9 @@ finished:
 
 Press **Resume** on the run's page to see this list: each step by number and name, and each question. For an agent
 that waits for its login, the list says whether it tries to resume its session or starts a fresh one there. It
-tries only when the step saved a session token and its directory has not moved. The server also needs a resume
+tries only when the step saved a session token and runs again in the directory it ran in. A step whose runner
+lookup was already sent runs in the directory saved with that lookup, also when the run's directory moved since.
+The server also needs a resume
 command for the login's driver and a token that command accepts. When one is missing, the step starts a fresh
 session there. The page cannot see these two, so it says "tries". Nothing is sent until you press **Resume run**. **Not now** closes the list. Resume then restores the point in the
 same run. Each failed or stopped step runs again: an agent in a new session, a script from the start. A step that

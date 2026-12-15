@@ -1,5 +1,5 @@
 import { RESERVED_VARS } from './types';
-import type { PendingStep, Request, ResumePoint, Run, RunnerSelection, StepRecord } from './types';
+import type { PendingStep, Request, ResumePoint, Run, RunContext, RunnerSelection, StepRecord } from './types';
 
 export const USAGE_RECHECK_MS = 300_000;
 
@@ -16,8 +16,12 @@ export function resumableIn(record: StepRecord, cwd: string): record is StepReco
   return Boolean(record.session) && cwd === attemptCwd(record);
 }
 
-export function keepsSession(run: Run, source: StepRecord): boolean {
-  return resumableIn(source, source.cwd ?? run.current.vars[RESERVED_VARS.cwd] ?? '');
+export function dispatchContext(run: Run, entry: PendingStep): RunContext {
+  return (entry.selection?.kind === 'asking' ? entry.selection.context : undefined) ?? run.current;
+}
+
+export function keepsSession(run: Run, entry: PendingStep, source: StepRecord): boolean {
+  return resumableIn(source, source.cwd ?? dispatchContext(run, entry).vars[RESERVED_VARS.cwd] ?? '');
 }
 
 export function unansweredLimit(run: Run, entry: PendingStep): StepRecord | undefined {

@@ -14,7 +14,7 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { attemptCwd, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
+import { attemptCwd, dispatchContext, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -980,7 +980,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const plan = attemptPlan(run, entry);
     const { continuation, source } = plan;
     const saved = entry.selection?.kind === 'asking' ? entry.selection : undefined;
-    const current = saved?.context ?? run.current;
+    const current = dispatchContext(run, entry);
     const { step, catalog } = await stepToDispatch(run, entry, plan, current.vars);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
