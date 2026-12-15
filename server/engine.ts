@@ -180,6 +180,11 @@ function withModelOf(step: Step, from: Pick<Step, 'model' | 'effort'>): Step {
   return { ...rest, model: from.model, ...(from.effort !== undefined ? { effort: from.effort } : {}) };
 }
 
+function fitsIgnoringBlocked(request: RunnerRequest, runner: Runner, catalog: Catalog): boolean {
+  const { blocked: _blocked, ...unblocked } = request;
+  return runnerProblems(unblocked, runner, catalog).length === 0;
+}
+
 function asRequested(step: Step, request: RunnerRequest): Step {
   const { needs: _needs, ...rest } = withModelOf(step, request);
   return { ...rest, ...(request.needs !== undefined ? { needs: [...request.needs] } : {}) };
@@ -1027,7 +1032,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const problems = runnerProblems(request, assignment.runner, catalog);
       if (problems.length > 0) {
         sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
-        await failRun(run, `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`);
+        const misfit = `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`;
+        if (fitsIgnoringBlocked(request, assignment.runner, catalog)) {
+          entry.selection = { kind: 'waiting', notBefore: nowIso(), reason: misfit };
+          await failRun(run, misfit, { point: pointOf(run, []) });
+        } else await failRun(run, misfit);
         return;
       }
       runner = assignment.runner;

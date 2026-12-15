@@ -410,7 +410,10 @@ export interface RunService {
    *          a step starts does (a missing directory, a file that cannot be written);
    *        a runner that does not fit the request (continuation.ts, runnerProblems) closes its
    *          assignment and fails the run with 'broker gave step "X" a runner that does not fit its
-   *          request: <why>', with no recovery point: the broker answers that key the same way again;
+   *          request: <why>', with no recovery point: the broker answers that key the same way again.
+   *          When a login the request blocked is the only misfit (a broker older than `blocked` drops
+   *          it), the entry gets selection { kind: 'waiting', notBefore: now, reason: <that error> }
+   *          and the run saves a recovery point that keeps it, so its next lookup has a new key;
    *        `none` with retryAt, for an attempt the owner chose on a quota question (a Wait, or a Switch
    *          now: a fresh entry of a usage limit whose question is answered, see unansweredLimit), and
    *          for any other entry but a capacity retry whose failure would fail the run: the entry
