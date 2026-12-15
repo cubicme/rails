@@ -6875,6 +6875,64 @@ describe('failure cleanup with a live sibling', () => {
     return { h, id };
   }
 
+  test('repeated write rejection still stops the sibling and a restart never takes its error edge', async () => {
+    const { h, id } = await failOne();
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('run.json replacement denied'); };
+    await quiet(() => h.engine.tick());
+    await quiet(() => createEngine(h.deps).tick());
+    assert.equal(await h.executor.isSessionAlive(id), false);
+    h.store.runs.put = put;
+    const restarted = createEngine(h.deps);
+    await quiet(() => restarted.tick());
+    const failed = await h.getRun(id);
+    assert.deepEqual([failed.status, failed.error, failed.failedStep], ['failed', 'step exited 1', 1]);
+    assert.deepEqual(failed.resumePoint?.pending.map((e) => e.stepId), ['a', 'b']);
+    await restarted.resume(id, { expectedUpdatedAt: failed.updatedAt });
+    await restarted.tick();
+    assert.deepEqual((await h.getRun(id)).history.slice(3).map((r) => r.stepId), ['a', 'b']);
+  });
+
+  test('Cancel must honor a saved failure after the primary write failed', async () => {
+    const { h, id } = await failOne();
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('run.json replacement denied'); };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    await quiet(() => rejectsWithStatus(createEngine(h.deps).cancel(id), 409));
+    assert.equal((await h.getRun(id)).status, 'failed');
+  });
+
+  test('a saved fallback never replaces a newer primary revision', async () => {
+    const { h, id } = await failOne();
+    const put = h.store.runs.put.bind(h.store.runs);
+    h.store.runs.put = async () => { throw new Error('run.json replacement denied'); };
+    await quiet(() => h.engine.tick());
+    h.store.runs.put = put;
+    const newer = await h.getRun(id);
+    newer.updatedAt = new Date(start + 1000).toISOString();
+    await put(newer);
+    assert.equal((await createEngine(h.deps).cancel(id)).status, 'cancelled');
+  });
+
+  test('when neither failure record can be saved the engine warns and retries before killing', async () => {
+    const { h, id } = await failOne();
+    const put = h.store.runs.put.bind(h.store.runs);
+    const marker = path.join(h.store.runDir(id), '.pending-failure.json');
+    h.store.runs.put = async () => {
+      await mkdir(marker, { recursive: true });
+      throw new Error('run.json replacement denied');
+    };
+    const { logged } = await capture(() => h.engine.tick());
+    assert.ok(logged.some((message) => message.includes('could not record failure') && message.includes('may still run')));
+    assert.equal(await h.executor.isSessionAlive(id), true);
+    await rm(marker, { recursive: true });
+    h.store.runs.put = put;
+    await quiet(() => h.engine.tick());
+    assert.equal(await h.executor.isSessionAlive(id), false);
+    assert.deepEqual((await h.getRun(id)).resumePoint?.pending.map((e) => e.stepId), ['a', 'b']);
+  });
+
   async function lateExit(workedMs: number, limited: boolean, restart: boolean) {
     const { h, id } = await failOne(workedMs);
     h.claude.readFailure = createHarnessAdapters().get('claude').readFailure!;
