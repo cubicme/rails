@@ -14,6 +14,8 @@ const RELATIONSHIP = {
 /** `project = "UMP"`, `project IN ("UMP", "AJNOW")`, or no clause for every project. */
 function projectClause(scope: Scope): string | undefined {
   if (scope.kind === 'all') return undefined;
+  // Board membership is not a query clause (design D5): the reader refuses the scope before it gets here.
+  if (scope.kind === 'board') throw new RangeError('a board scope has no query text');
   const keys = scope.keys.map((key) => {
     if (parseProjectKey(key) === undefined) throw new RangeError('invalid project key');
     return `"${key}"`;

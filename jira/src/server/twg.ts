@@ -144,7 +144,7 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
   };
 
   const confirmScope = async (scope: Scope, signal?: AbortSignal): Promise<void> => {
-    if (scope.kind === 'all') return;
+    if (scope.kind !== 'projects') return;
     const visible = new Set((await projects(signal)).map((p) => p.key));
     if (scope.keys.some((key) => !visible.has(key))) throw new Failure('search', 'scope_unavailable');
   };
@@ -180,7 +180,11 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
       return identity;
     },
     projects,
-    search: (query, signal) => page(query, toJql(query), undefined, signal),
+    // Until unit 9 verifies board membership no board is listed: refuse before any child is spawned.
+    search: async (query, signal) => {
+      if (query.scope.kind === 'board') throw new Failure('search', 'board_unavailable');
+      return page(query, toJql(query), undefined, signal);
+    },
   };
 }
 

@@ -260,3 +260,13 @@ test('U01.4 a throttled continuation holds the reader like any other read', asyn
   assert.ok(err instanceof Failure && err.code === 'throttled' && err.retryAfterSeconds === 9);
   await assert.rejects(r.search(ALL_CREATED), failure('search', 'throttled', 9));
 });
+
+test('U02.9 a board scope is refused as board_unavailable before any child is spawned', async (t) => {
+  const fake = await fakeTwg(t, world(EMPTY));
+  const board: IssueQuery = { ...UMP_CREATED, scope: { kind: 'board', boardId: 186, boardName: 'Fictional board' }, relationship: 'unassigned' };
+  await assert.rejects(reader(fake).search(board), failure('search', 'board_unavailable'));
+  assert.deepEqual(fake.calls(), [], 'no twg child ran');
+  // Control: the same reader still reads a project scope.
+  assert.deepEqual((await reader(fake).search(UMP_CREATED)).items, []);
+  assert.ok(fake.calls().length > 0);
+});

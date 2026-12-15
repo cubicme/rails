@@ -41,8 +41,11 @@ export interface Project {
   name: string;
 }
 
-/** Which issues a view covers. Board scope arrives with unit 9. */
-export type Scope = { kind: 'all' } | { kind: 'projects'; keys: ProjectKey[] };
+/**
+ * Which issues a view covers. A board scope is storable now, but the reader refuses it with
+ * `board_unavailable` until board membership is verified (unit 9).
+ */
+export type Scope = { kind: 'all' } | { kind: 'projects'; keys: ProjectKey[] } | { kind: 'board'; boardId: number; boardName: string };
 export type Relationship = 'creator' | 'assignee' | 'unassigned';
 export type SortField = 'created' | 'updated';
 
@@ -94,6 +97,8 @@ export type FailureCode =
   | 'account_changed'
   /** A selected project is not visible to the account: Jira would answer that with an empty page. */
   | 'scope_unavailable'
+  /** The board scope cannot be read: its membership is not verified, so no list is better than a wrong one. */
+  | 'board_unavailable'
   | 'failed';
 
 /**
