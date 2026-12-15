@@ -121,7 +121,11 @@ function retryProblem(run: Run, entry: PendingStep): string | undefined {
 }
 
 function isSelection(selection: RunnerSelection): boolean {
-  if (selection?.kind === 'asking') return isObject(selection.request) && typeof selection.request.key === 'string' && typeof selection.request.model === 'string';
+  if (selection?.kind === 'asking') {
+    const { request, context } = selection;
+    const contextOk = context === undefined || (isObject(context) && isObject(context.vars) && Array.isArray(context.artifacts));
+    return isObject(request) && typeof request.key === 'string' && typeof request.model === 'string' && contextOk;
+  }
   if (selection?.kind === 'waiting') return isTime(selection.notBefore) && typeof selection.reason === 'string';
   return false;
 }

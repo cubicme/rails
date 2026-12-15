@@ -300,11 +300,13 @@ export interface PendingRestart {
 
 /**
  * Where an agent entry is with the broker. `asking`: the request was saved and is being sent, so after a
- * crash it is sent again unchanged, before any other dispatch takes its index. `waiting`: the broker had no
- * runner until `notBefore`, or the entry waits for a login to reset; `reason` says why.
+ * crash it is sent again unchanged, before any other dispatch takes its index, with `context`, the run
+ * context the dispatch was decided with (absent in a lookup saved before it was kept: the run's context
+ * then). `waiting`: the broker had no runner until `notBefore`, or the entry waits for a login to reset;
+ * `reason` says why.
  */
 export type RunnerSelection =
-  | { kind: 'asking'; request: RunnerRequest }
+  | { kind: 'asking'; request: RunnerRequest; context?: RunContext }
   | { kind: 'waiting'; notBefore: string; reason: string };
 
 /**

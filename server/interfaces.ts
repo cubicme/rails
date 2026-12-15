@@ -348,8 +348,9 @@ export interface RunService {
    *      agent step: broker.requestRunner({ key, model, effort, needs, personal, pin? | blocked? }) with
    *        the step's fields, and personal: true when run.context is personal. key is
    *        `<runId>/<index>`, with `/<uuid>` after it while any entry waits on a selection. The request
-   *        is saved on the entry as selection { kind: 'asking', request } BEFORE it is sent; a saved
-   *        one is sent again unchanged, with its model and effort. A fresh attempt after a usage limit
+   *        is saved on the entry as selection { kind: 'asking', request, context } BEFORE it is sent; a
+   *        saved one is sent again unchanged, with its model and effort, and dispatched with the run
+   *        context it was decided with (its step, directory, env, prompt and record context). A fresh attempt after a usage limit
    *        asks for the model and effort its chain first resolved to and blocks the logins that ran
    *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';

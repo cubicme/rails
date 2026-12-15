@@ -2449,7 +2449,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     const first = h.engine.tick();
     await inside;
     const stored = await h.getRun(run.id);
-    assert.deepEqual(stored.pending.map((p) => p.selection), [{ kind: 'asking', request: { key: `${run.id}/0`, model: 'opus' } }]);
+    assert.deepEqual(stored.pending.map((p) => p.selection), [{ kind: 'asking', request: { key: `${run.id}/0`, model: 'opus' }, context: stored.current }]);
     const second = h.engine.tick();
     const paused = h.engine.pause(run.id);
     release();
@@ -2479,7 +2479,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     let r = await h.getRun(run.id);
     assert.equal(h.broker.requests.length, asked, 'no lookup while paused');
     assert.deepEqual([r.status, r.history, h.executor.steps], ['paused', [], []]);
-    assert.deepEqual(r.pending.map((p) => p.selection), [{ kind: 'asking', request: reserved }], 'the saved lookup is kept as it was');
+    assert.deepEqual(r.pending.map((p) => p.selection), [{ kind: 'asking', request: reserved, context: run.current }], 'the saved lookup is kept as it was');
 
     await restarted.resume(run.id);
     await restarted.tick();
@@ -2842,6 +2842,41 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     assert.deepEqual([r.status, r.resumePoint?.pending.map((p) => p.retry)], ['failed', [{ kind: 'fresh', stepIndex: 2 }, { kind: 'fresh', stepIndex: 1 }]]);
     r = await h.engine.resume(run.id);
     assert.deepEqual([r.status, r.pending.length, r.requests.filter((q) => q.status === 'open')], ['running', 2, []], 'the Switch now answer stands');
+  });
+
+  test('I7-5, C, S, L: a lookup lost in a restart is sent again with the context it was decided with; a sibling that rebinds the model later changes neither the launch nor its quota retry', async () => {
+    const h = await quotaHarness();
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('sibling', 'true'), agentStep('review', { bindings: { model: 'reviewer' } })],
+      [edge('split', 'sibling'), edge('split', 'review')],
+      'split',
+      [{ name: 'reviewer', type: 'model', default: 'opus' }],
+    );
+    let run = await h.start(wf);
+    const lost = await loseLookup(h, run.id);
+    const [entry] = lost.pending;
+    assert.deepEqual([entry.selection?.kind, entry.selection?.kind === 'asking' && entry.selection.context?.vars.reviewer], ['asking', 'opus']);
+    await h.finishAt(run.id, 1, 0, 'VARS: {"reviewer":"fable"}');
+    await h.engine.tick();
+    let r = await h.getRun(run.id);
+    assert.deepEqual([r.current.vars.reviewer, r.history[2].runner?.model, r.history[2].context.vars.reviewer], ['fable', 'opus', 'opus']);
+    await failUsage(h, run.id, 2, { resetAt: h.at(3_600_000) });
+    r = await h.getRun(run.id);
+    assert.deepEqual([h.broker.requests.at(-1)?.model, r.history[3].runner?.model, r.history[3].retry], ['opus', 'opus', { kind: 'fresh', of: 2, resumed: false }]);
+
+    run = await h.start(wf);
+    const old = await loseLookup(h, run.id);
+    const selection = old.pending[0].selection;
+    if (selection?.kind === 'asking') delete selection.context;
+    h.store.runs.items.set(run.id, old);
+    await h.finishAt(run.id, 1, 0, 'VARS: {"reviewer":"no-such-model"}');
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.equal(r.status, 'running', r.error);
+    assert.deepEqual(
+      [r.history[2].stepId, r.history[2].runner?.model, r.history[2].context.vars.reviewer], ['review', 'opus', 'no-such-model'],
+      'a lookup saved without its context replays with the run context, and still with the model it asked for',
+    );
   });
 
   test('I7-1: a Wait the owner chose survives a broker that is down at the reset; Resume resumes the session on the same login', async () => {
@@ -5667,7 +5702,7 @@ describe('engine resume after a failure (unit 4)', () => {
     const restarted = createEngine(h.deps);
     await quiet(() => restarted.tick());
     let r = await h.getRun(run.id);
-    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, selection: { kind: 'asking', request: reserved } }]);
+    assert.deepEqual(r.resumePoint?.pending, [{ stepId: 'a', from: 0, retry: freshOf(1) }, { stepId: 'b', from: 0, selection: { kind: 'asking', request: reserved, context: saved.current } }]);
     await resumed(h, run.id, restarted);
     await restarted.tick();
     r = await h.getRun(run.id);

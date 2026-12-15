@@ -102,6 +102,7 @@ describe('resumePlan with a saved point', () => {
       [{ pending: [fresh(failed(3, 'y', { from: 1 })), fresh(failed(3, 'y', { from: 1 }))] }, /runs step 3 again twice/],
       [{ pending: [{ stepId: 'z', answer: 'q-old' }] }, /with an answer to no answered question of that step/],
       [{ pending: [{ stepId: 'z', selection: { kind: 'waiting', notBefore: 'soon', reason: 'x' } }] }, /malformed runner selection/],
+      [{ pending: [{ stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' }, context: { vars: {} } } }] }, /malformed runner selection/],
       [{
         pending: [
           { stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' } } },

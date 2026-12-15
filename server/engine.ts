@@ -275,8 +275,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
-  function buildEnv(run: Run, index: number, stepDir: string, cwd: string, artifactsDir: string): Record<string, string> {
-    const { current } = run;
+  function buildEnv(run: Run, current: RunContext, index: number, stepDir: string, cwd: string, artifactsDir: string): Record<string, string> {
     const env: Record<string, string> = {
       WF_RUN_ID: run.id,
       WF_STEP_INDEX: String(index),
@@ -302,13 +301,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * of what it runs again: a pinned attempt's model, effort and driver needs (pinStep); for a fresh
    * attempt after a usage limit, the model and effort its chain's first dispatch resolved to (originOf),
    * so neither a later binding nor a fallback the broker picked opens a third model; for a saved lookup,
-   * what it asked for. Then validated: an agent step against the broker's catalog (a catalog that cannot
+   * what it asked for. `vars` are the run's variables, or those a saved lookup was decided with. Then validated: an agent step against the broker's catalog (a catalog that cannot
    * be read fails the run with the client's error), a script step against no catalog, so it runs
    * whatever the broker's state.
    */
-  async function stepToDispatch(run: Run, entry: PendingStep, plan: AttemptPlan): Promise<{ step: Step; catalog: Catalog }> {
+  async function stepToDispatch(run: Run, entry: PendingStep, plan: AttemptPlan, vars: Vars): Promise<{ step: Step; catalog: Catalog }> {
     const workflowStep = findStep(run, entry.stepId);
-    let step = resolveStep(workflowStep, run.current.vars);
+    let step = resolveStep(workflowStep, vars);
     if (plan.pinned) step = pinStep(step, plan.pinned);
     else if (plan.origin) step = withModelOf(step, resolveStep(workflowStep, plan.origin.context.vars));
     if (entry.selection?.kind === 'asking') step = asRequested(step, entry.selection.request);
@@ -778,7 +777,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // An answered request makes this dispatch a continuation of the step that asked.
     const plan = attemptPlan(run, entry);
     const { continuation, source } = plan;
-    const { step, catalog } = await stepToDispatch(run, entry, plan);
+    const saved = entry.selection?.kind === 'asking' ? entry.selection : undefined;
+    const current = saved?.context ?? run.current;
+    const { step, catalog } = await stepToDispatch(run, entry, plan, current.vars);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
@@ -786,18 +787,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await rm(path.join(stepDir, 'exit'), { force: true });
 
     // A step with a directory of its own runs there; it never changes the run's cwd.
-    const runCwd = runCwdOf(run.current);
+    const runCwd = runCwdOf(current);
     const ownCwd = ownCwdOf(step, runCwd, plan.ranIn);
     const cwd = ownCwd ?? runCwd;
     await assertDirectory(cwd, ownCwd === undefined ? undefined : step.name);
     const artifactsDir = store.artifactsDir(run.id);
     await mkdir(artifactsDir, { recursive: true });
 
-    const context: RunContext = structuredClone(run.current);
+    const context: RunContext = structuredClone(current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
     const env = {
-      ...buildEnv(run, index, stepDir, cwd, artifactsDir),
+      ...buildEnv(run, current, index, stepDir, cwd, artifactsDir),
       // The interactive claude driver reads it to stop pointing the model at ASK.
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
       ...(continuation ? continuationEnv(continuation) : {}),
@@ -811,11 +812,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
     let runner: Runner | undefined;
     if (step.kind === 'agent') {
-      const request = entry.selection?.kind === 'asking'
-        ? entry.selection.request
+      const request = saved
+        ? saved.request
         : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
           plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
-      entry.selection = { kind: 'asking', request };
+      entry.selection = { kind: 'asking', request, context: structuredClone(context) };
       await saveInTick(run);
       const assignment = await requestRunner(step, request);
       if (assignment.kind === 'none') {
