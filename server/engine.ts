@@ -465,11 +465,19 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!failing(run)) return false;
     const reason = run.error ?? 'no reason was saved';
     const point = run.resumePoint;
+    let applyError: string | undefined;
     const { stopped, killError } = await stopRun(run, `run failed: ${reason}`, async () => {
-      if (point) await finishLate(run, point);
+      if (!point) return;
+      try {
+        await finishLate(run, point);
+      } catch (err) {
+        fatal.delete(run);
+        applyError = errorText(err);
+      }
     });
-    if (killError !== undefined) run.resumePoint = null;
-    endRun(run, 'failed', killError ? `${reason} (${killError})` : reason);
+    const why = killError ?? applyError;
+    if (why !== undefined) run.resumePoint = null;
+    endRun(run, 'failed', why !== undefined ? `${reason} (${why})` : reason);
     const marked = stopped > 0 ? `; marked ${stopped} running step(s) failed` : '';
     const kill = killError ? `; ${killError}, their processes may still run` : '';
     console.error(`[engine] run ${run.id}: run failed: ${reason}${marked}${kill}`);

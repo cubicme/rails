@@ -472,7 +472,8 @@ export interface RunService {
    *        same pass does not replace the first.
    *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its
    *        work: it is applied as stage 1 applies it, and the saved point queues what follows it in
-   *        place of a fresh attempt of it.
+   *        place of a fresh attempt of it. When that apply throws, resumePoint is null and the error
+   *        is '<reason> (<apply error>)'; steps 3 and 4 still run, so the run still ends.
    *     3. Mark every record that still runs failed with 'run failed: <reason>' (never exit 137) and
    *        report it to the broker as cancelled; cancel every open request.
    *     4. End: clear pending and joins, status failed. When the session could not be killed,
