@@ -1218,7 +1218,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function failFromError(run: Run, err: unknown): Promise<void> {
     const message = errorText(err);
     try {
-      await failRun(run, message);
+      if (!TERMINAL.has(run.status)) await failRun(run, message);
       await save(run);
     } catch (saveErr) {
       console.error(`[engine] run ${run.id}: could not record failure (${message}):`, saveErr);
