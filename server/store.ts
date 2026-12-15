@@ -33,7 +33,7 @@ function assertSafeId(id: unknown): asserts id is string {
   if (!isSafeId(id)) throw new Error(`Invalid id: ${JSON.stringify(id)}`);
 }
 
-async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -52,7 +52,7 @@ async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
 }
 
 /** Parsed JSON, or undefined when the file does not exist. Throws on unreadable or invalid JSON. */
-async function readJson<T>(file: string): Promise<T | undefined> {
+export async function readJson<T>(file: string): Promise<T | undefined> {
   let raw: string;
   try {
     raw = await readFile(file, 'utf8');
