@@ -51,7 +51,7 @@ import {
   continuesOf,
   pinStep,
   promptContinuation,
-  runnerProblems,
+  checkAssignedRunner,
   runnerRequest,
   type Continuation,
 } from './continuation';
@@ -177,11 +177,6 @@ function running(run: Run): StepRecord[] {
 function withModelOf(step: Step, from: Pick<Step, 'model' | 'effort'>): Step {
   const { effort: _effort, ...rest } = step;
   return { ...rest, model: from.model, ...(from.effort !== undefined ? { effort: from.effort } : {}) };
-}
-
-function fitsIgnoringBlocked(request: RunnerRequest, runner: Runner, catalog: Catalog): boolean {
-  const { blocked: _blocked, ...unblocked } = request;
-  return runnerProblems(unblocked, runner, catalog).length === 0;
 }
 
 function asRequested(step: Step, request: RunnerRequest): Step {
@@ -1072,11 +1067,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
         return;
       }
-      const problems = runnerProblems(request, assignment.runner, catalog);
+      const { problems, blockedOnly } = await checkAssignedRunner(request, assignment.runner, catalog, broker);
       if (problems.length > 0) {
         sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
         const misfit = `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`;
-        if (fitsIgnoringBlocked(request, assignment.runner, catalog)) {
+        if (blockedOnly) {
           entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(context) };
           await failRun(run, misfit, { point: pointOf(run, []) });
         } else await failRun(run, misfit);
