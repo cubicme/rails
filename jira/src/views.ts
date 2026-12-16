@@ -75,7 +75,8 @@ function parseScope(v: unknown): Scope | undefined {
 const RELATIONSHIPS: readonly Relationship[] = ['creator', 'assignee', 'unassigned'];
 const SORTS: readonly SortField[] = ['created', 'updated'];
 
-function parseQuery(v: unknown): IssueQuery | undefined {
+/** The query of a view or of an `issues` request: the same decoder, so a request can never ask what a view cannot hold. */
+export function parseIssueQuery(v: unknown): IssueQuery | undefined {
   if (!isRec(v) || !onlyFields(v, ['scope', 'relationship', 'sort', 'hideFinished'])) return undefined;
   const scope = parseScope(v.scope);
   if (!scope) return undefined;
@@ -97,7 +98,7 @@ function parseName(v: unknown): string | undefined {
 export function parseViewInput(v: unknown): ViewInput | undefined {
   if (!isRec(v) || !onlyFields(v, ['name', 'query'])) return undefined;
   const name = parseName(v.name);
-  const query = parseQuery(v.query);
+  const query = parseIssueQuery(v.query);
   return name !== undefined && query ? { name, query } : undefined;
 }
 

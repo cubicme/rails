@@ -30,7 +30,7 @@ export interface ViewStore {
 }
 
 /** The account tag is a 22-character base64url digest (twg.ts). It is used in a file name, so nothing else is accepted. */
-const TAG = /^[A-Za-z0-9_-]{22}$/;
+export const TAG = /^[A-Za-z0-9_-]{22}$/;
 
 const freshDefaults = (): ViewsFile => {
   const views: View[] = DEFAULT_VIEWS.map((v) => ({ id: randomUUID(), name: v.name, query: structuredClone(v.query) }));
