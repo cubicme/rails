@@ -26,8 +26,11 @@ export type EndingSoFar = Omit<Ending, 'stopped'> & { stopped: boolean | 'unreso
 export type Observation =
   /** Nothing has claimed it. A launch that was sent can still arrive. */
   | { kind: 'unclaimed' }
-  /** Something of the attempt is running. `orphaned`: its supervisor is gone, so no further result will be recorded. */
-  | { kind: 'alive'; claimedAt: string; orphaned: boolean; pane?: string; ended?: EndingSoFar; reason?: string }
+  /**
+   * Something of the attempt is running. `orphaned`: its supervisor is gone, so no further result will be recorded.
+   * `pane`: the terminal pane that its supervisor was started in, and the supervisor's PID.
+   */
+  | { kind: 'alive'; claimedAt: string; orphaned: boolean; pane?: { id: string; pid: number }; ended?: EndingSoFar; reason?: string }
   | ({ kind: 'completed'; claimedAt: string } & Ending)
   /**
    * The main command ended without a result. `released` does not prove that every process it started

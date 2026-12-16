@@ -223,7 +223,7 @@ test('a healthy attempt is looked at every time and never saved for it', () => {
   const a = STATES.running();
   for (let s = 3; s < 100; s++) {
     assert.deepEqual(kinds(a, s), ['observe']);
-    assert.equal(look(a, { ...seen.alive, pane: '%1' }, s).attempt, a);
+    assert.equal(look(a, { ...seen.alive, pane: { id: '%1', pid: 12 } }, s).attempt, a);
   }
 });
 

@@ -8,6 +8,7 @@ import { mkdir, open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Ending, EndingSoFar, Observation } from '../../shared/attempt';
+import type { AttemptRef } from '../interfaces';
 import {
   closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, tick, writeWhole,
   type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
@@ -15,12 +16,6 @@ import {
 import * as macProcesses from './processes.mjs';
 import { isBootSession, signal, workOf, type Process } from './processes.mjs';
 import { lookForWork, signalTarget } from './remaining.mjs';
-
-export interface AttemptRef {
-  /** The WF_STEP_DIR of the step's processes, spelled the same way. */
-  stepDir: string;
-  attemptId: string;
-}
 
 export interface AttemptFiles {
   /** Writes the script the supervisor will run. Call it before the first launch. Returns the attempt's directory. */
@@ -290,7 +285,7 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         const note = orphaned ? undefined : await readRecord<Note>(dir, FILES.supervisorLock, ref.attemptId, isNote).catch(() => undefined); // it can be half written
         const reason = note?.why ?? signs.reason ?? (ended && 'something that this step started still runs');
         return {
-          kind: 'alive', claimedAt: claim.at, orphaned, ...(claim.pane === undefined ? {} : { pane: claim.pane }), ...(ended ? { ended } : {}), ...(reason ? { reason } : {}),
+          kind: 'alive', claimedAt: claim.at, orphaned, ...(claim.pane === undefined ? {} : { pane: { id: claim.pane, pid: claim.pid } }), ...(ended ? { ended } : {}), ...(reason ? { reason } : {}),
         };
       }
       if (signs.kind === 'unsure') return unknown(signs.reason, claim, ended);

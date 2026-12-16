@@ -14,7 +14,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Observation } from '../../shared/attempt';
 import { HAND_OVER } from '../fsm';
-import { attemptDir, createAttemptFiles, type AttemptRef, type ProcessLookups } from './attemptFiles';
+import type { AttemptRef } from '../interfaces';
+import { attemptDir, createAttemptFiles, type ProcessLookups } from './attemptFiles';
 import * as macProcesses from './processes.mjs';
 
 const SUPERVISOR = fileURLToPath(new URL('../../bin/attempt-supervisor.mjs', import.meta.url));
@@ -157,7 +158,7 @@ test('a healthy attempt: unclaimed, alive, then its real exit', async () => {
   await a.started();
   const running = await files.observe(a);
   assertTimes(running, from);
-  assert.deepEqual(facts(running), { kind: 'alive', orphaned: false, pane: '%12' });
+  assert.deepEqual(facts(running), { kind: 'alive', orphaned: false, pane: { id: '%12', pid: p.pid } });
   a.finish();
   assert.equal(await p.done, 7);
   const ended = await files.observe(a);
@@ -1790,7 +1791,7 @@ test('inside a real terminal: the command owns it, a closed window is a real end
   const env = { ...process.env, TMUX: undefined, TMUX_PANE: undefined };
   let patience = 10_000;
   const tmux = (...args: string[]) => spawnSync('tmux', ['-f', '/dev/null', '-S', path.join(home, 's'), ...args], { encoding: 'utf8', timeout: patience, killSignal: 'SIGKILL', env });
-  const open = (a: Attempt) => tmux('-N', 'new-window', '-d', '-P', '-F', '#{window_id} #{pane_id}', '-t', 'run:', process.execPath, SUPERVISOR, a.dir, a.attemptId);
+  const open = (a: Attempt) => tmux('-N', 'new-window', '-d', '-P', '-F', '#{window_id} #{pane_id} #{pane_pid}', '-t', 'run:', process.execPath, SUPERVISOR, a.dir, a.attemptId);
   let server = 0;
   try {
     tmux('new-session', '-d', '-s', 'run', '/bin/cat', ';', 'set-option', '-g', 'remain-on-exit', 'on');
@@ -1798,12 +1799,12 @@ test('inside a real terminal: the command owns it, a closed window is a real end
     assert.ok(server > 1);
 
     const typed = await attempt('tty -s || exit 99; ps -o pgid=,tpgid= -p $$ > "$D/fg"; echo $$ >> "$D/starts"; read -r line; [ "$line" = typed ] && exit 3; exit 98');
-    const [, pane] = open(typed).stdout.trim().split(' ');
+    const [, pane, pid] = open(typed).stdout.trim().split(' ');
     await typed.started();
     const [group, foreground] = readFileSync(typed.at('fg'), 'utf8').trim().split(/\s+/);
     assert.equal(group, foreground, 'it can read the terminal and receives Ctrl-C');
     const running = await files.observe(typed);
-    assert.deepEqual(facts(running), { kind: 'alive', orphaned: false, pane });
+    assert.deepEqual(facts(running), { kind: 'alive', orphaned: false, pane: { id: pane, pid: Number(pid) } });
     tmux('send-keys', '-t', pane, 'typed', 'Enter');
     await until(() => hasResult(typed), 'the typed line');
     assert.deepEqual(facts(await settled(typed)), { kind: 'completed', code: 3, stopped: false });

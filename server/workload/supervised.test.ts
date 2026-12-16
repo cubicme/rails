@@ -1,0 +1,208 @@
+// The workload port with the real supervisor in real, private tmux servers. Whether work runs is asked of the work
+// itself (the PIDs it wrote and signal 0), never of the code under test.
+
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Observation } from '../../shared/attempt';
+import type { AttemptRef, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
+import { until, workloadContract, type WorkloadStage } from '../testing/contracts';
+import { linesOf, privateTmux, type PrivateTmux } from '../testing/privateTmux';
+import { attemptDir } from './attemptFiles';
+import { createSupervisedWorkload } from './supervised';
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(ref: AttemptRef): number; make(command: string, env?: WorkloadSpec['env']): Promise<AttemptRef> }
+
+async function realStage(): Promise<RealStage> {
+  const tmux = await privateTmux();
+  let n = 0;
+  const workload: WorkloadPort = createSupervisedWorkload({ host: { open: (plan) => tmux.host.open(plan) } });
+  const fresh = () => { const stepDir = path.join(tmux.dir, 'steps', String(n++)); mkdirSync(stepDir, { recursive: true }); return { stepDir, attemptId: 'a1' }; };
+  const pids = (ref: AttemptRef) => linesOf(path.join(ref.stepDir, 'starts')).map(Number);
+  const stage: RealStage = {
+    tmux, workload, pids,
+    writers: (ref) => pids(ref).filter(alive).length,
+    plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
+    async make(command, env) {
+      const ref = fresh();
+      await workload.prepare(ref, { cwd: ref.stepDir, command, env: { WF_STEP_DIR: ref.stepDir, ...env } });
+      return ref;
+    },
+    // Ends by itself after a minute, even if this test is killed.
+    attempt: () => stage.make('echo $$ >> starts; for ((n = 0; n < 1200; n++)); do [ -e end ] && exit "$(cat end)"; sleep .05; done; exit 98'),
+    unprepared: fresh,
+    async finish(ref, code) { writeFileSync(path.join(ref.stepDir, 'end.new'), String(code)); renameSync(path.join(ref.stepDir, 'end.new'), path.join(ref.stepDir, 'end')); },
+    starts: (ref) => pids(ref).length,
+    freeze: () => tmux.freeze(),
+    thaw: () => tmux.thaw(),
+    close: () => tmux.close(),
+  };
+  return stage;
+}
+
+/** A server must exist before it can be frozen. */
+workloadContract('supervised', async () => { const s = await realStage(); await s.tmux.show('r', 'first'); return s; });
+
+const inTerminal = (what: string, run: (s: RealStage) => Promise<void>) => void test(what, { timeout: 60_000 }, async (t) => {
+  const s = await realStage();
+  t.after(() => s.close()); // also when it timed out
+  await run(s);
+});
+async function settled(s: RealStage, ref: AttemptRef): Promise<Observation> {
+  let found!: Observation;
+  await until(async () => (found = await s.workload.observe(ref)).kind !== 'alive', 'the attempt to end');
+  return found;
+}
+async function paneOf(s: RealStage, ref: AttemptRef) {
+  let found!: Observation;
+  await until(async () => (found = await s.workload.observe(ref)).kind === 'alive', 'the attempt to start');
+  assert.ok(found.kind === 'alive' && found.pane, JSON.stringify(found));
+  return found.pane;
+}
+async function located(s: RealStage, ref: AttemptRef): Promise<TerminalWindow> {
+  const found = await s.tmux.host.locate(s.tmux.socket, await paneOf(s, ref));
+  assert.ok(found.kind === 'found', JSON.stringify(found));
+  return found.window;
+}
+
+inTerminal('without its terminal an attempt is seen, not launched again, and stopped (S1-F2)', async (s) => {
+  const ref = await s.attempt();
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
+  await until(() => s.writers(ref) === 1, 'the writer');
+  renameSync(s.tmux.socketPath, `${s.tmux.socketPath}.moved`);
+  assert.equal((await s.workload.observe(ref)).kind, 'alive');
+  for (let n = 0; n < 3; n++) await s.workload.launch(ref, s.plan);
+  await sleep(500);
+  assert.equal(s.starts(ref), 1);
+  assert.equal(s.writers(ref), 1);
+  assert.equal(existsSync(s.tmux.socketPath), false, 'and no server was started for it');
+  await s.workload.stop(ref);
+  const over = await settled(s, ref);
+  assert.ok(over.kind === 'completed' && over.stopped, JSON.stringify(over));
+  assert.equal(s.writers(ref), 0);
+});
+
+inTerminal('the command gets its directory and environment, and owns the terminal. Its exit code is the attempt\'s', async (s) => {
+  const ref = await s.make('tty -s || exit 99; printf "%s|%s" "$PWD" "$TEXT" > seen; read -r line; [ "$line" = /exit ] && exit 5', { TEXT: `it's $HOME "x"` });
+  const launched = await s.workload.launch(ref, s.plan);
+  await until(() => existsSync(path.join(ref.stepDir, 'seen')), 'the command');
+  assert.equal(readFileSync(path.join(ref.stepDir, 'seen'), 'utf8'), `${ref.stepDir}|it's $HOME "x"`);
+  const window = await located(s, ref);
+  assert.ok(launched.kind === 'sent');
+  assert.deepEqual(launched.terminal, { server: window.server, session: window.session });
+  assert.deepEqual(await s.tmux.host.sendExit(window), { kind: 'sent' });
+  const over = await settled(s, ref);
+  assert.ok(over.kind === 'completed' && over.code === 5 && !over.stopped, JSON.stringify(over));
+});
+
+inTerminal('a tmux that cannot be run refuses the launch and leaves the attempt unclaimed', async (s) => {
+  const ref = await s.attempt();
+  const broken = createSupervisedWorkload({ host: s.tmux.another({ tmux: { bin: '/no/such/tmux' } }) });
+  assert.equal((await broken.launch(ref, s.plan)).kind, 'refused');
+  assert.deepEqual(await s.workload.observe(ref), { kind: 'unclaimed' });
+});
+
+inTerminal('a launch does not write the attempt\'s files again once they are gone', async (s) => {
+  const ref = await s.attempt();
+  rmSync(attemptDir(ref), { recursive: true });
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'unknown');
+  assert.equal(existsSync(attemptDir(ref)), false);
+});
+
+inTerminal('a stop that cannot be asked for says so, and the forced one still works', async (s) => {
+  const ref = await s.attempt();
+  await s.workload.launch(ref, s.plan);
+  await until(() => s.writers(ref) === 1, 'the writer');
+  chmodSync(attemptDir(ref), 0o500);
+  try {
+    const found = await s.workload.stop(ref);
+    assert.ok(found.kind === 'alive' && /could not ask this step to stop/.test(found.reason ?? ''), JSON.stringify(found));
+    const over = await s.workload.forceStop(ref);
+    assert.ok(over.kind === 'completed' && over.code === 137 && over.stopped, JSON.stringify(over));
+  } finally { chmodSync(attemptDir(ref), 0o700); }
+  assert.equal(s.writers(ref), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Closing an interactive agent (C1): the turn is over, the process waits for `/exit` on its terminal.
+// ---------------------------------------------------------------------------
+
+/** Waits for /exit, as an interactive agent does after its turn. Everything else that it reads is noted. */
+const AGENT = 'echo $$ >> starts; for ((n = 0; n < 60; n++)); do if read -r -t 1 line; then [ "$line" = /exit ] && exit 0; echo "$line" >> other; fi; done; exit 9';
+async function agent(s: RealStage): Promise<AttemptRef> {
+  const ref = await s.make(AGENT);
+  await s.workload.launch(ref, s.plan);
+  await until(() => s.writers(ref) === 1, 'the agent');
+  return ref;
+}
+
+inTerminal('an agent whose terminal was lost is closed after the repair, with its own exit', async (s) => {
+  const ref = await agent(s);
+  const window = await located(s, ref);
+  await s.tmux.lose();
+  assert.equal((await s.tmux.host.sendExit(window)).kind, 'not-sent');
+  assert.equal((await s.workload.observe(ref)).kind, 'alive');
+  assert.deepEqual(await s.tmux.another().repair(window.server), { kind: 'connected' });
+  assert.deepEqual(await s.tmux.host.sendExit(window), { kind: 'sent' });
+  const over = await settled(s, ref);
+  assert.ok(over.kind === 'completed' && over.code === 0 && !over.stopped, JSON.stringify(over));
+});
+
+inTerminal('keys that were sent to a frozen terminal reach this agent or nobody', async (s) => {
+  const ref = await agent(s), neighbour = await agent(s);
+  const window = await located(s, ref);
+  await s.freeze();
+  assert.equal((await s.tmux.host.sendExit(window)).kind, 'unknown');
+  await s.thaw();
+  await sleep(500);
+  if ((await s.workload.observe(ref)).kind === 'alive') await s.tmux.host.sendExit(window);
+  const over = await settled(s, ref);
+  assert.ok(over.kind === 'completed' && over.code === 0, JSON.stringify(over));
+  assert.equal((await s.tmux.host.sendExit(window)).kind, 'not-sent', 'its process has ended');
+  assert.equal(s.writers(neighbour), 1);
+  assert.deepEqual(linesOf(path.join(neighbour.stepDir, 'other')), []);
+});
+
+inTerminal('a replacement with the same ids gets no keys, and the agent stays open', async (s) => {
+  const ref = await agent(s);
+  const pane = await paneOf(s, ref), window = await located(s, ref);
+  await s.tmux.replace();
+  assert.equal((await s.tmux.host.sendExit(window)).kind, 'not-sent');
+  assert.deepEqual(await s.tmux.host.locate(s.tmux.socket, pane), { kind: 'missing' });
+  await sleep(500);
+  assert.deepEqual(await s.tmux.strayKeys(), []);
+  assert.equal((await s.workload.observe(ref)).kind, 'alive');
+  assert.equal(s.writers(ref), 1);
+  await s.workload.stop(ref);
+  assert.equal((await settled(s, ref)).kind, 'completed', 'it can still be stopped');
+});
+
+inTerminal('of two windows for one launch only the one that runs the agent is located, also when no launch was answered', async (s) => {
+  const ref = await s.make(AGENT);
+  // Both were sent before either could claim the attempt.
+  let opened = 0;
+  const unanswered = createSupervisedWorkload({ host: { open: async (plan) => {
+    const argv = ['/bin/bash', '-c', 'while [ ! -e "$0" ]; do sleep .02; done; exec "$@"', path.join(ref.stepDir, 'go'), ...plan.argv];
+    const { kind } = await s.tmux.host.open({ ...plan, argv });
+    if (kind === 'opened') opened++;
+    return { kind: 'unknown', why: 'no answer' };
+  } } });
+  for (let n = 0; n < 2; n++) assert.deepEqual(await unanswered.launch(ref, s.plan), { kind: 'unknown', why: 'no answer' });
+  assert.equal(opened, 2);
+  writeFileSync(path.join(ref.stepDir, 'go'), '');
+  await until(() => s.writers(ref) === 1, 'the agent');
+  const window = await located(s, ref);
+  const labelled = s.tmux.tmux('list-panes', '-s', '-t', window.session, '-F', '#{window_name} #{window_id} #{pane_id} #{pane_pid}').split('\n').filter((l) => l.startsWith('0-x ')).map((l) => l.split(' '));
+  assert.equal(labelled.length, 2);
+  const [, twinWindow, twinPane] = labelled.find(([, , pane]) => pane !== window.pane)!;
+  assert.equal((await s.tmux.host.sendExit({ ...window, window: twinWindow, pane: twinPane })).kind, 'not-sent');
+  assert.equal(s.writers(ref), 1);
+  assert.deepEqual(await s.tmux.host.sendExit(window), { kind: 'sent' });
+  const over = await settled(s, ref);
+  assert.ok(over.kind === 'completed' && over.code === 0, JSON.stringify(over));
+  assert.equal(s.starts(ref), 1);
+});

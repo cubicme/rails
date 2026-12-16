@@ -10,8 +10,10 @@
 //
 // Store, BrokerClient, HarnessAdapters, ScriptRunner, Executor and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
+// WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { LaunchAnswer, Observation } from '../shared/attempt';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
   AgentFailure,
@@ -122,6 +124,121 @@ export interface Executor {
   killSession(runId: string): Promise<void>;
   /** e.g. `tmux attach -t wf-abc123` */
   attachCommand(runId: string): string;
+}
+
+// ---------------------------------------------------------------------------
+// WorkloadPort: runs the work of an attempt, looks at it and stops it. It returns facts, and
+// server/domain/attempt.ts decides what they mean. It knows that work is started in a terminal, but never
+// asks the terminal whether the work runs. Nothing uses it yet: Executor still runs every step.
+// ---------------------------------------------------------------------------
+
+export interface AttemptRef {
+  /** The WF_STEP_DIR of the step's processes, spelled the same way. */
+  stepDir: string;
+  attemptId: string;
+}
+
+export interface WorkloadSpec {
+  cwd: string;
+  /** Bash command line from HarnessAdapter.command or ScriptRunner.command. Its exit code is the attempt's. */
+  command: string;
+  /** Exported before the command. */
+  env?: Record<string, string>;
+}
+
+/** Where to show the attempt. */
+export interface TerminalPlan {
+  /** The name of the terminal server's socket, as saved on the run. */
+  socket: string;
+  runId: string;
+  label: string;
+  cwd: string;
+}
+
+export interface WorkloadPort {
+  /** Writes what the attempt needs. Once, before the first launch: an attempt whose files are gone must not be made anew. */
+  prepare(ref: AttemptRef, spec: WorkloadSpec): Promise<void>;
+  /**
+   * Has the attempt's supervisor started in a terminal. May be repeated: the work runs at most once, and not at all
+   * after a withdrawal. An attempt that was already claimed or withdrawn is `sent` without another window.
+   * `terminal`: the session it was sent to, if that is known.
+   */
+  launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer & { terminal?: TerminalSession }>;
+  /** Changes nothing. Works without any terminal. */
+  observe(ref: AttemptRef): Promise<Observation>;
+  /** Makes sure that an unclaimed attempt never starts. A claim that came first stands. Repeat it on `unknown`. */
+  revoke(ref: AttemptRef, why: string): Promise<Observation>;
+  /** Asks the supervisor to stop the work, and looks. Repeating it changes nothing. */
+  stop(ref: AttemptRef): Promise<Observation>;
+  /** Kills what provably belongs to the attempt, for when its supervisor is gone or does not act. Takes some seconds at most. */
+  forceStop(ref: AttemptRef): Promise<Observation>;
+}
+
+// ---------------------------------------------------------------------------
+// TerminalHost: the terminals in which attempts are shown. It says what can be reached and never whether
+// work runs. Every server it talks to is named by an identity that no other server can have, and a
+// command for one server is never carried out by another: the server itself checks, in the same step.
+// Every method settles within the host's timeout, or soon after. What timed out can still take effect later, on that server only.
+// ---------------------------------------------------------------------------
+
+export interface TerminalServer {
+  /** Absolute path of its socket. Another server can come to listen there. */
+  path: string;
+  /** The boot session it belongs to. */
+  boot: string;
+  pid: number;
+  /** Seconds since 1970, as the server says itself. */
+  startedAt: number;
+}
+/** One run's session. `session` is an id of that server, so it stays the same when the session is renamed. */
+export interface TerminalSession { server: TerminalServer; session: string }
+/** `panePid`: the process that the pane was opened for. */
+export interface TerminalWindow extends TerminalSession { window: string; pane: string; panePid: number }
+
+export type TerminalAccess =
+  | { kind: 'connected' }
+  /** The server runs, or may run, but cannot be reached. `repairable`: repair() may help. */
+  | { kind: 'disconnected'; why: string; repairable: boolean }
+  /** Another server listens at its path. Final: that one must not be touched, and the old one cannot come back. */
+  | { kind: 'replaced'; why: string }
+  /** Its process is gone. Final. */
+  | { kind: 'ended'; why: string };
+
+export type RenameAnswer =
+  | { kind: 'applied' }
+  /** A later name is already shown. */
+  | { kind: 'superseded' }
+  /** The session does not exist any more. */
+  | { kind: 'gone' }
+  /** Not applied now. The name can still appear, unless a later one does first. */
+  | { kind: 'failed'; why: string };
+
+export interface TerminalHost {
+  /**
+   * Opens a window in the run's session and runs `argv` in it, without a shell. Starts the server and makes the session if
+   * they are missing. Never starts a server while the one last seen on this socket still runs: it tries to
+   * repair that one, and answers `unknown` when it cannot. The window stays after its process ended.
+   */
+  open(plan: TerminalPlan & { argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | Exclude<LaunchAnswer, { kind: 'sent' }>>;
+  /** The run's session on the server that listens on this socket, also after a rename. Starts nothing. */
+  find(socket: string, runId: string): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  /**
+   * The window whose pane an attempt's supervisor reported. `pid` is the supervisor's and must be alive: then no
+   * other server can have a pane with it, so this proves where the attempt is shown, also when the launch was never answered.
+   */
+  locate(socket: string, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  probe(server: TerminalServer): Promise<TerminalAccess>;
+  /** Makes a server whose socket file is gone listen again. Does nothing unless probe() says `repairable`. Returns the access after that. */
+  repair(server: TerminalServer): Promise<TerminalAccess>;
+  /** `revision` grows with every new name of this run. An older one that arrives late changes nothing. */
+  rename(terminal: TerminalSession, name: { text: string; revision: number }): Promise<RenameAnswer>;
+  /** For the user's shell. Names the server by its path and the session by its id. Give it out only for a connected server. */
+  attachCommand(terminal: TerminalSession): string;
+  /**
+   * Types `/exit` and Enter into this pane, if it still is the same pane with the same live process. It decides nothing:
+   * that a turn is over and may be closed is for the caller to know. `unknown`: the keys may still arrive there.
+   */
+  sendExit(window: TerminalWindow): Promise<{ kind: 'sent' } | { kind: 'not-sent'; why: string } | { kind: 'unknown'; why: string }>;
 }
 
 // ---------------------------------------------------------------------------

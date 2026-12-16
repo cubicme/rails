@@ -7,15 +7,15 @@ import { after, describe, test } from 'node:test';
 import {
   buildRunScript,
   createExecutor,
-  escapeDoubleQuoted,
   parseExitFile,
   sessionName,
-  shellSingleQuote,
   tmuxLiteral,
   tmuxStartDir,
   windowName,
   writeRunScript,
 } from './executor';
+import { singleQuote as shellSingleQuote } from './harness/shell';
+import { escapeDoubleQuoted } from './workload/script';
 
 const roots: string[] = [];
 after(async () => {

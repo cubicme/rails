@@ -11,6 +11,7 @@ import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Executor, RunStepOptions } from './interfaces';
 import { stepLabel } from './names';
+import { commandScript, escapeDoubleQuoted } from './workload/script';
 
 export interface ExecutorOptions {
   /** tmux binary. Defaults to `tmux` on PATH. */
@@ -21,7 +22,6 @@ export interface ExecutorOptions {
   timeoutMs?: number;
 }
 
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /**
  * Run ids become part of tmux targets (`=wf-<runId>:`) and of the attach command the user
  * copies into a shell, so they must not carry tmux or shell syntax (`:`, `.`, `=`, spaces,
@@ -61,37 +61,9 @@ export function tmuxStartDir(dir: string): string {
   return tmuxLiteral(dir.replace(/#/g, '##'));
 }
 
-/** Wraps a value in single quotes for bash; embedded single quotes become '\''. */
-export function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * Escapes a value for use inside bash double quotes. Only \ " $ and ` are special
- * there (history expansion is off in scripts), so a path like `/tmp/$(x)` stays literal.
- */
-export function escapeDoubleQuoted(value: string): string {
-  return value.replace(/[\\"$`]/g, (c) => `\\${c}`);
-}
-
-/**
- * Builds run.sh, line by line:
- *   #!/bin/bash
- *   set -o pipefail
- *   cd "<cwd>"
- *   export KEY='value'          (one line per env entry; value single-quote escaped)
- *   <command>
- *   echo $? > "<stepDir>/exit"
- */
+/** run.sh: the step's command, then its exit code in `<stepDir>/exit`. */
 export function buildRunScript(opts: Pick<RunStepOptions, 'cwd' | 'command' | 'env' | 'stepDir'>): string {
-  const lines = ['#!/bin/bash', 'set -o pipefail', `cd "${escapeDoubleQuoted(opts.cwd)}"`];
-  for (const [key, value] of Object.entries(opts.env ?? {})) {
-    if (!ENV_NAME.test(key)) throw new Error(`invalid environment variable name: ${JSON.stringify(key)}`);
-    lines.push(`export ${key}=${shellSingleQuote(String(value))}`);
-  }
-  lines.push(opts.command);
-  lines.push(`echo $? > "${escapeDoubleQuoted(path.join(opts.stepDir, 'exit'))}"`);
-  return lines.join('\n') + '\n';
+  return `${commandScript(opts)}echo $? > "${escapeDoubleQuoted(path.join(opts.stepDir, 'exit'))}"\n`;
 }
 
 /** Writes <stepDir>/run.sh (mode 755) and returns its absolute path. */

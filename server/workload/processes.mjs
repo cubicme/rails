@@ -85,17 +85,28 @@ async function listing(flags) {
 }
 
 /**
- * Whether `process` still runs, in the group in which it was listed. Takes about 3 ms. Its PID alone
- * would not tell: another process can have it by now.
- * @param {Pick<Process, 'pid' | 'pgid' | 'startedAt'>} process
+ * The process that has this PID now, or undefined when none runs. Takes about 3 ms.
+ * @param {number} pid
+ * @returns {Promise<{ pgid: number, startedAt: number, suspended: boolean } | undefined>}
  */
-export async function isUnchanged({ pid, pgid, startedAt }) {
+export async function processWith(pid) {
   const { code, stdout, stderr } = await run('/bin/ps', ['-p', String(pid), '-o', 'pid=,ppid=,pgid=,stat=,lstart=']);
   if (code !== 0 && (stdout || stderr)) throw new Error(`process ${pid} could not be read: ${stderr.trim() || `ps exited ${code}`}`);
   // ps exits 1 and says nothing when there is no such process.
   const row = ROW.exec(stdout.trimEnd());
   if (!row && stdout.trim()) throw new Error(`process ${pid} could not be read: unexpected ps output`);
-  return row !== null && code === 0 && Number(row[1]) === pid && Number(row[3]) === pgid && !row[4].startsWith('Z') && Date.parse(`${row[5]} UTC`) === startedAt;
+  if (!row || code !== 0 || Number(row[1]) !== pid || row[4].startsWith('Z')) return undefined;
+  return { pgid: Number(row[3]), startedAt: Date.parse(`${row[5]} UTC`), suspended: row[4].startsWith('T') };
+}
+
+/**
+ * Whether `process` still runs, in the group in which it was listed. Its PID alone would not tell:
+ * another process can have it by now.
+ * @param {Pick<Process, 'pid' | 'pgid' | 'startedAt'>} process
+ */
+export async function isUnchanged({ pid, pgid, startedAt }) {
+  const now = await processWith(pid);
+  return now !== undefined && now.pgid === pgid && now.startedAt === startedAt;
 }
 
 /** Every process on this machine. Takes about 100 ms. @returns {Promise<Process[]>} */
