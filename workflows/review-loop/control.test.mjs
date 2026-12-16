@@ -14,8 +14,9 @@ function fixture(t) {
   const write = (name, data) => writeFileSync(join(dir, name), typeof data === 'string' ? data : JSON.stringify(data));
   const vars = { phase: 'plan', units: '3', pending_ends: '2,3' };
   for (const name of ['brief', 'unit-1', 'unit-2', 'unit-3']) write(name + '.md', name);
-  function run(action, error) {
-    const env = { PATH: process.env.PATH, WF_ARTIFACTS_DIR: dir, WF_CWD: process.cwd() };
+  function run(action, error, request) {
+    const env = { PATH: process.env.PATH, WF_ARTIFACTS_DIR: dir, WF_CWD: process.cwd(), WF_RUN_ID: 'test-run' };
+    if (request) env.WF_REQUEST_JSON = JSON.stringify(request);
     for (const [key, value] of Object.entries(vars)) env['WF_VAR_' + key.toUpperCase()] = value;
     const result = spawnSync(process.execPath, ['--input-type=module', '-', action],
       { input: script, env, cwd: dir, encoding: 'utf8' });
@@ -26,6 +27,7 @@ function fixture(t) {
       return;
     }
     assert.equal(result.status, 0, result.stderr);
+    if (result.stdout.startsWith('ASK: ')) return JSON.parse(result.stdout.slice(5));
     const [, json, outcome] = result.stdout.match(/^VARS: (.+)\nOUTCOME: (\w+)\n$/);
     const updates = JSON.parse(json);
     for (const value of Object.values(updates)) assert.equal(typeof value, 'string');
@@ -33,6 +35,10 @@ function fixture(t) {
     return outcome;
   }
   return { vars, run, write, dir };
+}
+
+function answered(ask, text = 'Preserve completed work and verify the original result.') {
+  return { ...ask, id: 'request-1', runId: 'test-run', status: 'answered', answer: { text, by: 'user' } };
 }
 
 test('next covers each unit in order, resets the plan check and reaches whole verification', t => {
@@ -117,17 +123,74 @@ test('repeated outcome escalates once even if renamed, final review binds the ne
   assert.equal(run('route'), 'REWORK');
   assert.equal(ledger().issues[0].binding, true);
   vars.lap = '3';
-  run('route', /Binding decision.*duplicate-work.*verdict-3.json/);
+  const ask = run('route');
+  assert.match(ask.title, /duplicate-work/);
+  assert.deepEqual(run('route'), ask);
   assert.equal(ledger().reviews.length, 3);
-  write('verdict-3.json', verdict(fixed));
+  const answer = answered(ask);
+  assert.equal(run('route', undefined, answer), 'REWORK');
+  assert.equal(vars.owner_round, '3');
+  assert.equal(ledger().issues[0].binding, true);
+  assert.equal(run('route', undefined, answer), 'REWORK');
+  assert.equal(ledger().reviews.length, 4);
+  run('route', /different owner decision/, answered(ask, 'Change the scope'));
+  vars.lap = '4';
+  write('verdict-4.json', verdict(open));
+  const again = run('route');
+  assert.notEqual(again.document, ask.document);
+  run('route', /does not match/, answer);
+  assert.equal(run('route', undefined, { ...answered(again), id: 'request-2' }), 'REWORK');
+  vars.lap = '5';
+  write('verdict-5.json', verdict(fixed));
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues.find(i => i.id === risk.id).status, 'risk');
   assert.equal(run('next'), 'MORE');
-  vars.lap = '4';
-  write('verdict-4.json', verdict({ ...risk, status: 'fixed', evidence: 'Cached result' }));
+  vars.lap = '6';
+  write('verdict-6.json', verdict({ ...risk, status: 'fixed', evidence: 'Cached result' }));
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues.find(i => i.id === risk.id).status, 'fixed');
   assert.equal(run('next'), 'DONE');
+});
+
+test('collects binding issues together, validates every item and rejects stale or blank answers', t => {
+  const { vars, write, run, ledger, dir } = review(t);
+  const other = { ...open, id: 'work-still-alive', outcome: 'A worker still writes', directive: 'Wait for the writer' };
+  const items = verdict(open, other);
+  write('verdict-1.json', items);
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '2';
+  write('verdict-2.json', items);
+  assert.equal(run('route'), 'OPINION');
+  vars.opinion_lap = '2';
+  write('opinion-2.md', 'Both fail.');
+  write('verdict-2-final.json', items);
+  assert.equal(run('route'), 'REWORK');
+  const before = ledger();
+  vars.lap = '3';
+  write('verdict-3.json', verdict(open));
+  run('route', /Missing resolution/);
+  write('verdict-3.json', items);
+  const ask = run('route');
+  const document = readFileSync(join(dir, ask.document), 'utf8');
+  for (const item of items.issues) {
+    for (const field of ['id', 'outcome', 'evidence', 'directive']) assert.ok(document.includes(item[field]));
+  }
+  const text = 'Wait for child processes.\nKeep the real exit code.';
+  const reply = answered(ask, text);
+  run('route', /does not match/, answered(ask, '   '));
+  run('route', /does not match/, { ...reply, runId: 'another-run' });
+  write('verdict-3.json', verdict(open, { ...other, evidence: 'different evidence' }));
+  run('route', /does not match/, reply);
+  write('verdict-3.json', verdict(fixed, { ...other, status: 'fixed' }));
+  run('route', /Unexpected owner answer/, reply);
+  assert.deepEqual(ledger(), before);
+  write('verdict-3.json', items);
+  assert.equal(run('route', undefined, reply), 'REWORK');
+  const state = ledger();
+  assert.deepEqual(state.reviews.at(-1).owner.ids, [open.id, other.id]);
+  assert.equal(state.reviews.at(-1).owner.text, text);
+  assert.equal(vars.owner_guidance, text);
+  assert.ok(state.issues.every(issue => issue.status === 'open' && issue.binding));
 });
 
 test('whole-change review can reject a dispute after independent advice and verify again', t => {
@@ -144,6 +207,32 @@ test('whole-change review can reject a dispute after independent advice and veri
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(vars.dispute_ids, '');
   assert.equal(run('next'), 'DONE');
+});
+
+test('an owner answer does not skip a separate opinion or ask twice in the same round', t => {
+  const { vars, run, write, ledger } = review(t);
+  const other = { ...open, id: 'other', outcome: 'An unrelated issue' };
+  write('verdict-1.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '2';
+  write('verdict-2.json', verdict(open, other));
+  assert.equal(run('route'), 'OPINION');
+  vars.opinion_lap = '2';
+  write('opinion-2.md', 'Preserve completion.');
+  write('verdict-2-final.json', verdict(open, other));
+  assert.equal(run('route'), 'REWORK');
+  vars.lap = '3';
+  write('verdict-3.json', verdict(open, other));
+  const ask = run('route');
+  assert.match(ask.title, /duplicate-work/);
+  assert.equal(run('route', undefined, answered(ask)), 'OPINION');
+  assert.equal(vars.dispute_ids, other.id);
+  vars.opinion_lap = '3';
+  write('opinion-3.md', 'Check the unrelated issue.');
+  write('verdict-3-final.json', verdict(open, other));
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(ledger().reviews.filter(r => r.owner).length, 1);
+  assert.ok(ledger().issues.every(issue => issue.binding));
 });
 
 test('required work cannot disappear, become a risk, or pass without a resolution', t => {
@@ -230,12 +319,25 @@ test('a second external rejection escalates at intake, before a builder or verdi
   assert.equal(vars.directive, '');
   vars.lap = '4';
   write('verdict-4.json', verdict(open));
-  run('route', /Binding decision.*duplicate-work/);
-  write('verdict-4.json', verdict(fixed));
+  const ask = run('route');
+  assert.match(ask.title, /duplicate-work/);
+  assert.equal(run('route', undefined, answered(ask)), 'REWORK');
+  vars.lap = '5';
+  write('verdict-5.json', verdict(fixed));
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues[0].externalRejections, 2);
   repair({});
-  run('rework', /Binding decision.*duplicate-work/);
+  const retry = run('rework');
+  assert.match(retry.title, /duplicate-work/);
+  const reply = { ...answered(retry), id: 'request-2' };
+  assert.equal(run('rework', undefined, reply), 'BUILD');
+  assert.equal(run('rework', undefined, reply), 'BUILD');
+  assert.equal(ledger().issues[0].externalRejections, 3);
+  assert.equal(ledger().reviews.at(-1).owner.text, reply.answer.text);
+  assert.equal(vars.directive, 'repair-5.json');
+  vars.lap = '6';
+  write('verdict-6.json', verdict(open));
+  assert.match(run('route').title, /duplicate-work/);
 });
 
 test('a mixed external dispute requires decisions on new issues too and binds only disputed ones', t => {
@@ -256,7 +358,7 @@ test('a mixed external dispute requires decisions on new issues too and binds on
   assert.equal(run('route'), 'ACCEPT');
   assert.deepEqual(ledger().issues.map(i => [i.id, i.decided]), [[open.id, true], [risk.id, false]]);
   repair({ id: 'renamed', outcome: open.outcome });
-  run('rework', /Binding decision.*duplicate-work/);
+  assert.match(run('rework').title, /duplicate-work/);
 });
 
 test('unrelated repairs proceed independently and replays reject changed evidence', t => {

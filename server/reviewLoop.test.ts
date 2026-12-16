@@ -47,6 +47,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
     const put = (file: string, value = 'evidence') => writeFile(join(a, file), value);
     const agents: string[] = [];
     const repair = {id:'lost-work', outcome:'work is lost', evidence:'repro', directive:'keep prior work'};
+    const ownerDecision = 'A workload must wait for the work it starts. Keep recovery conservative after a crash.';
     let consumed = 0;
     let verificationAttempts = 0;
     const implementationLaps: number[] = [];
@@ -56,11 +57,27 @@ for (const mode of ['feature', 'fixes', 'review']) {
       assert.notEqual(run.status, 'failed', run.error);
       if (run.status === 'done') break;
       if (run.status === 'waiting') {
+        assert.equal(run.requests.length, 1);
+        const request = run.requests[0];
+        if (mode === 'fixes') {
+          assert.equal(run.history[request.stepIndex].stepId, 'route');
+          assert.equal(run.history[request.stepIndex].exitCode, 0);
+          assert.equal(request.status, 'open');
+          assert.equal(request.to, 'user');
+          assert.ok(request.document && run.current.artifacts.some(a => a.name === request.document));
+          const decision = await readFile(join(a, request.document), 'utf8');
+          assert.match(decision, /lost-work/);
+          assert.match(decision, /work is lost/);
+          assert.deepEqual(implementationLaps, [1, 2, 3]);
+          await engine.tick();
+          assert.equal(executor.steps.length, consumed);
+          await engine.answer(request.id, { text: ownerDecision });
+          continue;
+        }
         assert.equal(mode, 'feature');
         assert.equal(verificationAttempts, 2);
-        assert.equal(run.requests.length, 1);
         assert.deepEqual(implementationLaps, [1]);
-        await engine.answer(run.requests[0].id, { text:'The fixture is available again.' });
+        await engine.answer(request.id, { text:'The fixture is available again.' });
         continue;
       }
       while (consumed < executor.steps.length) {
@@ -69,6 +86,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
         const key = record.stepId;
         const vars = record.context.vars;
         const lap = Number(vars.lap);
+        if (mode === 'fixes' && lap >= 4) assert.equal(vars.owner_round, '3', key);
         if (record.kind === 'script') {
           const result = spawnSync('bash', ['-o','pipefail','-c',step.command], {
             env: { ...process.env, ...step.env }, cwd: step.cwd, encoding: 'utf8',
@@ -84,6 +102,19 @@ for (const mode of ['feature', 'fixes', 'review']) {
           }
           if (key === 'behaviorSeat') assert.equal(record.runner?.model, 'fable', key);
           if (key === 'designSeat' || key === 'final') assert.equal(record.runner?.model, 'gpt-6-astra', key);
+          if (mode === 'fixes' && lap === 4 && (key === 'implement' || key === 'review')) {
+            const ledger = JSON.parse(await readFile(join(a, 'review-ledger.json'), 'utf8'));
+            const { owner } = ledger.reviews.at(-1);
+            assert.equal(owner.requestId, run.requests[0].id);
+            assert.deepEqual(owner.ids, ['lost-work']);
+            assert.equal(owner.text, ownerDecision);
+            assert.equal(ledger.issues[0].status, 'open');
+            const prompt = JSON.stringify(record.prompt);
+            assert.match(prompt, /review-ledger\.json/);
+            assert.match(prompt, /owner_round/);
+            assert.equal(vars.owner_guidance, ownerDecision);
+            assert.ok(prompt.includes(ownerDecision));
+          }
           let message = 'done';
           switch (key) {
             case 'frame':
@@ -106,8 +137,8 @@ for (const mode of ['feature', 'fixes', 'review']) {
               break;
             case 'review':
             case 'final': {
-              const unresolved = mode === 'fixes' ? lap < 3 : key === 'final';
-              if (mode === 'fixes' && lap === 4) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
+              const unresolved = mode === 'fixes' ? lap < 4 : key === 'final';
+              if (mode === 'fixes' && lap === 5) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
               const issues = mode === 'fixes' || lap > 1 ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
               await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
                 JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues}));
@@ -175,6 +206,12 @@ for (const mode of ['feature', 'fixes', 'review']) {
       assert.equal(saved.requests.length, 1);
     }
     if (mode === 'fixes') {
+      assert.deepEqual(implementationLaps, [1, 2, 3, 4, 5]);
+      assert.equal(saved.requests.length, 1);
+      assert.equal(saved.requests[0].status, 'answered');
+      const continuation = saved.history[saved.requests[0].stepIndex + 1];
+      assert.equal(continuation.stepId, 'route');
+      assert.equal(continuation.report?.outcome, 'REWORK');
       assert.equal(agents.filter(x => x === 'opinion').length, 1);
       assert.equal(agents.filter(x => x === 'designSeat').length, 1);
       assert.ok(agents.indexOf('final') < agents.indexOf('reconcile'));

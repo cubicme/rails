@@ -1,5 +1,6 @@
 // Embedded verbatim in Rails scripts. Invoke with node --input-type=module - next|route|rework.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -67,11 +68,61 @@ function issueKey(current, { id, outcome, evidence }) {
 
 const ledger = dir && resolve(dir, 'review-ledger.json');
 
-function record(state, entry) {
+function publish(path, content) {
+  const tmp = path + '.tmp';
+  writeFileSync(tmp, content, { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+// Rails continues the asking script with the answered request. Until then the ledger
+// stays at the previous decision, so a restart cannot spend the next correction.
+const request = env.WF_REQUEST_JSON && JSON.parse(env.WF_REQUEST_JSON);
+
+function askOwner(entry, issues) {
+  const source = entry.repair ? `repair-${entry.lap - 1}.json` : `verdict-${entry.lap}.json`;
+  const commit = head();
+  const digest = createHash('sha256').update(JSON.stringify([commit, entry, issues])).digest('hex').slice(0, 16);
+  const document = `owner-${entry.lap}-${digest}.md`;
+  const title = issues.length === 1
+    ? `What should the next correction guarantee for ${issues[0].id}?`
+    : `What should the next correction guarantee for these ${issues.length} unresolved findings?`;
+  const details = issues.map(issue => [
+    '## ' + issue.id, issue.outcome, '**Proposed correction**  \n' + issue.directive, '**Evidence**  \n' + issue.evidence,
+  ].join('\n\n'));
+  const body = [
+    `# Review decision for ${commit.slice(0, 8)}`,
+    'These findings remain after a binding review. Describe the behavior you require, any limits on scope, or a different approach. You can refer to a finding by its ID.',
+    'Existing requirements still apply unless you change them. Your reply guides the next correction. The reviewer must verify the result.',
+    ...details, 'See `' + source + '` for the full review.',
+  ].join('\n\n') + '\n';
+  if (!request) {
+    const path = resolve(dir, document);
+    if (!existsSync(path)) publish(path, body);
+    check(read(document) === body, 'Owner decision document changed');
+    return { title, document };
+  }
+  check(request.runId === env.WF_RUN_ID && nonempty(request.id) && request.status === 'answered' &&
+    request.document === document && request.title === title && read(document) === body &&
+    nonempty(request.answer?.text), 'Owner answer does not match the pending review');
+  entry.owner = { ids: issues.map(issue => issue.id), requestId: request.id, document, text: request.answer.text };
+  const [, vars] = entry.result;
+  vars.owner_round = String(entry.lap);
+  vars.owner_guidance = entry.owner.text;
+}
+
+function replayResult(prior) {
+  if (request) check(prior.owner?.requestId === request.id && prior.owner.text === request.answer?.text,
+    'Already recorded a different owner decision');
+  return prior.result;
+}
+
+function record(state, entry, unresolved) {
+  if (unresolved.length) {
+    const ask = askOwner(entry, unresolved);
+    if (ask) return { ask };
+  } else check(!request, 'Unexpected owner answer');
   state.reviews.push(entry);
-  const tmp = ledger + '.tmp';
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
-  renameSync(tmp, ledger);
+  publish(ledger, JSON.stringify(state, null, 2) + '\n');
   return entry.result;
 }
 
@@ -85,32 +136,36 @@ function rework(state, prior, lap) {
   const round = lap + 1;
   if (prior?.repair && prior.lap === round) {
     check(isDeepStrictEqual(prior.repair, repair), 'Already recorded a different repair directive');
-    return prior.result;
+    return replayResult(prior);
   }
   check(prior?.lap === lap && prior.result[0] === 'ACCEPT', 'Repair out of sequence');
   const current = new Map(state.issues.map(issue => [issue.id, issue]));
   const disputes = [];
+  const unresolved = [];
   for (const item of repair.issues) {
     const key = issueKey(current, item);
     check(nonempty(item.directive), `Missing directive for ${key}`);
     const previous = current.get(key);
     check(previous?.lap !== round, `Duplicate repair issue ${key}`);
-    check(!previous?.decided,
-      `Binding decision for ${key} failed external verification again. Resolve with the owner before starting a new run.`);
     const externalRejections = (previous?.externalRejections ?? 0) + 1;
-    if (externalRejections > 1) disputes.push(key);
-    current.set(key, { id: key, lap: round, externalRejections, status: 'open',
-      outcome: item.outcome, evidence: item.evidence, directive: item.directive });
+    const issue = { id: key, lap: round, externalRejections, status: 'open',
+      outcome: item.outcome, evidence: item.evidence, directive: item.directive };
+    if (previous?.decided) {
+      issue.decided = true;
+      issue.binding = true;
+      unresolved.push(issue);
+    } else if (externalRejections > 1) disputes.push(key);
+    current.set(key, issue);
   }
   const vars = { phase, batch_base: head(), directive, dispute_ids: disputes.join(',') };
   const result = disputes.length
     ? ['OPINION', { ...vars, lap: String(round), opinion_lap: '', contested: 'yes' }]
     : ['BUILD', vars];
   state.issues = [...current.values()];
-  return record(state, { lap: round, repair, result });
+  return record(state, { lap: round, repair, result }, unresolved);
 }
 
-function assess(issues, verdict, lap, bindingIds, file, concerns) {
+function assess(issues, verdict, lap, bindingIds, concerns) {
   const current = new Map(issues.map(issue => [issue.id, issue]));
   const required = new Set(issues.filter(issue => issue.status === 'open').map(issue => issue.id));
   for (const id of bindingIds ?? []) required.add(id);
@@ -121,6 +176,7 @@ function assess(issues, verdict, lap, bindingIds, file, concerns) {
   }
   const seen = new Set();
   const disputes = [];
+  const unresolved = [];
   check(Array.isArray(verdict.issues), 'Expected an issues array');
   for (const item of verdict.issues) {
     const { status, directive } = item;
@@ -130,20 +186,21 @@ function assess(issues, verdict, lap, bindingIds, file, concerns) {
     check(!seen.has(key), `Duplicate issue ${key}`);
     seen.add(key);
     check(!required.has(key) || status !== 'risk', `Cannot defer open issue ${key}`);
-    if (status === 'open') {
-      check(nonempty(directive), `Missing directive for ${key}`);
-      check(!prior?.binding, `Binding decision for ${key} still unresolved. Get owner resolution, verify it, then update ${file} with evidence before retrying.`);
-    }
-    // An issue opened at intake in this same round has had no earlier review yet.
-    if (!bindingIds && status === 'open' && prior?.status === 'open' && prior.lap < lap) disputes.push(key);
+    if (status === 'open') check(nonempty(directive), `Missing directive for ${key}`);
     const externalRejections = prior?.externalRejections ?? 0;
     const decided = !!prior?.decided || !!bindingIds?.includes(key);
-    current.set(key, { ...item, id: key, lap, externalRejections, decided, binding: status === 'open' && decided });
+    const issue = { ...item, id: key, lap, externalRejections, decided, binding: status === 'open' && decided };
+    // A final verdict settles this round's disputes. There was no intervening correction.
+    if (!bindingIds && status === 'open' && prior?.status === 'open') {
+      if (prior.binding) unresolved.push(issue);
+      else if (prior.lap < lap) disputes.push(key);
+    }
+    current.set(key, issue);
   }
   for (const id of required) check(seen.has(id), `Missing resolution for ${id}`);
   const open = [...current.values()].some(issue => issue.status === 'open');
   check(verdict.decision === (open ? 'rework' : 'accept'), 'Decision must match open issues');
-  return { issues: [...current.values()], disputes };
+  return { issues: [...current.values()], disputes, unresolved };
 }
 
 function route(action) {
@@ -172,7 +229,7 @@ function route(action) {
   if (replay) {
     check(isDeepStrictEqual(prior.verdict, verdict), `Already recorded a different ${file}`);
     check(isDeepStrictEqual(prior.concerns, concerns), 'Already recorded different implementation concerns');
-    return prior.result;
+    return replayResult(prior);
   }
   const pendingOpinion = prior?.result[0] === 'OPINION';
   const sameRound = pendingOpinion || !!prior?.repair;
@@ -185,13 +242,13 @@ function route(action) {
     'Changing pending_ends requires adjust');
   bounds(pending_ends);
   const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
-  const { issues, disputes } = assess(state.issues, verdict, lap, bindingIds, file, concerns);
+  const { issues, disputes, unresolved } = assess(state.issues, verdict, lap, bindingIds, concerns);
   const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
   const changed = plan_check === 'adjust' || disputes.length > 0;
   const result = [outcome, { ledger, directive: '', dispute_ids: disputes.join(','), plan_check, pending_ends,
     ...(changed && { contested: 'yes' }) }];
   state.issues = issues;
-  return record(state, { lap, final, concerns, verdict, result });
+  return record(state, { lap, final, concerns, verdict, result }, unresolved);
 }
 
 try {
@@ -199,9 +256,14 @@ try {
   check(['plan', 'batches', 'whole'].includes(phase), 'Invalid phase');
   const action = process.argv[2];
   check(['next', 'route', 'rework'].includes(action), 'Expected next, route or rework');
-  const [outcome, vars] = action === 'next' ? next() : route(action);
-  console.log('VARS: ' + JSON.stringify(vars));
-  console.log('OUTCOME: ' + outcome);
+  const result = action === 'next' ? next() : route(action);
+  if (result.ask) {
+    console.log('ASK: ' + JSON.stringify(result.ask));
+  } else {
+    const [outcome, vars] = result;
+    console.log('VARS: ' + JSON.stringify(vars));
+    console.log('OUTCOME: ' + outcome);
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

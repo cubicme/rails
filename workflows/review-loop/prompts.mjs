@@ -102,5 +102,8 @@ export function instructions(key) {
   const evidence = seat && `Inspect diff_base..panel_head in your private checkout. Read goal.md and any prior.md. In fixes mode check interactions with unchanged callers of the feature. Compare the same scenario against the baseline. Use disposable fixtures and leave the checkout clean.
 ${scope}
 Save ${seat}.md in the shared run artifacts with revisions, commands, expected and actual results, counterevidence and residual risks. Preserve runnable probes, patches and logs there under flat filenames prefixed ${seat}-. Your checkout will be removed. Write ${seat}.json last with the exact artifact names, for example {"probes":["${seat}-repro.mjs","${seat}-output.log"]}. Use {"probes":[]} if none. Each listed file must be nonempty. Do not read the other seat's report or change the project.`;
-  return [rules, prompts[key], repair, evidence].filter(Boolean).join('\n\n');
+  const guidance = ['implement', 'review', 'opinion', 'final', 'designSeat', 'behaviorSeat', 'reconcile', 'clean', 'verify', 'report'].includes(key)
+    ? 'If present, owner_guidance is the owner’s reply for owner_round. Read reviews[].owner in review-ledger.json for the affected IDs and earlier decisions. Apply the owner’s clarification over conflicting directives. Keep requirements the owner did not change. The builder explains the correction in the handoff. The reviewer updates affected plans and verifies the agreed behavior with evidence. A reply alone never proves a fix.'
+    : '';
+  return [rules, guidance, prompts[key], repair, evidence].filter(Boolean).join('\n\n');
 }
