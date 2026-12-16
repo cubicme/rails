@@ -107,6 +107,11 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
     const put = (file: string, value = 'evidence') => writeFile(join(a, file), value);
     const agents: string[] = [];
     const repair = {id:'lost-work', outcome:'work is lost', evidence:'repro', directive:'keep prior work'};
+    const ownerQuestion = {
+      kind: 'requirement',
+      question: 'May a workload transfer ownership before it exits?',
+      reason: 'The original requirement does not specify whether a handoff counts as completion.',
+    };
     const ownerDecision = 'A workload must wait for the work it starts. Keep recovery conservative after a crash.';
     let consumed = 0;
     let verificationAttempts = 0;
@@ -124,8 +129,11 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
           assert.equal(run.history[request.stepIndex].exitCode, 0);
           assert.equal(request.status, 'open');
           assert.equal(request.to, 'user');
+          assert.equal(request.title, ownerQuestion.question);
           assert.ok(request.document && run.current.artifacts.some(a => a.name === request.document));
           const decision = await readFile(join(a, request.document), 'utf8');
+          assert.ok(decision.includes(ownerQuestion.question));
+          assert.ok(decision.includes(ownerQuestion.reason));
           assert.match(decision, /lost-work/);
           assert.match(decision, /work is lost/);
           assert.deepEqual(implementationLaps, [1, 2, 3]);
@@ -135,6 +143,7 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
           continue;
         }
         assert.equal(mode, 'feature');
+        assert.equal(run.history[request.stepIndex].stepId, 'inconclusive');
         assert.equal(verificationAttempts, 2);
         assert.deepEqual(implementationLaps, [1]);
         await engine.answer(request.id, { text:'The fixture is available again.' });
@@ -220,9 +229,13 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
               break;
             case 'review':
             case 'final': {
-              const unresolved = mode === 'fixes' ? lap < 4 : key === 'final';
+              // Both cases need more work after a binding verdict. Only the fixes case has a product decision.
+              const unresolved = mode === 'fixes' ? lap < 4 : key === 'final' || lap === 4;
               if (mode === 'fixes' && lap === 5) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
-              const issues = mode === 'fixes' || lap > 1 ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
+              const issues = mode === 'fixes' || lap > 1 ? [{
+                ...repair, status: unresolved ? 'open' : 'fixed',
+                ...(mode === 'fixes' && lap === 3 && {owner_decision:ownerQuestion}),
+              }] : [];
               const callers = mode === 'feature' && !unresolved
                 ? [{id:'C1', disposition:'updated', evidence:'handoff-1.md'}] : [];
               await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
@@ -323,10 +336,11 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
     if (mode === 'feature') {
       assert.deepEqual(writes[0].body, { title: 'Wait for work', description: prBody, source_branch: branch, target_branch: 'trunk' });
       assert.equal(verificationAttempts, 5);
-      assert.deepEqual(implementationLaps, [1, 2, 4]);
-      assert.deepEqual(agents.slice(agents.indexOf('opinion') - 1, agents.indexOf('opinion') + 3),
-        ['verify', 'opinion', 'final', 'implement']);
+      assert.deepEqual(implementationLaps, [1, 2, 4, 5]);
+      assert.deepEqual(agents.slice(agents.indexOf('opinion') - 1, agents.indexOf('opinion') + 6),
+        ['verify', 'opinion', 'final', 'implement', 'review', 'implement', 'review']);
       assert.equal(saved.requests.length, 1);
+      assert.equal(saved.history[saved.requests[0].stepIndex].stepId, 'inconclusive');
     }
     if (mode === 'fixes') {
       assert.match(writes[0].path, /\/merge_requests\/17\/notes$/);

@@ -101,26 +101,34 @@ For risky tests, try a plausible broken implementation to see whether the test d
   on one issue, or a second external rejection even across accepted fixes, triggers an
   independent opinion before further implementation. Matching uses the stable ID or the same
   outcome after normalizing whitespace and case. The independent agent tests the premise
-  shared by the attempts. The reviewer gives the binding decision. A binding fix gets one pass.
-  If the correction still fails review or later verification, the run waits for the owner.
+  shared by the attempts. The reviewer gives the binding decision. If the fix still
+  violates the same contract, the builder corrects it and the reviewer checks again.
+  Two further unsuccessful reviews bring in another independent opinion. External
+  rejections also get a fresh opinion on every second occurrence.
 - A plan adjustment or dispute activates the automatic panel. `interrogate` selects whether
   to run the panel once for contested changes, for every change, or never. Standalone review
   always uses both seats. Cleanup and final integrated verification follow panel repairs.
   The final check requires a clean checkout, the verified commit and the current round's report.
 
-### Answering a disputed review
+### When the review needs an owner decision
 
-Rails groups the unresolved binding findings in one request. Open the attached Markdown
-document in the run or Plannotator Inbox to see each issue, the evidence and the proposed
-correction. Reply in your own words. You can name an issue ID to narrow its scope or
-describe what the implementation must guarantee. Requirements you leave unchanged still apply.
+Review and repair steps can flag an open issue with an explicit `owner_decision`.
+Its `kind` is `requirement`, `scope` or `architecture`. The `question` states the choice
+and `reason` explains why the existing agreement leaves it open. For example, when
+the owner already requires uncertainty to remain unresolved, handling a tie between
+timestamps is an engineering correction. Changing what the system may do while the
+ordering is uncertain would need the owner's decision.
+
+Rails groups only the new questions into a request with the evidence and proposed
+corrections. Open the attached Markdown document in the run or Plannotator Inbox.
+Reply in your own words. Requirements you leave unchanged still apply.
 
 The controller waits before recording the round. It checks the answer against the run,
 review and commit, then saves it with the issue IDs in `review-ledger.json`. The latest
-reply appears directly in subsequent prompts as `owner_guidance`. The builder gets one
-correction and the reviewer checks the result. Other disputes still get their independent
-opinion. If a binding correction fails again, Rails asks again. An answer never marks a
-finding fixed.
+reply appears directly in subsequent prompts as `owner_guidance`. A repeat of the same
+question on the same issue reuses the answer, ignoring differences in whitespace and
+case. Other disputes still get their independent opinion. An answer never marks a finding
+fixed. The builder and reviewer remain responsible for implementing and verifying it.
 
 ## Evidence and blocked checks
 

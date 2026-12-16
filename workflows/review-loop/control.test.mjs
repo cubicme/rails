@@ -81,6 +81,11 @@ const open = {
 };
 const risk = { id: 'slow-start', outcome: 'Startup delay', status: 'risk', evidence: 'One extra read' };
 const fixed = { ...open, status: 'fixed', evidence: 'Restart probe ran A once' };
+function withChoice(item, question = 'May a workload transfer ownership before exiting?') {
+  return { ...item, owner_decision: {
+    kind:'requirement', question, reason:'The existing agreement only describes work that finishes in the original process.',
+  }};
+}
 const verdict = (...issues) => ({
   decision: issues.some(i => i.status === 'open') ? 'rework' : 'accept', plan_check: 'keep', issues
 });
@@ -106,7 +111,7 @@ test('the reviewer must explicitly decide a raised concern and a changed plan ge
   assert.equal(ledger().reviews[0].concerns[0].evidence, open.evidence);
 });
 
-test('repeated outcome escalates once even if renamed, final review binds the next correction', t => {
+test('renaming cannot evade a second opinion and a failed binding fix goes back to engineering', t => {
   const { vars, run, write, ledger } = review(t);
   write('verdict-1.json', verdict(open, risk));
   assert.equal(run('route'), 'REWORK');
@@ -130,23 +135,19 @@ test('repeated outcome escalates once even if renamed, final review binds the ne
   assert.equal(run('route'), 'REWORK');
   assert.equal(ledger().issues[0].binding, true);
   vars.lap = '3';
-  const ask = run('route');
-  assert.match(ask.title, /duplicate-work/);
-  assert.deepEqual(run('route'), ask);
-  assert.equal(ledger().reviews.length, 3);
-  const answer = answered(ask);
-  assert.equal(run('route', undefined, answer), 'REWORK');
-  assert.equal(vars.owner_round, '3');
-  assert.equal(ledger().issues[0].binding, true);
-  assert.equal(run('route', undefined, answer), 'REWORK');
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(ledger().issues[0].openReviews, 1);
   assert.equal(ledger().reviews.length, 4);
-  run('route', /different owner decision/, answered(ask, 'Change the scope'));
   vars.lap = '4';
   write('verdict-4.json', verdict(open));
-  const again = run('route');
-  assert.notEqual(again.document, ask.document);
-  run('route', /does not match/, answer);
-  assert.equal(run('route', undefined, { ...answered(again), id: 'request-2' }), 'REWORK');
+  assert.equal(run('route'), 'OPINION');
+  vars.opinion_lap = '4';
+  write('opinion-4.md', 'The failing case involves delayed acknowledgement.');
+  write('verdict-4-final.json', verdict(open));
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(ledger().reviews.some(r => r.owner), false);
+  assert.equal(ledger().issues[0].openReviews, 0);
   vars.lap = '5';
   write('verdict-5.json', verdict(fixed));
   assert.equal(run('route'), 'ACCEPT');
@@ -157,6 +158,35 @@ test('repeated outcome escalates once even if renamed, final review binds the ne
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues.find(i => i.id === risk.id).status, 'fixed');
   assert.equal(run('next'), 'DONE');
+});
+
+test('a concrete owner choice is asked once even after a retry or a renamed finding', t => {
+  const { vars, run, write, ledger } = review(t);
+  write('verdict-1.json', verdict(withChoice(open)));
+  const ask = run('route');
+  assert.equal(ask.title, withChoice(open).owner_decision.question);
+  assert.deepEqual(run('route'), ask);
+  const answer = answered(ask);
+  assert.equal(run('route', undefined, answer), 'REWORK');
+  assert.equal(vars.owner_round, '1');
+  assert.equal(ledger().issues[0].status, 'open');
+  assert.equal(run('route', undefined, answer), 'REWORK');
+  assert.equal(ledger().reviews.length, 1);
+  run('route', /different owner decision/, answered(ask, 'Change the scope'));
+  vars.lap = '2';
+  write('verdict-2.json', verdict(withChoice({...open, id:'renamed'}, '  MAY a workload  transfer ownership before exiting? ')));
+  assert.equal(run('route'), 'REWORK');
+  assert.equal(vars.owner_guidance, answer.answer.text);
+  assert.equal(ledger().reviews.filter(r => r.owner).length, 1);
+  vars.lap = '3';
+  write('verdict-3.json', verdict(withChoice(open, 'May the new owner be outside this run?')));
+  const again = run('route');
+  assert.notEqual(again.document, ask.document);
+  run('route', /does not match/, answer);
+  assert.equal(run('route', undefined, { ...answered(again), id: 'request-2' }), 'REWORK');
+  vars.lap = '4';
+  write('verdict-4.json', verdict(fixed));
+  assert.equal(run('route'), 'ACCEPT');
 });
 
 test('collects binding issues together, validates every item and rejects stale or blank answers', t => {
@@ -176,7 +206,8 @@ test('collects binding issues together, validates every item and rejects stale o
   vars.lap = '3';
   write('verdict-3.json', verdict(open));
   run('route', /Missing resolution/);
-  write('verdict-3.json', items);
+  const choices = verdict(withChoice(open), withChoice(other, 'Can a background writer keep running?'));
+  write('verdict-3.json', choices);
   const ask = run('route');
   const document = readFileSync(join(dir, ask.document), 'utf8');
   for (const item of items.issues) {
@@ -186,12 +217,12 @@ test('collects binding issues together, validates every item and rejects stale o
   const reply = answered(ask, text);
   run('route', /does not match/, answered(ask, '   '));
   run('route', /does not match/, { ...reply, runId: 'another-run' });
-  write('verdict-3.json', verdict(open, { ...other, evidence: 'different evidence' }));
+  write('verdict-3.json', verdict(choices.issues[0], { ...choices.issues[1], evidence: 'different evidence' }));
   run('route', /does not match/, reply);
   write('verdict-3.json', verdict(fixed, { ...other, status: 'fixed' }));
   run('route', /Unexpected owner answer/, reply);
   assert.deepEqual(ledger(), before);
-  write('verdict-3.json', items);
+  write('verdict-3.json', choices);
   assert.equal(run('route', undefined, reply), 'REWORK');
   const state = ledger();
   assert.deepEqual(state.reviews.at(-1).owner.ids, [open.id, other.id]);
@@ -229,14 +260,14 @@ test('an owner answer does not skip a separate opinion or ask twice in the same 
   write('verdict-2-final.json', verdict(open, other));
   assert.equal(run('route'), 'REWORK');
   vars.lap = '3';
-  write('verdict-3.json', verdict(open, other));
+  write('verdict-3.json', verdict(withChoice(open), other));
   const ask = run('route');
-  assert.match(ask.title, /duplicate-work/);
+  assert.equal(ask.title,withChoice(open).owner_decision.question);
   assert.equal(run('route', undefined, answered(ask)), 'OPINION');
   assert.equal(vars.dispute_ids, other.id);
   vars.opinion_lap = '3';
   write('opinion-3.md', 'Check the unrelated issue.');
-  write('verdict-3-final.json', verdict(open, other));
+  write('verdict-3-final.json', verdict(withChoice(open), other));
   assert.equal(run('route'), 'REWORK');
   assert.equal(ledger().reviews.filter(r => r.owner).length, 1);
   assert.ok(ledger().issues.every(issue => issue.binding));
@@ -327,16 +358,14 @@ test('a second external rejection escalates at intake, before a builder or verdi
   assert.equal(vars.directive, '');
   vars.lap = '4';
   write('verdict-4.json', verdict(open));
-  const ask = run('route');
-  assert.match(ask.title, /duplicate-work/);
-  assert.equal(run('route', undefined, answered(ask)), 'REWORK');
+  assert.equal(run('route'), 'REWORK');
   vars.lap = '5';
   write('verdict-5.json', verdict(fixed));
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues[0].externalRejections, 2);
-  repair({});
+  repair(withChoice(open));
   const retry = run('rework');
-  assert.match(retry.title, /duplicate-work/);
+  assert.equal(retry.title, withChoice(open).owner_decision.question);
   const reply = { ...answered(retry), id: 'request-2' };
   assert.equal(run('rework', undefined, reply), 'BUILD');
   assert.equal(run('rework', undefined, reply), 'BUILD');
@@ -345,7 +374,7 @@ test('a second external rejection escalates at intake, before a builder or verdi
   assert.equal(vars.directive, 'repair-5.json');
   vars.lap = '6';
   write('verdict-6.json', verdict(open));
-  assert.match(run('route').title, /duplicate-work/);
+  assert.equal(run('route'), 'REWORK');
 });
 
 test('a mixed external dispute requires decisions on new issues too and binds only disputed ones', t => {
@@ -366,7 +395,9 @@ test('a mixed external dispute requires decisions on new issues too and binds on
   assert.equal(run('route'), 'ACCEPT');
   assert.deepEqual(ledger().issues.map(i => [i.id, i.decided]), [[open.id, true], [risk.id, false]]);
   repair({ id: 'renamed', outcome: open.outcome });
-  assert.match(run('rework').title, /duplicate-work/);
+  assert.equal(run('rework'),'BUILD');
+  assert.equal(ledger().issues[0].status,'open');
+  assert.equal(ledger().reviews.some(r => r.owner), false);
 });
 
 test('unrelated repairs proceed independently and replays reject changed evidence', t => {
@@ -485,4 +516,35 @@ test('a repair after acceptance must say what changed', t => {
   assert.equal(run('route'),'ACCEPT');
   repair({new_evidence:''});
   run('rework', /Reopening duplicate-work/);
+});
+
+test('implementation details, missing reasons and resolved issues cannot trigger an owner question', t => {
+  const {run,write} = review(t);
+  for (const choice of [null, {kind:'implementation'}, {question:' '}, {reason:''}]) {
+    const item = withChoice(open);
+    item.owner_decision = choice && {...item.owner_decision,...choice};
+    write('verdict-1.json', verdict(item));
+    run('route', /owner decision kind/);
+  }
+  write('verdict-1.json',verdict(withChoice(fixed)));
+  run('route', /owner decision kind/);
+});
+
+test('a choice discovered in the final verdict cites that verdict and leaves implementation open', t => {
+  const {run,write,vars,dir,ledger} = review(t);
+  write('verdict-1.json',verdict(open));
+  assert.equal(run('route'),'REWORK');
+  vars.lap = '2';
+  write('verdict-2.json',verdict(open));
+  assert.equal(run('route'),'OPINION');
+  vars.opinion_lap = '2';
+  write('opinion-2.md','The two cases imply different durability requirements.');
+  const item = withChoice(open);
+  item.owner_decision.kind = 'architecture';
+  write('verdict-2-final.json',verdict(item));
+  const ask = run('route');
+  assert.match(readFileSync(join(dir,ask.document),'utf8'),/verdict-2-final\.json/);
+  assert.equal(run('route',undefined,answered(ask)),'REWORK');
+  assert.equal(ledger().issues[0].status,'open');
+  assert.equal(ledger().issues[0].binding,true);
 });

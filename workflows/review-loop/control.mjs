@@ -84,21 +84,34 @@ function publish(path, content) {
 // stays at the previous decision, so a restart cannot spend the next correction.
 const request = env.WF_REQUEST_JSON && JSON.parse(env.WF_REQUEST_JSON);
 
+// Reviewers own implementation choices. Only an explicit, unanswered change
+// to the agreed contract needs input, regardless of the number of attempts.
+function needsOwner(reviews, id, item) {
+  const decision = item.owner_decision;
+  if (decision === undefined) return false;
+  check((item.status === undefined || item.status === 'open') &&
+    ['requirement', 'scope', 'architecture'].includes(decision?.kind) &&
+    nonempty(decision.question) && nonempty(decision.reason),
+    'Expected an open issue with an owner decision kind, question and reason for ' + id);
+  return !reviews.some(entry => entry.owner?.questions?.some(q =>
+    q.id === id && normalize(q.question) === normalize(decision.question)));
+}
+
 function askOwner(entry, issues) {
-  const source = entry.repair ? `repair-${entry.lap - 1}.json` : `verdict-${entry.lap}.json`;
+  const source = entry.repair ? `repair-${entry.lap - 1}.json` : `verdict-${entry.lap}${entry.final ? '-final' : ''}.json`;
   const commit = head();
   const digest = createHash('sha256').update(JSON.stringify([commit, entry, issues])).digest('hex').slice(0, 16);
   const document = `owner-${entry.lap}-${digest}.md`;
-  const title = issues.length === 1
-    ? `What should the next correction guarantee for ${issues[0].id}?`
-    : `What should the next correction guarantee for these ${issues.length} unresolved findings?`;
+  const questions = issues.map(({id, owner_decision}) => ({id, question:owner_decision.question.trim()}));
+  const title = questions.length === 1 ? questions[0].question : `Please decide these ${questions.length} open questions about the agreed work`;
   const details = issues.map(issue => [
-    '## ' + issue.id, issue.outcome, '**Proposed correction**  \n' + issue.directive, '**Evidence**  \n' + issue.evidence,
+    '## ' + issue.id + ' · ' + issue.owner_decision.kind, issue.owner_decision.question,
+    '**Why your decision is needed**  \n' + issue.owner_decision.reason,
+    issue.outcome, '**Proposed correction**  \n' + issue.directive, '**Evidence**  \n' + issue.evidence,
   ].join('\n\n'));
   const body = [
     `# Review decision for ${commit.slice(0, 8)}`,
-    'These findings remain after a binding review. Describe the behavior you require, any limits on scope, or a different approach. You can refer to a finding by its ID.',
-    'Existing requirements still apply unless you change them. Your reply guides the next correction. The reviewer must verify the result.',
+    'You can refer to a finding by its ID. Requirements you leave unchanged still apply. The reviewer must verify the result.',
     ...details, 'See `' + source + '` for the full review.',
   ].join('\n\n') + '\n';
   if (!request) {
@@ -110,7 +123,7 @@ function askOwner(entry, issues) {
   check(request.runId === env.WF_RUN_ID && nonempty(request.id) && request.status === 'answered' &&
     request.document === document && request.title === title && read(document) === body &&
     nonempty(request.answer?.text), 'Owner answer does not match the pending review');
-  entry.owner = { ids: issues.map(issue => issue.id), requestId: request.id, document, text: request.answer.text };
+  entry.owner = { ids: issues.map(issue => issue.id), questions, requestId: request.id, document, text: request.answer.text };
   const [, vars] = entry.result;
   vars.owner_round = String(entry.lap);
   vars.owner_guidance = entry.owner.text;
@@ -122,9 +135,9 @@ function replayResult(prior) {
   return prior.result;
 }
 
-function record(state, entry, unresolved) {
-  if (unresolved.length) {
-    const ask = askOwner(entry, unresolved);
+function record(state, entry, decisions) {
+  if (decisions.length) {
+    const ask = askOwner(entry, decisions);
     if (ask) return { ask };
   } else check(!request, 'Unexpected owner answer');
   state.reviews.push(entry);
@@ -132,7 +145,7 @@ function record(state, entry, unresolved) {
   return entry.result;
 }
 
-// An external rejection starts a new round. On a second rejection reserve that
+// An external rejection starts a new round. On every second rejection reserve that
 // round for the independent opinion and final verdict, with no intervening edit.
 function rework(state, prior, lap) {
   check(phase === 'whole', 'Expected whole-change repair');
@@ -147,7 +160,7 @@ function rework(state, prior, lap) {
   check(prior?.lap === lap && prior.result[0] === 'ACCEPT', 'Repair out of sequence');
   const current = new Map(state.issues.map(issue => [issue.id, issue]));
   const disputes = [];
-  const unresolved = [];
+  const decisions = [];
   for (const item of repair.issues) {
     const key = issueKey(current, item);
     check(nonempty(item.directive), `Missing directive for ${key}`);
@@ -161,8 +174,11 @@ function rework(state, prior, lap) {
     if (previous?.decided) {
       issue.decided = true;
       issue.binding = true;
-      unresolved.push(issue);
-    } else if (externalRejections > 1) disputes.push(key);
+    }
+    if (needsOwner(state.reviews, key, item)) {
+      issue.owner_decision = item.owner_decision;
+      decisions.push(issue);
+    } else if (externalRejections % 2 === 0) disputes.push(key);
     current.set(key, issue);
   }
   const vars = { phase, batch_base: head(), directive, dispute_ids: disputes.join(',') };
@@ -170,10 +186,10 @@ function rework(state, prior, lap) {
     ? ['OPINION', { ...vars, lap: String(round), opinion_lap: '', contested: 'yes' }]
     : ['BUILD', vars];
   state.issues = [...current.values()];
-  return record(state, { lap: round, repair, result }, unresolved);
+  return record(state, { lap: round, repair, result }, decisions);
 }
 
-function assess(issues, verdict, lap, bindingIds, concerns) {
+function assess({issues, reviews}, verdict, lap, bindingIds, concerns) {
   const current = new Map(issues.map(issue => [issue.id, issue]));
   const required = new Set(issues.filter(issue => issue.status === 'open').map(issue => issue.id));
   for (const id of bindingIds ?? []) required.add(id);
@@ -184,7 +200,7 @@ function assess(issues, verdict, lap, bindingIds, concerns) {
   }
   const seen = new Set();
   const disputes = [];
-  const unresolved = [];
+  const decisions = [];
   check(Array.isArray(verdict.issues), 'Expected an issues array');
   for (const item of verdict.issues) {
     const { status, directive } = item;
@@ -201,17 +217,26 @@ function assess(issues, verdict, lap, bindingIds, concerns) {
     const externalRejections = prior?.externalRejections ?? 0;
     const decided = !!prior?.decided || !!bindingIds?.includes(key);
     const issue = { ...item, id: key, lap, externalRejections, decided, binding: status === 'open' && decided };
-    // A final verdict settles this round's disputes. There was no intervening correction.
-    if (!bindingIds && status === 'open' && prior?.status === 'open') {
-      if (prior.binding) unresolved.push(issue);
-      else if (prior.lap < lap) disputes.push(key);
+    // Count builder/reviewer exchanges, not opinion and final passes over the
+    // same commit. An owner reply or a binding decision starts a fresh pair.
+    const pending = prior?.openReviews ?? 0;
+    if (needsOwner(reviews, key, item)) {
+      decisions.push(issue);
+      issue.openReviews = 0;
+    } else if (status !== 'open' || bindingIds?.includes(key)) {
+      issue.openReviews = 0;
+    } else if (bindingIds) {
+      issue.openReviews = pending;
+    } else {
+      issue.openReviews = pending + 1;
+      if (issue.openReviews >= 2) disputes.push(key);
     }
     current.set(key, issue);
   }
   for (const id of required) check(seen.has(id), `Missing resolution for ${id}`);
   const open = [...current.values()].some(issue => issue.status === 'open');
   check(verdict.decision === (open ? 'rework' : 'accept'), 'Decision must match open issues');
-  return { issues: [...current.values()], disputes, unresolved };
+  return { issues: [...current.values()], disputes, decisions };
 }
 
 function route(action) {
@@ -253,7 +278,7 @@ function route(action) {
     'Changing pending_ends requires adjust');
   bounds(pending_ends);
   const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
-  const { issues, disputes, unresolved } = assess(state.issues, verdict, lap, bindingIds, concerns);
+  const { issues, disputes, decisions } = assess(state, verdict, lap, bindingIds, concerns);
   const coverage = reviewCoverage(verdict, lap + (final ? '-final' : ''));
   const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
   const changed = plan_check === 'adjust' || disputes.length > 0 || !!coverage.coverage_file;
@@ -261,7 +286,7 @@ function route(action) {
     ...coverage,
     ...(changed && { contested: 'yes' }) }];
   state.issues = issues;
-  return record(state, { lap, final, concerns, verdict, result }, unresolved);
+  return record(state, { lap, final, concerns, verdict, result }, decisions);
 }
 
 try {

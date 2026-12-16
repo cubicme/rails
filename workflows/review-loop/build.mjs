@@ -93,11 +93,12 @@ export function build() {
   script('next', 'Next batch', 6, 0);
   script('lap', 'Start round', 6, 1);
   agent('implement', 'Implement or raise concerns', 5, 1, 'builder');
-  agent('review', 'Review and revise plan', 4, 1, 'reviewer', true);
+  // The controller groups owner decisions from the verdict and pins their evidence.
+  agent('review', 'Review and revise plan', 4, 1, 'reviewer');
   script('route', 'Resolve or escalate', 4, 2);
   agent('opinion', 'Independent dispute review', 3, 2, 'independent');
   script('opinionReady', 'Record independent opinion', 3, 3);
-  agent('final', 'Reviewer decides', 4, 3, 'reviewer', true);
+  agent('final', 'Reviewer decides', 4, 3, 'reviewer');
   branch('next', { MORE: 'lap', DONE: 'panel' });
   link('lap', 'implement');
   link('implement', 'review');
