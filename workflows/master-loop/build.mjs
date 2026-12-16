@@ -13,11 +13,8 @@ function shell(action) {
     [environment,branches,body,'MASTER_ACTION',''].join('\n');
 }
 
-// Start from a fresh copy. Keep the original dispute controller, owner decisions,
-// panel, standalone review, coverage gate and delivery policy in the snapshot.
-export function build() {
-  const wf = structuredClone(reviewLoop());
-  wf.name = 'Master Loop I';
+// Both versions extend a fresh graph. No step definition is shared across builds.
+export function graph(wf) {
   const step = id => wf.steps.find(s => s.id === id);
   const position = (x,y) => ({x:300*x,y:165*y});
   const add = (id,name,x,y,spec) => wf.steps.push({id,name,position:position(x,y),model:'',dispatch:'',script:'', ...spec});
@@ -49,6 +46,15 @@ export function build() {
     link(id,collector);
   }
 
+  return { step, position, add, script, agent, link, chain, unlink, correction };
+}
+
+// Keep the original dispute controller, owner decisions, panel, standalone
+// review, coverage gate and delivery policy in the snapshot.
+export function build() {
+  const wf = structuredClone(reviewLoop());
+  wf.name = 'Master Loop I';
+  const { step, position, add, script, agent, link, chain, unlink, correction } = graph(wf);
   wf.variables.splice(wf.variables.findIndex(v => v.name === 'wt_1'),0,
     {name:'analyst',type:'model',default:'gpt-6.2-sol',description:'Maps actual changes, dependencies and evidence to checks.'},
     {name:'tester',type:'model',default:'sonnet',description:'Runs focused tests and required project checks.'});
