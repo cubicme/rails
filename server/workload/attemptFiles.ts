@@ -173,16 +173,22 @@ async function readStart(dir: string, attempt: string): Promise<Start> {
 interface Attribution { stopped: boolean | 'unresolved'; why?: string }
 /**
  * Only the moment of the send counts. One that was prepared before the ending can have been sent after
- * it, to a worker that was left, and the outcome of an earlier one can be recorded after it.
+ * it, to a worker that was left, and the outcome of an earlier one can be recorded after it. A send in
+ * the recorded moment of the ending could be either, so it settles nothing.
  * `processes`, listed after `records` were read, settles a send with no outcome: SIGKILL has not
  * reached a process that still runs, and that process cannot have ended the command, whose exit came first.
  */
 function attribute(exited: Exited, records: SignalRecord[], processes?: Process[]): Attribution {
   const settled = new Set<string>();
+  let tied: SignalRecord | undefined;
   for (const r of records) {
     if (r.state === 'sending') continue;
     if (r.state === 'accepted' && r.tick < exited.tick) return { stopped: true };
+    if (r.state === 'accepted' && r.tick === exited.tick) tied ??= r;
     settled.add(r.send);
+  }
+  if (tied) {
+    return { stopped: 'unresolved', why: `Rails sent ${tied.signal} to process ${tied.pid} in the same moment in which this step ended (exit ${exited.code}), and cannot tell which came first. So it stays open whether this step was stopped` };
   }
   let open: SignalRecord | undefined;
   for (const r of records) {

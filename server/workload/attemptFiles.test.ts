@@ -1720,6 +1720,45 @@ test('what came first is told by a clock that nobody sets, finer than the time o
   }
 });
 
+test('a kill sent in the very moment that was recorded for the end leaves the stop open, unless another one was sent earlier', async () => {
+  for (const [script, code, ending] of [
+    ['exit 0', 0, { code: 0 }],
+    ['kill -KILL $$', 137, { code: 137, signal: 'SIGKILL' }],
+  ] as const) {
+    const a = await attempt(script);
+    assert.equal(await a.launch().done, code);
+    const { at, tick } = JSON.parse(readFileSync(a.at('completion.json'), 'utf8')) as { at: string; tick: number };
+    const log = readFileSync(a.at('signals.log'), 'utf8');
+    const target = { pid: 99_999, startedAt: 0, at };
+    const sending = { ...target, send: 'x', state: 'sending', tick: tick - 5 };
+    const accepted = (by: number) => ({ ...target, send: 'x', state: 'accepted', tick: tick + by });
+    const earlier = [{ ...target, send: 'y', state: 'sending', tick: tick - 9 }, { ...target, send: 'y', state: 'accepted', tick: tick - 3 }];
+    // A target that is still listed settles only a send without an outcome, not the order of one that was accepted.
+    const listed = withLookups({ listProcesses: async () => [...await macProcesses.listProcesses(), { pid: 99_999, ppid: 1, pgid: 99_999, startedAt: 0, args: 'sleep' }] });
+    for (const [name, records, stopped] of [
+      ['the same moment', [sending, accepted(0)], 'unresolved'],
+      ['the same moment, its outcome recorded twice', [sending, accepted(0), accepted(0)], 'unresolved'],
+      ['just before', [sending, accepted(-1), accepted(-1)], true],
+      ['just after', [sending, accepted(1), accepted(1)], false],
+      ['the same moment, then one sent earlier', [sending, accepted(0), ...earlier], true],
+      ['one sent earlier, then the same moment', [...earlier, sending, accepted(0)], true],
+    ] as const) {
+      writeFileSync(a.at('signals.log'), log);
+      for (const r of records) addSent(a, r);
+      for (const seen of [await files.observe(a), await files.observe(a), await createAttemptFiles().observe(a), await listed.observe(a), await files.forceStop(a), await files.revoke(a, 'x')]) {
+        if (stopped === 'unresolved') {
+          assert.ok(seen.kind === 'unknown', `${name}: ${JSON.stringify(seen)}`);
+          assert.deepEqual(seen.ended, { at, ...ending, stopped }, name);
+          assert.match(seen.reason, /same moment.*cannot tell which came first/, name);
+        } else {
+          assert.ok(seen.kind === 'completed', `${name}: ${JSON.stringify(seen)}`);
+          assert.deepEqual({ ...facts(seen), at: seen.at }, { kind: 'completed', at, ...ending, stopped }, name);
+        }
+      }
+    }
+  }
+});
+
 // What a step owes: wait for what it starts, end it, or hand it over.
 test('a service that a step hands over is no longer its work: the step is over at once and no stop touches it', async () => {
   // As the prompt says it, in the shells that a script and an agent's tools use.

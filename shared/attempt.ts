@@ -7,7 +7,7 @@
 export interface Ending { at: string; code: number; signal?: string; stopped: boolean }
 /**
  * An ending seen while the attempt is not over. `stopped` is `unresolved` while a stop signal of Rails
- * may have been sent before the command ended and its outcome is not known.
+ * may have been sent before the command ended: its outcome is not known, or both are recorded for the same moment.
  */
 export type EndingSoFar = Omit<Ending, 'stopped'> & { stopped: boolean | 'unresolved' };
 
