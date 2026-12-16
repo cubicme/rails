@@ -2,17 +2,18 @@
 // is Rails' side of attemptProtocol.mjs; bin/attempt-supervisor.mjs is the other. It returns facts. What
 // to do about them is decided elsewhere.
 
-import { closeSync, fstatSync, openSync, statSync } from 'node:fs';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
+import { mkdir, open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { Ending, Observation } from '../../shared/attempt';
+import type { Ending, EndingSoFar, Observation } from '../../shared/attempt';
 import {
-  closeClaim, codeOf, completeClosure, fileId, FILES, hasStarted, PROBE_LOCK, replaceFile, syncDirectory,
-  type Claim, type ClosedClaim, type Completion, type Exited, type Note, type StartedClaim,
+  closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory,
+  type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
 } from './attemptProtocol.mjs';
 import * as macProcesses from './processes.mjs';
-import { idOf, isBootSession, signal, workOf, type Process } from './processes.mjs';
+import { byLock, idOf, isBootSession, leftOver, signal, workOf, type Holder, type Process } from './processes.mjs';
 
 export interface AttemptRef {
   /** The WF_STEP_DIR of the step's processes, spelled the same way. */
@@ -23,31 +24,36 @@ export interface AttemptRef {
 export interface AttemptFiles {
   /** Writes the script the supervisor will run. Call it before the first launch. Returns the attempt's directory. */
   prepare(ref: AttemptRef, script: string): Promise<string>;
-  /** Does not change anything. Costs a process listing once no lock shows the work alive. */
+  /** Does not change anything. Costs a process listing once no lock shows a living supervisor. */
   observe(ref: AttemptRef): Promise<Observation>;
   /**
    * Makes sure an unclaimed attempt never starts. A claim that came first stands, and is what this
-   * returns. Repeat it on `unknown`: it finishes a withdrawal that was cut short.
+   * returns. Repeat it on `unknown`: it finishes a withdrawal that was cut short, and a supervisor
+   * that was about to start may still be finishing.
    */
   revoke(ref: AttemptRef, why: string): Promise<Observation>;
-  /** Asks the supervisor to stop the command. Repeating it changes nothing. */
+  /** Asks the supervisor to stop the command. The first request is kept: repeating it changes nothing. */
   requestStop(ref: AttemptRef): Promise<void>;
   /**
-   * Kills the work that provably belongs to the attempt, for when its supervisor is gone or does not
-   * act. Never the supervisor: it may be the only one that knows the result. Returns what is left to
-   * see, at the latest after a few seconds.
+   * Kills the work that provably belongs to the attempt and has stayed in its process group, for when
+   * its supervisor is gone or does not act. Never the supervisor: it may be the only one that knows the
+   * result. Never what left the group: it may serve other work. Every signal is recorded in
+   * signals.log before it is sent, and its outcome after. Returns what is left to see, at the latest
+   * after a few seconds.
    */
   forceStop(ref: AttemptRef): Promise<Observation>;
 }
 
-/** The process lookups, so that tests can make one fail or take its moment. */
-export type ProcessLookups = Pick<typeof macProcesses, 'bootSession' | 'listProcesses' | 'lockHoldersOf'>;
+/** The process lookups and the signal of a forced stop, so that tests can make one fail or take its moment. */
+export interface ProcessLookups extends Pick<typeof macProcesses, 'bootSession' | 'listProcesses' | 'lockHoldersOf'> {
+  /** Whether the system accepted the signal. A sender that is cut short rejects or never settles. */
+  signal(pid: number, name: NodeJS.Signals): boolean | Promise<boolean>;
+}
 
 const ATTEMPT_ID = /^[A-Za-z0-9_-]+$/;
 const FORCE_STOP_MS = 5000;
 
-const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const unknown = (reason: string, ended?: Ending): Observation => ({ kind: 'unknown', reason, ...(ended ? { ended } : {}) });
+const unknown = (reason: string, ended?: EndingSoFar): Observation => ({ kind: 'unknown', reason, ...(ended ? { ended } : {}) });
 
 export function attemptDir({ stepDir, attemptId }: AttemptRef): string {
   if (!ATTEMPT_ID.test(attemptId)) throw new Error(`invalid attempt id: ${JSON.stringify(attemptId)}`);
@@ -56,30 +62,30 @@ export function attemptDir({ stepDir, attemptId }: AttemptRef): string {
 
 const isText = (v: unknown): v is string => typeof v === 'string' && v !== '';
 const isTime = (v: unknown): v is string => isText(v) && !Number.isNaN(Date.parse(v));
+const isPid = (v: unknown) => Number.isSafeInteger(v) && Number(v) > 1;
 
 function isClaim(v: Partial<Record<string, unknown>>): boolean {
   if (v.kind === 'refused' || v.kind === 'revoked') return isText(v.why);
-  return v.kind === 'started' && Number.isSafeInteger(v.pid) && Number(v.pid) > 1 && isBootSession(v.boot) && isText(v.mark) &&
-    isText(v.treeLock) && isText(v.supervisorLock) && (v.pane === undefined || isText(v.pane));
+  return v.kind === 'started' && isPid(v.pid) && isBootSession(v.boot) && isText(v.mark) && isText(v.treeLock) &&
+    Number.isSafeInteger(v.treePosition) && Number(v.treePosition) > 0 && isText(v.supervisorLock) && (v.pane === undefined || isText(v.pane));
 }
 function isCompletion(v: Partial<Record<string, unknown>>): boolean {
   if (v.kind === 'never-ran') return isText(v.why);
   return v.kind === 'exited' && Number.isSafeInteger(v.code) && typeof v.stopped === 'boolean' && (v.signal === undefined || isText(v.signal));
 }
-
-function isNote(v: Partial<Record<string, unknown>>): boolean {
-  return (v.why === undefined || isText(v.why)) && (v.ended === undefined || (typeof v.ended === 'object' && v.ended !== null && isCompletion(v.ended)));
+const isNote = (v: Partial<Record<string, unknown>>) => v.why === undefined || isText(v.why);
+function isSignalRecord(v: Partial<Record<string, unknown>>): boolean {
+  return isText(v.send) && (v.state === 'sending' || v.state === 'accepted' || v.state === 'failed') && isPid(v.pid) &&
+    Number.isSafeInteger(v.startedAt) && isText(v.signal) && isTime(v.at);
 }
 
-/** Undefined when the file does not exist or says nothing. Throws when it cannot be read or is not about this attempt. */
-async function readRecord<T>(dir: string, name: string, attempt: string, valid: (v: Record<string, unknown>) => boolean): Promise<T | undefined> {
-  let text: string;
-  try {
-    text = await readFile(path.join(dir, name), 'utf8');
-  } catch (err) {
-    if (codeOf(err) === 'ENOENT') return undefined;
-    throw new Error(`${name} cannot be read: ${messageOf(err)}`);
-  }
+/**
+ * Undefined when the file does not exist, or when it is empty and `empty` says that this means "not yet".
+ * Throws when it cannot be read or is not about this attempt.
+ */
+async function readRecord<T>(dir: string, name: string, attempt: string, valid: (v: Record<string, unknown>) => boolean, empty = false): Promise<T | undefined> {
+  const text = await readText(dir, name);
+  if (text === undefined || (empty && text === '')) return undefined;
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new IncompleteRecord(`${name} is incomplete or damaged`); }
   if (typeof value !== 'object' || value === null) throw new Error(`${name} is damaged`);
@@ -90,25 +96,39 @@ async function readRecord<T>(dir: string, name: string, attempt: string, valid: 
 }
 class IncompleteRecord extends Error {}
 
-/** `gone`: the file is not the one the claim names, so it says nothing. Throws when it cannot be checked. */
-function probe(file: string, id: string): 'held' | 'free' | 'gone' {
+/** Undefined when the file does not exist. */
+async function readText(dir: string, name: string): Promise<string | undefined> {
   try {
-    let state: 'held' | 'free' = 'free';
-    let found: string;
-    try {
-      // Opened and closed in one go: nothing this process starts can inherit the probe's own lock.
-      const fd = openSync(file, PROBE_LOCK);
-      try { found = fileId(fstatSync(fd, { bigint: true })); } finally { closeSync(fd); }
-    } catch (err) {
-      if (codeOf(err) !== 'EAGAIN') throw err;
-      state = 'held';
-      found = fileId(statSync(file, { bigint: true }));
-    }
-    return found === id ? state : 'gone';
+    return await readFile(path.join(dir, name), 'utf8');
   } catch (err) {
-    if (codeOf(err) === 'ENOENT') return 'gone';
-    throw new Error(`${path.basename(file)} cannot be checked: ${messageOf(err)}`);
+    if (codeOf(err) === 'ENOENT') return undefined;
+    throw new Error(`${name} cannot be read: ${messageOf(err)}`);
   }
+}
+
+/** Rails' stop signals for this attempt. A line that was cut short is left out: it was written before its signal could be sent. */
+async function readSignals(dir: string, attempt: string): Promise<SignalRecord[]> {
+  const records: SignalRecord[] = [];
+  for (const line of (await readText(dir, FILES.signals) ?? '').split('\n')) {
+    let value: Record<string, unknown>;
+    try { value = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    if (typeof value === 'object' && value !== null && value.attempt === attempt && isSignalRecord(value)) records.push(value as unknown as SignalRecord);
+  }
+  return records;
+}
+
+/** Whether a supervisor may be at work in `dir`, going by its locks. Throws when that cannot be told. */
+function locksHeld(dir: string): boolean {
+  return [FILES.treeLock, FILES.supervisorLock].some((name) => {
+    try {
+      closeSync(openSync(path.join(dir, name), PROBE_LOCK));
+      return false;
+    } catch (err) {
+      if (codeOf(err) === 'EAGAIN') return true;
+      if (codeOf(err) === 'ENOENT') return false;
+      throw new Error(`${name} cannot be checked: ${messageOf(err)}`);
+    }
+  });
 }
 
 /** What an attempt's records say of its start. */
@@ -134,14 +154,43 @@ async function readStart(dir: string, attempt: string): Promise<Start> {
   }
   if (copy?.kind === 'started') return { kind: 'started', claim: copy, doubt };
   if (started) throw new Error(doubt);
+  // A supervisor holds the locks from before it claims until after it has started the work or
+  // recorded why not, so the claim it won may have been moved away since. Asked in this order: once
+  // the locks are free, whatever it did shows.
+  if (locksHeld(dir) || hasStarted(dir)) {
+    throw new Error(`${closed ? `claim.json says that this attempt was ${closed.kind}` : 'this attempt has no claim'}, but a supervisor holds its locks and may be about to start it. Look again`);
+  }
   if (closed) return closed;
   // Without its directory there is no telling whether a claim was ever made.
   if (!(await stat(dir).catch(() => undefined))) throw new Error(`the attempt's directory is missing: ${dir}`);
   return { kind: 'unclaimed' };
 }
 
-const toEnding = ({ at, code, signal: name, stopped }: Exited): Ending => ({ at, code, ...(name === undefined ? {} : { signal: name }), stopped });
-const describe = (processes: Process[]) => `process ${processes.slice(0, 5).map((p) => p.pid).join(', ')}${processes.length > 5 ? ` and ${processes.length - 5} more` : ''}`;
+/** Whether a stop of Rails may have ended the command: a send began before the recorded ending. */
+interface Attribution { stopped: boolean | 'unresolved'; why?: string }
+/**
+ * `processes`, listed after `records` were read, settles a send with no outcome: SIGKILL has not
+ * reached a process that still runs, and that process cannot have ended the command, whose exit came first.
+ */
+function attribute(exited: Exited, records: SignalRecord[], processes?: Process[]): Attribution {
+  const end = Date.parse(exited.at);
+  const outcomes = new Map(records.filter((r) => r.state !== 'sending').map((r) => [r.send, r.state]));
+  let open: SignalRecord | undefined;
+  for (const r of records) {
+    if (r.state !== 'sending' || Date.parse(r.at) > end) continue;
+    const outcome = outcomes.get(r.send);
+    if (outcome === 'accepted') return { stopped: true };
+    if (outcome === 'failed') continue;
+    if (r.signal === 'SIGKILL' && processes?.some((p) => p.pid === r.pid && p.startedAt === r.startedAt)) continue;
+    open ??= r;
+  }
+  return open
+    ? { stopped: 'unresolved', why: `Rails began to send ${open.signal} to process ${open.pid} at ${open.at}, before this step ended (exit ${exited.code}), but did not learn whether it arrived. So it cannot tell whether its stop ended the step` }
+    : { stopped: false };
+}
+
+const toEnding = ({ at, code, signal: name }: Exited, stopped: EndingSoFar['stopped']): EndingSoFar => ({ at, code, ...(name === undefined ? {} : { signal: name }), stopped });
+const isSettled = (ended: EndingSoFar): ended is Ending => ended.stopped !== 'unresolved';
 
 /** What can be seen of the work. `over` only if nothing can. */
 type Signs =
@@ -166,34 +215,70 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       rebooted = current !== claim.boot;
     } catch (err) { doubts.push(messageOf(err)); }
     try {
-      const own = probe(path.join(dir, FILES.supervisorLock), claim.supervisorLock);
-      const tree = probe(path.join(dir, FILES.treeLock), claim.treeLock);
-      const held = own === 'held' || tree === 'held';
-      if (held && !rebooted) return { kind: 'alive', orphaned: own === 'free' };
-      if (tree === 'gone') doubts.push('tree.lock is missing or was replaced');
-
-      const work = workOf(await lookups.listProcesses(), {
-        ...(rebooted ? {} : { leader: claim.pid }), claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir,
-      });
-      // Nothing outlives a reboot, so one of the two is wrong.
+      const treeFile = path.join(dir, FILES.treeLock);
+      // By the identities in the claim: a lock file that was moved or replaced still answers.
+      const own = lockState(path.join(dir, FILES.supervisorLock), claim.supervisorLock);
+      const tree = lockState(treeFile, claim.treeLock);
+      const attempt = { claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir };
+      // Nothing outlives a restart, so one of the two is wrong.
       if (rebooted) {
-        return held || work.ours.length
+        const work = workOf(await lookups.listProcesses(), attempt);
+        return own === 'held' || tree === 'held' || work.detached.length
           ? { kind: 'unsure', reason: 'its claim was made before the last restart of this Mac, but its work still runs' }
           : { kind: 'over', evidence: 'reboot', doubts: [] };
       }
-      if (work.supervisor || work.ours.length) {
-        return { kind: 'alive', orphaned: !work.supervisor, ...(!work.supervisor ? { reason: `${describe(work.ours)} that this step started still runs` } : {}) };
+      if (own === 'held') return { kind: 'alive', orphaned: false };
+
+      let processes: Process[];
+      try { processes = await lookups.listProcesses(); } catch (err) {
+        if (tree !== 'held') throw err;
+        return { kind: 'alive', orphaned: true, reason: `something holds the lock file of this step, but the processes cannot be listed: ${messageOf(err)}` };
+      }
+      // After the listing, so that a PID given out again in between is that of a holder. Without a
+      // name, only a full answer shows that the lock is free.
+      let holders: Holder[] = [], blind = '';
+      if (tree !== 'free') {
+        try { holders = await lookups.lockHoldersOf(treeFile, claim.treeLock); } catch (err) {
+          if (tree === 'missing') throw err;
+          blind = messageOf(err);
+        }
+      }
+      const { inherited, suspect } = byLock(holders, claim.treePosition);
+      const work = workOf(processes, { ...attempt, leader: claim.pid }, inherited, suspect);
+      // The supervisor's own lock file was moved or deleted.
+      if (work.supervisor) return { kind: 'alive', orphaned: false };
+      const why = leftOver(work, holders.filter((h) => !processes.some((p) => p.pid === h.pid)));
+      if (why.length || tree === 'held') {
+        return { kind: 'alive', orphaned: true, reason: why.length ? why.join('. ') : `something holds the lock file of this step${blind ? `, but not what: ${blind}` : ''}` };
       }
       if (work.orphans.length) {
-        return { kind: 'alive', orphaned: true, reason: `${describe(work.orphans)} seems to be left over from this step, but that cannot be proven, so Rails does not stop it. If it is, end it yourself` };
+        return { kind: 'alive', orphaned: true, reason: `${macProcesses.describe(work.orphans)} seems to be left over from this step, but that cannot be proven, so Rails does not stop it. If it is, end it yourself` };
       }
       if (work.mentions.length) {
-        return { kind: 'unsure', reason: `${describe(work.mentions)} names this step, but may have nothing to do with it, so Rails does not stop it. Check it, and end it if it works for this step` };
+        return { kind: 'unsure', reason: `${macProcesses.describe(work.mentions)} names this step, but may have nothing to do with it, so Rails does not stop it. Check it, and end it if it works for this step` };
       }
     } catch (err) {
       return { kind: 'unsure', reason: [...doubts, messageOf(err)].join('. ') };
     }
     return { kind: 'over', evidence: 'released', doubts };
+  }
+
+  /** The command's ending with what Rails' own stop signals say about it. */
+  async function endingOf(dir: string, attempt: string, exited: Exited): Promise<{ ended: EndingSoFar; why?: string }> {
+    // The supervisor's own stop settles it.
+    if (exited.stopped) return { ended: toEnding(exited, true) };
+    let attribution: Attribution;
+    try {
+      const records = await readSignals(dir, attempt);
+      attribution = attribute(exited, records);
+      if (attribution.stopped === 'unresolved') {
+        const processes = await lookups.listProcesses().catch(() => undefined);
+        if (processes) attribution = attribute(exited, records, processes);
+      }
+    } catch (err) {
+      attribution = { stopped: 'unresolved', why: messageOf(err) };
+    }
+    return { ended: toEnding(exited, attribution.stopped), ...(attribution.why === undefined ? {} : { why: attribution.why }) };
   }
 
   async function observe(ref: AttemptRef): Promise<Observation> {
@@ -205,24 +290,23 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       const { claim } = start;
       const signs = await lookForWork(dir, ref, claim);
 
-      // Read last: the supervisor saves the result before it lets a lock go, so if its locks were free
-      // and there still is none, it died.
+      // Read last: the supervisor writes the result before it lets the tree lock go, so if its locks
+      // were free and there still is none, it died.
       let result: Completion | undefined, damage: string | undefined;
-      try { result = await readRecord<Completion>(dir, FILES.completion, ref.attemptId, isCompletion); } catch (err) { damage = messageOf(err); }
+      try { result = await readRecord<Completion>(dir, FILES.completion, ref.attemptId, isCompletion, true); } catch (err) { damage = messageOf(err); }
       if (result?.kind === 'never-ran') return { kind: 'never-started', why: result.why };
-      const note = await readRecord<Note>(dir, FILES.supervisorLock, ref.attemptId, isNote).catch(() => undefined); // it can be half written
-      const exited = result ?? note?.ended;
-      const ended = exited && toEnding(exited);
+      const { ended, why } = result ? await endingOf(dir, ref.attemptId, result) : { ended: undefined, why: undefined };
 
       if (signs.kind === 'alive') {
         const { orphaned } = signs;
-        const reason = (orphaned ? undefined : note?.why) ?? signs.reason ?? (ended && 'something that this step started still runs');
+        const note = orphaned ? undefined : await readRecord<Note>(dir, FILES.supervisorLock, ref.attemptId, isNote).catch(() => undefined); // it can be half written
+        const reason = note?.why ?? signs.reason ?? (ended && 'something that this step started still runs');
         return {
           kind: 'alive', claimedAt: claim.at, orphaned, ...(claim.pane === undefined ? {} : { pane: claim.pane }), ...(ended ? { ended } : {}), ...(reason ? { reason } : {}),
         };
       }
       if (signs.kind === 'unsure') return unknown(signs.reason, ended);
-      if (ended) return { kind: 'completed', claimedAt: claim.at, ...ended };
+      if (ended) return isSettled(ended) ? { kind: 'completed', claimedAt: claim.at, ...ended } : unknown(why ?? 'how this step ended is not settled', ended);
       const doubts = [start.doubt, ...signs.doubts, damage].filter((v) => v !== undefined);
       return doubts.length ? unknown(doubts.join('. ')) : { kind: 'dead', claimedAt: claim.at, evidence: signs.evidence };
     } catch (err) {
@@ -235,6 +319,8 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       const dir = attemptDir(ref);
       await mkdir(dir, { recursive: true });
       await syncDirectory(ref.stepDir);
+      // So that recording a stop signal never needs a new name in the directory. Made durable with the script.
+      closeSync(openSync(path.join(dir, FILES.signals), 'a', 0o600));
       await replaceFile(path.join(dir, FILES.script), script, 0o755);
       return dir;
     },
@@ -254,13 +340,14 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
     },
 
     async requestStop(ref) {
-      await replaceFile(path.join(attemptDir(ref), FILES.stop), JSON.stringify({ attempt: ref.attemptId, at: new Date().toISOString() }));
+      await askToStop(attemptDir(ref), ref.attemptId);
     },
 
     async forceStop(ref) {
       const dir = attemptDir(ref);
+      // So that the supervisor, if it wakes up, stops the work as well.
+      await askToStop(dir, ref.attemptId).catch(() => {});
       const seen = new Set<string>();
-      let announced = false;
       for (const deadline = Date.now() + FORCE_STOP_MS; ; await sleep(50)) {
         const found = await observe(ref);
         if (found.kind !== 'alive' && found.kind !== 'unknown') return found;
@@ -269,31 +356,41 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         if (start?.kind !== 'started' || (await currentBoot().catch(() => undefined)) !== start.claim.boot) return found;
         if (Date.now() >= deadline) return found;
         // Looked up again each time: a looping shell's current command changes faster than one look.
-        const work = await provenWork(dir, ref, start.claim, seen).catch(() => undefined);
+        const work = await targetsOf(dir, ref, start.claim, seen).catch(() => undefined);
         if (!work) continue;
-        if (work.pids.length && !announced) {
-          // So that the supervisor, if it wakes up to record the result, does not take our signal for the command's own ending.
-          await replaceFile(path.join(dir, FILES.stop), JSON.stringify({ attempt: ref.attemptId, at: new Date().toISOString(), forced: true })).catch(() => {});
-          announced = true;
+        for (const target of work.targets) {
+          const unrecorded = await kill(dir, ref, target);
+          if (unrecorded) return unknown(unrecorded, found.ended);
         }
-        for (const pid of work.pids) signal(pid, 'SIGKILL');
         if (work.supervisor) signal(work.supervisor.pid, 'SIGCONT'); // suspended, it could not record the result
-        else if (!work.pids.length) return observe(ref);
+        else if (!work.targets.length) return observe(ref);
       }
     },
   };
 
-  /** The work that may be signalled. `seen` keeps it known once orphaned. Rejects when processes cannot be listed. */
-  async function provenWork(dir: string, { stepDir }: AttemptRef, claim: StartedClaim, seen: Set<string>) {
+  /** What a forced stop may signal. `seen` keeps proof of origin once a process is orphaned. Rejects when processes cannot be listed. */
+  async function targetsOf(dir: string, { stepDir }: AttemptRef, claim: StartedClaim, seen: Set<string>) {
     const lock = path.join(dir, FILES.treeLock);
     const processes = await lookups.listProcesses();
-    let holders: number[] = [];
-    // After the listing, so that a PID given out in between is that of a holder. A failure leaves the other proof.
-    try { if (probe(lock, claim.treeLock) === 'held') holders = await lookups.lockHoldersOf(lock); } catch { /* as above */ }
-    const { supervisor, ours } = workOf(processes, { leader: claim.pid, claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir },
-      (p) => seen.has(idOf(p)) || holders.includes(p.pid));
-    for (const p of ours) seen.add(idOf(p));
-    return { supervisor, pids: ours.map((p) => p.pid).filter((pid) => pid !== process.pid) };
+    let holders: Holder[] = [];
+    // After the listing, so that a PID given out again in between is that of a holder. A failure leaves the other proofs.
+    try { if (lockState(lock, claim.treeLock) !== 'free') holders = await lookups.lockHoldersOf(lock, claim.treeLock); } catch { /* as above */ }
+    const { inherited } = byLock(holders, claim.treePosition);
+    const work = workOf(processes, { leader: claim.pid, claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir }, (p) => seen.has(idOf(p)) || inherited(p));
+    for (const p of [...work.targets, ...work.detached]) seen.add(idOf(p));
+    return { supervisor: work.supervisor, targets: work.targets.filter((p) => p.pid !== process.pid) };
+  }
+
+  /** Sends SIGKILL, recorded before and after. The reason why not, if it could not be recorded first. */
+  async function kill(dir: string, { attemptId }: AttemptRef, target: Process): Promise<string | undefined> {
+    const send = { attempt: attemptId, send: randomUUID(), pid: target.pid, startedAt: target.startedAt, signal: 'SIGKILL' };
+    try { record(dir, { ...send, state: 'sending', at: new Date().toISOString() }); } catch (err) {
+      return `Rails does not stop process ${target.pid}, because it cannot record the signal in ${FILES.signals}: ${messageOf(err)}`;
+    }
+    const accepted = await lookups.signal(target.pid, 'SIGKILL');
+    // If this fails, the send stays without an outcome, which readers allow for.
+    try { record(dir, { ...send, state: accepted ? 'accepted' : 'failed', at: new Date().toISOString() }); } catch { /* as above */ }
+    return undefined;
   }
 
   /** Whether a closer took the name but could not say so. Nothing had started, and nobody is about to. */
@@ -304,9 +401,26 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
     } catch (err) {
       if (!(err instanceof IncompleteRecord)) return false;
     }
-    for (const name of [FILES.treeLock, FILES.supervisorLock]) {
-      try { closeSync(openSync(path.join(dir, name), PROBE_LOCK)); } catch (err) { if (codeOf(err) !== 'ENOENT') return false; }
-    }
+    try { if (locksHeld(dir)) return false; } catch { return false; }
     return !hasStarted(dir);
   }
+}
+
+/** Adds one line to signals.log, on disk before this returns. */
+function record(dir: string, entry: SignalRecord) {
+  const fd = openSync(path.join(dir, FILES.signals), 'a', 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(entry)}\n`);
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+}
+
+/** Creates stop.json unless it exists: the first request stands. */
+async function askToStop(dir: string, attempt: string) {
+  try {
+    await fillDurably(await open(path.join(dir, FILES.stop), 'wx', 0o600), JSON.stringify({ attempt, at: new Date().toISOString() }));
+  } catch (err) {
+    if (codeOf(err) !== 'EEXIST') throw err;
+  }
+  await syncDirectory(dir);
 }

@@ -1,7 +1,15 @@
 // What Rails can learn about one attempt at a step. Facts only: no policy, no clock.
 
-/** The command's real ending. `stopped`: a signal of a stop by Rails reached it or its children before it ended. */
+/**
+ * The command's real ending. `stopped`: the system accepted a stop signal of Rails for it or its
+ * children before it ended. That is no proof of what ended it.
+ */
 export interface Ending { at: string; code: number; signal?: string; stopped: boolean }
+/**
+ * An ending seen while the attempt is not over. `stopped` is `unresolved` while a stop signal of Rails
+ * may have been sent before the command ended and its outcome is not known.
+ */
+export type EndingSoFar = Omit<Ending, 'stopped'> & { stopped: boolean | 'unresolved' };
 
 /**
  * One look at an attempt. `claimedAt` is when its supervisor won the right to run the work, just
@@ -9,7 +17,7 @@ export interface Ending { at: string; code: number; signal?: string; stopped: bo
  * still says when the work began.
  *
  * `completed`, `dead` and `never-started` are permanent: nothing of the attempt that Rails can see
- * still runs. While something does, or that cannot be told, an ending that is already known comes as
+ * still runs, and how it ended is settled. While something does, or that cannot be told, an ending that is already known comes as
  * `ended`, and the attempt is not over. `unknown` says nothing about the attempt: a check failed, or
  * its evidence is missing or contradictory. `reason` is for the owner: what is in the way, and what to
  * do about it.
@@ -18,7 +26,7 @@ export type Observation =
   /** Nothing has claimed it. A launch that was sent can still arrive. */
   | { kind: 'unclaimed' }
   /** Something of the attempt is running. `orphaned`: its supervisor is gone, so no further result will be recorded. */
-  | { kind: 'alive'; claimedAt: string; orphaned: boolean; pane?: string; ended?: Ending; reason?: string }
+  | { kind: 'alive'; claimedAt: string; orphaned: boolean; pane?: string; ended?: EndingSoFar; reason?: string }
   | ({ kind: 'completed'; claimedAt: string } & Ending)
   /**
    * The main command ended without a result. `released` does not prove that every process it started
@@ -27,4 +35,4 @@ export type Observation =
   | { kind: 'dead'; claimedAt: string; evidence: 'reboot' | 'released' }
   /** Its command did not run and never will. */
   | { kind: 'never-started'; why: string }
-  | { kind: 'unknown'; reason: string; ended?: Ending };
+  | { kind: 'unknown'; reason: string; ended?: EndingSoFar };

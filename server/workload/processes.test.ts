@@ -55,16 +55,19 @@ test('a step directory matches as a whole', () => {
 });
 
 const SECRET = 'a'.repeat(32), OTHER = 'b'.repeat(32);
-const sorted = (processes: Process[]) => {
-  const { supervisor, ours, orphans, mentions } = workOf(processes, { leader: 10, claimedAt: 5000, mark: markOf(SECRET), stepDir: '/runs/1' });
+const sorted = (processes: Process[], known: number[] = [], suspect: number[] = []) => {
+  const work = workOf(processes, { leader: 10, claimedAt: 5000, mark: markOf(SECRET), stepDir: '/runs/1' }, (p) => known.includes(p.pid), (p) => suspect.includes(p.pid));
   const pids = (list: Process[]) => list.map((p) => p.pid);
-  return { supervisor: supervisor?.pid, ours: pids(ours), orphans: pids(orphans), mentions: pids(mentions) };
+  return {
+    supervisor: work.supervisor?.pid, targets: pids(work.targets), detached: pids(work.detached), unproven: pids(work.unproven), orphans: pids(work.orphans), mentions: pids(work.mentions),
+  };
 };
-const NONE = { supervisor: undefined, ours: [], orphans: [], mentions: [] };
+const NONE = { supervisor: undefined, targets: [], detached: [], unproven: [], orphans: [], mentions: [] };
 const other = (environment: string | undefined, args = 'node') => proc({ pid: 20, pgid: 20, environment, args });
 
 test('only the mark proves that a process belongs to the attempt, never a quoted path', () => {
-  assert.deepEqual(sorted([other(`A=1 ${MARK}=${SECRET} B=2`)]), { ...NONE, ours: [20] });
+  assert.deepEqual(sorted([other(`A=1 ${MARK}=${SECRET} B=2`)]), { ...NONE, detached: [20] });
+  assert.deepEqual(sorted([proc({ pid: 20, environment: `A=1 ${MARK}=${SECRET} B=2` })]), { ...NONE, targets: [20] }, 'in the group of the attempt');
   assert.deepEqual(sorted([other('WF_REQUEST=look at WF_STEP_DIR=/runs/1 please')]), { ...NONE, mentions: [20] });
   assert.deepEqual(sorted([other('WF_STEP_DIR=/runs/1')]), { ...NONE, mentions: [20] });
   assert.deepEqual(sorted([other(`WF_REQUEST=had ${MARK}=${SECRET} set ${MARK}=${OTHER}`)]), { ...NONE, mentions: [20] }, 'a step that quotes the mark has its own');
@@ -75,10 +78,17 @@ test('only the mark proves that a process belongs to the attempt, never a quoted
 
 test('a group proves it only while its supervisor leads it', () => {
   const leader = proc({ startedAt: 4000 }), member = proc({ pid: 11, startedAt: 6000 }), child = proc({ pid: 12, ppid: 11, pgid: 12 });
-  assert.deepEqual(sorted([leader, member, child]), { ...NONE, supervisor: 10, ours: [11, 12] });
+  assert.deepEqual(sorted([leader, member, child]), { ...NONE, supervisor: 10, targets: [11], detached: [12] }, 'a child that left the group may serve others');
   assert.deepEqual(sorted([member]), { ...NONE, orphans: [11] }, 'its number could have been given out twice since');
   assert.deepEqual(sorted([proc({ startedAt: 6000 }), member]), NONE, 'it was given out again, so the old group has ended');
-  assert.deepEqual(sorted([proc({ pid: 13, environment: `${MARK}=${SECRET}` }), member]), { ...NONE, ours: [13], orphans: [11] });
+  assert.deepEqual(sorted([proc({ pid: 13, environment: `${MARK}=${SECRET}` }), member]), { ...NONE, targets: [13], orphans: [11] });
+});
+
+test('a lock holder may be signalled only with proof of origin and while it stays in the group', () => {
+  const inherited = proc({ pid: 11 }), outside = proc({ pid: 12, pgid: 12 }), stranger = proc({ pid: 13, pgid: 13 }), below = proc({ pid: 14, ppid: 13, pgid: 13 });
+  assert.deepEqual(sorted([inherited, outside], [11, 12]), { ...NONE, targets: [11], detached: [12] });
+  assert.deepEqual(sorted([stranger, below], [], [13]), { ...NONE, unproven: [13, 14] }, 'a later locker, and what it started');
+  assert.deepEqual(sorted([proc({ pid: 15 })], [], [15]), { ...NONE, unproven: [15] }, 'in the group, but without the position of the original');
 });
 
 test('a tree holds every generation, in any listing order', () => {

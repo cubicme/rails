@@ -5,30 +5,48 @@
 // or `refused`, Rails with `revoked`. Whoever creates the name first decides, for good: the name is
 // never removed again, whatever fails afterwards.
 //
-// Before any work runs, the winner also writes its claim into the lock file it holds. A claim.json that
-// is lost or damaged later can then not pass for an attempt that never started.
+// Before any work runs, the winner also writes its claim into the lock file it holds, creates the empty
+// completion.json that will take its result, and looks once more that the claim is still the one it
+// won. A claim.json that is lost or damaged later can then not pass for an attempt that never started,
+// and a result needs no new name in the directory. While either lock is held, no reader takes the
+// absence of a valid claim for a fact: the holder may be about to start the work.
 
 import { randomUUID } from 'node:crypto';
-import { fsyncSync, ftruncateSync, statSync, writeSync } from 'node:fs';
-import { link, open, rename, rm } from 'node:fs/promises';
+import { closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, statSync, writeSync } from 'node:fs';
+import { link, open, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
-/** @typedef {{ attempt: string, kind: 'started', pid: number, boot: string, mark: string, treeLock: string, supervisorLock: string, pane?: string, at: string }} StartedClaim */
+/**
+ * `treeLock` and `supervisorLock`: the identities of the lock files, which stay the same when the files
+ * are moved. `treePosition`: where the supervisor left the position of its tree lock descriptor, beyond
+ * the end of the file. The command shares that position by inheriting the descriptor. A later opener
+ * of the file has its own.
+ * @typedef {{ attempt: string, kind: 'started', pid: number, boot: string, mark: string, treeLock: string, treePosition: number, supervisorLock: string, pane?: string, at: string }} StartedClaim
+ */
 /** @typedef {{ attempt: string, kind: 'refused' | 'revoked', why: string, at: string }} ClosedClaim No work runs under it. */
 /** @typedef {StartedClaim | ClosedClaim} Claim */
-/** @typedef {{ attempt: string, kind: 'exited', code: number, signal?: string, stopped: boolean, at: string }} Exited */
+/** `stopped`: a stop signal that the supervisor sent was accepted before the command ended. Rails' own signals are in signals.log. @typedef {{ attempt: string, kind: 'exited', code: number, signal?: string, stopped: boolean, at: string }} Exited */
 /** @typedef {{ attempt: string, kind: 'never-ran', why: string, at: string }} NeverRan The claim was won, but the command could not be started. */
 /** @typedef {Exited | NeverRan} Completion */
-/** @typedef {{ attempt: string, at: string, why?: string, ended?: Exited }} Note `why`: what keeps the supervisor from finishing. `ended`: the result, which may not be on disk anywhere else. */
+/** @typedef {{ attempt: string, at: string, why?: string }} Note What keeps the supervisor from finishing. Only for the owner: it can be half written. */
+/**
+ * One line of signals.log, by Rails. `sending` is on disk before the signal is sent, and the outcome
+ * after it, so a send with no outcome was cut short. `startedAt` names the target with its PID.
+ * @typedef {{ attempt: string, send: string, state: 'sending' | 'accepted' | 'failed', pid: number, startedAt: number, signal: string, at: string }} SignalRecord
+ */
 
 export const FILES = {
   script: 'run.sh',
   claim: 'claim.json',
+  /** Created empty before the work starts, and written once. */
   completion: 'completion.json',
+  /** Created once by the first request to stop. */
   stop: 'stop.json',
+  /** Rails' stop signals, one SignalRecord per line, only ever added to. Created with the attempt's directory. */
+  signals: 'signals.log',
   /** Held by the supervisor until it has saved the result, and inherited by its command. Holds a copy of the claim once work may have run. */
   treeLock: 'tree.lock',
-  /** Held by the supervisor alone, to its end. Holds its note once work may have run: it can write there even when the directory refuses new files. */
+  /** Held by the supervisor alone, to its end. Holds its note once work may have run. */
   supervisorLock: 'supervisor.lock',
 };
 
@@ -39,15 +57,51 @@ export const TAKE_LOCK = O_RDWR | O_CREAT | O_NONBLOCK | O_EXLOCK;
 /** Opens if nobody holds the lock, else fails with EAGAIN. Never creates the file. */
 export const PROBE_LOCK = O_NONBLOCK | O_SHLOCK;
 
+/** Where the file `id` ("device:inode") may be found: by its name, and through /.vol. @param {string} file @param {string} id */
+export function namesOf(file, id) {
+  const [dev, ino] = id.split(':');
+  return [file, `/.vol/${dev}/${ino}`];
+}
+
+/**
+ * Whether the lock of the file `id` ("device:inode") is held. Asked through `file` while that is still
+ * the file, else through /.vol. `missing`: neither leads to it any more. Throws when it cannot be told.
+ * @param {string} file @param {string} id @returns {'held' | 'free' | 'missing'}
+ */
+export function lockState(file, id) {
+  for (const name of namesOf(file, id)) {
+    try {
+      // Opened and closed in one go: nothing the caller starts can inherit the probe's own lock.
+      const fd = openSync(name, PROBE_LOCK);
+      let found;
+      try { found = fileId(fstatSync(fd, { bigint: true })); } finally { closeSync(fd); }
+      if (found === id) return 'free';
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'EAGAIN') {
+        const stats = statSync(name, { bigint: true, throwIfNoEntry: false });
+        if (stats && fileId(stats) === id) return 'held';
+        continue;
+      }
+      // /.vol is there only for some file systems.
+      if (code === 'ENOENT' || (name !== file && (code === 'ENOTDIR' || code === 'ENOTSUP' || code === 'EINVAL'))) continue;
+      throw new Error(`${path.basename(file)} cannot be checked: ${messageOf(err)}`);
+    }
+  }
+  return 'missing';
+}
+
 /**
  * The identity of a lock file: a file that replaced it has another one. BigInt stats, because some file
  * systems number files beyond what a double holds.
- * @param {import('node:fs').BigIntStats} stats
+ * @param {{ dev: bigint, ino: bigint }} stats
  */
 export const fileId = (stats) => `${stats.dev}:${stats.ino}`;
 
 /** @param {unknown} err */
 export const codeOf = (err) => /** @type {NodeJS.ErrnoException} */ (err)?.code;
+/** @param {unknown} err */
+export const messageOf = (err) => (err instanceof Error ? err.message : String(err));
 
 /** Puts a name in `dir` beyond the reach of a power cut. @param {string} dir */
 export async function syncDirectory(dir) {
@@ -62,16 +116,33 @@ export function writeInto(fd, record) {
   fsyncSync(fd);
 }
 
+/**
+ * Whether tree.lock holds a copy of a claim, whole or not. Before the claim, the supervisor makes it
+ * long for a moment, but only with a hole, which reads as zeros.
+ * @param {string} file
+ */
+function hasCopy(file) {
+  let fd;
+  try { fd = openSync(file, 'r'); } catch (err) {
+    if (codeOf(err) === 'ENOENT') return false;
+    throw err;
+  }
+  try {
+    const first = Buffer.alloc(1);
+    return readSync(fd, first, 0, 1, 0) === 1 && first[0] !== 0;
+  } finally { closeSync(fd); }
+}
+
 /** Whether work of this attempt may have run, whatever claim.json says. @param {string} dir */
 export function hasStarted(dir) {
   const size = (/** @type {string} */ name) => statSync(path.join(dir, name), { throwIfNoEntry: false })?.size;
   // tree.lock is always created first, so without it the other one shows that it was removed. Hence this order.
   const own = size(FILES.supervisorLock), tree = size(FILES.treeLock);
-  return Boolean(tree || own) || (own !== undefined && tree === undefined) || size(FILES.completion) !== undefined;
+  return (Boolean(tree) && hasCopy(path.join(dir, FILES.treeLock))) || Boolean(own) || (own !== undefined && tree === undefined) || size(FILES.completion) !== undefined;
 }
 
-/** @param {import('node:fs/promises').FileHandle} handle @param {string} content */
-async function fillDurably(handle, content) {
+/** Writes `content` into a file just opened, and closes it, all of it on disk. @param {import('node:fs/promises').FileHandle} handle @param {string} content */
+export async function fillDurably(handle, content) {
   try {
     await handle.writeFile(content);
     await handle.sync();
@@ -98,16 +169,21 @@ export async function replaceFile(file, content, mode = 0o600) {
 }
 
 /**
- * Claims the attempt for work. False when the claim was already taken. Needs hard links: throws
- * without them. The caller must sync the directory before it starts work.
- * @param {string} dir @param {StartedClaim} claim @returns {Promise<boolean>}
+ * Claims the attempt for work. Returns the identity of the file it put in place as claim.json, or
+ * undefined when the claim was already taken. Needs hard links: throws without them. The caller must
+ * sync the directory before it starts work.
+ * @param {string} dir @param {StartedClaim} claim @returns {Promise<string | undefined>}
  */
 export async function claimWork(dir, claim) {
+  let id = '';
   try {
-    await publishWhole(path.join(dir, FILES.claim), JSON.stringify(claim), 0o600, link);
-    return true;
+    await publishWhole(path.join(dir, FILES.claim), JSON.stringify(claim), 0o600, async (from, to) => {
+      id = fileId(await stat(from, { bigint: true }));
+      await link(from, to);
+    });
+    return id;
   } catch (err) {
-    if (codeOf(err) === 'EEXIST') return false;
+    if (codeOf(err) === 'EEXIST') return undefined;
     throw err;
   }
 }

@@ -4,6 +4,8 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { fileId, namesOf } from './attemptProtocol.mjs';
 
 /**
  * A running process. Zombies are left out: they run nothing.
@@ -99,23 +101,56 @@ export async function listProcesses() {
 const FHASLOCK = 0x4000;
 
 /**
- * The processes with the descriptor that holds the lock on `file`. Only inheriting it gives a process
- * that: anyone else who opens the file, for reading or writing, has a descriptor without the lock.
- * Takes about 300 ms.
- * @param {string} file @returns {Promise<number[]>}
+ * A descriptor that holds the lock on a file. `position` is the position it shares with every copy of
+ * it: a copy made by inheriting has the position of the original, a later opener of the file its own.
+ * @typedef {{ pid: number, position?: number }} Holder
  */
-export async function lockHoldersOf(file) {
-  const { code, stdout, stderr } = await run('/usr/sbin/lsof', ['-nPw', '+fG', '-F', 'pG', '--', file]);
-  // lsof also exits 1 when nobody has the file open.
-  if (code !== 0 && (stdout || stderr)) throw new Error(`the holders of ${file} could not be read: ${stderr.trim().split('\n')[0]}`);
-  /** @type {Set<number>} */
-  const pids = new Set();
-  let pid = 0;
-  for (const line of stdout.split('\n')) {
-    if (line.startsWith('p')) pid = Number(line.slice(1));
-    else if (line.startsWith('G') && parseInt(line.slice(1), 16) & FHASLOCK) pids.add(pid);
+
+/** Whether `file` is the file `id` ("device:inode"). @param {string} file @param {string} id */
+function isFile(file, id) {
+  try { return fileId(statSync(file, { bigint: true })) === id; } catch { return false; }
+}
+
+/** @param {string | undefined} text lsof's offset, as `0t<decimal>` or `0x<hex>` */
+function positionOf(text) {
+  if (text?.startsWith('0t')) return Number(text.slice(2));
+  if (text?.startsWith('0x')) return Number.parseInt(text.slice(2), 16);
+  return undefined;
+}
+
+/**
+ * The descriptors that hold the lock on the file `id` ("device:inode"). Looked up through `file`
+ * while that still is the file, else through /.vol, and else, when the file has no name left, in a
+ * listing of every open file. Only a descriptor that took the lock, or a copy of one, has the lock
+ * flag: anyone else who opens the file has a descriptor without it.
+ * About 300 ms, or about twice that for the full listing. Rejects when the answer may be incomplete.
+ * @param {string} file @param {string} id @returns {Promise<Holder[]>}
+ */
+export async function lockHoldersOf(file, id) {
+  const [dev, ino] = id.split(':');
+  const named = namesOf(file, id).find((name) => isFile(name, id));
+  const { code, stdout, stderr } = await run('/usr/sbin/lsof', ['-nPw', '+fG', '-o', '-F', 'pfGoDi', ...(named ? ['--', named] : [])]);
+  // lsof also exits 1 when nobody has a named file open.
+  if (code !== 0 && (!named || stdout || stderr)) {
+    throw new Error(`the holders of ${file} could not be read: ${stderr.trim().split('\n')[0] || `lsof exited ${code}`}`);
   }
-  return [...pids];
+  /** @type {Holder[]} */
+  const holders = [];
+  let pid = 0;
+  /** @type {Record<string, string> | undefined} */
+  let open;
+  const done = () => {
+    if (!open || !(Number.parseInt(open.G ?? '', 16) & FHASLOCK)) return;
+    // A named lookup lists this file alone, but its fields are checked all the same.
+    if (open.D === undefined || open.i !== ino || BigInt(open.D) !== BigInt(dev)) return;
+    const position = positionOf(open.o);
+    if (!holders.some((h) => h.pid === pid && h.position === position)) holders.push({ pid, position });
+  };
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('p')) { done(); open = undefined; pid = Number(line.slice(1)); } else if (line.startsWith('f')) { done(); open = {}; } else if (open && line) open[line[0]] = line.slice(1);
+  }
+  done();
+  return holders;
 }
 
 /**
@@ -138,11 +173,15 @@ export function mentionsStep({ environment, args }, stepDir) {
 export const idOf = (p) => `${p.pid}@${p.startedAt}`;
 
 /**
- * Sorts out what runs of an attempt. Only `ours` may be signalled.
+ * Sorts out what runs of an attempt. Only `targets` may be signalled.
  *
  * - `supervisor`: the process that made the claim.
- * - `ours`: proven. It is in the group of the living supervisor, carries the mark and no other, or is
- *   `known` by other proof; or it descends from such a process.
+ * - Proven to come from the attempt: in the group of the living supervisor, carrying the mark and no
+ *   other, or `known` by other proof; or descending from such a process.
+ * - `targets`: proven, and still in the attempt's own process group, the job of its terminal. What
+ *   left that group may be a service that other work uses as well, such as a tmux server.
+ * - `detached`: proven, but outside that group. It keeps the attempt from ending, and is never signalled.
+ * - `unproven`: `suspect`, or descending from such a process, without proof. The same holds.
  * - `orphans`: in a group with the supervisor's number, with the supervisor gone. The number could have
  *   been given out again since.
  * - `mentions`: shows the step or the mark in a way that proves nothing.
@@ -150,16 +189,20 @@ export const idOf = (p) => `${p.pid}@${p.startedAt}`;
  * @param {Process[]} processes
  * @param {{ leader?: number, claimedAt: number, mark: string, stepDir: string }} attempt `leader`: the supervisor's PID, if it is of this boot
  * @param {(p: Process) => boolean} known
+ * @param {(p: Process) => boolean} suspect
  */
-export function workOf(processes, { leader, claimedAt, mark, stepDir }, known = () => false) {
+export function workOf(processes, { leader, claimedAt, mark, stepDir }, known = () => false, suspect = () => false) {
   const led = leader === undefined ? undefined : processes.find((p) => p.pid === leader);
   const supervisor = led && led.startedAt <= claimedAt ? led : undefined;
   const rest = processes.filter((p) => p !== supervisor);
-  const ours = treeOf(rest, rest.filter((p) => {
+  const proven = treeOf(rest, rest.filter((p) => {
     const marks = marksIn(p.environment ?? '');
     return (supervisor && p.pgid === leader) || known(p) || (marks.length > 0 && marks.every((m) => m === mark));
   }).map((p) => p.pid));
-  const others = rest.filter((p) => !ours.includes(p));
+  const targets = leader === undefined ? [] : proven.filter((p) => p.pgid === leader);
+  const detached = proven.filter((p) => !targets.includes(p));
+  const unproven = treeOf(rest, rest.filter(suspect).map((p) => p.pid)).filter((p) => !proven.includes(p));
+  const others = rest.filter((p) => !proven.includes(p) && !unproven.includes(p));
   // The system gives out a number again only after its group has ended, so a later process with the
   // supervisor's PID means that this group is gone.
   const orphans = led ? [] : others.filter((p) => p.pgid === leader);
@@ -167,7 +210,40 @@ export function workOf(processes, { leader, claimedAt, mark, stepDir }, known = 
     const marks = marksIn(p.environment ?? p.args);
     return !orphans.includes(p) && (marks.length ? marks.includes(mark) : mentionsStep(p, stepDir));
   });
-  return { supervisor, ours, orphans, mentions };
+  return { supervisor, targets, detached, unproven, orphans, mentions };
+}
+
+/** @param {Process[]} processes */
+export const describe = (processes) => `process ${processes.slice(0, 5).map((p) => p.pid).join(', ')}${processes.length > 5 ? ` and ${processes.length - 5} more` : ''}`;
+/** Only the processes not started by another of them: what to look for. @param {Process[]} processes */
+const tops = (processes) => processes.filter((p) => !processes.some((q) => q.pid === p.ppid));
+
+/**
+ * The tests of lock holders for workOf: `inherited` shares the position of the supervisor's own
+ * descriptor, so got it from the supervisor. `suspect` holds the lock some other way.
+ * @param {Holder[]} holders @param {number} position
+ */
+export function byLock(holders, position) {
+  return {
+    inherited: (/** @type {Process} */ p) => holders.some((h) => h.pid === p.pid && h.position === position),
+    suspect: (/** @type {Process} */ p) => holders.some((h) => h.pid === p.pid && h.position !== position),
+  };
+}
+
+/**
+ * What keeps an attempt from being over, for the owner, one sentence each. Never advises to end a
+ * process that Rails spares: it may serve other work. `unseen`: holders of the lock that the listing
+ * missed. They are named only when nothing else is left, since one that started after the listing is
+ * usually a child of what it shows.
+ * @param {Pick<ReturnType<typeof workOf>, 'targets' | 'detached' | 'unproven'>} work @param {Holder[]} unseen
+ */
+export function leftOver({ targets, detached, unproven }, unseen = []) {
+  const why = [
+    ...(targets.length ? [`${describe(tops(targets))} that this step started still runs`] : []),
+    ...(detached.length ? [`${describe(tops(detached))} came from this step but runs apart from it, maybe as a service that other work uses, so Rails does not stop it. The step is not over until it has ended`] : []),
+    ...(unproven.length ? [`${describe(tops(unproven))} holds the lock file of this step, but nothing shows that this step started it, so Rails does not stop it. The step is not over until it lets go`] : []),
+  ];
+  return why.length || !unseen.length ? why : [`process ${unseen.map((h) => h.pid).join(', ')} holds the lock file of this step, but cannot be seen`];
 }
 
 /** The processes with a PID in `roots`, and everything below them. @param {Process[]} processes @param {Iterable<number>} roots */
@@ -180,7 +256,11 @@ export function treeOf(processes, roots) {
   return processes.filter((p) => tree.has(p.pid));
 }
 
-/** Signals a process that may have ended. Whether the signal was delivered. @param {number} pid @param {NodeJS.Signals} signal */
+/**
+ * Signals a process that may have ended. Whether the system accepted the signal, which proves neither
+ * that it arrived nor what ended the process: a process that has died but was not collected accepts it too.
+ * @param {number} pid @param {NodeJS.Signals} signal
+ */
 export function signal(pid, signal) {
   try { return process.kill(pid, signal); } catch { return false; /* It ended, or it is not ours to signal. The next look tells. */ }
 }
