@@ -337,10 +337,10 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         // A missing claim.json must not let started work pass for withdrawn.
         if (!hasStarted(dir) && !(await closeClaim(dir, closed)) && (await isLeftOpen(dir, ref))) await completeClosure(dir, closed);
       } catch (err) {
-        return unknown(`the launch could not be withdrawn: ${messageOf(err)}. ${restoring(dir)}`);
+        return unknown(`the launch could not be withdrawn: ${messageOf(err)}. ${openWithdrawal(dir)}`);
       }
       const found = await observe(ref);
-      return found.kind === 'unknown' && found.claimedAt === undefined ? unknown(`${found.reason}. ${restoring(dir)}`) : found;
+      return found.kind === 'unknown' && found.claimedAt === undefined ? unknown(`${found.reason}. ${openWithdrawal(dir)}`) : found;
     },
 
     async requestStop(ref) {
@@ -406,11 +406,13 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
 }
 
 /**
- * The way on when a withdrawal does not succeed. An emptied directory is safe against a late launch: either the
- * withdrawal takes the claim or the launch does. It only forgets work that ran already, hence the first condition.
+ * What the owner can do about a withdrawal that did not succeed. A launch can arrive between any look at what runs and
+ * what is done about it, and giving back the access can be what lets it start. The files then are the only sign of it, so
+ * nothing that loses one of them is safe to advise.
  */
-const restoring = (dir: string) =>
-  `Rails tries again by itself, and needs to read and write ${dir} for it. If its files cannot be restored: make sure that nothing of this step runs, then empty that directory, or create it again`;
+export const openWithdrawal = (dir: string): string =>
+  `Rails tries again by itself, and must be able to read and write ${dir} for that. Restore this access in place and keep every original file there: a launch may still arrive, even if nothing of this step runs now, and only these files can show it. ` +
+  'If they are lost, keep this run blocked until they are recovered, or until a waiting launch and surviving work are both ruled out in another way';
 
 /** Adds one line to signals.log, whole and on disk before this returns. Throws otherwise. */
 function record(dir: string, entry: SignalRecord) {

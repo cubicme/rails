@@ -26,6 +26,7 @@ import { RESERVED_VARS } from '../../shared/types';
 import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
 import { attachCommand } from '../terminal/attach';
+import { openWithdrawal } from '../workload/attemptFiles';
 import type {
   AgentFailure,
   Context,
@@ -450,7 +451,8 @@ export class FakeWorkload implements WorkloadPort {
   revoke: WorkloadPort['revoke'] = async (ref, why) => {
     const it = this.attempts.get(this.key(ref));
     if (this.unclear === undefined && it && it.claimedAt === undefined) it.withdrawn ??= why;
-    return this.look(ref);
+    const found = this.look(ref);
+    return found.kind === 'unknown' && found.claimedAt === undefined ? { ...found, reason: `${found.reason}. ${openWithdrawal(this.key(ref))}` } : found;
   };
   stop: WorkloadPort['stop'] = async (ref) => {
     const it = this.attempts.get(this.key(ref));

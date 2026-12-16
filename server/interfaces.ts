@@ -171,7 +171,10 @@ export interface WorkloadPort {
   terminalOf(ref: AttemptRef): Promise<{ kind: 'known'; terminal: TerminalSession } | { kind: 'none' } | { kind: 'unknown'; why: string }>;
   /** Changes nothing. Works without any terminal. */
   observe(ref: AttemptRef): Promise<Observation>;
-  /** Makes sure that an unclaimed attempt never starts. A claim that came first stands. Repeat it on `unknown`. */
+  /**
+   * Makes sure that an unclaimed attempt never starts. A claim that came first stands. Repeat it on `unknown`: without a
+   * claim, its launch may still arrive, and the reason says what the owner can do that is safe even then.
+   */
   revoke(ref: AttemptRef, why: string): Promise<Observation>;
   /** Asks the supervisor to stop the work, and looks. Repeating it changes nothing. */
   stop(ref: AttemptRef): Promise<Observation>;

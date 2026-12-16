@@ -229,6 +229,8 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
 /** A workload port, with a command that runs until it is told to end. */
 export interface WorkloadStage {
   workload: WorkloadPort;
+  /** A port that remembers nothing, as after a restart of Rails. */
+  restarted(): WorkloadPort;
   attempt(): Promise<AttemptRef>;
   /** Like attempt(), but nothing was ever prepared. */
   unprepared(): AttemptRef;
@@ -242,8 +244,8 @@ export interface WorkloadStage {
   /** From now on launches are sent and not answered, and their supervisors do not start before `release`. */
   hold(): Promise<void>;
   release(): Promise<void>;
-  /** Takes away and gives back what Rails needs to look at the attempt. */
-  deny(ref: AttemptRef): Promise<void>;
+  /** Takes away what Rails needs to withdraw the attempt, or to see that it is withdrawn. `allow` puts it back as it was. */
+  deny(ref: AttemptRef, what: 'access' | 'a file'): Promise<void>;
   allow(ref: AttemptRef): Promise<void>;
   /** How many of the started commands still run, going by the commands themselves. */
   writers(refs: AttemptRef[]): number;
@@ -312,8 +314,8 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
     assert.equal(s.starts(ref), 0);
   });
 
-  for (const order of ['before', 'after'] as const) {
-    check(`after a withdrawal that failed nothing replaces the attempt. Its launch arrives ${order} the next try`, async (s) => {
+  for (const [order, what] of [['before', 'access'], ['after', 'access'], ['before', 'a file'], ['after', 'a file']] as const) {
+    check(`after a withdrawal that failed for want of ${what} nothing replaces the attempt. Its launch arrives ${order} the next try`, async (s) => {
       const ref = await s.attempt(), next = await s.attempt(), refs = [ref, next];
       let a = authorizeAttempt({ id: 'a', replaces: [] }, 0) as Attempt, now = 0;
       /** Does what is due, as the engine will, and keeps the attempt as a restart would. */
@@ -322,7 +324,7 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
         const [effect] = dueEffects(a, now);
         if (!effect) return undefined;
         const changed = effect.kind === 'launch' ? launchAnswered(a, { ...effect, answer: await s.workload.launch(ref, s.plan) }, now)
-          : observeAttempt(a, { ...effect, by: effect.kind, seen: effect.kind === 'revoke' ? await s.workload.revoke(ref, effect.why) : await s.workload[effect.kind](ref) }, now);
+          : observeAttempt(a, { ...effect, by: effect.kind, seen: effect.kind === 'revoke' ? await s.restarted().revoke(ref, effect.why) : await s.restarted()[effect.kind](ref) }, now);
         a = JSON.parse(JSON.stringify(changed.attempt)) as Attempt;
         assert.ok(s.writers(refs) <= 1);
         return effect.kind;
@@ -333,15 +335,20 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
       assert.equal(await act(), 'launch');
       assert.equal((await s.workload.terminalOf(ref)).kind, 'known', 'where it was sent is known without an answer');
       a = requestStop(a, 'cancelled', now).attempt;
-      await s.deny(ref);
+      await s.deny(ref, what);
       for (let n = 0; n < 3; n++) {
         assert.equal(await act(), 'revoke');
-        assert.equal(a.knowledge.kind, 'unknown');
+        assert.ok(a.knowledge.kind === 'unknown');
+        const { reason } = a.knowledge;
+        // What the owner is told to do must be safe whenever the launch arrives.
+        for (const part of [/tries again by itself/, /access in place/, /keep every original file/, /launch may still arrive, even if nothing of this step runs now/, /lost, keep this run blocked until/]) assert.match(reason, part);
+        assert.doesNotMatch(reason, /empty|create|replace|delete|remove|make sure that nothing/);
         assert.equal(s.writers(refs), 0, 'what the owner sees: nothing runs');
-        const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, now);
-        assert.ok('refused' in confirmed, JSON.stringify(confirmed));
-        assert.ok('refused' in replay());
+        const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, now), replayed = replay();
+        assert.ok('refused' in confirmed && confirmed.refused.includes(reason), JSON.stringify(confirmed));
+        assert.ok('refused' in replayed && replayed.refused.includes(reason), JSON.stringify(replayed));
       }
+      // As it says: the files come back as they were, and Rails tries again.
       await s.allow(ref);
       if (order === 'before') {
         await s.release();
@@ -349,7 +356,10 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
         assert.equal(mayReplay([a]).ok, false);
       }
       assert.equal(await act(), 'revoke');
-      if (order === 'before') assert.ok(a.lifecycle.kind === 'running' && a.intent.kind === 'stop', JSON.stringify(a));
+      if (order === 'before') {
+        assert.ok(a.lifecycle.kind === 'running' && a.intent.kind === 'stop', JSON.stringify(a));
+        assert.ok(s.writers(refs) === 1 && 'refused' in replay(), 'it is seen again and keeps its place');
+      }
       await until(async () => a.lifecycle.kind === 'ended' || (await act(), false), 'the end');
       assert.equal(s.writers(refs), 0);
       assert.equal(a.lifecycle.kind === 'ended' && a.lifecycle.end.kind, order === 'before' ? 'exited' : 'never-started');

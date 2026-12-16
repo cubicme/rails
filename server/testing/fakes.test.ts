@@ -38,7 +38,7 @@ workloadContract('the fake workload', async () => {
   const workload = new FakeWorkload();
   let n = 0;
   return {
-    workload,
+    workload, restarted: () => workload,
     plan: { socket: 's', runId: 'r', label: '0-x', cwd: '/' },
     async attempt() {
       const ref: AttemptRef = { stepDir: `/steps/${n++}`, attemptId: 'a' };
@@ -52,7 +52,7 @@ workloadContract('the fake workload', async () => {
     thaw: async () => { workload.thaw(); },
     hold: async () => { workload.terminal = 'frozen'; },
     release: async () => { workload.thaw(); },
-    deny: async () => { workload.unclear = 'the fake attempt cannot be read'; },
+    deny: async (_ref, what) => { workload.unclear = `${what} is missing`; },
     allow: async () => { workload.unclear = undefined; },
     writers: (refs) => refs.map((ref) => workload.of(ref)).filter((a) => a?.claimedAt !== undefined && !a.ended && !a.lost).length,
     close: async () => {},

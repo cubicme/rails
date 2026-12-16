@@ -35,11 +35,23 @@ async function realStage(): Promise<RealStage> {
   const pids = (ref: AttemptRef) => linesOf(path.join(ref.stepDir, 'starts')).map(Number);
   const stage: RealStage = {
     tmux, workload, pids,
+    restarted: () => createSupervisedWorkload({ host: tmux.another() }),
     writers: (refs) => [refs].flat().flatMap(pids).filter(alive).length,
     hold: async () => { held = true; },
     release: async () => { held = false; writeFileSync(go, ''); },
-    deny: async (ref) => { chmodSync(attemptDir(ref), 0); },
-    allow: async (ref) => { chmodSync(attemptDir(ref), 0o700); },
+    async deny(ref, what) {
+      const dir = attemptDir(ref), lock = (name: string) => path.join(dir, `${name}.lock`);
+      if (what === 'access') return chmodSync(dir, 0);
+      // A supervisor that ended before its claim leaves both. The second one alone shows that a file is missing.
+      writeFileSync(lock('tree'), '');
+      writeFileSync(lock('supervisor'), '');
+      renameSync(lock('tree'), lock('away'));
+    },
+    async allow(ref) {
+      const dir = attemptDir(ref), away = path.join(dir, 'away.lock');
+      chmodSync(dir, 0o700);
+      if (existsSync(away)) renameSync(away, path.join(dir, 'tree.lock'));
+    },
     plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
     async make(command, env) {
       const ref = fresh();
