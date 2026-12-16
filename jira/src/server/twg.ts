@@ -32,6 +32,7 @@ import {
 import { ACCOUNT_ID, accountTag } from './account';
 import { createBoardRest } from './boardRest';
 import { boardReason, type Config, type TwgCommand } from './config';
+import { untilAborted } from './abort';
 import { createGate, MAX_RETRY_AFTER_SECONDS } from './gate';
 import { isRecord, parseJson } from './json';
 import { toJql } from './jql';
@@ -238,26 +239,6 @@ export function createTwgReader(config: ReaderConfig, options: ReaderOptions = {
       return page(query, toJql(query), undefined, signal);
     },
   };
-}
-
-/** Stop waiting when the signal aborts. The promise itself keeps running for other callers. */
-function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 /** One search page, decoded, together with the JSON it came from for a caller that checks extra fields. */

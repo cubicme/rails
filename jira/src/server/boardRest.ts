@@ -24,6 +24,7 @@ import {
 } from '../domain';
 import { ACCOUNT_ID, accountTag } from './account';
 import type { RestCredentials } from './config';
+import { untilAborted } from './abort';
 import { MAX_RETRY_AFTER_SECONDS, type Gate } from './gate';
 import { isRecord, parseJson } from './json';
 import { toBoardJql } from './jql';
@@ -199,26 +200,6 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
     chunks.push(value);
   }
   return Buffer.concat(chunks).toString('utf8');
-}
-
-/** Stop waiting when the signal aborts. The promise itself keeps running for other callers. */
-function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 interface DecodedRestPage {

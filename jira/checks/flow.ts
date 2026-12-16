@@ -10,7 +10,6 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -21,6 +20,7 @@ import { parseConfig, SITE } from '../src/server/config';
 import { parseJson } from '../src/server/json';
 import { createTwgReader } from '../src/server/twg';
 import { DEFAULT_VIEWS } from '../src/views';
+import { freePort } from './dashboardChild';
 import { assertIsolatedRails, checkPages, comparePages, GuardRefusal, type Row } from './flowLogic';
 
 type Verdict = 'pass' | 'fail' | 'short' | 'drift' | 'blocked' | 'skipped';
@@ -66,14 +66,6 @@ const getJson = async (url: string): Promise<unknown> => {
 interface Dashboard {
   base: string;
   stop(): Promise<void>;
-}
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as net.AddressInfo).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
 }
 
 const children = new Set<ChildProcess>();
