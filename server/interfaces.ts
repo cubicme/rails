@@ -556,7 +556,10 @@ export interface RunService {
    *        `<runId>/<index>`, with `/<uuid>` after it while any entry waits on a selection. The request
    *        is saved on the entry as selection { kind: 'asking', request, context } BEFORE it is sent; a
    *        saved one is sent again unchanged, with its model and effort, and dispatched with the run
-   *        context it was decided with (its step, directory, env, prompt and record context). A fresh attempt after a usage limit
+   *        context it was decided with (its step, directory, env, prompt and record context). An answer that
+   *        comes while the run is paused starts nothing: the entry keeps the runner's assignmentId, and Resume
+   *        sends the same request. When the run ends with that entry, or had already dropped it when the answer
+   *        came, the runner is reported as cancelled, after the save. A fresh attempt after a usage limit
    *        asks for the model and effort its chain first resolved to and blocks the logins that ran
    *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';

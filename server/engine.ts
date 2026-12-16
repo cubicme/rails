@@ -467,6 +467,20 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     reports.send(assignmentId, report, `run ${runId}: report for step ${index}`);
   }
 
+  function handBack(runId: string, index: number, assignmentId: string): void {
+    sendReport(runId, index, assignmentId, { status: 'cancelled', finishedAt: nowIso() });
+  }
+
+  /**
+   * The assignments of the entries that a run drops when it ends: no step will use them. The recovery point forgets them too, so that
+   * they are handed back once. Resume asks with the same key, and the broker gives the same runner.
+   */
+  function releaseAssignments(run: Run): string[] {
+    const unused = run.pending.flatMap(({ selection }) => (selection?.kind === 'asking' && selection.assignmentId !== undefined ? [selection.assignmentId] : []));
+    for (const { selection } of run.resumePoint?.pending ?? []) if (selection?.kind === 'asking') delete selection.assignmentId;
+    return unused;
+  }
+
   function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
     run.status = status;
     run.pending = [];
@@ -529,6 +543,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
     await Promise.all(live.map((rec) => reportAttempt(run, rec, 'cancelled')));
     cancelOpenRequests(run);
+    const unused = releaseAssignments(run);
     if (intent.kind === 'cancel') {
       const error = intent.reason && killError ? `${intent.reason} (${killError})` : intent.reason ?? killError;
       endRun(run, 'cancelled', error);
@@ -541,6 +556,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       console.error(`[engine] run ${run.id}: run failed: ${intent.reason}${marked}${kill}`);
     }
     await save(run);
+    for (const assignmentId of unused) handBack(run.id, run.history.length, assignmentId);
     return true;
   }
 
@@ -601,7 +617,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     run.pending.push({ ...entry, ...(from !== undefined ? { from } : {}) });
   }
 
-  /** Removes `entry` from the pending list: its dispatch has started. */
+  /** Removes `entry` from the pending list: its dispatch has started, or its runner was reported as failed. */
   function takePending(run: Run, entry: PendingStep): void {
     const i = run.pending.indexOf(entry);
     if (i >= 0) run.pending.splice(i, 1);
@@ -1060,13 +1076,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!read) return readCatalog(run.id, refused);
     const catalog = catalogOf(read);
     const { plan, step, index, context } = await prepareDispatch(run, entry, catalog);
-    const request = entry.selection?.kind === 'asking'
-      ? entry.selection.request
+    const sent = entry.selection?.kind === 'asking' ? entry.selection : undefined;
+    const request = sent
+      ? sent.request
       : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
         plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
-    entry.selection = { kind: 'asking', request, context: structuredClone(context) };
+    entry.selection = { ...sent, kind: 'asking', request, context: structuredClone(context) };
     await save(run);
-    return askForRunner(run.id, { index, stepName: step.name, request, catalog }, refused);
+    return askForRunner(run.id, { index, stepName: step.name, request, catalog, assignmentId: sent?.assignmentId }, refused);
   }
 
   async function prepareDispatch(run: Run, entry: PendingStep, catalog: Catalog): Promise<Dispatch> {
@@ -1115,6 +1132,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     request: RunnerRequest;
     /** What the request was checked against, and the runner is. */
     catalog: Catalog;
+    /** The answer, when it came before and the entry kept it. Who drops the entry hands that one back. */
+    assignmentId: string | undefined;
   }
 
   /** Sends a saved request. The broker's key is the effect's: the broker gives the same answer to it every time. */
@@ -1141,15 +1160,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /**
-   * The answer goes to the entry that still holds its request. Meanwhile the run may have been paused: then the entry keeps its request,
-   * and Resume sends it again for the same answer. When no entry holds it any more (Cancel, a failure), a runner is handed back.
+   * The answer goes to the entry that still holds its request. Meanwhile the run may have been paused: then the entry keeps its request
+   * and which runner it got, and Resume sends it again for the same answer. When no entry holds it any more (Cancel, a failure), a
+   * runner is handed back.
    */
   async function takeAnswer(runId: string, lookup: Lookup, answer: LookupAnswer, refused: ReadonlySet<string>): Promise<Effect[]> {
     let held = false;
     const due = await decideOn(runId, async (run) => {
       const entry = run.pending.find(({ selection }) => selection?.kind === 'asking' && selection.request.key === lookup.request.key);
       held = entry !== undefined;
-      if (!entry || !mayDispatch(run)) return NOTHING;
+      if (!entry) return NOTHING;
+      if (!mayDispatch(run)) return { changed: keepAssignment(entry, answer), due: [] };
       const stillRefused = new Set(refused);
       await orFail(run, async () => {
         await settleLookup(run, entry, lookup, answer);
@@ -1157,24 +1178,32 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       });
       return { changed: true, due: (await dispatchAndSettle(run, undefined, stillRefused)).due };
     });
-    if (!held && answer.runner) await handBack(runId, lookup.index, answer.runner);
+    const assignmentId = answer.runner?.assignmentId;
+    if (held || assignmentId === undefined || assignmentId === lookup.assignmentId) return due;
+    // Another answer to the same key may have been first: then its attempt uses this assignment.
+    const run = await records.get(runId);
+    if (!run?.history.some((rec) => rec.runner?.assignmentId === assignmentId)) handBack(runId, lookup.index, assignmentId);
     return due;
   }
 
-  async function handBack(runId: string, index: number, runner: Runner): Promise<void> {
-    const run = await records.get(runId);
-    // Another answer to the same key was first, and its attempt uses this assignment. One that takes it later replaces this report with its own.
-    if (run?.history.some((rec) => rec.runner?.assignmentId === runner.assignmentId)) return;
-    sendReport(runId, index, runner.assignmentId, { status: 'cancelled', finishedAt: nowIso() });
+  /** The entry keeps which runner it got until a step starts with it: who drops the entry before that hands the runner back. */
+  function keepAssignment({ selection }: PendingStep, { runner }: LookupAnswer): boolean {
+    if (selection?.kind !== 'asking' || !runner || selection.assignmentId === runner.assignmentId) return false;
+    selection.assignmentId = runner.assignmentId;
+    return true;
   }
 
   async function settleLookup(run: Run, entry: PendingStep, { index, stepName, request, catalog }: Lookup, answer: LookupAnswer): Promise<void> {
+    keepAssignment(entry, answer);
     if (answer.kind === 'failed') throw answer.error;
     if (answer.kind === 'runner') {
       if (answer.problems.length === 0) return launch(run, entry, await prepareDispatch(run, entry, catalog), answer.runner);
       sendReport(run.id, index, answer.runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       const misfit = `broker gave step "${stepName}" a runner that does not fit its request: ${answer.problems.join('; ')}`;
-      if (!answer.blockedOnly) return failRun(run, misfit);
+      if (!answer.blockedOnly) {
+        takePending(run, entry);
+        return failRun(run, misfit);
+      }
       entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(dispatchContext(run, entry)) };
       return failRun(run, misfit, { point: pointOf(run, []) });
     }
@@ -1244,6 +1273,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await executor.ensureSession(run.id, cwd);
     } catch (err) {
       if (runner === undefined) throw err;
+      takePending(run, entry);
       sendReport(run.id, index, runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       await failRun(run, errorText(err));
       return;

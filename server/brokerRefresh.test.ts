@@ -67,7 +67,7 @@ for (const age of [10_000, 61_000]) {
   });
 }
 
-test('a failed catalog refresh keeps the reservation for Resume and never launches an unverified runner', async t => {
+test('a failed catalog refresh hands the runner back, keeps the reservation for Resume and never launches an unverified runner', async t => {
   const h = await start(t);
   h.reads.unavailable = true;
   const failed = await h.tick();
@@ -77,14 +77,14 @@ test('a failed catalog refresh keeps the reservation for Resume and never launch
   assert.ok(saved?.kind === 'asking');
   assert.deepEqual(saved.request, h.remote.requests[0]);
   assert.equal(h.executor.steps.length, 0);
-  assert.deepEqual(h.reports, []);
+  assert.deepEqual(h.reports, ['/runners/asg-1/report'], 'the run may never be resumed');
   h.reads.unavailable = false;
   await h.engine.resume(h.id, { expectedUpdatedAt: failed.updatedAt });
   const resumed = await h.tick();
   assert.equal(resumed.history[0].runner?.account, 'replacement');
   assert.deepEqual(h.remote.requests, [saved.request, saved.request]);
   assert.equal(h.executor.steps.length, 1);
-  assert.deepEqual(h.reports, []);
+  assert.equal(h.reports.length, 1);
 });
 
 test('a fresh catalog that still excludes the assigned login closes it once without launching', async t => {

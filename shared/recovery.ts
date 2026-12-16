@@ -186,9 +186,10 @@ function retryProblem(run: Run, entry: PendingStep): string | undefined {
 
 function isSelection(selection: RunnerSelection): boolean {
   if (selection?.kind === 'asking') {
-    const { request, context } = selection;
+    const { request, context, assignmentId } = selection;
     const contextOk = context === undefined || (isObject(context) && isObject(context.vars) && Array.isArray(context.artifacts));
-    return isObject(request) && typeof request.key === 'string' && typeof request.model === 'string' && contextOk;
+    return isObject(request) && typeof request.key === 'string' && typeof request.model === 'string' && contextOk &&
+      (assignmentId === undefined || typeof assignmentId === 'string');
   }
   if (selection?.kind === 'waiting') return isTime(selection.notBefore) && typeof selection.reason === 'string';
   return false;

@@ -2478,7 +2478,8 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     await first;
     let r = await h.getRun(run.id);
     assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`]);
-    assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [0, true, stored.pending], 'nothing starts after Pause');
+    const [asked] = stored.pending;
+    assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [0, true, [{ ...asked, selection: { ...asked.selection, assignmentId: 'asg-1' } }]], 'nothing starts after Pause, and the entry keeps which runner it got');
     await h.engine.resume(run.id);
     await h.engine.tick();
     r = await h.getRun(run.id);

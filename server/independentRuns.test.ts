@@ -2,7 +2,7 @@
 // holds up another run, nor the owner's decision on that same run. And what comes back late finds the run as it is then.
 
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { Assignment, RunnerRequest } from '../shared/broker';
@@ -277,13 +277,14 @@ for (const [answer, set] of [
     const hold = h.holdLookups(a);
     const held = h.engine.tick();
     await soon('the lookup', hold.held);
-    const asked = (await h.run(a)).pending;
+    const [asked] = (await h.run(a)).pending;
     assert.equal((await soon('Pause', h.engine.pause(a))).pauseRequested, true);
     hold.release();
     await held;
     await h.engine.tick();
     let r = await h.run(a);
-    assert.deepEqual([r.status, r.history, r.pending, h.launched(a), h.broker.reports], ['paused', [], asked, [], []]);
+    const kept = answer === 'a runner' ? { ...asked, selection: { ...asked.selection, assignmentId: 'asg-1' } } : asked;
+    assert.deepEqual([r.status, r.history, r.pending, h.launched(a), h.broker.reports], ['paused', [], [kept], [], []]);
     await h.engine.resume(a);
     await quiet(() => h.engine.tick());
     r = await h.run(a);
@@ -339,6 +340,113 @@ test('two branches that the broker refuses until a time that has passed each ask
   h.broker.decide = decide;
   await h.engine.tick();
   assert.deepEqual((await h.run(a)).history.map((x) => [x.stepId, x.status]), [['split', 'succeeded'], ['one', 'running'], ['two', 'running']]);
+});
+
+/** A runner that was assigned while the run was paused: its branch waits for Resume, next to a script that runs. */
+async function pausedWithRunner(t: TestContext) {
+  const h = await setup(t);
+  const a = await h.start([split, script('one'), agent('two')], [edge('split', 'one'), edge('split', 'two')]);
+  const hold = h.holdLookups(a);
+  const held = h.engine.tick();
+  await soon('the lookup', hold.held);
+  await h.engine.pause(a);
+  hold.release();
+  await held;
+  await h.engine.tick();
+  assert.deepEqual([h.launched(a), h.broker.reports], [[1], []], 'nothing starts and nothing is handed back while the run is paused');
+  const statuses = () => h.broker.reports.map((r) => [r.assignmentId, r.report.status]);
+  return { ...h, a, statuses };
+}
+
+for (const reader of ['the same engine', 'a fresh engine'] as const) {
+  test(`Cancel hands back the runner that came while the run was paused, once, with ${reader}`, async (t) => {
+    const h = await pausedWithRunner(t);
+    const engine = reader === 'a fresh engine' ? createEngine(h.deps) : h.engine;
+    assert.equal((await engine.cancel(h.a)).status, 'cancelled');
+    await engine.tick();
+    assert.deepEqual(h.statuses(), [['asg-1', 'cancelled']]);
+    assert.deepEqual([h.broker.requests.length, h.launched(h.a)], [1, [1]], 'no runner is asked for to hand one back');
+  });
+
+  test(`a sibling's failure hands back the runner that came while the run was paused, once, with ${reader}; Resume still uses its key`, async (t) => {
+    const h = await pausedWithRunner(t);
+    const engine = reader === 'a fresh engine' ? createEngine(h.deps) : h.engine;
+    await h.finish(h.a, 1, 3);
+    await quiet(() => engine.tick());
+    const failed = await h.run(h.a);
+    assert.equal(failed.status, 'failed');
+    assert.deepEqual(h.statuses(), [['asg-1', 'cancelled']]);
+    await engine.resume(h.a, { expectedUpdatedAt: failed.updatedAt });
+    await engine.tick();
+    assert.deepEqual(h.broker.requests.map((q) => q.key), [`${h.a}/2`, `${h.a}/2`]);
+    assert.deepEqual(h.launched(h.a).filter((i) => i === 2), [2]);
+    await h.finish(h.a, 2);
+    await engine.tick();
+    assert.deepEqual(h.statuses(), [['asg-1', 'cancelled'], ['asg-1', 'succeeded']]);
+  });
+}
+
+test('Cancel right after Resume of a failed run does not hand the same runner back again', async (t) => {
+  const h = await pausedWithRunner(t);
+  await h.finish(h.a, 1, 3);
+  await quiet(() => h.engine.tick());
+  await h.engine.resume(h.a, { expectedUpdatedAt: (await h.run(h.a)).updatedAt });
+  await h.engine.cancel(h.a);
+  assert.deepEqual([h.statuses(), h.broker.requests.length], [[['asg-1', 'cancelled']], 1]);
+});
+
+test('a failure saved just before a crash still hands back the runner that came while the run was paused', async (t) => {
+  const h = await pausedWithRunner(t);
+  const kill = h.executor.killSession.bind(h.executor);
+  const put = h.store.runs.put.bind(h.store.runs);
+  let dead = false;
+  h.executor.killSession = async () => { dead = true; throw new Error('Rails died here'); };
+  h.store.runs.put = async (run) => { if (dead) throw new Error('Rails is dead'); await put(run); };
+  await h.finish(h.a, 1, 3);
+  await quiet(() => h.engine.tick());
+  const decided = await h.run(h.a);
+  assert.deepEqual([decided.status, decided.error, h.statuses()], ['running', 'step exited 3', []], 'the failure is saved, its end is not, and nothing is reported before that');
+  dead = false;
+  h.executor.killSession = kill;
+  h.store.runs.put = put;
+  await quiet(() => createEngine(h.deps).tick());
+  assert.deepEqual([(await h.run(h.a)).status, h.statuses()], ['failed', [['asg-1', 'cancelled']]]);
+});
+
+test('Cancel while the runner that is known already is asked for again hands it back once', async (t) => {
+  const h = await pausedWithRunner(t);
+  const again = h.holdLookups(h.a);
+  await h.engine.resume(h.a);
+  const held = h.engine.tick();
+  await soon('the second lookup', again.held);
+  assert.equal((await soon('Cancel', h.engine.cancel(h.a))).status, 'cancelled');
+  assert.deepEqual(h.statuses(), [['asg-1', 'cancelled']], 'it does not depend on the second answer');
+  again.release();
+  await held;
+  assert.deepEqual([h.statuses(), h.launched(h.a)], [[['asg-1', 'cancelled']], [1]]);
+});
+
+test('a runner that is known already is handed back when asking for it again fails the run', async (t) => {
+  const h = await pausedWithRunner(t);
+  await h.engine.resume(h.a);
+  h.broker.requestRunner = async () => { throw new Error('connection reset'); };
+  await quiet(() => h.engine.tick());
+  const r = await h.run(h.a);
+  assert.deepEqual([r.status, r.error, h.statuses()], ['failed', 'connection reset', [['asg-1', 'cancelled']]]);
+});
+
+test('a runner whose step cannot be prepared any more is handed back', async (t) => {
+  const h = await setup(t);
+  const cwd = path.join(h.store.root, 'work');
+  await mkdir(cwd);
+  const a = await h.start([agent('a', { cwd })]);
+  const hold = h.holdLookups(a);
+  const held = h.engine.tick();
+  await soon('the lookup', hold.held);
+  await rm(cwd, { recursive: true });
+  hold.release();
+  await quiet(() => held);
+  assert.deepEqual([(await h.run(a)).status, h.launched(a), h.broker.reports.map((r) => r.report.status)], ['failed', [], ['cancelled']]);
 });
 
 test('a hand-back that is slow on its way does not replace what the resumed attempt reports, and holds up nothing', async (t) => {

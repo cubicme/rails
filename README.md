@@ -638,7 +638,8 @@ pick a runner, and its HTTP routes.
 
 1. Rails resolves the step's variables and checks the step against the broker's catalog, cached
    for a minute. When only catalog information contradicts an assigned runner, Rails refreshes
-   once and checks the same assignment again. A failed refresh keeps the reservation for Resume.
+   once and checks the same assignment again. A failed refresh fails the run. Resume sends the
+   same request and gets the same runner.
 2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `needs`,
    and `personal` when the run's context is personal. A continuation, a capacity retry and a Wait after a
    usage limit add a pin (see [Inbox and requests](#inbox-and-requests)). A fresh attempt after a usage limit
@@ -646,7 +647,9 @@ pick a runner, and its HTTP routes.
    The same key always gets the same answer. Rails saves the request first and does not hold up anything
    while it waits: other runs, and the steps of this run that already work, go on. No other step of this run
    starts until the answer is there. **Pause** takes effect at once, and **Resume** sends the same request again.
-   After **Cancel** or a failure, a runner that still arrives is reported as cancelled and starts nothing.
+   A runner that arrives while the run is paused waits for **Resume**. After **Cancel** or a failure, a runner that
+   has arrived or still arrives is reported as cancelled and starts nothing. Reports for one runner are sent in
+   order, so a resumed step's own result is the one the broker keeps.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.
 5. When the step ends, rails reads the token counts from the log and reports the attempt to the broker.

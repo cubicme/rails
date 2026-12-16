@@ -104,6 +104,7 @@ describe('resumePlan with a saved point', () => {
       [{ pending: [{ stepId: 'x', from: 2, call: { id: 'other', result: { state: 'done', outputs: {}, at: AT } } }] }, /tool result that does not match/],
       [{ pending: [{ stepId: 'z', selection: { kind: 'waiting', notBefore: 'soon', reason: 'x' } }] }, /malformed runner selection/],
       [{ pending: [{ stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' }, context: { vars: {} } } }] }, /malformed runner selection/],
+      [{ pending: [{ stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' }, assignmentId: 7 as unknown as string } }] }, /malformed runner selection/],
       [{
         pending: [
           { stepId: 'z', selection: { kind: 'asking', request: { key: 'r/4', model: 'opus' } } },
