@@ -1623,6 +1623,36 @@ test('an outcome that is cut short is written again, and stays open only when th
   }
 });
 
+// Check 24: only a termination that was accepted before the command ended makes its ending a stop.
+/** Suspends itself, deaf to TERM and HUP, and exits 0 once something wakes it. One process, no children. */
+const SLEEPER = `exec /usr/bin/perl -e '$SIG{TERM} = $SIG{HUP} = "IGNORE"; open F, ">$D/starts"; print F "$$\\n"; close F; kill "STOP", $$; open W, ">$D/awake"; close W; exit 0'`;
+/** The supervisor's signals that match `accepted` really go out, the others are refused. Each is noted in $D/sent. */
+const ACCEPTS = (accepted: RegExp) => FAULT(`const kill = process.kill.bind(process); process.kill = (pid, name) => { if (name === 0) return kill(pid, name);
+  const ok = ${accepted}.test(name); fs.appendFileSync(process.argv[2] + '/sent', pid + ' ' + name + ' ' + ok + '\\n'); if (!ok) throw fail('EPERM'); return kill(pid, name); };`);
+
+test('a stop wakes a suspended command only after it was asked to end, and waking it alone is no stop', async () => {
+  for (const [accepted, stopped] of [[/./, true], [/HUP|CONT/, true], [/CONT/, false], [/^$/, false]] as const) {
+    const a = await attempt(SLEEPER);
+    const p = a.launch({ preload: ACCEPTS(accepted) });
+    const command = await a.started();
+    const isSuspended = () => spawnSync('/bin/ps', ['-p', String(command), '-o', 'stat='], { encoding: 'utf8' }).stdout.startsWith('T');
+    await until(isSuspended, 'the command to suspend itself');
+    await files.requestStop(a);
+    const sent = () => (existsSync(a.at('sent')) ? readFileSync(a.at('sent'), 'utf8').trim().split('\n') : []);
+    if (!stopped) {
+      // Two rounds: nothing that the first one left behind wakes it either.
+      await until(() => existsSync(a.at('awake')) || sent().filter((line) => line.includes('SIGHUP')).length > 1, 'two refused rounds');
+      assert.equal(existsSync(a.at('awake')), false, 'nobody asked it to end, so nobody wakes it');
+      assert.equal(isSuspended(), true);
+      assert.ok(sent().every((line) => line.endsWith('false')), sent().join());
+      process.kill(command, 'SIGCONT');
+    }
+    assert.equal(await p.done, 0);
+    if (stopped) assert.deepEqual(sent(), [`${command} SIGTERM ${accepted.test('SIGTERM')}`, `${command} SIGHUP true`, `${command} SIGCONT true`]);
+    for (const reader of [files, createAttemptFiles()]) assert.deepEqual(facts(await reader.observe(a)), { kind: 'completed', code: 0, stopped }, String(accepted));
+  }
+});
+
 // What a step owes: wait for what it starts, end it, or hand it over.
 test('a service that a step hands over is no longer its work: the step is over at once and no stop touches it', async () => {
   // As the prompt says it, in the shells that a script and an agent's tools use.

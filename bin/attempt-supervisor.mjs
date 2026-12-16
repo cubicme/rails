@@ -244,9 +244,11 @@ async function attend() {
     for (const target of stopping ? targets : []) {
       const force = firstSent > 0 && Date.now() - firstSent >= STOP_GRACE_MS;
       if (!force && asked.has(idOf(target))) continue;
-      const { accepted, why } = await signalTarget(target, force ? ['SIGKILL'] : ['SIGTERM', 'SIGHUP', 'SIGCONT'], { isUnchanged, signal });
+      const { accepted, why } = await signalTarget(target, force ? ['SIGKILL'] : ['SIGTERM', 'SIGHUP'], { isUnchanged, signal });
       if (why) waiting.work = `Stopping, but ${why}. Trying again.`;
       if (!accepted) continue;
+      // Suspended, it could not answer. Only for a target that was asked to end: waking it is no stop by itself.
+      if (!force) signal(target.pid, 'SIGCONT');
       firstSent ||= Date.now();
       asked.add(idOf(target));
       if (!ended) stopped = true;

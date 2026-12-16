@@ -42,6 +42,7 @@ import path from 'node:path';
  * cut short is then never complete, and does not spoil the next. `startedAt` names the target with its PID.
  * @typedef {{ attempt: string, send: string, state: 'sending' | 'accepted' | 'failed', pid: number, startedAt: number, signal: string, at: string }} SignalRecord
  */
+/** What asks or makes a process end. SIGCONT is none: it only wakes one. @typedef {'SIGTERM' | 'SIGHUP' | 'SIGKILL'} Termination */
 
 export const FILES = {
   script: 'run.sh',

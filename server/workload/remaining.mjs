@@ -89,7 +89,7 @@ export async function lookForWork(dir, { claim, stepDir, holding = false, seen =
  * long enough for a process to end or to leave the group, so this asks again right before the signal. Its
  * origin does not change. It can still leave in the few milliseconds after the answer: macOS has no signal
  * that depends on the group.
- * @param {Process} target @param {NodeJS.Signals[]} names sent together
+ * @param {Process} target @param {import('./attemptProtocol.mjs').Termination[]} names sent together
  * @param {{ isUnchanged: (p: Process) => Promise<boolean>, signal: (pid: number, name: NodeJS.Signals) => boolean | Promise<boolean> }} lookups
  * @returns {Promise<{ accepted: boolean, why?: string }>} `accepted`: whether the system accepted one of them. `why`: what kept this from asking.
  */
