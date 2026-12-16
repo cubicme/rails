@@ -40,6 +40,11 @@ To add [pstack · Review loop](workflows/review-loop/README.md) to a running loc
 run `npm run workflow:install`. It supports building a feature, applying review fixes, and
 reviewing a change independently.
 
+For parallel testing and review, install [Master Loop I](workflows/master-loop/README.md)
+with `npm run master-loop:install`. [Master Loop II](workflows/master-loop-ii/README.md)
+adds an architect for contested plans, rework and plan revisions. Install it separately
+with `npm run master-loop-ii:install`.
+
 Every page but the workflow editor has a sidebar on the right. A page with a form puts it on top (start a
 run on Runs, the context form on Contexts); under it is always the account usage. The editor keeps its own
 panels and full height.

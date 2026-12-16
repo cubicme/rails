@@ -11,14 +11,23 @@ import { createScriptRunner } from './harness';
 import { createStore } from './store';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
 
-const modulePath = '../workflows/master-loop/build.mjs';
 const assignments: Record<string, string[]> = {
   inspect: ['review'], focused: ['A1'],
   integration: ['A1', 'journey'], suite: ['project'], mutation: ['A1'],
 };
 
-for (const moved of [false, true]) {
-  test('master loop joins isolated checks and ' + (moved ? 'blocks delivery after HEAD moves' : 'delivers the pinned commit locally'), async t => {
+for (const [scenario, name] of [
+  ['deliver', 'master loop joins isolated checks and delivers the pinned commit locally'],
+  ['moved', 'master loop joins isolated checks and blocks delivery after HEAD moves'],
+  ['contested', 'master loop II challenges a contested plan and brings the architect back for rework'],
+  ['revision', 'master loop II consults the architect on a plan adjustment without repeating the round'],
+] as const) {
+  test(name, async t => {
+    const moved = scenario === 'moved';
+    const contested = scenario === 'contested';
+    const revision = scenario === 'revision';
+    const secondVersion = contested || revision;
+    const modulePath = secondVersion ? '../workflows/master-loop-ii/build.mjs' : '../workflows/master-loop/build.mjs';
     const { build } = await import(modulePath) as { build: () => WorkflowInput };
     const root = await mkdtemp(join(tmpdir(), 'rails-master-'));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -55,7 +64,17 @@ for (const moved of [false, true]) {
       writeFile(join(artifacts, name), typeof value === 'string' ? value : JSON.stringify(value));
     let head = '';
     let checkout = '';
+    let planChecksStarted = false;
     const groups: string[][] = [];
+    const issue = { id: 'empty-result', outcome: 'result.txt is empty', evidence: 'result.txt has zero bytes' };
+    const disposition = { decision: 'decline', reason: 'The writer already owns validation.', evidence: 'result.txt contains done' };
+    const assertArchitectureReport = async (prefix: string, sha: string) => {
+      const name = prefix + '-architecture-analysis.md';
+      assert.equal(await readFile(join(artifacts, name), 'utf8'), 'Keep result validation local to the writer.');
+      const report = JSON.parse(await readFile(join(artifacts, prefix + '-architecture-result.json'), 'utf8'));
+      assert.equal(report.head, sha);
+      assert.equal(report.recommendation, 'local');
+    };
     for (let tick = 0; tick < 80; tick++) {
       await engine.tick();
       const run = (await store.runs.get(id))!;
@@ -77,7 +96,11 @@ for (const moved of [false, true]) {
         continue;
       }
       let message = 'done';
-      if (Object.hasOwn(assignments, key)) {
+      if (!planChecksStarted && (key === 'challenge' || key === 'planArchitect')) {
+        assert.deepEqual(active.map(s => s.stepId).sort(), ['challenge', 'planArchitect']);
+        planChecksStarted = true;
+      }
+      if (Object.hasOwn(assignments, key) || key === 'architecture') {
         const group = groups.at(-1)!;
         if (!group.length) {
           const roles = active.map(s => s.stepId);
@@ -85,7 +108,7 @@ for (const moved of [false, true]) {
           assert.equal(new Set(roles.map(role => vars['work_' + role])).size, roles.length);
         }
         for (const sibling of group) {
-          assert.ok(!run.current.artifacts.some(a => a.name === vars.check_key + '-' + sibling + '-evidence.log'));
+          assert.ok(!run.current.artifacts.some(a => a.name.startsWith(vars.check_key + '-' + sibling + '-')));
         }
         group.push(key);
         assert.equal(step.cwd, vars['work_' + key]);
@@ -94,42 +117,89 @@ for (const moved of [false, true]) {
         assert.equal(vars.check_head, head);
         const dir = join(vars.branch_dir, key);
         await writeFile(join(dir, 'secret.txt'), 'unlisted');
-        await writeFile(join(dir, 'evidence.log'), key);
-        await writeFile(join(dir, 'result.json'), JSON.stringify({
-          head, summary: 'done', files: ['evidence.log'],
-          results: assignments[key].map(id => ({ id, status: 'pass', actual: 'verified', evidence: 'evidence.log' })),
-        }));
+        if (key !== 'architecture') {
+          const ids = key === 'focused' && vars.lap === '2' ? ['A1', 'issue:' + issue.id] : assignments[key];
+          const empty = (await readFile(join(step.cwd, 'result.txt'), 'utf8')) === '';
+          await writeFile(join(dir, 'evidence.log'), key);
+          await writeFile(join(dir, 'result.json'), JSON.stringify({
+            head, summary: 'done', files: ['evidence.log'],
+            results: ids.map(id => ({ id, status: empty ? 'fail' : 'pass',
+              actual: empty ? issue.outcome : 'verified', evidence: 'evidence.log' })),
+          }));
+        }
       } else switch (key) {
         case 'frame':
           await put('goal.md');
-          await put('requirements.json', [{ id: 'A1', expected: 'result.txt exists' }]);
+          await put('requirements.json', [{ id: 'A1', expected: 'result.txt contains done' }]);
           message = 'VARS: ' + JSON.stringify({ start_revision: base });
           break;
         case 'plan':
           for (const name of ['brief.md', 'design.md', 'unit-1.md']) await put(name);
-          await put('plan.json', { units: 1, pending_ends: '1', contested: false, criteria: [{ id: 'A1', unit: 1 }] });
+          await put('plan.json', { units: 1, pending_ends: '1', contested, criteria: [{ id: 'A1', unit: 1 }] });
+          break;
+        case 'challenge':
+          await put('challenge.md', 'Check that writing an empty result is rejected.');
+          break;
+        case 'planArchitect':
+          assert.equal(vars.source_sha, base);
+          break;
+        case 'revisionArchitect':
+          assert.ok(revision);
+          assert.equal(vars.lap, '1');
+          assert.equal(vars.check_head, head);
+          break;
+        case 'settle':
+          assert.ok(record.context.artifacts.some(a => a.name === 'challenge.md'));
+          assert.ok(record.context.artifacts.some(a => a.name === 'plan-architecture-analysis.md'));
+          assert.match(await readFile(join(artifacts, 'challenge.md'), 'utf8'), /Keep result validation local to the writer/);
+          await assertArchitectureReport('plan', base);
           break;
         case 'implement':
           checkout = step.cwd;
-          assert.equal(git(checkout, 'rev-parse', 'HEAD'), base);
-          await writeFile(join(checkout, 'result.txt'), 'done');
+          assert.equal(git(checkout, 'rev-parse', 'HEAD'), head || base);
+          await writeFile(join(checkout, 'result.txt'), contested && vars.lap === '1' ? '' : 'done');
           git(checkout, 'add', 'result.txt');
           git(checkout, 'commit', '-qm', 'Write result');
           head = git(checkout, 'rev-parse', 'HEAD');
-          await put('handoff-1.md');
+          await put('handoff-' + vars.lap + '.md');
           break;
         case 'impact':
-        case 'finalImpact':
+        case 'finalImpact': {
           assert.equal(vars.check_head, head);
-          assert.match(vars.check_key, key === 'impact' ? /^round-1$/ : /^final-1-\d+$/);
+          if (key === 'impact') assert.equal(vars.check_key, 'round-' + vars.lap);
+          else assert.match(vars.check_key, contested ? /^final-2-\d+$/ : /^final-1-\d+$/);
           groups.push([]);
-          await put('impact-' + vars.check_key + '.json', { head, checks: [{
+          const checks = [{
             id: 'A1', action: 'new', check: 'Check result.txt', why: 'new output', paths: ['result.txt'],
             ...(key === 'finalImpact' && { mutate: 'remove guard' }),
-          }] });
+          }];
+          if (key === 'impact' && vars.lap === '2') {
+            checks.push({ id: 'issue:' + issue.id, action: 'rerun', check: 'Read output', why: 'empty before', paths: ['result.txt'] });
+          }
+          await put('impact-' + vars.check_key + '.json', { head, checks });
           break;
+        }
         case 'review':
-          await put('verdict-1.json', { decision: 'accept', plan_check: 'keep', issues: [], callers: [] });
+          if (revision) {
+            const reconsidering = run.history.filter(s => s.stepId === 'review').length === 2;
+            if (reconsidering) {
+              assert.ok(record.context.artifacts.some(a => a.name === 'round-1-architecture-analysis.md'));
+              await assertArchitectureReport('round-1', head);
+              await put('verdict-1.json', { decision: 'accept', plan_check: 'adjust', issues: [], callers: [], architecture: disposition });
+            } else await put('verdict-1.json', { plan_check: 'adjust', proposal: 'Validate the output in the writer.' });
+          } else if (contested && vars.lap === '1') {
+            assert.equal(vars.architecture_key, '');
+            await put('verdict-1.json', { decision: 'rework', plan_check: 'keep',
+              issues: [{ ...issue, status: 'open', directive: 'Write done instead of an empty result.' }] });
+          } else if (contested) {
+            assert.ok(record.context.artifacts.some(a => a.name === 'round-2-architecture-analysis.md'));
+            await assertArchitectureReport('round-2', head);
+            await put('verdict-2.json', { decision: 'accept', plan_check: 'keep', callers: [],
+              issues: [{ ...issue, status: 'fixed', evidence: 'result.txt contains done' }],
+              architecture: disposition });
+          } else {
+            await put('verdict-1.json', { decision: 'accept', plan_check: 'keep', issues: [], callers: [] });
+          }
           break;
         case 'clean':
           message = 'OUTCOME: CLEAN';
@@ -137,9 +207,10 @@ for (const moved of [false, true]) {
         case 'verify': {
           assert.equal(vars.verify_sha, head);
           const evidence = vars.check_key + '-integration-evidence.log';
-          await put('verify-1.md');
-          await put('verification-1.json', {
-            head, pass: true, evidence: ['verify-1.md', evidence], findings: [],
+          const summary = 'verify-' + vars.lap + '.md';
+          await put(summary);
+          await put('verification-' + vars.lap + '.json', {
+            head, pass: true, evidence: [summary, evidence], findings: [],
             criteria: [{ id: 'A1', actual: 'verified', evidence }],
             mutations: [{ id: 'A1', decision: 'caught', reason: 'verified' }],
           });
@@ -152,14 +223,30 @@ for (const moved of [false, true]) {
           break;
         default: assert.fail('Unexpected agent ' + key);
       }
+      if (key === 'planArchitect' || key === 'architecture' || key === 'revisionArchitect') {
+        const sha = key === 'planArchitect' ? base : head;
+        assert.equal(vars.architecture_head, sha);
+        assert.equal(vars.architecture_reason, key === 'planArchitect' ? 'plan' : key === 'architecture' ? 'repeat' : 'revision');
+        assert.equal(step.cwd, vars.work_architecture);
+        assert.notEqual(step.cwd, vars.cwd);
+        assert.equal(git(step.cwd, 'rev-parse', 'HEAD'), sha);
+        const dir = join(vars.branch_dir, 'architecture');
+        await writeFile(join(dir, 'analysis.md'), 'Keep result validation local to the writer.');
+        await writeFile(join(dir, 'result.json'), JSON.stringify({
+          head: sha, summary: 'One writer already owns the result.', recommendation: 'local', files: ['analysis.md'],
+        }));
+      }
       if (key === 'review' || key === 'verify') {
-        const expected = key === 'review' ? ['focused', 'inspect'] : ['integration', 'mutation', 'suite'];
+        const expected = key === 'verify' ? ['integration', 'mutation', 'suite']
+          : vars.lap === '2' ? ['architecture', 'focused', 'inspect'] : ['focused', 'inspect'];
         const group = groups.at(-1)!;
         assert.deepEqual([...group].sort(), expected);
         const joinStep = run.history.filter(s => s.joined).at(-1);
-        assert.equal(joinStep?.joined?.length, expected.length);
-        assert.deepEqual(run.history.filter(s => expected.includes(s.stepId)).map(s => s.stepId), [...group].reverse());
+        assert.equal(joinStep?.joined?.length, secondVersion ? 3 : expected.length);
+        assert.deepEqual(run.history.filter(s => s.context.vars.check_key === vars.check_key && expected.includes(s.stepId))
+          .map(s => s.stepId), [...group].reverse());
         for (const role of expected) {
+          if (role === 'architecture') continue;
           const name = vars.check_key + '-' + role + '-evidence.log';
           assert.ok(record.context.artifacts.some(a => a.name === name), name);
           assert.equal(await readFile(join(artifacts, name), 'utf8'), role);
@@ -170,7 +257,22 @@ for (const moved of [false, true]) {
     }
     const saved = (await store.runs.get(id))!;
     assert.equal(saved.status, moved ? 'failed' : 'done', saved.error);
-    assert.equal(groups.length, 2);
+    assert.equal(groups.length, contested ? 3 : 2);
+    assert.equal(planChecksStarted, contested);
+    if (secondVersion) {
+      const ledger = JSON.parse(await readFile(join(artifacts, 'review-ledger.json'), 'utf8'));
+      assert.deepEqual(ledger.reviews.at(-1).verdict.architecture, disposition);
+      if (contested) {
+        assert.equal(saved.history.filter(s => s.stepId === 'settle').length, 1);
+        assert.equal(ledger.issues[0].id, issue.id);
+        assert.equal(ledger.issues[0].status, 'fixed');
+      } else {
+        const steps = ['implement', 'inspect', 'focused', 'review', 'revisionArchitect', 'route'];
+        assert.deepEqual(saved.history.map(s => s.stepId).filter(id => steps.includes(id)),
+          ['implement', 'inspect', 'focused', 'review', 'route', 'revisionArchitect', 'review', 'route']);
+        assert.equal(ledger.reviews.length, 1);
+      }
+    }
     assert.deepEqual((await readdir(artifacts)).filter(name => name.endsWith('secret.txt')), []);
     assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
     if (moved) {
