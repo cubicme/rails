@@ -10,6 +10,7 @@
     "test": "node --import tsx --test \"test/**/*.test.ts\" \"test/**/*.test.tsx\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:live": "node --import tsx checks/live.ts",
+    "check:flow": "node --import tsx checks/flow.ts",
     "dev": "node --import tsx src/server/index.ts"
   },
   "dependencies": {

@@ -88,4 +88,12 @@ the route pattern, the status, the duration and a failure code, and nothing else
 env -u FORCE_COLOR npm --prefix jira test       # module tests
 npm --prefix jira run typecheck
 npm --prefix jira run check:live                # opt-in: reads Jira and Rails (GET only)
+FLOW_RAILS_API_URL=http://127.0.0.1:3391/api npm --prefix jira run check:flow   # opt-in: see below
 ```
+
+`check:flow` starts the dashboard itself and drives it over HTTP against the real Jira and an **isolated** Rails
+(`FLOW_RAILS_API_URL`, optional `FLOW_RAILS_WEB_URL`). It starts two harmless script-only runs there. It refuses to
+write unless that Rails is on loopback, is not port 3001 and has no run and no context. Start a throwaway Rails
+instance first (a copy of the repository with its own `config.json` and port); never point it at your own Rails.
+It prints one JSON line per check with outcomes and counts only. Exit 0: all passed. 2: nothing failed, but a check
+was short, drifted or skipped. 1: a failure or a blocked step.
