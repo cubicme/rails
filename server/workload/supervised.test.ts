@@ -224,6 +224,37 @@ inTerminal('after a lost answer and a restart the attempt stays with its server,
   assert.deepEqual([s.starts(ref), look()], [1, before]);
 });
 
+for (const made of ['alias', 'moved'] as const) {
+  inTerminal(`another run starts no work in a server that was made elsewhere, while the original and its work live (${made})`, async (s) => {
+    const first = await s.attempt(), ref = await s.attempt(), plan = { ...s.plan, runId: 'next' };
+    await s.workload.launch(first, s.plan);
+    await until(() => s.writers(first) === 1, 'the work in the original');
+    const bound = await s.workload.terminalOf(first);
+    assert.ok(bound.kind === 'known');
+    const list = readFileSync(s.tmux.file, 'utf8');
+    await s.tmux.replace('wf-next', made);
+    const look = () => s.tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
+    const before = look();
+    for (const to of [plan, { ...plan, bound: bound.terminal.server }, { ...s.plan, bound: bound.terminal.server }]) {
+      assert.equal((await s.restarted().launch(ref, to)).kind, 'unknown');
+      assert.deepEqual(await s.restarted().terminalOf(ref), { kind: 'none' });
+    }
+    await sleep(500);
+    assert.deepEqual([look(), readFileSync(s.tmux.file, 'utf8')], [before, list]);
+    assert.deepEqual([s.starts(ref), s.starts(first), s.writers(first)], [0, 1, 1]);
+    assert.deepEqual(await s.restarted().observe(ref), { kind: 'unclaimed' });
+
+    await s.tmux.end();
+    rmSync(s.tmux.socketPath, { force: true });
+    assert.equal((await s.restarted().launch(ref, plan)).kind, 'sent');
+    await until(() => s.writers(ref) === 1, 'the work');
+    const now = await s.workload.terminalOf(ref);
+    assert.ok(now.kind === 'known');
+    assert.deepEqual(now.terminal.server, bound.terminal.server, 'in the original');
+    assert.deepEqual([s.starts(ref), s.writers(first)], [1, 1]);
+  });
+}
+
 inTerminal('once the server of an unanswered launch has ended, the next one is used and saved', async (s) => {
   const ref = await s.attempt();
   await s.hold();

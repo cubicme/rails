@@ -6,7 +6,8 @@
 //
 // The server that Rails uses at each socket path is kept in a file. It is what allows a repair after a restart of Rails, and
 // what keeps Rails from starting a second server over one that only cannot be reached, or from taking one that came to listen
-// there for its own. It is replaced only once its process has ended.
+// there for its own. It is replaced only once its process has ended. Which path that is follows from how tmux is configured
+// and never from what a server says. The path that a server reports is kept as well: the system knows its socket by that.
 
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
@@ -104,18 +105,25 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     }
   }
   const known = new Map<string, TerminalServer>();
-  /** Makes this the server that Rails uses at its path, unless the one before still runs. To be called before it is used for anything. */
-  async function adopt(server: TerminalServer): Promise<Failure | undefined> {
-    const now = known.get(server.path);
+  /**
+   * Makes this the server that Rails uses at `path`, unless the one before still runs. To be called before it is used for
+   * anything. `path` is where Rails looked, so that who answers cannot choose the record that it is checked against.
+   */
+  async function adopt(path: string, server: TerminalServer): Promise<Failure | undefined> {
+    // Rails makes its servers where it looks for them. This one was not made there, so it came in the place of one that may still run.
+    if (server.path !== path) {
+      return { kind: 'unknown', why: `another terminal server listens at ${path}, and Rails does not use it: process ${server.pid}, which was made at ${server.path}. Once nothing in it is needed any more, end it: kill ${server.pid}` };
+    }
+    const now = known.get(path);
     if (now && same(now, server)) return undefined;
     return withLock('file', async () => {
       const servers = await savedServers();
-      const before = servers[server.path];
+      const before = servers[path];
       if (!before || !same(before, server)) {
         if (before && (await lifeOf(before)) !== 'gone') return { kind: 'unknown' as const, why: await displaced(before) };
-        await writeJsonAtomic(file, { ...servers, [server.path]: server });
+        await writeJsonAtomic(file, { ...servers, [path]: server });
       }
-      known.set(server.path, server);
+      known.set(path, server);
       return undefined;
     });
   }
@@ -192,13 +200,14 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
 
   /** The server for new windows. One that has to be started for this comes with the run's session. */
   async function connect(budget: Budget, { socket, runId, cwd }: { socket: string; runId: string; cwd: string }): Promise<TerminalServer | TerminalSession | Failure> {
+    const path = await tmux.socketPath(socket);
     const first = await identify(budget, { name: socket });
-    if (first.kind !== 'absent' && first.kind !== 'refusing') return answering(first);
-    const { path } = first;
+    if (first.kind !== 'absent' && first.kind !== 'refusing') return answering(path, first);
+    if (first.path !== path) return { kind: 'unknown', why: `tmux looks for its socket at ${first.path}, and not at ${path}, where Rails expects it` };
     const made = await atPath(budget, path, async () => {
       // Someone may have been faster.
       const found = await identify(budget, { name: socket });
-      if (found.kind !== 'absent' && found.kind !== 'refusing') return answering(found);
+      if (found.kind !== 'absent' && found.kind !== 'refusing') return answering(path, found);
       const last = (await savedServers())[path];
       if (last && (await lifeOf(last)) !== 'gone') {
         const now = await bringBack(budget, last);
@@ -208,10 +217,10 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       }
       if (budget.spent) return { kind: 'unknown' as const, why: LATE.why };
       const answer = await tmux.start({ name: socket }, asArgv(...newSession(runId, cwd), ['display-message', '-p', IDENTITY], ['display-message', '-p', sessionsOf(runId)]), budget.left);
-      if (answer.kind !== 'ok') return answering(answer);
+      if (answer.kind !== 'ok') return notDone(answer);
       const [line, session] = answer.out.split('\n');
       const server = await serverOf(line);
-      return (await adopt(server)) ?? { server, session: firstId(session) };
+      return (await adopt(path, server)) ?? { server, session: firstId(session) };
     });
     return 'kind' in made && made.kind === 'silent' ? { kind: 'unknown', why: made.why } : made;
   }
@@ -220,14 +229,15 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     if (run.bound) {
       let now = await access(budget, run.bound);
       if (now.kind === 'disconnected' && now.repairable) now = await repaired(budget, run.bound);
-      if (now.kind === 'connected') return (await adopt(run.bound)) ?? run.bound;
+      if (now.kind === 'connected') return (await adopt(run.bound.path, run.bound)) ?? run.bound;
       if (now.kind !== 'ended') return { kind: 'unknown', why: now.why };
     }
     return connect(budget, run);
   }
-  async function answering(found: Answer | { kind: 'server'; server: TerminalServer }): Promise<TerminalServer | Failure> {
+  /** `path`: where it answered. */
+  async function answering(path: string, found: Answer | { kind: 'server'; server: TerminalServer }): Promise<TerminalServer | Failure> {
     if (found.kind !== 'server') return notDone(found);
-    return (await adopt(found.server)) ?? found.server;
+    return (await adopt(path, found.server)) ?? found.server;
   }
   const notDone = (answer: Answer | { kind: 'mismatch' }): Failure => ({ kind: answer.kind === 'unavailable' ? 'refused' : 'unknown', why: said(answer) });
 
@@ -315,7 +325,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     find: ({ socket, runId, bound }) => orUnknown((async () => {
       sessionName(runId);
       const budget = new Budget();
-      const server = bound ?? await answering(await identify(budget, { name: socket }));
+      const server = bound ?? await answering(await tmux.socketPath(socket), await identify(budget, { name: socket }));
       return isFailure(server) ? { kind: 'unknown' as const, why: server.why } : sessionOf(budget, server, runId, !bound);
     })()),
 

@@ -224,12 +224,14 @@ export class FakeTerminalHost implements TerminalHost {
     for (const late of it.queued.splice(0)) late();
   }
   end(socket: string): void { this.listening.delete(socket); }
-  /** Another server takes the path. Its ids are the same as those of the first one, and its first session has this name. */
-  replace(socket: string, name = 'other'): void {
+  /** Another server takes the path. Its ids are the same as those of the first one, and its first session has this name. `made`: it says that its own path is another one. */
+  replace(socket: string, name = 'other', made?: string): void {
     const before = this.on(socket);
     const copy = structuredClone(before.sessions).map((s, i) => ({ ...s, runId: '', name: i ? `other ${s.session}` : name, windows: s.windows.map((w) => ({ ...w, panePid: ++this.pid, typed: [] })) }));
     this.displaced.push(before);
-    this.listening.set(socket, { ...this.made(socket), sessions: copy });
+    const it = this.made(socket);
+    if (made !== undefined) it.server.path = `/fake/${made}/${socket}`;
+    this.listening.set(socket, { ...it, sessions: copy });
   }
   endDisplaced(): void { this.displaced = []; }
   synchronize(window: TerminalWindow, on: boolean): void { this.running(window.server)!.sessions.flatMap((s) => s.windows).find((w) => w.pane === window.pane)!.synchronized = on; }
@@ -274,6 +276,7 @@ export class FakeTerminalHost implements TerminalHost {
     }
     const it = this.on(socket), access = this.access(it.server);
     if (access.kind !== 'connected') return { why: access.why };
+    if (it.server.path !== `/fake/${socket}`) return { why: `another fake server listens, which was made at ${it.server.path}` };
     this.used.set(it.server.path, it.server);
     return it;
   }

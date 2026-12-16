@@ -1,7 +1,7 @@
 // A tmux server of the test's own, on a socket below a new directory. Only servers started through it are ever signalled.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { TerminalServer, TerminalWindow } from '../interfaces';
 import { createTerminalHost, type TerminalHostOptions } from '../terminal/host';
@@ -89,11 +89,15 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
     },
     async synchronize({ window }, on) { tmux('set-option', '-w', '-t', window, 'synchronize-panes', on ? 'on' : 'off'); },
     isSynchronized: async ({ pane }) => tmux('display-message', '-p', '-t', pane, '#{pane_synchronized}') === '1',
-    async replace(name = 'other') {
+    async replace(name = 'other', made) {
       replaced = serverPid();
       const panes = tmux('list-panes', '-a', '-F', '#{pane_id}').split('\n');
       await stage.lose();
-      tmux('new-session', '-d', '-s', name, ...reader(path.join(dir, 'stray')));
+      const at = made === undefined ? socketPath : made === 'alias' ? socketPath.replace(/^\/private/, '') : `${socketPath}-elsewhere`;
+      const started = spawnSync('tmux', ['-f', config, '-u', '-S', at, 'new-session', '-d', '-s', name, ...reader(path.join(dir, 'stray'))], { encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL', env });
+      if (started.status !== 0) throw new Error(`tmux -S ${at}: ${started.stderr.trim() || 'no answer'}`);
+      if (made === 'moved') renameSync(at, socketPath);
+      if (tmux('display-message', '-p', '#{socket_path}') !== at) throw new Error(`the other server does not say that it was made at ${at}`);
       while (!panes.every((p) => tmux('list-panes', '-a', '-F', '#{pane_id}').split('\n').includes(p))) tmux('new-window', '-d', '-t', `=${name}:`, ...reader(path.join(dir, 'stray')));
       serverPid();
     },

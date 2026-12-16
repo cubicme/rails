@@ -2,7 +2,7 @@
 // cannot be reached says nothing about the work in its panes.
 
 import { execFile } from 'node:child_process';
-import path from 'node:path';
+import { realpath } from 'node:fs/promises';
 
 export interface TmuxOptions {
   /** tmux binary. Defaults to `tmux` on PATH. */
@@ -50,6 +50,11 @@ export const argv = (...commands: string[][]): string[] =>
 export const literal = (text: string): string => text.replace(/#/g, '##');
 
 export interface Tmux {
+  /**
+   * Where a client looks for the socket of this name. Known from its environment alone, whoever listens there. A server
+   * reports the path that it was made at, which can be another one: another spelling, or a socket that was moved here.
+   */
+  socketPath(name: string): Promise<string>;
   /** Sends a command to a running server. Starts none. Settles soon after `timeoutMs` at the latest. */
   ask(to: Address, args: string[], timeoutMs: number): Promise<Answer>;
   /** The same, but starts the server if nothing accepts a connection. */
@@ -72,15 +77,20 @@ export function createTmux({ bin = 'tmux', flags = [], env = process.env }: Tmux
         if (typeof err.code === 'string') return resolve({ kind: CANNOT_RUN.includes(err.code) ? 'unavailable' : 'failed', why: `tmux cannot be run: ${err.message}` });
         if (err.code === undefined || err.code === null || err.killed || err.signal) return resolve({ kind: 'silent', why: 'the terminal server does not answer' });
         const missing = /^error connecting to (.+) \(No such file or directory\)$/m.exec(said);
-        if (missing) return resolve({ kind: 'absent', why: 'the socket of the terminal server is missing', path: path.normalize(missing[1]) });
+        if (missing) return resolve({ kind: 'absent', why: 'the socket of the terminal server is missing', path: missing[1] });
         const refusing = /^no server running on (.+)$/m.exec(said);
-        if (refusing) return resolve({ kind: 'refusing', why: 'no terminal server accepts connections', path: path.normalize(refusing[1]) });
+        if (refusing) return resolve({ kind: 'refusing', why: 'no terminal server accepts connections', path: refusing[1] });
         resolve({ kind: 'failed', why: said || `tmux exited ${String(err.code)}` });
       });
     });
   }
 
   return {
+    // As tmux does it, and checked against tmux in host.test.ts: the first of the two that exists, without symbolic links.
+    async socketPath(name) {
+      const base = await realpath(clean.TMUX_TMPDIR || '/tmp').catch(() => realpath('/tmp'));
+      return `${base}/tmux-${process.getuid!()}/${name}`;
+    },
     ask: (to, args, timeoutMs) => call(to, args, timeoutMs, false),
     start: (to, args, timeoutMs) => call(to, args, timeoutMs, true),
   };

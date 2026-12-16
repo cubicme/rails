@@ -1,8 +1,8 @@
 // The terminal host on real tmux servers, each on a private socket. Only servers and processes started here are signalled.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,7 @@ import { privateTmux, reader, type PrivateTmux } from '../testing/privateTmux';
 import { bootSession, listProcesses, processWith, signal } from '../workload/processes.mjs';
 import type { TerminalSystem } from './host';
 import { hasSocketAt } from './serverProcess';
+import { createTmux } from './tmux';
 
 terminalHostContract('real tmux', privateTmux);
 
@@ -318,6 +319,62 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
   const next = await s.another().ensureSession({ ...planOn(s), runId: 'a', bound });
   assert.ok(next.kind === 'ready' && next.terminal.server.pid === s.serverPid(), JSON.stringify(next));
   assert.equal(await s.nameOf(next.terminal), `wf-a ${next.terminal.session}`, 'not the one that only has its name');
+});
+
+for (const made of ['alias', 'moved'] as const) {
+  onTmux(`a server that was made elsewhere leaves the list as it is, and once it ended the original is used again (${made})`, async (s) => {
+    const a = await s.show('a', '0-x'), list = readFileSync(s.file, 'utf8');
+    await s.replace('wf-b', made);
+    const other = s.serverPid(), look = () => s.tmux('list-panes', '-a', '-F', '#{pid} #{socket_path} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
+    const before = look();
+    if (made === 'alias') assert.equal(statSync(before.split(' ')[1], { bigint: true }).ino, statSync(s.socketPath, { bigint: true }).ino, 'control: one file with two spellings');
+    for (const host of [s.host, s.another()]) {
+      for (const runId of ['a', 'b']) {
+        assert.equal((await host.find({ socket: s.socket, runId })).kind, 'unknown');
+        assert.equal((await openFor(host, { ...planOn(s), runId })).kind, 'unknown');
+      }
+    }
+    const refused = await openFor(s.another(), planOn(s));
+    assert.ok(refused.kind === 'unknown' && refused.why.includes(`kill ${other}`), JSON.stringify(refused));
+    assert.deepEqual([look(), readFileSync(s.file, 'utf8')], [before, list]);
+    assert.ok(alive(a.server.pid) && alive(a.panePid));
+
+    // As it says. The file stays when the server ends, and then the next answer says what to do about it.
+    process.kill(other, 'SIGTERM');
+    await until(() => !alive(other), 'the other server to end');
+    const left = await openFor(s.another(), planOn(s));
+    assert.ok(left.kind === 'unknown' && left.why.includes(`If nothing listens at ${s.socketPath}, delete that file`), JSON.stringify(left));
+    rmSync(s.socketPath);
+    const back = await openFor(s.another(), planOn(s));
+    assert.ok(back.kind === 'opened', JSON.stringify(back));
+    assert.deepEqual([back.window.server, readFileSync(s.file, 'utf8')], [a.server, list]);
+    assert.ok(alive(a.panePid));
+  });
+
+  onTmux(`a server that was made elsewhere is not used when Rails knows of no other one (${made})`, async (s) => {
+    await s.show('a', '0-x');
+    await s.replace('wf-b', made);
+    rmSync(s.file);
+    assert.equal((await s.another().find({ socket: s.socket, runId: 'b' })).kind, 'unknown');
+    assert.equal((await openFor(s.another(), planOn(s))).kind, 'unknown');
+    assert.equal(existsSync(s.file), false);
+  });
+}
+
+onTmux('Rails expects a socket where tmux looks for it, whatever TMUX_TMPDIR is', async (s) => {
+  const real = path.join(s.dir, 'Réal'), link = path.join(s.dir, 'link'), file = path.join(s.dir, 'file'), name = `rails-none-${process.pid}-${Date.now()}`;
+  mkdirSync(real);
+  symlinkSync(real, link);
+  writeFileSync(file, '');
+  // Without a directory tmux takes /tmp. Nothing listens at this name there, and nothing is started.
+  for (const TMUX_TMPDIR of [s.dir, real, real.toLowerCase(), `${real}/`, `${real}/../link`, link, path.relative(process.cwd(), real), path.join(s.dir, 'missing'), '/tmp:/usr', '~', '', undefined]) {
+    const env = { ...s.env, TMUX_TMPDIR };
+    const { stderr } = spawnSync('tmux', ['-f', '/dev/null', '-u', '-N', '-L', name, 'list-sessions'], { encoding: 'utf8', env });
+    const expected = /^error connecting to (.+) \(No such file or directory\)$/m.exec(stderr)?.[1];
+    assert.ok(expected, stderr);
+    assert.equal(await createTmux({ env }).socketPath(name), expected, TMUX_TMPDIR);
+  }
+  assert.match(await createTmux({ env: { ...s.env, TMUX_TMPDIR: file } }).socketPath(name), /\/file\/tmux-\d+\//, 'where tmux fails, too');
 });
 
 onTmux('the attach command attaches to this session of this server or to nothing, however late it is used', async (s) => {

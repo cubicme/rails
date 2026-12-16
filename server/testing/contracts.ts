@@ -18,6 +18,8 @@ export async function openFor(host: Pick<TerminalHost, 'ensureSession' | 'open'>
   return session.kind === 'ready' ? host.open({ terminal: session.terminal, label, argv, cwd: run.cwd }) : session;
 }
 
+export type Elsewhere = 'alias' | 'moved';
+
 /** A terminal host with a socket of its own, and what can happen to the server there. */
 export interface TerminalStage {
   host: TerminalHost;
@@ -34,8 +36,11 @@ export interface TerminalStage {
   freeze(): Promise<void>;
   thaw(): Promise<void>;
   end(): Promise<void>;
-  /** Another server takes the path, with the same session, window and pane ids. Its first session gets this name. */
-  replace(name?: string): Promise<void>;
+  /**
+   * Another server takes the path, with the same session, window and pane ids. Its first session gets this name. It says that
+   * its socket is there, or, with `made`, elsewhere: it was made under another spelling of the path, or at another one and moved.
+   */
+  replace(name?: string, made?: Elsewhere): Promise<void>;
   /** Ends the server whose path was taken. */
   endReplaced(): Promise<void>;
   /** Adds a pane to the window that notes what it reads. */
@@ -152,6 +157,28 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     assert.ok(next.kind === 'opened', JSON.stringify(next));
     assert.notDeepEqual(next.window.server, a.server);
     assert.deepEqual((await s.names()).sort(), [...before, `wf-a ${next.window.session}`].sort(), 'a run that was shown elsewhere has no session here from before');
+  });
+
+  for (const made of ['alias', 'moved'] as const) check(`a server at this path that was made elsewhere is never used, also when no other one is left (${made})`, async (s) => {
+    const a = await s.show('a', '0-x'), bound = a.server, plan = { socket: s.socket, label: '1-y', cwd: '/tmp', argv: ['/usr/bin/true'] };
+    await s.replace('wf-b', made);
+    const before = await s.names();
+    const refused = async () => {
+      for (const run of [{ runId: 'b' }, { runId: 'a' }, { runId: 'a', bound }]) {
+        const opened = await openFor(s.host, { ...plan, ...run });
+        assert.ok(opened.kind === 'unknown' && /another/.test(opened.why), `${JSON.stringify(run)}: ${JSON.stringify(opened)}`);
+      }
+      for (const runId of ['b', 'a']) assert.equal((await s.host.find({ socket: s.socket, runId })).kind, 'unknown');
+      assert.deepEqual(await s.names(), before);
+    };
+    assert.equal((await s.host.probe(a.server)).kind, 'replaced');
+    await refused();
+    await s.endReplaced();
+    assert.equal((await s.host.probe(a.server)).kind, 'ended');
+    await refused();
+    assert.deepEqual(await s.strayKeys(), []);
+    await s.end();
+    assert.equal((await openFor(s.host, { ...plan, runId: 'a', bound })).kind, 'opened');
   });
 
   check('a name that another run has does not keep a run from its own session', async (s) => {

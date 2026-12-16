@@ -24,7 +24,7 @@ terminalHostContract('the fake terminal host', async () => {
     freeze: async () => { host.freeze(socket); },
     thaw: async () => { host.thaw(socket); },
     end: async () => { host.end(socket); },
-    replace: async (name) => { host.replace(socket, name); replaced = true; },
+    replace: async (name, made) => { host.replace(socket, name, made); replaced = true; },
     endReplaced: async () => { host.endDisplaced(); },
     split: async () => undefined, // it has no windows with several panes
     synchronize: async (window, on) => { host.synchronize(window, on); },

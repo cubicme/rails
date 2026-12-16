@@ -186,7 +186,8 @@ export interface WorkloadPort {
 // TerminalHost: the terminals in which attempts are shown. It says what can be reached and never whether
 // work runs. Every server it talks to is named by an identity that no other server can have, and a
 // command for one server is never carried out by another: the server itself checks, in the same step.
-// That a server listens on a socket does not make it the one that Rails uses there. While the one that Rails used before
+// That a server listens on a socket does not make it the one that Rails uses there, and one that says that its socket was made
+// elsewhere never is. While the one that Rails used before
 // still runs, another one on its path is not touched: nothing is opened, marked, renamed or typed there.
 // Every method settles within the host's timeout, or soon after. What timed out can still take effect later, on that server only.
 // ---------------------------------------------------------------------------
