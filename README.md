@@ -408,6 +408,24 @@ workflow, press "Extract to variable" next to Planning's effort: that declares `
 `VARS: {"planning_effort": "max"}` before it sends the run back to Planning. A model works the same way:
 `planning_model` (type `model`, default `fable`) lets a run plan with `opus` instead.
 
+## Jira dashboard
+
+`jira/` is a separate local app: a list of your Jira tickets on the left and a **Drop into Rails** panel on
+the right that starts a run over `POST /api/runs`. It has its own server, saved views and tests, and it
+talks to Rails only over HTTP. Rails never imports it and works the same when it is not running. The
+top bar's **Jira** link loads `/jira/`, which the dev server forwards to the dashboard.
+
+```sh
+npm --prefix jira run dev          # the dashboard on http://127.0.0.1:3101/jira/
+npm run dev:web                    # Rails web on http://localhost:5173, and its /jira/ link works
+```
+
+- Both addresses open the dashboard: `http://127.0.0.1:3101/jira/` and `http://localhost:5173/jira/`.
+- `JIRA_PORT` moves the dashboard. Give the same value to the dashboard and to `npm run dev:web`.
+- The dashboard answers a browser only from its own address or from the Rails web address in
+  `RAILS_WEB_URL` (default `http://localhost:5173`). Set it when you change `WEB_PORT`.
+- If the dashboard is stopped, only `/jira/` fails. See `jira/README.md` for its settings.
+
 ## Inbox and requests
 
 A step that cannot finish without you (a test on a device, a decision, a review) ends with `ASK:`

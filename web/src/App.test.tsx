@@ -188,3 +188,28 @@ test('Refresh in the sidebar asks the broker to read the providers again, and th
   assert.deepEqual(reads, [false, true]);
   assert.equal(broker.costReads(), 2, 'one ask of the costs per usage read');
 });
+
+test('the top bar has a Jira link that loads /jira/ as a page and does not move the router', async () => {
+  app = await mountApp('/runs');
+  const link = await waitFor(
+    () => [...document.querySelectorAll<HTMLAnchorElement>('header.topbar nav a')].find((a) => a.textContent?.trim() === 'Jira'),
+    'the Jira link',
+  );
+  assert.equal(link.getAttribute('href'), '/jira/');
+  assert.equal(link.closest('nav')?.querySelector('a:last-child'), link, 'after Inbox');
+  // A router link handles the click and cancels the browser's own navigation. A plain anchor leaves
+  // it alone. The probe sees the event after React has, then cancels it so the test page stays put.
+  let cancelledByApp: boolean | undefined;
+  const probe = (event: Event) => {
+    cancelledByApp = event.defaultPrevented;
+    event.preventDefault();
+  };
+  window.addEventListener('click', probe);
+  try {
+    await click(link);
+  } finally {
+    window.removeEventListener('click', probe);
+  }
+  assert.equal(cancelledByApp, false, 'the app leaves the click to the browser');
+  assert.equal(app.location(), '/runs', 'no route change');
+});
