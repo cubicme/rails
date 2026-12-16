@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { isUnchanged, listProcesses, type Process } from './processes.mjs';
+import { judge, signalTarget } from './remaining.mjs';
+
+const proc: Process = { pid: 10, ppid: 1, pgid: 10, startedAt: 0, args: 'node' };
+const NOTHING = { supervisor: undefined, targets: [], detached: [], unproven: [], orphans: [], mentions: [] };
+const LOCKS = ['free', 'held', 'missing', 'own'] as const;
+
+test('only a lock that answers "free" ends an attempt, and only when no process shows otherwise', () => {
+  assert.deepEqual(LOCKS.map((lock) => judge({ work: NOTHING, lock }).kind), ['over', 'remains', 'unprovable', 'remains']);
+  for (const lock of LOCKS) {
+    for (const part of ['targets', 'detached', 'unproven'] as const) assert.equal(judge({ work: { ...NOTHING, [part]: [proc] }, lock }).kind, 'remains', `${part}, ${lock}`);
+    assert.equal(judge({ work: NOTHING, unseen: [{ pid: 10 }], lock }).kind, 'remains');
+  }
+  assert.equal(judge({ work: { ...NOTHING, orphans: [proc] }, lock: 'free' }).kind, 'remains');
+  assert.equal(judge({ work: { ...NOTHING, mentions: [proc] }, lock: 'free' }).kind, 'suspected');
+  assert.equal(judge({ work: { ...NOTHING, mentions: [proc] }, lock: 'missing' }).kind, 'suspected');
+});
+
+test('a process is unchanged only with the same start and in the same group', async () => {
+  const self = (await listProcesses()).find((p) => p.pid === process.pid)!;
+  assert.equal(await isUnchanged(self), true);
+  assert.equal(await isUnchanged({ ...self, startedAt: self.startedAt - 1000 }), false, 'the PID was given out again');
+  assert.equal(await isUnchanged({ ...self, pgid: self.pgid + 1 }), false, 'it left the group');
+  assert.equal(await isUnchanged({ ...self, pid: 99_999_999 }).catch(() => 'refused'), 'refused', 'a PID that ps does not take is no answer');
+});
+
+test('a target is signalled only after it was asked again', async () => {
+  const sent: string[] = [];
+  const send = (isUnchanged: () => Promise<boolean>, accepts = true) =>
+    signalTarget(proc, ['SIGTERM', 'SIGHUP'], { isUnchanged, signal: (pid, name) => { sent.push(`${pid} ${name}`); return accepts; } });
+  assert.deepEqual(await send(async () => false), { accepted: false });
+  const failed = await send(async () => { throw new Error('ps failed'); });
+  assert.equal(failed.accepted, false);
+  assert.match(failed.why ?? '', /process 10 is not stopped.*ps failed/);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await send(async () => true), { accepted: true });
+  assert.deepEqual(sent, ['10 SIGTERM', '10 SIGHUP']);
+  assert.deepEqual(await send(async () => true, false), { accepted: false });
+});

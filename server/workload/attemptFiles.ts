@@ -13,7 +13,8 @@ import {
   type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
 } from './attemptProtocol.mjs';
 import * as macProcesses from './processes.mjs';
-import { byLock, idOf, isBootSession, leftOver, signal, workOf, type Holder, type Process } from './processes.mjs';
+import { isBootSession, signal, workOf, type Process } from './processes.mjs';
+import { lookForWork, signalTarget } from './remaining.mjs';
 
 export interface AttemptRef {
   /** The WF_STEP_DIR of the step's processes, spelled the same way. */
@@ -45,7 +46,7 @@ export interface AttemptFiles {
 }
 
 /** The process lookups and the signal of a forced stop, so that tests can make one fail or take its moment. */
-export interface ProcessLookups extends Pick<typeof macProcesses, 'bootSession' | 'listProcesses' | 'lockHoldersOf'> {
+export interface ProcessLookups extends Pick<typeof macProcesses, 'bootSession' | 'isUnchanged' | 'listProcesses' | 'lockHoldersOf'> {
   /** Whether the system accepted the signal. A sender that is cut short rejects or never settles. */
   signal(pid: number, name: NodeJS.Signals): boolean | Promise<boolean>;
 }
@@ -208,7 +209,7 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
     return boot;
   }
 
-  async function lookForWork(dir: string, { stepDir }: AttemptRef, claim: StartedClaim): Promise<Signs> {
+  async function look(dir: string, { stepDir }: AttemptRef, claim: StartedClaim): Promise<Signs> {
     const doubts: string[] = [];
     let rebooted = false;
     try {
@@ -217,48 +218,23 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       rebooted = current !== claim.boot;
     } catch (err) { doubts.push(messageOf(err)); }
     try {
-      const treeFile = path.join(dir, FILES.treeLock);
       // By the identities in the claim: a lock file that was moved or replaced still answers.
       const own = lockState(path.join(dir, FILES.supervisorLock), claim.supervisorLock);
-      const tree = lockState(treeFile, claim.treeLock);
-      const attempt = { claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir };
-      // Nothing outlives a restart, so one of the two is wrong.
       if (rebooted) {
-        const work = workOf(await lookups.listProcesses(), attempt);
+        const tree = lockState(path.join(dir, FILES.treeLock), claim.treeLock);
+        const work = workOf(await lookups.listProcesses(), { claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir });
+        // Nothing outlives a restart, so one of the two is wrong.
         return own === 'held' || tree === 'held' || work.detached.length
           ? { kind: 'unsure', reason: 'its claim was made before the last restart of this Mac, but its work still runs' }
           : { kind: 'over', evidence: 'reboot', doubts: [] };
       }
       if (own === 'held') return { kind: 'alive', orphaned: false };
 
-      let processes: Process[];
-      try { processes = await lookups.listProcesses(); } catch (err) {
-        if (tree !== 'held') throw err;
-        return { kind: 'alive', orphaned: true, reason: `something holds the lock file of this step, but the processes cannot be listed: ${messageOf(err)}` };
-      }
-      // After the listing, so that a PID given out again in between is that of a holder. Without a
-      // name, only a full answer shows that the lock is free.
-      let holders: Holder[] = [], blind = '';
-      if (tree !== 'free') {
-        try { holders = await lookups.lockHoldersOf(treeFile, claim.treeLock); } catch (err) {
-          if (tree === 'missing') throw err;
-          blind = messageOf(err);
-        }
-      }
-      const { inherited, suspect } = byLock(holders, claim.treePosition);
-      const work = workOf(processes, { ...attempt, leader: claim.pid }, inherited, suspect);
+      const { supervisor, drain } = await lookForWork(dir, { claim, stepDir }, lookups);
       // The supervisor's own lock file was moved or deleted.
-      if (work.supervisor) return { kind: 'alive', orphaned: false };
-      const why = leftOver(work, holders.filter((h) => !processes.some((p) => p.pid === h.pid)));
-      if (why.length || tree === 'held') {
-        return { kind: 'alive', orphaned: true, reason: why.length ? why.join('. ') : `something holds the lock file of this step${blind ? `, but not what: ${blind}` : ''}` };
-      }
-      if (work.orphans.length) {
-        return { kind: 'alive', orphaned: true, reason: `${macProcesses.describe(work.orphans)} seems to be left over from this step, but that cannot be proven, so Rails does not stop it. If it is, end it yourself` };
-      }
-      if (work.mentions.length) {
-        return { kind: 'unsure', reason: `${macProcesses.describe(work.mentions)} names this step, but may have nothing to do with it, so Rails does not stop it. Check it, and end it if it works for this step` };
-      }
+      if (supervisor) return { kind: 'alive', orphaned: false };
+      if (drain.kind === 'remains') return { kind: 'alive', orphaned: true, reason: drain.why };
+      if (drain.kind !== 'over') return { kind: 'unsure', reason: drain.why };
     } catch (err) {
       return { kind: 'unsure', reason: [...doubts, messageOf(err)].join('. ') };
     }
@@ -290,7 +266,7 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       if (start.kind === 'unclaimed') return start;
       if (start.kind !== 'started') return { kind: 'never-started', why: start.why };
       const { claim } = start;
-      const signs = await lookForWork(dir, ref, claim);
+      const signs = await look(dir, ref, claim);
 
       // Read last: the supervisor writes the result before it lets the tree lock go, so if its locks
       // were free and there still is none, it died.
@@ -358,30 +334,18 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         if (start?.kind !== 'started' || (await currentBoot().catch(() => undefined)) !== start.claim.boot) return found;
         if (Date.now() >= deadline) return found;
         // Looked up again each time: a looping shell's current command changes faster than one look.
-        const work = await targetsOf(dir, ref, start.claim, seen).catch(() => undefined);
-        if (!work) continue;
-        for (const target of work.targets) {
-          const unrecorded = await kill(dir, ref, target);
-          if (unrecorded) return { ...found, reason: unrecorded };
+        const work = await lookForWork(dir, { claim: start.claim, stepDir: ref.stepDir, seen }, lookups).catch(() => undefined);
+        if (!work?.listed) continue;
+        const targets = work.targets.filter((p) => p.pid !== process.pid);
+        for (const target of targets) {
+          const why = await kill(dir, ref, target);
+          if (why) return { ...found, reason: why };
         }
         if (work.supervisor) signal(work.supervisor.pid, 'SIGCONT'); // suspended, it could not record the result
-        else if (!work.targets.length) return observe(ref);
+        else if (!targets.length) return observe(ref);
       }
     },
   };
-
-  /** What a forced stop may signal. `seen` keeps proof of origin once a process is orphaned. Rejects when processes cannot be listed. */
-  async function targetsOf(dir: string, { stepDir }: AttemptRef, claim: StartedClaim, seen: Set<string>) {
-    const lock = path.join(dir, FILES.treeLock);
-    const processes = await lookups.listProcesses();
-    let holders: Holder[] = [];
-    // After the listing, so that a PID given out again in between is that of a holder. A failure leaves the other proofs.
-    try { if (lockState(lock, claim.treeLock) !== 'free') holders = await lookups.lockHoldersOf(lock, claim.treeLock); } catch { /* as above */ }
-    const { inherited } = byLock(holders, claim.treePosition);
-    const work = workOf(processes, { leader: claim.pid, claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir }, (p) => seen.has(idOf(p)) || inherited(p));
-    for (const p of [...work.targets, ...work.detached]) seen.add(idOf(p));
-    return { supervisor: work.supervisor, targets: work.targets.filter((p) => p.pid !== process.pid) };
-  }
 
   /** Sends SIGKILL, recorded before and after. Returns what kept it from doing so, if anything did. */
   async function kill(dir: string, { attemptId }: AttemptRef, target: Process): Promise<string | undefined> {
@@ -392,14 +356,14 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       try { note('failed'); } catch { /* as above */ }
       return `process ${target.pid} is not stopped, because Rails cannot record the signal in ${FILES.signals}: ${messageOf(err)}`;
     }
-    const accepted = await lookups.signal(target.pid, 'SIGKILL');
+    const { accepted, why } = await signalTarget(target, ['SIGKILL'], lookups);
     for (let tries = 1; ; tries++) {
       try { note(accepted ? 'accepted' : 'failed'); break; } catch {
         if (tries === OUTCOME_TRIES) break; // The send stays without an outcome, which readers allow for.
         await sleep(100);
       }
     }
-    return undefined;
+    return why;
   }
 
   /** Whether a closer took the name but could not say so. Nothing had started, and nobody is about to. */

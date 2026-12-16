@@ -4,7 +4,8 @@
 //
 // The order is the contract: hold both locks, publish the claim, prepare everything the result needs,
 // check the claim once more, run the work, write the result, and stay until what the work left behind
-// has ended too. The command inherits the tree lock, so it still shows as running if this process is killed.
+// has ended too, or until nothing can show that any more. The command inherits the tree lock, so it still
+// shows as running if this process is killed.
 
 import { spawn } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
@@ -13,9 +14,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto, writeWhole,
+  anchorTreeLock, claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto, writeWhole,
 } from '../server/workload/attemptProtocol.mjs';
-import { bootSession, byLock, idOf, leftOver, listProcesses, lockHoldersOf, MARK, markOf, signal, workOf } from '../server/workload/processes.mjs';
+import { bootSession, idOf, isUnchanged, listProcesses, lockHoldersOf, MARK, markOf, signal } from '../server/workload/processes.mjs';
+import { lookForWork, signalTarget } from '../server/workload/remaining.mjs';
 
 /** @typedef {import('../server/workload/attemptProtocol.mjs').StartedClaim} StartedClaim */
 /** @typedef {import('../server/workload/attemptProtocol.mjs').Exited} Exited */
@@ -134,6 +136,7 @@ async function runCommand() {
     // All of it must outlive a power cut before the work can change anything.
     writeInto(tree, claim);
     writeInto(own, { attempt, at: now() });
+    await anchorTreeLock(dir, claim.treeLock);
     slot = openSync(at(FILES.completion), 'wx', 0o600);
     fsyncSync(slot);
     await syncDirectory(dir);
@@ -153,7 +156,7 @@ async function runCommand() {
       resolve(ended);
     });
     working = true;
-    for (const name of received) child.kill(name);
+    for (const name of received) signal(-process.pid, name);
   });
 }
 function isStillOurs() {
@@ -206,72 +209,51 @@ async function save(completion) {
 }
 let released = false;
 
-/** Whether something still holds the tree lock that this process has let go, wherever the file is now. Rejects when that cannot be told. */
-async function isInherited() {
-  const state = lockState(at(FILES.treeLock), claim.treeLock);
-  return state === 'missing' ? (await lockHoldersOf(at(FILES.treeLock), claim.treeLock)).length > 0 : state === 'held';
-}
-
-/** What was seen to come from the work: an orphan no longer shows whose it was. @type {Set<string>} */
+/** What was seen to come from the work. @type {Set<string>} */
 const seen = new Set();
-
-/** What the command started that still runs, itself included. Rejects when that cannot be told. */
-async function remaining() {
-  const processes = await listProcesses();
-  // After the listing, so that a PID given out again in between is that of a holder.
-  const holders = released && lockState(at(FILES.treeLock), claim.treeLock) !== 'free' ? await lockHoldersOf(at(FILES.treeLock), claim.treeLock) : [];
-  const { inherited, suspect } = byLock(holders, claim.treePosition);
-  const work = workOf(processes, { leader: process.pid, claimedAt: Date.parse(claim.at), mark: claim.mark, stepDir: path.dirname(dir) },
-    (p) => seen.has(idOf(p)) || inherited(p) || p.pid === child?.pid, suspect);
-  for (const p of [...work.targets, ...work.detached]) seen.add(idOf(p));
-  return { targets: work.targets.map((p) => p.pid), why: leftOver(work, holders.filter((h) => !processes.some((p) => p.pid === h.pid))) };
-}
 
 /** Stays until all work has ended, and ends what may be ended when Rails asks for that. */
 async function attend() {
-  let stopping = false, firstAsked = 0, pause = STOP_POLL_MS;
-  /** Asked to end. Once each: some programs take a second request as an order to skip their cleanup. @type {Set<number>} */
+  let stopping = 0, firstSent = 0, pause = STOP_POLL_MS;
+  /** Asked to end. Once each: some programs take a second request as an order to skip their cleanup. @type {Set<string>} */
   const asked = new Set();
   for (; ;) {
-    if (!stopping && existsSync(at(FILES.stop))) { say('Stopping this step.'); stopping = true; }
+    if (!stopping && existsSync(at(FILES.stop))) { say('Stopping this step.'); stopping = Date.now(); }
     if (!stopping && !ended) {
       const result = await Promise.race([run, sleep(STOP_POLL_MS)]);
       if (result?.kind === 'never-ran') return;
       continue;
     }
-    /** @type {number[]} */
+    // Usually the result is on disk at once, and this process lets the lock go. Only then can the lock answer.
+    if (ended && !released) await Promise.race([saved, sleep(STOP_POLL_MS)]);
+    /** @type {import('../server/workload/processes.mjs').Process[]} */
     let targets = [];
     try {
-      const work = await remaining();
-      targets = work.targets;
-      if (ended && !work.why.length) {
-        waiting.work = '';
-        await saved;
-        if (!(await isInherited())) return;
-        continue;
-      }
-      const left = work.why.join('. ');
-      waiting.work = ended
-        ? `This step ended (exit ${ended.code}), but it is not over: ${left}.${targets.length ? ` Stop the step or end ${targets.length > 1 ? 'them' : 'it'}.` : ''}`
-        : firstAsked && Date.now() - firstAsked > 2 * STOP_GRACE_MS ? `Stopping, but ${left}.` : '';
+      const found = await lookForWork(dir, { claim, stepDir: path.dirname(dir), holding: !released, seen, isCommand: (p) => p.pid === child?.pid }, { listProcesses, lockHoldersOf });
+      targets = found.targets;
+      if (ended && found.drain.kind === 'over') return;
+      // Rails comes to the same answer, and waiting here would only make the attempt look alive.
+      if (ended && found.drain.kind === 'unprovable') return say(`This step ended (exit ${ended.code}), but ${found.drain.why}.`);
+      const left = found.drain.kind === 'over' ? '' : found.drain.why;
+      waiting.work = !left ? ''
+        : ended ? `This step ended (exit ${ended.code}), but it is not over: ${left}.${targets.length ? ` Stop the step or end ${targets.length > 1 ? 'them' : 'it'}.` : ''}`
+          : Date.now() - stopping > 2 * STOP_GRACE_MS ? `Stopping, but ${left}.` : '';
     } catch (err) {
-      waiting.work = `Cannot tell whether something this step started still runs: ${messageOf(err)}. Trying again.`;
-      targets = child?.pid ? [child.pid] : []; // our own child, whatever the lookup says
+      waiting.work = `Cannot tell whether something this step started still runs: ${messageOf(err)}. ${stopping ? 'Nothing is stopped until that is known. ' : ''}Trying again.`;
+    }
+    for (const target of stopping ? targets : []) {
+      const force = firstSent > 0 && Date.now() - firstSent >= STOP_GRACE_MS;
+      if (!force && asked.has(idOf(target))) continue;
+      const { accepted, why } = await signalTarget(target, force ? ['SIGKILL'] : ['SIGTERM', 'SIGHUP', 'SIGCONT'], { isUnchanged, signal });
+      if (why) waiting.work = `Stopping, but ${why}. Trying again.`;
+      if (!accepted) continue;
+      firstSent ||= Date.now();
+      asked.add(idOf(target));
+      if (!ended) stopped = true;
     }
     tellWhatIsMissing();
-    if (stopping) {
-      firstAsked ||= Date.now();
-      for (const pid of targets) {
-        const force = Date.now() - firstAsked >= STOP_GRACE_MS;
-        if (!force && asked.has(pid)) continue;
-        const reached = force ? signal(pid, 'SIGKILL') : [signal(pid, 'SIGTERM'), signal(pid, 'SIGHUP')].includes(true);
-        if (!reached) continue;
-        asked.add(pid);
-        if (!ended) stopped = true;
-        if (!force) signal(pid, 'SIGCONT');
-      }
-      await sleep(STOP_POLL_MS / 2);
-    } else {
+    if (stopping) await sleep(STOP_POLL_MS / 2);
+    else {
       for (let waited = 0; waited < pause && !existsSync(at(FILES.stop)); waited += STOP_POLL_MS) await sleep(STOP_POLL_MS);
       pause = Math.min(pause * 2, MAX_WAIT_MS);
     }

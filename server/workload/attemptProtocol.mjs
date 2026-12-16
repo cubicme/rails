@@ -10,6 +10,13 @@
 // won. A claim.json that is lost or damaged later can then not pass for an attempt that never started,
 // and a result needs no new name in the directory. While either lock is held, no reader takes the
 // absence of a valid claim for a fact: the holder may be about to start the work.
+//
+// What a step owes. Its command says that the step is done by exiting. Before that, it has to wait for
+// every process it started, end it, or hand it over. Handing over is explicit: the process gets a group
+// of its own, and neither descriptor 3 (the tree lock) nor WF_ATTEMPT and WF_STEP_DIR. From then on it is
+// no work of the step: Rails does not wait for it, stop it or report it. Anything else that the command
+// leaves behind keeps the attempt open until it has ended (see remaining.mjs). A process that hides from
+// Rails without that intent breaks this contract, and Rails does not promise to find it.
 
 import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, statSync, writeSync } from 'node:fs';
@@ -58,15 +65,23 @@ export const TAKE_LOCK = O_RDWR | O_CREAT | O_NONBLOCK | O_EXLOCK;
 /** Opens if nobody holds the lock, else fails with EAGAIN. Never creates the file. */
 export const PROBE_LOCK = O_NONBLOCK | O_SHLOCK;
 
-/** Where the file `id` ("device:inode") may be found: by its name, and through /.vol. @param {string} file @param {string} id */
+/**
+ * The second name of the tree lock's file, made before the work starts: one of the two can be lost and
+ * the lock can still be asked. Without any name, nothing shows whether it is free.
+ * @param {string} file
+ */
+const anchorOf = (file) => `${file}.anchor`;
+
+/** Where the lock file `id` ("device:inode") may be found: by its name, its second name, and through /.vol. @param {string} file @param {string} id */
 export function namesOf(file, id) {
   const [dev, ino] = id.split(':');
-  return [file, `/.vol/${dev}/${ino}`];
+  return [file, anchorOf(file), `/.vol/${dev}/${ino}`];
 }
 
 /**
  * Whether the lock of the file `id` ("device:inode") is held. Asked through `file` while that is still
- * the file, else through /.vol. `missing`: neither leads to it any more. Throws when it cannot be told.
+ * the file, else through another name of it. `missing`: no name leads to it any more, so whether its
+ * lock is held cannot be told. Throws when it cannot be told.
  * @param {string} file @param {string} id @returns {'held' | 'free' | 'missing'}
  */
 export function lockState(file, id) {
@@ -125,6 +140,18 @@ export function writeWhole(fd, text, position) {
 export function writeInto(fd, record) {
   ftruncateSync(fd, 0);
   writeWhole(fd, JSON.stringify(record), 0);
+}
+
+/**
+ * Gives the file of the held tree lock its second name. Only for the winner of the claim, before its
+ * work. A name left by a supervisor that died before it claimed is replaced.
+ * @param {string} dir @param {string} id the identity of the locked file
+ */
+export async function anchorTreeLock(dir, id) {
+  const file = path.join(dir, FILES.treeLock), anchor = anchorOf(file);
+  await rm(anchor, { force: true });
+  await link(file, anchor);
+  if (fileId(await stat(anchor, { bigint: true })) !== id) throw new Error(`${FILES.treeLock} was replaced`);
 }
 
 /**

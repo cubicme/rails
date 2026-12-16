@@ -84,6 +84,20 @@ async function listing(flags) {
   return found;
 }
 
+/**
+ * Whether `process` still runs, in the group in which it was listed. Takes about 3 ms. Its PID alone
+ * would not tell: another process can have it by now.
+ * @param {Pick<Process, 'pid' | 'pgid' | 'startedAt'>} process
+ */
+export async function isUnchanged({ pid, pgid, startedAt }) {
+  const { code, stdout, stderr } = await run('/bin/ps', ['-p', String(pid), '-o', 'pid=,ppid=,pgid=,stat=,lstart=']);
+  if (code !== 0 && (stdout || stderr)) throw new Error(`process ${pid} could not be read: ${stderr.trim() || `ps exited ${code}`}`);
+  // ps exits 1 and says nothing when there is no such process.
+  const row = ROW.exec(stdout.trimEnd());
+  if (!row && stdout.trim()) throw new Error(`process ${pid} could not be read: unexpected ps output`);
+  return row !== null && code === 0 && Number(row[1]) === pid && Number(row[3]) === pgid && !row[4].startsWith('Z') && Date.parse(`${row[5]} UTC`) === startedAt;
+}
+
 /** Every process on this machine. Takes about 100 ms. @returns {Promise<Process[]>} */
 export async function listProcesses() {
   const [plain, full] = await Promise.all([listing('-axww'), listing('-axEww')]);
@@ -120,8 +134,9 @@ function positionOf(text) {
 
 /**
  * The descriptors that hold the lock on the file `id` ("device:inode"). Looked up through `file`
- * while that still is the file, else through /.vol, and else, when the file has no name left, in a
- * listing of every open file. Only a descriptor that took the lock, or a copy of one, has the lock
+ * or another name of it, and else, when the file has no name left, in a listing of every open file.
+ * That finds holders, but finding none there proves nothing: the lock can be passed on during the
+ * listing. Only a descriptor that took the lock, or a copy of one, has the lock
  * flag: anyone else who opens the file has a descriptor without it.
  * About 300 ms, or about twice that for the full listing. Rejects when the answer may be incomplete.
  * @param {string} file @param {string} id @returns {Promise<Holder[]>}
