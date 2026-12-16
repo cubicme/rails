@@ -3,8 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { build } from './build.mjs';
 
-export async function install(base, updateId) {
-  const workflow = build();
+export async function install(base, updateId, workflow = build()) {
   const url = new URL('/api/workflows', base);
   if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw Error('Expected a local Rails URL');
   async function request(path, method = 'GET') {

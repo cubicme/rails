@@ -4,7 +4,8 @@ import { instructions } from './prompts.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const proof = read('../../bin/rails-proof.mjs');
-const runtime = read('./runtime.mjs');
+export const environment = read('./environment.mjs');
+const runtime = environment + read('./runtime.mjs');
 const control = read('./control.mjs');
 const coverage = read('./coverage.mjs');
 const triage = read('./triage.mjs');
