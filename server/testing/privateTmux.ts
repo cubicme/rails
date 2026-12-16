@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { TerminalServer, TerminalWindow } from '../interfaces';
 import { createTerminalHost, type TerminalHostOptions } from '../terminal/host';
 import type { TerminalStage } from './contracts';
-import { until } from './contracts';
+import { openFor, until } from './contracts';
 import { listProcesses } from '../workload/processes.mjs';
 
 /** Writes down every line it reads. */
@@ -30,12 +30,14 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
   // tmux takes a socket path of about 100 characters at most.
   const dir = mkdtempSync('/tmp/rails-tmux-');
   const socket = 'stage';
-  const env: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: dir, SHELL: '/bin/sh' };
-  delete env.TMUX;
-  delete env.TMUX_PANE;
+  // Small, whatever the tests run in: a client sends its environment first, and with a large one a command to a frozen
+  // server is not sent at all before the client is killed. Then nothing arrives late, and no test would notice.
+  // The C locale, so that names must not depend on it.
+  const { PATH, HOME, USER, TMPDIR } = process.env;
+  const env: NodeJS.ProcessEnv = { PATH, HOME, USER, TMPDIR, LC_ALL: 'C', TMUX_TMPDIR: dir, SHELL: '/bin/sh' };
   const file = path.join(dir, 'terminal-servers.json');
   const pids = new Set<number>();
-  let frozen = 0, shown = 0;
+  let frozen = 0, shown = 0, replaced = 0;
 
   function tmux(...args: string[]): string {
     const { status, stdout, stderr } = spawnSync('tmux', ['-f', config, '-u', '-L', socket, ...args], { encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL', env });
@@ -55,12 +57,17 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
   const files = new Map<string, string>();
   const socketPath = `/private${dir}/tmux-${process.getuid!()}/${socket}`;
 
+  async function kill(pid: number): Promise<void> {
+    process.kill(pid, 'SIGKILL');
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'the server to end');
+  }
+
   const stage: PrivateTmux = {
     dir, file, env, socket, socketPath, another, tmux, serverPid,
     get host() { return frozen ? impatient : host; },
     async show(runId, label) {
       const typed = path.join(dir, `typed-${shown++}`);
-      const opened = await stage.host.open({ socket, runId, label, cwd: dir, argv: reader(typed) });
+      const opened = await openFor(stage.host, { socket, runId, label, cwd: dir, argv: reader(typed) });
       if (opened.kind !== 'opened') throw new Error(`not opened: ${opened.why}`);
       pids.add(opened.window.server.pid);
       files.set(keys(opened.window), typed);
@@ -73,16 +80,21 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
     async lose() { serverPid(); rmSync(socketPath); },
     async freeze() { frozen = serverPid(); process.kill(frozen, 'SIGSTOP'); },
     async thaw() { process.kill(frozen, 'SIGCONT'); frozen = 0; await until(() => { try { return serverPid(); } catch { return false; } }, 'the server to answer'); },
-    async end() {
-      const pid = serverPid();
-      process.kill(pid, 'SIGKILL');
-      await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'the server to end');
+    end: () => kill(serverPid()),
+    endReplaced: () => kill(replaced),
+    async split({ pane }) {
+      const file = path.join(dir, `beside-${shown++}`);
+      tmux('split-window', '-d', '-t', pane, ...reader(file));
+      return { typed: async () => linesOf(file) };
     },
-    async replace() {
+    async synchronize({ window }, on) { tmux('set-option', '-w', '-t', window, 'synchronize-panes', on ? 'on' : 'off'); },
+    isSynchronized: async ({ pane }) => tmux('display-message', '-p', '-t', pane, '#{pane_synchronized}') === '1',
+    async replace(name = 'other') {
+      replaced = serverPid();
       const panes = tmux('list-panes', '-a', '-F', '#{pane_id}').split('\n');
       await stage.lose();
-      tmux('new-session', '-d', '-s', 'other', ...reader(path.join(dir, 'stray')));
-      while (!panes.every((p) => tmux('list-panes', '-a', '-F', '#{pane_id}').split('\n').includes(p))) tmux('new-window', '-d', '-t', 'other:', ...reader(path.join(dir, 'stray')));
+      tmux('new-session', '-d', '-s', name, ...reader(path.join(dir, 'stray')));
+      while (!panes.every((p) => tmux('list-panes', '-a', '-F', '#{pane_id}').split('\n').includes(p))) tmux('new-window', '-d', '-t', `=${name}:`, ...reader(path.join(dir, 'stray')));
       serverPid();
     },
     strayKeys: async () => linesOf(path.join(dir, 'stray')),

@@ -15,17 +15,31 @@ import { createSupervisedWorkload } from './supervised';
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(ref: AttemptRef): number; make(command: string, env?: WorkloadSpec['env']): Promise<AttemptRef> }
+interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(refs: AttemptRef | AttemptRef[]): number; make(command: string, env?: WorkloadSpec['env']): Promise<AttemptRef> }
 
 async function realStage(): Promise<RealStage> {
   const tmux = await privateTmux();
   let n = 0;
-  const workload: WorkloadPort = createSupervisedWorkload({ host: { open: (plan) => tmux.host.open(plan) } });
+  const go = path.join(tmux.dir, 'go');
+  let held = false;
+  const workload: WorkloadPort = createSupervisedWorkload({ host: {
+    ensureSession: (run) => tmux.host.ensureSession(run),
+    async open(window) {
+      if (!held) return tmux.host.open(window);
+      // It waits in its window, as it can in a busy server. Ends by itself if this test is killed.
+      const sent = await tmux.host.open({ ...window, argv: ['/bin/bash', '-c', 'for ((n = 0; n < 1200; n++)); do [ -e "$0" ] && exec "$@"; sleep .05; done', go, ...window.argv] });
+      return sent.kind === 'opened' ? { kind: 'unknown', why: 'no answer' } : sent;
+    },
+  } });
   const fresh = () => { const stepDir = path.join(tmux.dir, 'steps', String(n++)); mkdirSync(stepDir, { recursive: true }); return { stepDir, attemptId: 'a1' }; };
   const pids = (ref: AttemptRef) => linesOf(path.join(ref.stepDir, 'starts')).map(Number);
   const stage: RealStage = {
     tmux, workload, pids,
-    writers: (ref) => pids(ref).filter(alive).length,
+    writers: (refs) => [refs].flat().flatMap(pids).filter(alive).length,
+    hold: async () => { held = true; },
+    release: async () => { held = false; writeFileSync(go, ''); },
+    deny: async (ref) => { chmodSync(attemptDir(ref), 0); },
+    allow: async (ref) => { chmodSync(attemptDir(ref), 0o700); },
     plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
     async make(command, env) {
       const ref = fresh();
@@ -64,7 +78,9 @@ async function paneOf(s: RealStage, ref: AttemptRef) {
   return found.pane;
 }
 async function located(s: RealStage, ref: AttemptRef): Promise<TerminalWindow> {
-  const found = await s.tmux.host.locate(s.tmux.socket, await paneOf(s, ref));
+  const pane = await paneOf(s, ref), bound = await s.workload.terminalOf(ref);
+  assert.ok(bound.kind === 'known', JSON.stringify(bound));
+  const found = await s.tmux.host.locate(bound.terminal.server, pane);
   assert.ok(found.kind === 'found', JSON.stringify(found));
   return found.window;
 }
@@ -88,12 +104,11 @@ inTerminal('without its terminal an attempt is seen, not launched again, and sto
 
 inTerminal('the command gets its directory and environment, and owns the terminal. Its exit code is the attempt\'s', async (s) => {
   const ref = await s.make('tty -s || exit 99; printf "%s|%s" "$PWD" "$TEXT" > seen; read -r line; [ "$line" = /exit ] && exit 5', { TEXT: `it's $HOME "x"` });
-  const launched = await s.workload.launch(ref, s.plan);
+  await s.workload.launch(ref, s.plan);
   await until(() => existsSync(path.join(ref.stepDir, 'seen')), 'the command');
   assert.equal(readFileSync(path.join(ref.stepDir, 'seen'), 'utf8'), `${ref.stepDir}|it's $HOME "x"`);
   const window = await located(s, ref);
-  assert.ok(launched.kind === 'sent');
-  assert.deepEqual(launched.terminal, { server: window.server, session: window.session });
+  assert.deepEqual(await s.workload.terminalOf(ref), { kind: 'known', terminal: { server: window.server, session: window.session } });
   assert.deepEqual(await s.tmux.host.sendExit(window), { kind: 'sent' });
   const over = await settled(s, ref);
   assert.ok(over.kind === 'completed' && over.code === 5 && !over.stopped, JSON.stringify(over));
@@ -167,12 +182,66 @@ inTerminal('keys that were sent to a frozen terminal reach this agent or nobody'
   assert.deepEqual(linesOf(path.join(neighbour.stepDir, 'other')), []);
 });
 
+inTerminal('after a lost answer and a restart the attempt stays with its server, also when a look-alike has its place', async (s) => {
+  const ref = await s.attempt();
+  await s.hold();
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'unknown');
+  const bound = await s.workload.terminalOf(ref);
+  assert.ok(bound.kind === 'known', JSON.stringify(bound));
+  await s.tmux.replace('wf-r');
+  const look = () => s.tmux.tmux('list-panes', '-a', '-F', '#{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
+  const before = look();
+  for (const list of ['kept', 'lost']) {
+    if (list === 'lost') {
+      // Then another run makes the look-alike the server of the socket.
+      rmSync(s.tmux.file);
+      assert.deepEqual(await s.tmux.another().find({ socket: s.tmux.socket, runId: 'another' }), { kind: 'missing' });
+    }
+    const fresh = createSupervisedWorkload({ host: s.tmux.another() });
+    const again = await fresh.launch(ref, s.plan);
+    assert.ok(again.kind === 'unknown' && /another terminal server/.test(again.why), JSON.stringify(again));
+    assert.deepEqual(await fresh.terminalOf(ref), bound, list);
+    assert.equal(look(), before, list);
+    assert.equal(s.starts(ref), 0);
+  }
+  await s.release();
+  await until(() => s.writers(ref) === 1, 'the first launch, in the original server');
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
+  await s.workload.stop(ref);
+  assert.equal((await settled(s, ref)).kind, 'completed');
+  assert.deepEqual([s.starts(ref), look()], [1, before]);
+});
+
+inTerminal('once the server of an unanswered launch has ended, the next one is used and saved', async (s) => {
+  const ref = await s.attempt();
+  await s.hold();
+  await s.workload.launch(ref, s.plan);
+  const before = await s.workload.terminalOf(ref);
+  await s.tmux.end();
+  await s.release();
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
+  const window = await located(s, ref);
+  assert.ok(before.kind === 'known' && window.server.pid !== before.terminal.server.pid);
+  await sleep(500);
+  assert.deepEqual([s.starts(ref), s.writers(ref)], [1, 1]);
+});
+
+inTerminal('a launch waits while it cannot be told where the attempt was launched before', async (s) => {
+  const ref = await s.attempt();
+  writeFileSync(path.join(attemptDir(ref), 'terminal.json'), '{"half');
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'unknown');
+  assert.equal((await s.workload.terminalOf(ref)).kind, 'unknown');
+  assert.equal(existsSync(s.tmux.socketPath), false, 'nothing was opened');
+  rmSync(path.join(attemptDir(ref), 'terminal.json'));
+  assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
+});
+
 inTerminal('a replacement with the same ids gets no keys, and the agent stays open', async (s) => {
   const ref = await agent(s);
   const pane = await paneOf(s, ref), window = await located(s, ref);
   await s.tmux.replace();
   assert.equal((await s.tmux.host.sendExit(window)).kind, 'not-sent');
-  assert.deepEqual(await s.tmux.host.locate(s.tmux.socket, pane), { kind: 'missing' });
+  assert.equal((await s.tmux.host.locate(window.server, pane)).kind, 'unknown');
   await sleep(500);
   assert.deepEqual(await s.tmux.strayKeys(), []);
   assert.equal((await s.workload.observe(ref)).kind, 'alive');
@@ -185,7 +254,7 @@ inTerminal('of two windows for one launch only the one that runs the agent is lo
   const ref = await s.make(AGENT);
   // Both were sent before either could claim the attempt.
   let opened = 0;
-  const unanswered = createSupervisedWorkload({ host: { open: async (plan) => {
+  const unanswered = createSupervisedWorkload({ host: { ensureSession: s.tmux.host.ensureSession, open: async (plan) => {
     const argv = ['/bin/bash', '-c', 'while [ ! -e "$0" ]; do sleep .02; done; exec "$@"', path.join(ref.stepDir, 'go'), ...plan.argv];
     const { kind } = await s.tmux.host.open({ ...plan, argv });
     if (kind === 'opened') opened++;

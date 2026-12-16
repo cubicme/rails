@@ -59,6 +59,8 @@ export const FILES = {
   stop: 'stop.json',
   /** Rails' stop signals, one SignalRecord per line, only ever added to. Created with the attempt's directory. */
   signals: 'signals.log',
+  /** Rails' note of the terminal session that the launch was sent to. Written before the launch, and unknown to the supervisor. */
+  terminal: 'terminal.json',
   /** Held by the supervisor until it has saved the result, and inherited by its command. Holds a copy of the claim once work may have run. */
   treeLock: 'tree.lock',
   /** Held by the supervisor alone, to its end. Holds its note once work may have run. */

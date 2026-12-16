@@ -25,6 +25,7 @@ import type { EndingSoFar, LaunchAnswer, Observation } from '../../shared/attemp
 import { RESERVED_VARS } from '../../shared/types';
 import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
+import { attachCommand } from '../terminal/attach';
 import type {
   AgentFailure,
   Context,
@@ -197,16 +198,20 @@ export class FakeExecutor implements Executor {
   }
 }
 
-interface FakeWindow { window: string; pane: string; panePid: number; label: string; argv: string[]; live: boolean; typed: string[] }
+interface FakeWindow { window: string; pane: string; panePid: number; label: string; argv: string[]; live: boolean; synchronized: boolean; typed: string[] }
 interface FakeSession { session: string; runId: string; name: string; revision: number; windows: FakeWindow[] }
 interface FakeServer { server: TerminalServer; lost: boolean; frozen: boolean; sessions: FakeSession[]; queued: (() => void)[] }
 
 /**
- * Terminal servers in memory, one listening per socket name. It keeps the promises of TerminalHost: see contracts.ts, which runs
- * the same tests on this one and on real tmux. A call to a frozen server is answered at once as timed out, and is carried out when it thaws.
+ * Terminal servers in memory. It keeps the promises of TerminalHost: see contracts.ts, which runs the same tests on this one and on
+ * real tmux. A call to a frozen server is answered at once as timed out, and is carried out when it thaws.
  */
 export class FakeTerminalHost implements TerminalHost {
   private readonly listening = new Map<string, FakeServer>();
+  /** They run, but another one has their path. */
+  private displaced: FakeServer[] = [];
+  /** The server that Rails uses, by path. */
+  private readonly used = new Map<string, TerminalServer>();
   private pid = 1000;
 
   // What tests do to the server on a socket.
@@ -218,16 +223,17 @@ export class FakeTerminalHost implements TerminalHost {
     for (const late of it.queued.splice(0)) late();
   }
   end(socket: string): void { this.listening.delete(socket); }
-  /** Another server takes the path. Its ids are the same as those of the first one. */
-  replace(socket: string): void {
-    const { sessions } = this.on(socket);
-    const copy = structuredClone(sessions).map((s) => ({ ...s, runId: '', name: `other ${s.session}`, windows: s.windows.map((w) => ({ ...w, panePid: ++this.pid, typed: [] })) }));
+  /** Another server takes the path. Its ids are the same as those of the first one, and its first session has this name. */
+  replace(socket: string, name = 'other'): void {
+    const before = this.on(socket);
+    const copy = structuredClone(before.sessions).map((s, i) => ({ ...s, runId: '', name: i ? `other ${s.session}` : name, windows: s.windows.map((w) => ({ ...w, panePid: ++this.pid, typed: [] })) }));
+    this.displaced.push(before);
     this.listening.set(socket, { ...this.made(socket), sessions: copy });
   }
+  endDisplaced(): void { this.displaced = []; }
+  synchronize(window: TerminalWindow, on: boolean): void { this.running(window.server)!.sessions.flatMap((s) => s.windows).find((w) => w.pane === window.pane)!.synchronized = on; }
   sessionsOn(socket: string): readonly FakeSession[] { return this.on(socket).sessions; }
-  windowsOf({ server, session }: TerminalSession): readonly FakeWindow[] {
-    return [...this.listening.values()].find((s) => s.server.pid === server.pid)?.sessions.find((s) => s.session === session)?.windows ?? [];
-  }
+  windowsOf({ server, session }: TerminalSession): readonly FakeWindow[] { return this.running(server)?.sessions.find((s) => s.session === session)?.windows ?? []; }
 
   private on(socket: string): FakeServer {
     const it = this.listening.get(socket);
@@ -237,92 +243,127 @@ export class FakeTerminalHost implements TerminalHost {
   private made(socket: string): FakeServer {
     return { server: { path: `/fake/${socket}`, boot: 'boot', pid: ++this.pid, startedAt: this.pid }, lost: false, frozen: false, sessions: [], queued: [] };
   }
-  private at(server: TerminalServer): FakeServer | undefined { return [...this.listening.values()].find((s) => s.server.path === server.path); }
+  private running({ pid, startedAt, boot, path: at }: TerminalServer): FakeServer | undefined {
+    return [...this.listening.values(), ...this.displaced].find(({ server: s }) => s.pid === pid && s.startedAt === startedAt && s.boot === boot && s.path === at);
+  }
   private access(server: TerminalServer): TerminalAccess {
-    const it = this.at(server);
+    const it = this.running(server);
     if (!it) return { kind: 'ended', why: 'the fake server ended' };
-    if (it.server.pid !== server.pid || it.server.startedAt !== server.startedAt) return { kind: 'replaced', why: 'another fake server listens' };
+    if (this.displaced.includes(it)) return { kind: 'replaced', why: 'another fake server listens' };
     if (it.frozen) return { kind: 'disconnected', why: 'the fake server is frozen', repairable: false };
     return it.lost ? { kind: 'disconnected', why: 'the fake socket is missing', repairable: true } : { kind: 'connected' };
   }
   /** Carries it out now, or when the server thaws. */
-  private ask(server: TerminalServer, act: () => void): TerminalAccess {
-    const access = this.access(server), it = this.at(server);
-    if (access.kind === 'connected') act();
-    else if (it?.frozen && !it.lost && it.server.pid === server.pid) it.queued.push(act);
+  private ask(server: TerminalServer, act: (it: FakeServer) => void): TerminalAccess {
+    const access = this.access(server), it = this.running(server)!;
+    if (access.kind === 'connected') act(it);
+    else if (access.kind === 'disconnected' && !access.repairable) it.queued.push(() => act(it));
     return access;
   }
+  /** The server for a run. Started if `start` and there is none. */
+  private serverFor(socket: string, bound: TerminalServer | undefined, start: boolean): FakeServer | { why: string } {
+    const before = bound && this.running(bound) ? bound : this.used.get(`/fake/${socket}`);
+    if (before && this.running(before)) {
+      const access = start ? this.repaired(before) : this.access(before);
+      return access.kind === 'connected' ? this.running(before)! : { why: access.why };
+    }
+    if (!this.listening.has(socket)) {
+      if (!start) return { why: 'no fake server listens' };
+      this.listening.set(socket, this.made(socket));
+    }
+    const it = this.on(socket), access = this.access(it.server);
+    if (access.kind !== 'connected') return { why: access.why };
+    this.used.set(it.server.path, it.server);
+    return it;
+  }
+  private repaired(server: TerminalServer): TerminalAccess {
+    const access = this.access(server);
+    if (access.kind === 'disconnected' && access.repairable) this.running(server)!.lost = false;
+    return this.access(server);
+  }
+  private sessionOf(it: FakeServer, runId: string, byName: boolean): FakeSession | undefined {
+    const session = it.sessions.find((s) => s.runId === runId) ?? (byName ? it.sessions.find((s) => s.runId === '' && s.name === `wf-${runId}`) : undefined);
+    if (session) session.runId = runId;
+    return session;
+  }
+  /** No two sessions have the same name. */
+  private free(it: FakeServer, name: string, session: string): string { return it.sessions.some((s) => s.session !== session && s.name === name) ? `${name} ${session}` : name; }
 
-  open: TerminalHost['open'] = async ({ socket, runId, label, argv }) => {
-    const it = this.listening.get(socket) ?? this.made(socket);
-    this.listening.set(socket, it);
-    if (!it.frozen) it.lost = false; // repaired
-    const ids = it.sessions.flatMap((s) => s.windows).length + 1;
-    const window: FakeWindow = { window: `@${ids}`, pane: `%${ids}`, panePid: ++this.pid, label, argv, live: true, typed: [] };
-    let terminal: TerminalSession | undefined;
-    const access = this.ask(it.server, () => {
-      let session = it.sessions.find((s) => s.runId === runId);
-      if (!session) it.sessions.push(session = { session: `$${it.sessions.length}`, runId, name: `wf-${runId}`, revision: 0, windows: [] });
-      session.windows.push(window);
-      terminal = { server: it.server, session: session.session };
-    });
-    if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
-    return { kind: 'opened', window: { ...terminal!, window: window.window, pane: window.pane, panePid: window.panePid } };
+  ensureSession: TerminalHost['ensureSession'] = async ({ socket, runId, bound }) => {
+    const it = this.serverFor(socket, bound, true);
+    if ('why' in it) return { kind: 'unknown', why: it.why };
+    let session = this.sessionOf(it, runId, !bound);
+    if (!session) {
+      const id = `$${it.sessions.length}`;
+      it.sessions.push(session = { session: id, runId, name: this.free(it, `wf-${runId}`, id), revision: 0, windows: [] });
+    }
+    return { kind: 'ready', terminal: { server: it.server, session: session.session } };
   };
 
-  find: TerminalHost['find'] = async (socket, runId) => {
-    const it = this.listening.get(socket);
-    if (!it || it.lost || it.frozen) return { kind: 'unknown', why: 'the fake server cannot be reached' };
-    const session = it.sessions.find((s) => s.runId === runId);
+  open: TerminalHost['open'] = async ({ terminal: { server, session }, label, argv }) => {
+    let window: FakeWindow | undefined;
+    const access = this.ask(server, (it) => {
+      const ids = it.sessions.flatMap((s) => s.windows).length + 1;
+      const made: FakeWindow = { window: `@${ids}`, pane: `%${ids}`, panePid: ++this.pid, label, argv, live: true, synchronized: false, typed: [] };
+      const to = it.sessions.find((s) => s.session === session);
+      to?.windows.push(made);
+      window = to && made;
+    });
+    if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
+    return window ? { kind: 'opened', window: { server, session, window: window.window, pane: window.pane, panePid: window.panePid } } : { kind: 'unknown', why: 'no such session' };
+  };
+
+  find: TerminalHost['find'] = async ({ socket, runId, bound }) => {
+    if (bound && !this.running(bound)) return { kind: 'missing' };
+    const it = this.serverFor(socket, bound, false);
+    if ('why' in it) return { kind: 'unknown', why: it.why };
+    const session = this.sessionOf(it, runId, !bound);
     return session ? { kind: 'found', terminal: { server: it.server, session: session.session } } : { kind: 'missing' };
   };
 
-  locate: TerminalHost['locate'] = async (socket, pane) => {
-    const it = this.listening.get(socket);
-    if (!it || it.lost || it.frozen) return { kind: 'unknown', why: 'the fake server cannot be reached' };
-    for (const s of it.sessions) {
+  locate: TerminalHost['locate'] = async (server, pane) => {
+    const access = this.access(server);
+    if (access.kind === 'ended') return { kind: 'missing' };
+    if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
+    for (const s of this.running(server)!.sessions) {
       const w = s.windows.find((x) => x.pane === pane.id && x.panePid === pane.pid);
-      if (w) return { kind: 'found', window: { server: it.server, session: s.session, window: w.window, pane: w.pane, panePid: w.panePid } };
+      if (w) return { kind: 'found', window: { server, session: s.session, window: w.window, pane: w.pane, panePid: w.panePid } };
     }
     return { kind: 'missing' };
   };
 
   probe: TerminalHost['probe'] = async (server) => this.access(server);
 
-  repair: TerminalHost['repair'] = async (server) => {
-    const access = this.access(server);
-    if (access.kind === 'disconnected' && access.repairable) this.at(server)!.lost = false;
-    return this.access(server);
-  };
+  repair: TerminalHost['repair'] = async (server) => this.repaired(server);
 
   rename: TerminalHost['rename'] = async ({ server, session }, { text, revision }) => {
     let answer: 'applied' | 'superseded' | 'gone' = 'gone';
-    const access = this.ask(server, () => {
-      const { sessions } = this.at(server)!;
-      const it = sessions.find((s) => s.session === session);
+    const access = this.ask(server, (at) => {
+      const it = at.sessions.find((s) => s.session === session);
       if (!it) return;
       answer = revision < it.revision ? 'superseded' : 'applied';
-      if (answer === 'applied') Object.assign(it, { name: sessions.some((s) => s !== it && s.name === text) ? `${text} ${session}` : text, revision });
+      if (answer === 'applied') Object.assign(it, { name: this.free(at, text, session), revision });
     });
     return access.kind === 'connected' ? { kind: answer } : { kind: 'failed', why: access.why };
   };
 
-  attachCommand: TerminalHost['attachCommand'] = ({ server, session }) => `tmux -S ${server.path} attach -t '${session}'`;
+  attachCommand: TerminalHost['attachCommand'] = attachCommand;
 
   sendExit: TerminalHost['sendExit'] = async (window: TerminalWindow) => {
-    let sent = false;
+    let problem: string | undefined = 'no such pane';
     const access = this.ask(window.server, () => {
       const it = this.windowsOf(window).find((w) => w.window === window.window && w.pane === window.pane && w.panePid === window.panePid && w.live);
-      it?.typed.push('/exit');
-      sent = it !== undefined;
+      if (!it) return;
+      problem = it.synchronized ? 'the panes of this fake window are synchronized' : undefined;
+      if (!it.synchronized) it.typed.push('/exit');
     });
-    if (access.kind === 'connected') return sent ? { kind: 'sent' } : { kind: 'not-sent', why: 'no such pane' };
+    if (access.kind === 'connected') return problem === undefined ? { kind: 'sent' } : { kind: 'not-sent', why: problem };
     const frozen = access.kind === 'disconnected' && !access.repairable;
     return { kind: frozen ? 'unknown' : 'not-sent', why: access.why };
   };
 }
 
-interface FakeAttempt { spec: WorkloadSpec; launches: TerminalPlan[]; starts: number; claimedAt?: string; ended?: EndingSoFar; withdrawn?: string; stopAsked: boolean; lost?: boolean; orphaned: boolean; pid: number }
+interface FakeAttempt { spec: WorkloadSpec; launches: TerminalPlan[]; starts: number; claimedAt?: string; ended?: EndingSoFar; withdrawn?: string; terminal?: TerminalSession; stopAsked: boolean; lost?: boolean; orphaned: boolean; pid: number }
 
 /**
  * Attempts in memory. A launch starts one at once, unless `terminal` says otherwise. It keeps the promises of WorkloadPort
@@ -373,6 +414,7 @@ export class FakeWorkload implements WorkloadPort {
     if (it.claimedAt !== undefined || it.withdrawn !== undefined) return { kind: 'sent' };
     if (this.terminal === 'broken') return { kind: 'refused', why: 'the fake terminal cannot be run' };
     it.launches.push(structuredClone(plan));
+    it.terminal ??= { server: plan.bound ?? { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
     const start = () => {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
       it.claimedAt = this.iso();
@@ -383,7 +425,13 @@ export class FakeWorkload implements WorkloadPort {
       return { kind: 'unknown', why: 'the fake terminal does not answer' };
     }
     start();
-    return { kind: 'sent', terminal: { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' } };
+    return { kind: 'sent' };
+  };
+
+  terminalOf: WorkloadPort['terminalOf'] = async (ref) => {
+    const it = this.attempts.get(this.key(ref));
+    if (this.unclear !== undefined || !it) return { kind: 'unknown', why: this.unclear ?? 'the attempt\'s directory is missing' };
+    return it.terminal ? { kind: 'known', terminal: it.terminal } : { kind: 'none' };
   };
 
   observe: WorkloadPort['observe'] = async (ref) => this.look(ref);

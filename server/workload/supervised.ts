@@ -2,17 +2,19 @@
 // started and shows them. Whether one runs, and how it ended, is in the attempt's own files.
 
 import { fileURLToPath } from 'node:url';
-import type { Observation } from '../../shared/attempt';
+import { isDeepStrictEqual } from 'node:util';
+import type { LaunchAnswer, Observation } from '../../shared/attempt';
 import type { AttemptRef, TerminalHost, WorkloadPort } from '../interfaces';
 import { attemptDir, createAttemptFiles, type AttemptFiles } from './attemptFiles';
+import { messageOf } from './attemptProtocol.mjs';
 import { commandScript } from './script';
 
 const SUPERVISOR = fileURLToPath(new URL('../../bin/attempt-supervisor.mjs', import.meta.url));
 
-export function createSupervisedWorkload({ host, files = createAttemptFiles() }: { host: Pick<TerminalHost, 'open'>; files?: AttemptFiles }): WorkloadPort {
+export function createSupervisedWorkload({ host, files = createAttemptFiles() }: { host: Pick<TerminalHost, 'ensureSession' | 'open'>; files?: AttemptFiles }): WorkloadPort {
   async function stop(ref: AttemptRef): Promise<Observation> {
     let problem: string | undefined;
-    try { await files.requestStop(ref); } catch (err) { problem = `Rails could not ask this step to stop: ${err instanceof Error ? err.message : String(err)}`; }
+    try { await files.requestStop(ref); } catch (err) { problem = `Rails could not ask this step to stop: ${messageOf(err)}`; }
     const found = await files.observe(ref);
     if (problem === undefined || (found.kind !== 'alive' && found.kind !== 'unknown')) return found;
     return { ...found, reason: found.reason === undefined ? problem : `${problem}. ${found.reason}` };
@@ -23,15 +25,28 @@ export function createSupervisedWorkload({ host, files = createAttemptFiles() }:
       await files.prepare(ref, commandScript(spec));
     },
 
-    async launch(ref, plan) {
+    async launch(ref, { label, ...run }) {
       const found = await files.observe(ref);
       if (found.kind === 'unknown') return { kind: 'unknown', why: found.reason };
       // Another window would only show that it has nothing to do.
       if (found.kind !== 'unclaimed') return { kind: 'sent' };
-      const opened = await host.open({ ...plan, argv: [process.execPath, SUPERVISOR, attemptDir(ref), ref.attemptId] });
-      if (opened.kind !== 'opened') return opened;
-      const { server, session } = opened.window;
-      return { kind: 'sent', terminal: { server, session } };
+      try {
+        const before = await files.terminalOf(ref);
+        const session = await host.ensureSession({ ...run, bound: before?.server ?? run.bound });
+        if (session.kind !== 'ready') return session;
+        const { terminal } = session;
+        // First, so that a lost answer does not lose where the launch went.
+        if (!isDeepStrictEqual(before, terminal)) await files.bindTerminal(ref, terminal);
+        const opened = await host.open({ terminal, label, cwd: run.cwd, argv: [process.execPath, SUPERVISOR, attemptDir(ref), ref.attemptId] });
+        return opened.kind === 'opened' ? { kind: 'sent' } : opened;
+      } catch (err) { return { kind: 'unknown', why: messageOf(err) } satisfies LaunchAnswer; }
+    },
+
+    async terminalOf(ref) {
+      try {
+        const terminal = await files.terminalOf(ref);
+        return terminal ? { kind: 'known', terminal } : { kind: 'none' };
+      } catch (err) { return { kind: 'unknown', why: messageOf(err) }; }
     },
 
     observe: (ref) => files.observe(ref),

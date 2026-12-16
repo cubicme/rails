@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import type { Effort } from '../../shared/broker';
 import { BrokerRequestError } from '../brokerClient';
 import type { AttemptRef } from '../interfaces';
-import { terminalHostContract, workloadContract } from './contracts';
+import { openFor, terminalHostContract, workloadContract } from './contracts';
 import { FAKE_CATALOG, FakeBrokerClient, FakeTerminalHost, FakeWorkload } from './fakes';
 
 terminalHostContract('the fake terminal host', async () => {
@@ -12,7 +12,7 @@ terminalHostContract('the fake terminal host', async () => {
   return {
     host, socket,
     async show(runId, label) {
-      const opened = await host.open({ socket, runId, label, cwd: '/', argv: ['reader'] });
+      const opened = await openFor(host, { socket, runId, label, cwd: '/', argv: ['reader'] });
       assert.ok(opened.kind === 'opened', JSON.stringify(opened));
       return opened.window;
     },
@@ -24,7 +24,11 @@ terminalHostContract('the fake terminal host', async () => {
     freeze: async () => { host.freeze(socket); },
     thaw: async () => { host.thaw(socket); },
     end: async () => { host.end(socket); },
-    replace: async () => { host.replace(socket); replaced = true; },
+    replace: async (name) => { host.replace(socket, name); replaced = true; },
+    endReplaced: async () => { host.endDisplaced(); },
+    split: async () => undefined, // it has no windows with several panes
+    synchronize: async (window, on) => { host.synchronize(window, on); },
+    isSynchronized: async (window) => host.windowsOf(window).find((w) => w.pane === window.pane)!.synchronized,
     strayKeys: async () => (replaced ? host.sessionsOn(socket).flatMap((s) => s.windows.flatMap((w) => w.typed)) : []),
     close: async () => {},
   };
@@ -46,6 +50,11 @@ workloadContract('the fake workload', async () => {
     starts: (ref) => workload.of(ref)?.starts ?? 0,
     freeze: async () => { workload.terminal = 'frozen'; },
     thaw: async () => { workload.thaw(); },
+    hold: async () => { workload.terminal = 'frozen'; },
+    release: async () => { workload.thaw(); },
+    deny: async () => { workload.unclear = 'the fake attempt cannot be read'; },
+    allow: async () => { workload.unclear = undefined; },
+    writers: (refs) => refs.map((ref) => workload.of(ref)).filter((a) => a?.claimedAt !== undefined && !a.ended && !a.lost).length,
     close: async () => {},
   };
 });

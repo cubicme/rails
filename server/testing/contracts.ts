@@ -4,11 +4,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { EndingSoFar, Observation } from '../../shared/attempt';
+import type { Attempt, EndingSoFar, Observation } from '../../shared/attempt';
+import { attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, requestStop } from '../domain/attempt';
 import type { AttemptRef, TerminalHost, TerminalPlan, TerminalSession, TerminalWindow, WorkloadPort } from '../interfaces';
 
 export async function until(check: () => unknown, what: string, ms = 15_000): Promise<void> {
   for (const end = Date.now() + ms; !(await check()); await sleep(20)) if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+}
+
+/** Opens a window for a run, as a launch does. */
+export async function openFor(host: Pick<TerminalHost, 'ensureSession' | 'open'>, { label, argv, ...run }: TerminalPlan & { argv: string[] }): ReturnType<TerminalHost['open']> {
+  const session = await host.ensureSession(run);
+  return session.kind === 'ready' ? host.open({ terminal: session.terminal, label, argv, cwd: run.cwd }) : session;
 }
 
 /** A terminal host with a socket of its own, and what can happen to the server there. */
@@ -27,8 +34,14 @@ export interface TerminalStage {
   freeze(): Promise<void>;
   thaw(): Promise<void>;
   end(): Promise<void>;
-  /** Another server takes the path, with the same session, window and pane ids. */
-  replace(): Promise<void>;
+  /** Another server takes the path, with the same session, window and pane ids. Its first session gets this name. */
+  replace(name?: string): Promise<void>;
+  /** Ends the server whose path was taken. */
+  endReplaced(): Promise<void>;
+  /** Adds a pane to the window that notes what it reads. */
+  split(window: TerminalWindow): Promise<{ typed(): Promise<string[]> } | undefined>;
+  synchronize(window: TerminalWindow, on: boolean): Promise<void>;
+  isSynchronized(window: TerminalWindow): Promise<boolean>;
   /** What was typed into the panes of that other server. */
   strayKeys(): Promise<string[]>;
   close(): Promise<void>;
@@ -47,8 +60,8 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     assert.notEqual(other.session, first.session);
     assert.equal(new Set([first, again, other].map((w) => w.pane)).size, 3);
     assert.equal((await s.labels(first)).filter((l) => l === '0-plan').length, 2);
-    assert.deepEqual(await s.host.find(s.socket, 'a'), { kind: 'found', terminal: { server: first.server, session: first.session } });
-    assert.deepEqual(await s.host.find(s.socket, 'c'), { kind: 'missing' });
+    assert.deepEqual(await s.host.find({ socket: s.socket, runId: 'a' }), { kind: 'found', terminal: { server: first.server, session: first.session } });
+    assert.deepEqual(await s.host.find({ socket: s.socket, runId: 'c' }), { kind: 'missing' });
     assert.deepEqual(await s.host.probe(first.server), { kind: 'connected' });
   });
 
@@ -80,8 +93,8 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
 
   check('a pane is located by its supervisor, and not without proof', async (s) => {
     const first = await s.show('a', '0-x'), twin = await s.show('a', '0-x');
-    assert.deepEqual(await s.host.locate(s.socket, { id: twin.pane, pid: twin.panePid }), { kind: 'found', window: twin });
-    assert.deepEqual(await s.host.locate(s.socket, { id: twin.pane, pid: first.panePid }), { kind: 'missing' });
+    assert.deepEqual(await s.host.locate(first.server, { id: twin.pane, pid: twin.panePid }), { kind: 'found', window: twin });
+    assert.deepEqual(await s.host.locate(first.server, { id: twin.pane, pid: first.panePid }), { kind: 'missing' });
   });
 
   check('a lost socket is repaired on the same server, also for the next window', async (s) => {
@@ -92,8 +105,8 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
       assert.ok(lost.kind === 'disconnected' && lost.repairable && lost.why, JSON.stringify(lost));
       assert.equal((await s.host.rename(a, { text: 'new', revision: 5 })).kind, 'failed');
       assert.equal((await s.host.sendExit(a)).kind, 'not-sent');
-      assert.equal((await s.host.find(s.socket, 'a')).kind, 'unknown', 'what cannot be reached is not missing');
-      assert.equal((await s.host.locate(s.socket, { id: a.pane, pid: a.panePid })).kind, 'unknown');
+      assert.equal((await s.host.find({ socket: s.socket, runId: 'a' })).kind, 'unknown', 'what cannot be reached is not missing');
+      assert.equal((await s.host.locate(a.server, { id: a.pane, pid: a.panePid })).kind, 'unknown');
       assert.deepEqual(await again(), { kind: 'connected' });
     }
     assert.deepEqual(await s.typed(a), []);
@@ -108,10 +121,80 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     assert.equal((await s.host.repair(a.server)).kind, 'replaced');
     assert.equal((await s.host.rename(a, { text: 'stolen', revision: 1 })).kind, 'failed');
     assert.equal((await s.host.sendExit(a)).kind, 'not-sent');
-    assert.deepEqual(await s.host.locate(s.socket, { id: a.pane, pid: a.panePid }), { kind: 'missing' });
-    assert.deepEqual(await s.host.find(s.socket, 'a'), { kind: 'missing' });
+    assert.equal((await s.host.locate(a.server, { id: a.pane, pid: a.panePid })).kind, 'unknown', 'it exists, but cannot be reached');
+    assert.equal((await s.host.find({ socket: s.socket, runId: 'a' })).kind, 'unknown');
     assert.deepEqual(await s.names(), before);
     assert.deepEqual(await s.strayKeys(), []);
+  });
+
+  check('a replacement is not taken for the original, whatever it looks like, until that one has ended', async (s) => {
+    const a = await s.show('a', '0-x'), bound = a.server, plan = { socket: s.socket, label: '1-y', cwd: '/tmp', argv: ['/usr/bin/true'] };
+    await s.replace('wf-a');
+    const before = await s.names();
+    // Also what another run looks for does not make it the server of this socket.
+    for (const runId of ['b', 'a']) for (const run of [{ runId }, { runId, bound }]) {
+      const label = JSON.stringify(run);
+      const found = await s.host.find({ socket: s.socket, ...run });
+      assert.ok(found.kind === 'unknown' && found.why, `${label}: ${JSON.stringify(found)}`);
+      const opened = await openFor(s.host, { ...plan, ...run });
+      assert.ok(opened.kind === 'unknown' && opened.why, `${label}: ${JSON.stringify(opened)}`);
+    }
+    assert.equal((await s.host.open({ ...plan, terminal: a })).kind, 'unknown');
+    assert.deepEqual(await s.names(), before);
+    assert.ok(!(await s.labels(a)).includes('1-y'));
+    assert.deepEqual(await s.strayKeys(), []);
+
+    await s.endReplaced();
+    assert.equal((await s.host.probe(a.server)).kind, 'ended');
+    assert.deepEqual(await s.host.find({ socket: s.socket, runId: 'a', bound }), { kind: 'missing' });
+    assert.deepEqual(await s.host.locate(a.server, { id: a.pane, pid: a.panePid }), { kind: 'missing' });
+    const next = await openFor(s.host, { ...plan, runId: 'a', bound });
+    assert.ok(next.kind === 'opened', JSON.stringify(next));
+    assert.notDeepEqual(next.window.server, a.server);
+    assert.deepEqual((await s.names()).sort(), [...before, `wf-a ${next.window.session}`].sort(), 'a run that was shown elsewhere has no session here from before');
+  });
+
+  check('a name that another run has does not keep a run from its own session', async (s) => {
+    const a = await s.show('a', '0-x');
+    assert.deepEqual(await s.host.rename(a, { text: 'wf-b', revision: 1 }), { kind: 'applied' });
+    const [b, again] = await Promise.all([s.show('b', '0-x'), s.show('b', '1-y')]);
+    assert.equal(b.session, again.session);
+    assert.notEqual(b.session, a.session);
+    assert.deepEqual((await s.names()).sort(), ['wf-b', `wf-b ${b.session}`]);
+    assert.equal(await s.nameOf(a), 'wf-b');
+    for (const [runId, { server, session }] of Object.entries({ a, b })) assert.deepEqual(await s.host.find({ socket: s.socket, runId }), { kind: 'found', terminal: { server, session } });
+    assert.ok(!(await s.labels(a)).includes('1-y'));
+  });
+
+  check('/exit stays out of the other panes of its window, also when it arrives late', async (s) => {
+    const a = await s.show('a', '0-x'), beside = await s.split(a);
+    assert.deepEqual(await s.host.sendExit(a), { kind: 'sent' });
+    await until(async () => (await s.typed(a)).length === 1, 'the keys');
+    await s.synchronize(a, true);
+    const withheld = await s.host.sendExit(a);
+    assert.ok(withheld.kind === 'not-sent' && /synchronized/.test(withheld.why), JSON.stringify(withheld));
+    assert.equal(await s.isSynchronized(a), true, 'the user\'s setting stays');
+    await s.freeze();
+    assert.equal((await s.host.sendExit(a)).kind, 'unknown');
+    await s.thaw();
+    await sleep(300);
+    assert.deepEqual([await s.typed(a), await beside?.typed() ?? []], [['/exit'], []]);
+    await s.synchronize(a, false);
+    await s.freeze();
+    assert.equal((await s.host.sendExit(a)).kind, 'unknown');
+    await s.thaw();
+    await until(async () => (await s.typed(a)).length === 2, 'the late keys, which do arrive without the option');
+    assert.deepEqual(await beside?.typed() ?? [], []);
+  });
+
+  check('a window that was not answered for opens in its session or nowhere', async (s) => {
+    const a = await s.show('a', '0-x');
+    await s.freeze();
+    assert.equal((await s.host.open({ terminal: a, label: 'late', cwd: '/tmp', argv: ['/usr/bin/true'] })).kind, 'unknown');
+    await s.thaw();
+    await until(async () => (await s.labels(a)).includes('late'), 'the window');
+    assert.equal((await s.host.open({ terminal: { ...a, session: '$99' }, label: 'x', cwd: '/tmp', argv: ['/usr/bin/true'] })).kind, 'unknown');
+    assert.deepEqual(await s.names(), ['wf-a']);
   });
 
   check('a frozen server is out of reach, not gone, and gets no other one in its place', async (s) => {
@@ -120,7 +203,7 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     const frozen = await s.host.probe(a.server);
     assert.ok(frozen.kind === 'disconnected' && !frozen.repairable && frozen.why, JSON.stringify(frozen));
     assert.deepEqual(await s.host.repair(a.server), frozen);
-    assert.equal((await s.host.open({ socket: s.socket, runId: 'b', label: '0-x', cwd: '/tmp', argv: ['/usr/bin/true'] })).kind, 'unknown');
+    assert.equal((await openFor(s.host, { socket: s.socket, runId: 'b', label: '0-x', cwd: '/tmp', argv: ['/usr/bin/true'] })).kind, 'unknown');
     assert.equal((await s.host.rename(a, { text: 'first', revision: 1 })).kind, 'failed');
     assert.equal((await s.host.rename(a, { text: 'second', revision: 2 })).kind, 'failed');
     assert.equal((await s.host.sendExit(a)).kind, 'unknown', 'the keys can still arrive');
@@ -156,6 +239,14 @@ export interface WorkloadStage {
   /** Launches are not answered until `thaw`, and arrive then. */
   freeze(): Promise<void>;
   thaw(): Promise<void>;
+  /** From now on launches are sent and not answered, and their supervisors do not start before `release`. */
+  hold(): Promise<void>;
+  release(): Promise<void>;
+  /** Takes away and gives back what Rails needs to look at the attempt. */
+  deny(ref: AttemptRef): Promise<void>;
+  allow(ref: AttemptRef): Promise<void>;
+  /** How many of the started commands still run, going by the commands themselves. */
+  writers(refs: AttemptRef[]): number;
   close(): Promise<void>;
 }
 
@@ -176,7 +267,9 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
   check('unclaimed, alive, then its real exit, however often it is launched', async (s) => {
     const ref = await s.attempt();
     assert.deepEqual(await s.workload.observe(ref), { kind: 'unclaimed' });
+    assert.deepEqual(await s.workload.terminalOf(ref), { kind: 'none' });
     assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
+    assert.equal((await s.workload.terminalOf(ref)).kind, 'known');
     // `unknown` while the supervisor of the first one is about to claim the attempt.
     for (let n = 0; n < 3; n++) assert.notEqual((await s.workload.launch(ref, s.plan)).kind, 'refused');
     await started(s, ref);
@@ -215,8 +308,61 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
     for (const found of [await s.workload.observe(ref), await s.workload.revoke(ref, 'x'), await s.workload.stop(ref)]) assert.equal(found.kind, 'unknown');
     assert.equal((await s.workload.launch(ref, s.plan)).kind, 'unknown');
     assert.equal((await s.workload.observe(ref)).kind, 'unknown');
+    assert.equal((await s.workload.terminalOf(ref)).kind, 'unknown');
     assert.equal(s.starts(ref), 0);
   });
+
+  for (const order of ['before', 'after'] as const) {
+    check(`after a withdrawal that failed nothing replaces the attempt. Its launch arrives ${order} the next try`, async (s) => {
+      const ref = await s.attempt(), next = await s.attempt(), refs = [ref, next];
+      let a = authorizeAttempt({ id: 'a', replaces: [] }, 0) as Attempt, now = 0;
+      /** Does what is due, as the engine will, and keeps the attempt as a restart would. */
+      const act = async () => {
+        now = Math.max(now + 10, a.knowledge.kind === 'unknown' ? Date.parse(a.knowledge.nextCheckAt) : 0);
+        const [effect] = dueEffects(a, now);
+        if (!effect) return undefined;
+        const changed = effect.kind === 'launch' ? launchAnswered(a, { ...effect, answer: await s.workload.launch(ref, s.plan) }, now)
+          : observeAttempt(a, { ...effect, by: effect.kind, seen: effect.kind === 'revoke' ? await s.workload.revoke(ref, effect.why) : await s.workload[effect.kind](ref) }, now);
+        a = JSON.parse(JSON.stringify(changed.attempt)) as Attempt;
+        assert.ok(s.writers(refs) <= 1);
+        return effect.kind;
+      };
+      const replay = () => authorizeAttempt({ id: 'b', replaces: [a] }, now);
+
+      await s.hold();
+      assert.equal(await act(), 'launch');
+      assert.equal((await s.workload.terminalOf(ref)).kind, 'known', 'where it was sent is known without an answer');
+      a = requestStop(a, 'cancelled', now).attempt;
+      await s.deny(ref);
+      for (let n = 0; n < 3; n++) {
+        assert.equal(await act(), 'revoke');
+        assert.equal(a.knowledge.kind, 'unknown');
+        assert.equal(s.writers(refs), 0, 'what the owner sees: nothing runs');
+        const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, now);
+        assert.ok('refused' in confirmed, JSON.stringify(confirmed));
+        assert.ok('refused' in replay());
+      }
+      await s.allow(ref);
+      if (order === 'before') {
+        await s.release();
+        await until(() => s.writers(refs) === 1, 'the late launch');
+        assert.equal(mayReplay([a]).ok, false);
+      }
+      assert.equal(await act(), 'revoke');
+      if (order === 'before') assert.ok(a.lifecycle.kind === 'running' && a.intent.kind === 'stop', JSON.stringify(a));
+      await until(async () => a.lifecycle.kind === 'ended' || (await act(), false), 'the end');
+      assert.equal(s.writers(refs), 0);
+      assert.equal(a.lifecycle.kind === 'ended' && a.lifecycle.end.kind, order === 'before' ? 'exited' : 'never-started');
+      assert.ok(!('refused' in replay()));
+      if (order === 'after') await s.release();
+      await s.workload.launch(next, s.plan);
+      await until(() => s.writers(refs) === 1, 'the replay');
+      await sleep(500);
+      assert.deepEqual([s.writers(refs), s.starts(ref), s.starts(next)], [1, order === 'before' ? 1 : 0, 1]);
+      await s.finish(next, 0);
+      await until(() => s.writers(refs) === 0, 'the end of the replay');
+    });
+  }
 
   check('launches that arrive late start the work once, and a withdrawn one never', async (s) => {
     const kept = await s.attempt(), withdrawn = await s.attempt();

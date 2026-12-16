@@ -153,6 +153,8 @@ export interface TerminalPlan {
   runId: string;
   label: string;
   cwd: string;
+  /** The server that this run was shown on before. While it runs, no other one is used. */
+  bound?: TerminalServer;
 }
 
 export interface WorkloadPort {
@@ -161,9 +163,12 @@ export interface WorkloadPort {
   /**
    * Has the attempt's supervisor started in a terminal. May be repeated: the work runs at most once, and not at all
    * after a withdrawal. An attempt that was already claimed or withdrawn is `sent` without another window.
-   * `terminal`: the session it was sent to, if that is known.
+   * The session is saved with the attempt before anything is sent to it (terminalOf). From then on the attempt is launched
+   * on that server only, until that server has ended.
    */
-  launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer & { terminal?: TerminalSession }>;
+  launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer>;
+  /** The session that the attempt was last launched in, also when that launch was never answered. `none`: it was not launched yet. */
+  terminalOf(ref: AttemptRef): Promise<{ kind: 'known'; terminal: TerminalSession } | { kind: 'none' } | { kind: 'unknown'; why: string }>;
   /** Changes nothing. Works without any terminal. */
   observe(ref: AttemptRef): Promise<Observation>;
   /** Makes sure that an unclaimed attempt never starts. A claim that came first stands. Repeat it on `unknown`. */
@@ -178,6 +183,8 @@ export interface WorkloadPort {
 // TerminalHost: the terminals in which attempts are shown. It says what can be reached and never whether
 // work runs. Every server it talks to is named by an identity that no other server can have, and a
 // command for one server is never carried out by another: the server itself checks, in the same step.
+// That a server listens on a socket does not make it the one that Rails uses there. While the one that Rails used before
+// still runs, another one on its path is not touched: nothing is opened, marked, renamed or typed there.
 // Every method settles within the host's timeout, or soon after. What timed out can still take effect later, on that server only.
 // ---------------------------------------------------------------------------
 
@@ -199,7 +206,7 @@ export type TerminalAccess =
   | { kind: 'connected' }
   /** The server runs, or may run, but cannot be reached. `repairable`: repair() may help. */
   | { kind: 'disconnected'; why: string; repairable: boolean }
-  /** Another server listens at its path. Final: that one must not be touched, and the old one cannot come back. */
+  /** It runs, but another server listens at its path. That one must not be touched, and the old one cannot come back. Only `ended` can follow. */
   | { kind: 'replaced'; why: string }
   /** Its process is gone. Final. */
   | { kind: 'ended'; why: string };
@@ -213,30 +220,37 @@ export type RenameAnswer =
   /** Not applied now. The name can still appear, unless a later one does first. */
   | { kind: 'failed'; why: string };
 
+type NotDone = Exclude<LaunchAnswer, { kind: 'sent' }>;
+
 export interface TerminalHost {
   /**
-   * Opens a window in the run's session and runs `argv` in it, without a shell. Starts the server and makes the session if
-   * they are missing. Never starts a server while the one last seen on this socket still runs: it tries to
-   * repair that one, and answers `unknown` when it cannot. The window stays after its process ended.
+   * The run's session. Starts the server and makes the session if they are missing. Save what it returns before opening
+   * anything there: it is the only proof of where that went if the answer is lost.
+   * `bound`: the server that the run was shown on before. Another one is used only once that one has ended. Without it, a
+   * session that an older Rails made is recognised by its name.
+   * Never starts a server while the one that Rails used on this socket still runs: it tries to repair that one, and answers
+   * `unknown` when it cannot.
    */
-  open(plan: TerminalPlan & { argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | Exclude<LaunchAnswer, { kind: 'sent' }>>;
-  /** The run's session on the server that listens on this socket, also after a rename. Starts nothing. */
-  find(socket: string, runId: string): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  ensureSession(run: { socket: string; runId: string; cwd: string; bound?: TerminalServer }): Promise<{ kind: 'ready'; terminal: TerminalSession } | NotDone>;
+  /** Opens a window in exactly this session and runs `argv` in it, without a shell. The window stays after its process ended. */
+  open(window: { terminal: TerminalSession; label: string; cwd: string; argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | NotDone>;
+  /** The run's session, also after a rename. `bound` as for ensureSession, but then no other server is looked at. Starts nothing. */
+  find(run: { socket: string; runId: string; bound?: TerminalServer }): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
   /**
-   * The window whose pane an attempt's supervisor reported. `pid` is the supervisor's and must be alive: then no
-   * other server can have a pane with it, so this proves where the attempt is shown, also when the launch was never answered.
+   * The window on this server whose pane an attempt's supervisor reported, also when the launch was never answered. `pid`
+   * is the supervisor's. `missing` only if the server says so, or has ended.
    */
-  locate(socket: string, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  locate(server: TerminalServer, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
   probe(server: TerminalServer): Promise<TerminalAccess>;
   /** Makes a server whose socket file is gone listen again. Does nothing unless probe() says `repairable`. Returns the access after that. */
   repair(server: TerminalServer): Promise<TerminalAccess>;
   /** `revision` grows with every new name of this run. An older one that arrives late changes nothing. */
   rename(terminal: TerminalSession, name: { text: string; revision: number }): Promise<RenameAnswer>;
-  /** For the user's shell. Names the server by its path and the session by its id. Give it out only for a connected server. */
+  /** For the user's shell. However late it is used, it attaches to this session of this server or to nothing. */
   attachCommand(terminal: TerminalSession): string;
   /**
-   * Types `/exit` and Enter into this pane, if it still is the same pane with the same live process. It decides nothing:
-   * that a turn is over and may be closed is for the caller to know. `unknown`: the keys may still arrive there.
+   * Types `/exit` and Enter into this pane and no other, if it still is the same pane with the same live process. It decides
+   * nothing: that a turn is over and may be closed is for the caller to know. `unknown`: the keys may still arrive there.
    */
   sendExit(window: TerminalWindow): Promise<{ kind: 'sent' } | { kind: 'not-sent'; why: string } | { kind: 'unknown'; why: string }>;
 }

@@ -827,6 +827,22 @@ test('a withdrawal that failed says what it needs, and succeeds once it has that
   }
 });
 
+test('where an attempt was launched is kept with it, and is told apart from not being known', async () => {
+  const a = await attempt(LOOP);
+  const terminal = { server: { path: '/tmp/s', boot: '00000000-1111-2222-3333-444444444444', pid: 12, startedAt: 34 }, session: '$5' };
+  assert.equal(await files.terminalOf(a), undefined);
+  await files.bindTerminal(a, terminal);
+  assert.deepEqual(await createAttemptFiles().terminalOf(a), terminal);
+  assert.deepEqual(await files.observe(a), { kind: 'unclaimed' });
+  for (const bad of ['', '{"half', JSON.stringify({ attempt: 'another', at: new Date().toISOString(), ...terminal }), JSON.stringify({ attempt: a.attemptId, at: new Date().toISOString(), session: '$5', server: { ...terminal.server, pid: '12' } })]) {
+    writeFileSync(a.at('terminal.json'), bad);
+    await assert.rejects(files.terminalOf(a), /terminal\.json/, bad);
+  }
+  rmSync(a.dir, { recursive: true });
+  await assert.rejects(files.terminalOf(a));
+  await assert.rejects(files.bindTerminal(a, terminal));
+});
+
 test('losing or damaging the claim of running work neither withdraws nor repeats it', async () => {
   const damage: [string, (a: Attempt, claim: string) => void][] = [
     ['lost', () => {}],

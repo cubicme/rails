@@ -8,7 +8,7 @@ import { mkdir, open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Ending, EndingSoFar, Observation } from '../../shared/attempt';
-import type { AttemptRef } from '../interfaces';
+import type { AttemptRef, TerminalServer, TerminalSession } from '../interfaces';
 import {
   closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, tick, writeWhole,
   type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
@@ -20,6 +20,10 @@ import { lookForWork, signalTarget } from './remaining.mjs';
 export interface AttemptFiles {
   /** Writes the script the supervisor will run. Call it before the first launch. Returns the attempt's directory. */
   prepare(ref: AttemptRef, script: string): Promise<string>;
+  /** Saves where the attempt is about to be launched, on disk before this returns. Throws otherwise. */
+  bindTerminal(ref: AttemptRef, terminal: TerminalSession): Promise<void>;
+  /** What was saved last. Undefined if nothing was. Throws when that cannot be told. */
+  terminalOf(ref: AttemptRef): Promise<TerminalSession | undefined>;
   /** Does not change anything. Costs a process listing once no lock shows a living supervisor. */
   observe(ref: AttemptRef): Promise<Observation>;
   /**
@@ -71,6 +75,10 @@ function isClaim(v: Partial<Record<string, unknown>>): boolean {
 function isCompletion(v: Partial<Record<string, unknown>>): boolean {
   if (v.kind === 'never-ran') return isText(v.why);
   return v.kind === 'exited' && Number.isSafeInteger(v.code) && Number.isSafeInteger(v.tick) && typeof v.stopped === 'boolean' && (v.signal === undefined || isText(v.signal));
+}
+function isTerminal(v: Partial<Record<string, unknown>>): boolean {
+  const server = v.server as Partial<Record<keyof TerminalServer, unknown>> | null | undefined;
+  return isText(v.session) && typeof server === 'object' && server !== null && isText(server.path) && isBootSession(server.boot) && isPid(server.pid) && Number.isSafeInteger(server.startedAt);
 }
 const isNote = (v: Partial<Record<string, unknown>>) => v.why === undefined || isText(v.why);
 function isSignalRecord(v: Partial<Record<string, unknown>>): boolean {
@@ -306,6 +314,18 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       closeSync(openSync(path.join(dir, FILES.signals), 'a', 0o600));
       await replaceFile(path.join(dir, FILES.script), script, 0o755);
       return dir;
+    },
+
+    async bindTerminal(ref, { server, session }) {
+      await replaceFile(path.join(attemptDir(ref), FILES.terminal), JSON.stringify({ attempt: ref.attemptId, server, session, at: new Date().toISOString() }));
+    },
+
+    async terminalOf(ref) {
+      const dir = attemptDir(ref);
+      const saved = await readRecord<TerminalSession>(dir, FILES.terminal, ref.attemptId, isTerminal);
+      if (saved) return { server: saved.server, session: saved.session };
+      await stat(dir); // without its directory there is no telling
+      return undefined;
     },
 
     observe,
