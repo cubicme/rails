@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
-import type { AccountTag } from '../src/domain';
+import type { AccountTag, JiraReader } from '../src/domain';
 import type { LogEntry, RailsReads } from '../src/server/app';
 import { parseConfig } from '../src/server/config';
 import { parseJson } from '../src/server/json';
@@ -64,6 +64,10 @@ export interface HarnessOptions {
   /** The deadline of a start, in milliseconds. */
   startDeadlineMs?: number;
   dataDir?: string;
+  /** Extra environment for the config, such as the REST login and JIRA_VERIFIED_BOARDS. */
+  env?: Record<string, string>;
+  /** A reader to use instead of the fake one (the fake stays on the harness for its account). */
+  reader?: JiraReader;
   now?: () => number;
   ui?: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 }
@@ -88,11 +92,12 @@ export async function startApp(t: TestContext, options: HarnessOptions = {}): Pr
     HOME: '/home/fictional',
     JIRA_PORT: '3101',
     JIRA_DATA_DIR: dataDir,
+    ...options.env,
     ...(peer ? { RAILS_API_URL: `${peer.url}/api` } : {}),
   });
   const dashboard = await startDashboard({
     config: { ...config, port: 0 },
-    reader: fake,
+    reader: options.reader ?? fake,
     views: options.views ?? createViewStore(dataDir),
     rails: options.rails ?? {
       list: (name, signal) => getRailsList(config.railsApiUrl, name, { signal }),

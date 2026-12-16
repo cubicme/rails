@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { composeRequest, Failure, MAX_NOTE_CHARS, parseIssueKey, RAILS_ID, type FailureCode, type IssuePage, type JiraReader, type Outcome, type RailsList, type StartInput } from '../domain';
 import { parseIssueQuery } from '../views';
-import type { Config } from './config';
+import { boardReason, type Config } from './config';
 import { isRecord, parseJson } from './json';
 import { createLaunches } from './launches';
 import { TAG, ViewError, type ViewStore } from './viewStore';
@@ -66,6 +66,7 @@ const STATUS: Record<FailureCode, number> = {
   account_changed: 409,
   scope_unavailable: 404,
   board_unavailable: 404,
+  account_mismatch: 409,
 };
 
 /** A refusal with a fixed answer. Nothing else becomes an answer, so no other text can leak. */
@@ -188,13 +189,26 @@ export function createApp(parts: AppParts): App {
     },
     { method: 'GET', path: 'projects', handler: async ({ signal }) => (await reader.projects(signal)).map((p) => ({ key: p.key, name: p.name })) },
     {
+      method: 'GET',
+      path: 'boards',
+      handler: async ({ signal }) =>
+        (await reader.boards(signal)).map((b) => ({
+          id: b.id,
+          name: b.name,
+          type: b.type,
+          ...(b.projectKey ? { projectKey: b.projectKey } : {}),
+          available: b.available,
+          ...(b.reason ? { reason: b.reason } : {}),
+        })),
+    },
+    {
       method: 'POST',
       path: 'issues',
       handler: async ({ body, signal }) => {
         const query = parseIssueQuery(exactly(body, ['query']).query);
         if (!query) throw new Refusal(400, 'invalid');
-        // Board membership is not verified yet (design D5, unit 9): a board is stored but never read.
-        if (query.scope.kind === 'board') throw new Failure('search', 'board_unavailable');
+        // A board is read only when the owner enabled it (design D5). Otherwise nothing is asked of Jira, and the stored view stays.
+        if (query.scope.kind === 'board' && boardReason(config, query.scope.boardId)) throw new Failure('search', 'board_unavailable');
         const startedAt = generation;
         return answerPage(await reader.search(query, signal), startedAt);
       },

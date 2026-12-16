@@ -3,7 +3,7 @@
 // is ordered by the chosen date, newest first, in pages. Every call is recorded, a failure can be queued
 // for the next call of an operation, and a hook can hold a call until the test lets it go.
 
-import { Failure, type AccountId, type AccountTag, type FailureCode, type Identity, type IssueId, type IssueKey, type IssuePage, type IssueQuery, type JiraReader, type Project, type ProjectKey, type Site, type Ticket } from '../src/domain';
+import { Failure, type Board, type AccountId, type AccountTag, type FailureCode, type Identity, type IssueId, type IssueKey, type IssuePage, type IssueQuery, type JiraReader, type Project, type ProjectKey, type Site, type Ticket } from '../src/domain';
 import { accountTag } from '../src/server/twg';
 import { SITE } from './fakeTwg';
 
@@ -50,7 +50,7 @@ export const ISSUES: SynthIssue[] = [
   { key: 'OTHER-1', creator: ME, assignee: ME, category: 'new', resolved: false, created: 10, updated: 11 },
 ];
 
-export type Operation = 'identity' | 'projects' | 'search' | 'next';
+export type Operation = 'identity' | 'projects' | 'boards' | 'search' | 'next';
 
 export interface FakeReader extends JiraReader {
   /** Every call, in order. `query` is kept for `search` only. */
@@ -65,6 +65,10 @@ export interface FakeReader extends JiraReader {
   /** Whose login the reader reports from now on. */
   login(account: AccountId): void;
   readonly account: AccountId;
+  /** What `boards()` answers. A test fills it. */
+  readonly boardList: Board[];
+  /** The issue keys Jira would list for each board ID, written by the test (the fake never derives membership). */
+  readonly members: Map<number, string[]>;
 }
 
 /** Ids are the position in the table, so they are unique and need no decoding. */
@@ -83,8 +87,10 @@ const VISIBLE_PROJECTS = ['AJNOW', 'OTHER', 'UMP'];
 
 export function createFakeReader(): FakeReader {
   let account = ME;
+  const boardList: Board[] = [];
+  const members = new Map<number, string[]>();
   const calls: FakeReader['calls'] = [];
-  const queued: Record<Operation, (() => Promise<void> | void)[]> = { identity: [], projects: [], search: [], next: [] };
+  const queued: Record<Operation, (() => Promise<void> | void)[]> = { identity: [], projects: [], boards: [], search: [], next: [] };
 
   /** Record the call, then run the next queued action for it (a failure, or a wait). */
   const enter = async (op: Operation, signal?: AbortSignal, query?: IssueQuery) => {
@@ -95,6 +101,7 @@ export function createFakeReader(): FakeReader {
   const matches = (query: IssueQuery) => (issue: SynthIssue) => {
     const project = issue.key.split('-')[0];
     if (query.scope.kind === 'projects' && !query.scope.keys.includes(project as ProjectKey)) return false;
+    if (query.scope.kind === 'board' && !(members.get(query.scope.boardId) ?? []).includes(issue.key)) return false;
     if (query.relationship === 'creator' && issue.creator !== account) return false;
     if (query.relationship === 'assignee' && issue.assignee !== account) return false;
     if (query.relationship === 'unassigned' && issue.assignee !== null) return false;
@@ -133,6 +140,8 @@ export function createFakeReader(): FakeReader {
     get account() {
       return account;
     },
+    boardList,
+    members,
     async identity(signal): Promise<Identity> {
       await enter('identity', signal);
       return { site: SITE as Site, accountId: account, tag: accountTag(SITE as Site, account) as AccountTag };
@@ -140,6 +149,10 @@ export function createFakeReader(): FakeReader {
     async projects(signal): Promise<Project[]> {
       await enter('projects', signal);
       return VISIBLE_PROJECTS.map((key) => ({ key: key as ProjectKey, name: `${key} project` }));
+    },
+    async boards(signal): Promise<Board[]> {
+      await enter('boards', signal);
+      return boardList;
     },
     async search(query, signal) {
       await enter('search', signal, query);

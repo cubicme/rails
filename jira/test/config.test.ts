@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ConfigError, parseConfig } from '../src/server/config';
+import { boardReason, ConfigError, parseConfig } from '../src/server/config';
 import { getRailsList } from '../src/server/rails';
 import { fakeTwg } from './fakeTwg';
 import { railsPeer } from './railsPeer';
@@ -73,6 +73,18 @@ test('H01.F invalid settings fail with the variable name and never the value', (
     ['JIRA_PAGE_SIZE', { JIRA_PAGE_SIZE: `5${secret}` }],
     ['JIRA_PAGE_SIZE', { JIRA_PAGE_SIZE: '' }],
     ['JIRA_DATA_DIR', { JIRA_DATA_DIR: `relative/${secret}` }],
+    ['JIRA_API_TOKEN', { JIRA_EMAIL: 'owner@example.test' }],
+    ['JIRA_EMAIL', { JIRA_API_TOKEN: secret }],
+    ['JIRA_EMAIL', { JIRA_EMAIL: `bad ${secret}`, JIRA_API_TOKEN: 'token-1' }],
+    ['JIRA_EMAIL', { JIRA_EMAIL: secret, JIRA_API_TOKEN: 'token-1' }],
+    ['JIRA_API_TOKEN', { JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: `to ken${secret}` }],
+    ['JIRA_API_TOKEN', { JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: `tök${secret}` }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: `186,x${secret}` }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: '0' }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: '186,,268' }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: '-1' }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: '1.5' }],
+    ['JIRA_VERIFIED_BOARDS', { JIRA_VERIFIED_BOARDS: '12345678901' }],
   ];
   for (const [variable, env] of cases) {
     assert.throws(
@@ -93,6 +105,7 @@ test('the child environment carries only what the login needs', () => {
     TWG_PATH: '/opt/twg',
     TWG_CONFIG_DIR: '/home/fictional/.twg',
     TWG_TOKEN: 'SENTINEL-TOKEN',
+    JIRA_EMAIL: 'owner@example.test',
     JIRA_API_TOKEN: 'SENTINEL-REST',
     PATH: '/custom/bin',
   });
@@ -113,4 +126,27 @@ test('U01.3 page size and data directory: defaults, bounds and absolute paths', 
   assert.equal(parseConfig({ ...base, JIRA_PAGE_SIZE: '100' }).pageSize, 100);
   assert.equal(parseConfig({ ...base, JIRA_PAGE_SIZE: '2' }).pageSize, 2);
   assert.equal(parseConfig({ ...base, JIRA_DATA_DIR: '/tmp/jira-views/../jira-views2/' }).dataDir, '/tmp/jira-views2/');
+});
+
+test('U09.3 the REST login and the verified boards: both or neither, empty counts as unset, and the default enables nothing', () => {
+  const none = parseConfig({ TWG_PATH: '/opt/twg' });
+  assert.equal(none.credentials, null);
+  assert.deepEqual([...none.verifiedBoards], []);
+  const empty = parseConfig({ TWG_PATH: '/opt/twg', JIRA_EMAIL: '', JIRA_API_TOKEN: '', JIRA_VERIFIED_BOARDS: '  ' });
+  assert.equal(empty.credentials, null);
+  assert.deepEqual([...empty.verifiedBoards], []);
+  const both = parseConfig({ TWG_PATH: '/opt/twg', JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: 'tok-123', JIRA_VERIFIED_BOARDS: '186, 268,186' });
+  assert.equal(both.credentials?.authorization(), `Basic ${Buffer.from('owner@example.test:tok-123').toString('base64')}`);
+  assert.deepEqual([...both.verifiedBoards].sort((a, b) => a - b), [186, 268]);
+  assert.equal(Object.isFrozen(both), true);
+});
+
+test('U09.3 a board is readable only with the login and a listed ID, and a missing login is named before a missing listing', () => {
+  const login = { JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: 'tok-123' };
+  const reason = (env: Record<string, string>, id: number) => boardReason(parseConfig({ TWG_PATH: '/opt/twg', ...env }), id);
+  assert.equal(reason({ ...login, JIRA_VERIFIED_BOARDS: '186' }, 186), undefined);
+  assert.equal(reason({ ...login, JIRA_VERIFIED_BOARDS: '186' }, 268), 'not_verified');
+  assert.equal(reason(login, 186), 'not_verified');
+  assert.equal(reason({ JIRA_VERIFIED_BOARDS: '186' }, 186), 'no_credentials');
+  assert.equal(reason({}, 186), 'no_credentials');
 });

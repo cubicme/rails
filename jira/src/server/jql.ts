@@ -24,8 +24,21 @@ function projectClause(scope: Scope): string | undefined {
   return keys.length === 1 ? `project = ${keys[0]}` : `project IN (${keys.join(', ')})`;
 }
 
-export function toJql(query: IssueQuery): Jql {
-  const clauses = [projectClause(query.scope), RELATIONSHIP[query.relationship], query.hideFinished ? HIDE_FINISHED : undefined];
+function compose(clauses: Array<string | undefined>, query: IssueQuery): Jql {
   const order = query.sort === 'created' ? 'created' : 'updated';
   return `${clauses.filter((c) => c !== undefined).join(' AND ')} ORDER BY ${order} DESC, key DESC` as Jql;
+}
+
+export function toJql(query: IssueQuery): Jql {
+  return compose([projectClause(query.scope), RELATIONSHIP[query.relationship], query.hideFinished ? HIDE_FINISHED : undefined], query);
+}
+
+/**
+ * The query text sent to a board's own issue list. Membership is Jira's: the endpoint lists the board's
+ * issues, so there is no project clause. It is a separate function so that a board query can never be
+ * answered by the project-wide search (toJql refuses a board scope).
+ */
+export function toBoardJql(query: IssueQuery): Jql {
+  if (query.scope.kind !== 'board' || query.relationship !== 'unassigned') throw new RangeError('not a board query');
+  return compose([RELATIONSHIP.unassigned, query.hideFinished ? HIDE_FINISHED : undefined], query);
 }

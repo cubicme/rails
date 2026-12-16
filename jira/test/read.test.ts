@@ -41,7 +41,7 @@ test('U01.3 identity, projects and search run fixed argv with the explicit site,
 
 test('U01.3 the child gets no shell and only the login environment', async (t) => {
   const fake = await fakeTwg(t, `(args, h) => h.emit(h.page([], false))`, 'fake $(touch pwned) dir');
-  const r = reader(fake, {}, { TWG_TOKEN: 'SENTINEL-TOKEN', JIRA_API_TOKEN: 'SENTINEL-REST', PATH: '/custom/bin' });
+  const r = reader(fake, {}, { TWG_TOKEN: 'SENTINEL-TOKEN', JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: 'SENTINEL-REST', PATH: '/custom/bin' });
   await r.search(ALL_CREATED);
   const [call] = fake.calls();
   assert.equal(

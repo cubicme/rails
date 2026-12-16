@@ -23,6 +23,10 @@ export const signedIn = (search: string) => `(args, h) => args[0] === 'user' ? h
 export const world = (search: string, projects: readonly string[] = VISIBLE_PROJECTS) =>
   `(args, h) => args[0] === 'user' ? h.emit(h.me('acct-fictional-1')) : args[1] === 'space' ? h.emit(h.spaces(${JSON.stringify(projects)}, args)) : ${search}`;
 
+/** Like signedIn, and `jira board query` lists these boards through the real paging arguments. */
+export const withBoards = (boards: ReadonlyArray<{ id: number; name: string; type: string; key?: string }>, search = `h.emit(h.page([], false))`) =>
+  `(args, h) => args[0] === 'user' ? h.emit(h.me('acct-fictional-1')) : args[1] === 'board' ? h.emit(h.boards(${JSON.stringify(boards)}, args)) : ${search}`;
+
 export interface Call {
   args: string[];
   env: Record<string, string>;
@@ -78,6 +82,22 @@ const spaces = (keys, args) => {
     meta: {},
   };
 };
+// A page of jira board query, with the paging arguments the reader sends (--start-at, --max-results).
+const boards = (list, args) => {
+  const start = Number(arg(args, '--start-at') || 0);
+  const limit = Number(arg(args, '--max-results') || 50);
+  return {
+    apiVersion: 'v2', command: 'jira.board.query', request: { site: SITE },
+    data: {
+      boards: list.slice(start, start + limit).map((b) => ({
+        id: b.id, self: 'https://api.atlassian.com/x', name: b.name, type: b.type, isPrivate: false,
+        ...(b.key ? { location: { projectId: 1, displayName: b.key, projectName: b.key, projectKey: b.key, projectTypeKey: 'software', name: b.key } } : {}),
+      })),
+      total: list.length, startAt: start, maxResults: limit, isLast: start + limit >= list.length,
+    },
+    meta: {},
+  };
+};
 const fail = (statusCode, code, message, exit = 1) =>
   emit({ ok: false, error: { code, kind: 'twg', statusCode, message, feedback: { url: 'https://example.test/?email=person%40example.test' } } }, exit);
 const arg = (args, name) => { const hit = args.find((a) => a.startsWith(name + '=')); return hit && hit.slice(name.length + 1); };
@@ -100,12 +120,13 @@ const afterSearchStarted = (then) => {
   const poll = () => (started() ? then() : setTimeout(poll, 10));
   poll();
 };
-module.exports = { SITE, emit, me, issue, page, spaces, fail, arg, hang, afterSearchStarted };
+module.exports = { SITE, emit, me, issue, page, spaces, boards, fail, arg, hang, afterSearchStarted };
 `;
 
 export async function fakeTwg(t: TestContext, source: string, dirName = 'fake twg'): Promise<FakeTwg> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'jira-twg-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  // A child the test did not wait for may still be writing its call record: retry the removal.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const dir = path.join(root, dirName);
   mkdirSync(dir);
   const bin = path.join(dir, 'twg');

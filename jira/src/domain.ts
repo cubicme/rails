@@ -42,8 +42,8 @@ export interface Project {
 }
 
 /**
- * Which issues a view covers. A board scope is storable now, but the reader refuses it with
- * `board_unavailable` until board membership is verified (unit 9).
+ * Which issues a view covers. A board scope is always storable. The reader serves it only for a board that
+ * is available (REST credentials set and the ID in JIRA_VERIFIED_BOARDS, design D5), else `board_unavailable`.
  */
 export type Scope = { kind: 'all' } | { kind: 'projects'; keys: ProjectKey[] } | { kind: 'board'; boardId: number; boardName: string };
 export type Relationship = 'creator' | 'assignee' | 'unassigned';
@@ -68,6 +68,20 @@ export interface IssuePage {
   next?: (signal?: AbortSignal) => Promise<IssuePage>;
 }
 
+/** Why a board cannot be chosen or read. Credentials are checked first. */
+export type BoardReason = 'no_credentials' | 'not_verified';
+
+/** A Jira Software board. `available` is decided by the dashboard's settings alone, never by the board's type. */
+export interface Board {
+  id: number;
+  name: string;
+  type: string;
+  projectKey?: ProjectKey;
+  available: boolean;
+  /** Present exactly when `available` is false. */
+  reason?: BoardReason;
+}
+
 export interface Identity {
   site: Site;
   accountId: AccountId;
@@ -79,12 +93,14 @@ export interface JiraReader {
   identity(signal?: AbortSignal): Promise<Identity>;
   /** Every project the account can browse. */
   projects(signal?: AbortSignal): Promise<Project[]>;
+  /** Every board the account can see, each with whether it can be read. */
+  boards(signal?: AbortSignal): Promise<Board[]>;
   /** The first page. Later pages come from `next`. */
   search(query: IssueQuery, signal?: AbortSignal): Promise<IssuePage>;
 }
 
 export type RailsList = 'contexts' | 'workflows';
-export type Operation = 'identity' | 'projects' | 'search' | RailsList;
+export type Operation = 'identity' | 'projects' | 'boards' | 'search' | RailsList;
 
 export type FailureCode =
   | 'cli_missing'
@@ -99,6 +115,8 @@ export type FailureCode =
   | 'scope_unavailable'
   /** The board scope cannot be read: its membership is not verified, so no list is better than a wrong one. */
   | 'board_unavailable'
+  /** The REST credentials belong to another Jira account than the twg login. */
+  | 'account_mismatch'
   | 'failed';
 
 /**

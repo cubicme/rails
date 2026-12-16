@@ -7,7 +7,6 @@
 // a separate positive read, because Jira answers a query on an inaccessible project with an empty page.
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   browseUrl,
   Failure,
@@ -17,6 +16,7 @@ import {
   parseProjectKey,
   type AccountId,
   type AccountTag,
+  type Board,
   type Cursor,
   type Identity,
   type IssuePage,
@@ -29,9 +29,14 @@ import {
   type Site,
   type Ticket,
 } from '../domain';
-import type { Config, TwgCommand } from './config';
+import { ACCOUNT_ID, accountTag } from './account';
+import { createBoardRest } from './boardRest';
+import { boardReason, type Config, type TwgCommand } from './config';
+import { createGate, MAX_RETRY_AFTER_SECONDS } from './gate';
 import { isRecord, parseJson } from './json';
 import { toJql } from './jql';
+
+export { accountTag };
 
 /** The fields a ticket row needs. Category and resolution are type-checked, then dropped. */
 export const TICKET_FIELDS = ['summary', 'status', 'resolution', 'created', 'updated'] as const;
@@ -46,15 +51,20 @@ export interface ReaderOptions extends Partial<Limits> {
   pageSize?: number;
   /** The clock for the throttle gate and the project cache, in milliseconds. */
   now?: () => number;
+  /** Where the board search connects instead of `https://<site>`. Only tests give it, to reach a peer on this machine. */
+  restOrigin?: string;
+  /** The deadline of one board REST read, in milliseconds. */
+  restTimeoutMs?: number;
 }
 
 const DEFAULT_LIMITS: Limits = { timeoutMs: 20_000, maxStdoutBytes: 4 * 1024 * 1024 };
 const DEFAULT_PAGE_SIZE = 50;
+/** The most boards one `jira board query` page returns, as the installed twg answered (checked at 50). */
+const BOARD_PAGE_SIZE = 50;
+/** A guard against a paging loop: 40 pages of 50 are 2000 boards. */
+const MAX_BOARD_PAGES = 40;
 /** After SIGTERM, how long twg may take to exit before SIGKILL. */
 const KILL_GRACE_MS = 1000;
-const MAX_RETRY_AFTER_SECONDS = 3600;
-/** How long the reader refuses reads after a throttled answer that gave no delay. */
-const DEFAULT_THROTTLE_SECONDS = 30;
 const PROJECTS_TTL_MS = 60_000;
 const PROJECT_PAGE_SIZE = 50;
 /** A guard against a paging loop: 40 pages of 50 are 2000 projects. */
@@ -63,6 +73,15 @@ const MAX_PROJECT_PAGES = 40;
 const common = (site: Site) => [`--site=${site}`, '--output=json', '--output-summary=none'];
 
 const identityArgs = (site: Site): string[] => ['user', 'get', ...common(site)];
+
+const boardsArgs = (site: Site, startAt: number): string[] => [
+  'jira',
+  'board',
+  'query',
+  ...common(site),
+  `--max-results=${BOARD_PAGE_SIZE}`,
+  `--start-at=${startAt}`,
+];
 
 const projectsArgs = (site: Site, startAt: number): string[] => [
   'jira',
@@ -96,7 +115,9 @@ function searchArgs(site: Site, query: Query): string[] {
   ];
 }
 
-export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<Pick<Config, 'pageSize'>>, options: ReaderOptions = {}): JiraReader {
+export type ReaderConfig = Pick<Config, 'site' | 'twg'> & Partial<Pick<Config, 'pageSize' | 'credentials' | 'verifiedBoards'>>;
+
+export function createTwgReader(config: ReaderConfig, options: ReaderOptions = {}): JiraReader {
   const limits: Limits = {
     timeoutMs: options.timeoutMs ?? DEFAULT_LIMITS.timeoutMs,
     maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_LIMITS.maxStdoutBytes,
@@ -104,20 +125,39 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
   const pageSize = options.pageSize ?? config.pageSize ?? DEFAULT_PAGE_SIZE;
   const now = options.now ?? Date.now;
 
-  // Throttle gate. After a throttled answer no child is spawned until the delay has passed. Owner: this reader.
-  let blockedUntil = 0;
+  // Throttle gate. After a throttled answer no child is spawned and no REST read is made until the delay
+  // has passed. Owner: this reader.
+  const gate = createGate(now);
   const run = async (operation: Operation, args: readonly string[], signal?: AbortSignal): Promise<unknown> => {
-    const wait = blockedUntil - now();
-    if (wait > 0) throw new Failure(operation, 'throttled', Math.ceil(wait / 1000));
+    gate.check(operation);
     try {
       return await runTwg(config.twg, operation, args, limits, signal);
     } catch (err) {
-      if (err instanceof Failure && err.code === 'throttled') {
-        blockedUntil = Math.max(blockedUntil, now() + (err.retryAfterSeconds ?? DEFAULT_THROTTLE_SECONDS) * 1000);
-      }
+      gate.note(err);
       throw err;
     }
   };
+
+  // The board search. It exists only with REST credentials; a board without them is refused before any read.
+  const credentials = config.credentials ?? null;
+  const verifiedBoards = config.verifiedBoards ?? new Set<number>();
+  const rest = credentials
+    ? createBoardRest({
+        site: config.site,
+        credentials,
+        // The account twg reports now: a fresh read, so a login change shows within one confirmation.
+        account: async (signal) => {
+          const { tag } = parseIdentity(await run('identity', identityArgs(config.site), signal), config.site);
+          noteAccount(tag);
+          return tag;
+        },
+        gate,
+        pageSize,
+        now,
+        origin: options.restOrigin,
+        timeoutMs: options.restTimeoutMs,
+      })
+    : undefined;
 
   // The visible-project list, shared by concurrent callers and kept for a minute. One shared read serves
   // everyone, so a caller that gives up stops waiting without ending it for the others.
@@ -140,6 +180,9 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
   let lastTag: AccountTag | undefined;
   const noteAccount = (tag: AccountTag) => {
     if (lastTag !== tag) cached = undefined;
+    // A board confirmation compares the REST login with a fresh twg login, so only a change from a known
+    // login makes it stale: the first identity() must not drop the confirmation that asked for it.
+    if (lastTag !== undefined && lastTag !== tag) rest?.forgetConfirmations();
     lastTag = tag;
   };
 
@@ -180,9 +223,19 @@ export function createTwgReader(config: Pick<Config, 'site' | 'twg'> & Partial<P
       return identity;
     },
     projects,
-    // Until unit 9 verifies board membership no board is listed: refuse before any child is spawned.
+    boards: async (signal) => {
+      const list = await readAllBoards(config.site, (args) => run('boards', args, signal));
+      return list.map((b) => {
+        const reason = boardReason({ credentials, verifiedBoards }, b.id);
+        return reason ? { ...b, available: false, reason } : { ...b, available: true };
+      });
+    },
     search: async (query, signal) => {
-      if (query.scope.kind === 'board') throw new Failure('search', 'board_unavailable');
+      if (query.scope.kind === 'board') {
+        // Whether a board is readable is the owner's setting alone (design D5): decided before any read, child or request.
+        if (!rest || boardReason({ credentials, verifiedBoards }, query.scope.boardId)) throw new Failure('search', 'board_unavailable');
+        return rest.search(query.scope.boardId, query, signal);
+      }
       return page(query, toJql(query), undefined, signal);
     },
   };
@@ -303,18 +356,12 @@ function retryAfter(message: string): number | undefined {
   return seconds <= MAX_RETRY_AFTER_SECONDS ? seconds : undefined;
 }
 
-const ACCOUNT_ID = /^[A-Za-z0-9:_-]{1,128}$/;
-
 function parseIdentity(raw: unknown, site: Site): Identity {
   const malformed = () => new Failure('identity', 'malformed');
   if (!isRecord(raw) || raw.apiVersion !== 'v2' || raw.command !== 'user.get' || !isRecord(raw.data)) throw malformed();
   const id = raw.data.accountId;
   if (typeof id !== 'string' || !ACCOUNT_ID.test(id)) throw malformed();
   return { site, accountId: id as AccountId, tag: accountTag(site, id as AccountId) };
-}
-
-export function accountTag(site: Site, accountId: AccountId): AccountTag {
-  return createHash('sha256').update(`${site}\n${accountId}`).digest('base64url').slice(0, 22) as AccountTag;
 }
 
 /** A whole page or nothing: one bad issue, a foreign site or a broken continuation rejects it. */
@@ -362,6 +409,44 @@ async function readAllProjects(site: Site, read: (args: readonly string[]) => Pr
     if (data.projects.length === 0) throw malformed();
     startAt += data.projects.length;
   }
+}
+
+/** Every board, page after page. A page that does not advance is malformed, never a loop. */
+async function readAllBoards(site: Site, read: (args: readonly string[]) => Promise<unknown>): Promise<Array<Omit<Board, 'available' | 'reason'>>> {
+  const malformed = () => new Failure('boards', 'malformed');
+  const all: Array<Omit<Board, 'available' | 'reason'>> = [];
+  const seen = new Set<number>();
+  for (let startAt = 0, pages = 0; ; pages++) {
+    if (pages >= MAX_BOARD_PAGES) throw malformed();
+    const raw = await read(boardsArgs(site, startAt));
+    if (!isRecord(raw) || raw.apiVersion !== 'v2' || raw.command !== 'jira.board.query') throw malformed();
+    if (!isRecord(raw.request) || raw.request.site !== site) throw malformed();
+    const data = raw.data;
+    if (!isRecord(data) || !Array.isArray(data.boards) || typeof data.isLast !== 'boolean' || data.startAt !== startAt) throw malformed();
+    for (const entry of data.boards) {
+      const board = parseBoard(entry);
+      if (!board || seen.has(board.id)) throw malformed();
+      seen.add(board.id);
+      all.push(board);
+    }
+    if (data.isLast) return all;
+    if (data.boards.length === 0) throw malformed();
+    startAt += data.boards.length;
+  }
+}
+
+const BOARD_TYPE = /^[a-z]{1,20}$/;
+
+function parseBoard(v: unknown): Omit<Board, 'available' | 'reason'> | undefined {
+  if (!isRecord(v)) return undefined;
+  const { id, name, type } = v;
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (typeof name !== 'string' || name.length < 1 || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) return undefined;
+  if (typeof type !== 'string' || !BOARD_TYPE.test(type)) return undefined;
+  const location = isRecord(v.location) ? v.location : undefined;
+  const projectKey = location ? parseProjectKey(location.projectKey) : undefined;
+  return { id, name, type, ...(projectKey ? { projectKey } : {}) };
 }
 
 function parseTicket(v: unknown, site: Site): Ticket | undefined {

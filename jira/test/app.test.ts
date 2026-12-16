@@ -103,6 +103,7 @@ const STATUS: [FailureCode, number][] = [
   ['scope_unavailable', 404],
   ['board_unavailable', 404],
   ['account_changed', 409],
+  ['account_mismatch', 409],
   ['throttled', 429],
   ['malformed', 502],
   ['failed', 502],

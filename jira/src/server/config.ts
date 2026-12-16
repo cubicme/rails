@@ -4,7 +4,7 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Site } from '../domain';
+import type { BoardReason, Site } from '../domain';
 
 /** The one Jira site this dashboard reads. */
 export const SITE = 'ajdigital.atlassian.net' as Site;
@@ -13,6 +13,14 @@ export const SITE = 'ajdigital.atlassian.net' as Site;
 export interface TwgCommand {
   readonly path: string | null;
   readonly env: Readonly<Record<string, string>>;
+}
+
+/**
+ * The owner's Jira REST login, used only by the board search (design D5). The Basic header is made on
+ * demand and no field holds the email or token as a property, so printing or serialising a config shows neither.
+ */
+export interface RestCredentials {
+  authorization(): string;
 }
 
 export interface Config {
@@ -27,6 +35,16 @@ export interface Config {
   readonly dataDir: string;
   /** Tickets per page, 1 to 100. */
   readonly pageSize: number;
+  /** JIRA_EMAIL and JIRA_API_TOKEN, both or neither. Never passed to a child twg. */
+  readonly credentials: RestCredentials | null;
+  /** Board IDs the owner enabled after `check:board` passed (JIRA_VERIFIED_BOARDS). Empty by default. */
+  readonly verifiedBoards: ReadonlySet<number>;
+}
+
+/** The credentials come first: with none, the board's verification is not the thing to fix. Undefined when the board is readable. */
+export function boardReason(config: Pick<Config, 'credentials' | 'verifiedBoards'>, boardId: number): BoardReason | undefined {
+  if (!config.credentials) return 'no_credentials';
+  return config.verifiedBoards.has(boardId) ? undefined : 'not_verified';
 }
 
 export class ConfigError extends Error {
@@ -57,6 +75,8 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
     railsWebUrl: parseLoopbackBase('RAILS_WEB_URL', env.RAILS_WEB_URL ?? DEFAULTS.RAILS_WEB_URL),
     dataDir: parseDataDir(env.JIRA_DATA_DIR),
     pageSize: parsePageSize(env.JIRA_PAGE_SIZE ?? DEFAULTS.JIRA_PAGE_SIZE),
+    credentials: parseCredentials(env.JIRA_EMAIL, env.JIRA_API_TOKEN),
+    verifiedBoards: parseVerifiedBoards(env.JIRA_VERIFIED_BOARDS),
     twg: Object.freeze({
       path: twgPath(env),
       // twg finds its login through HOME, or TWG_CONFIG_DIR when set. Tokens and other secrets stay out.
@@ -79,6 +99,31 @@ function parsePageSize(raw: string): number {
   const size = /^[0-9]{1,3}$/.test(raw) ? Number(raw) : NaN;
   if (!(size >= 1 && size <= 100)) throw new ConfigError('JIRA_PAGE_SIZE');
   return size;
+}
+
+const EMAIL = /^[^\s@:]{1,64}@[^\s@:]{1,255}$/;
+/** Printable ASCII without spaces: it goes into an HTTP header. */
+const TOKEN = /^[\x21-\x7e]{1,1024}$/;
+const BOARD_ID = /^[1-9][0-9]{0,9}$/;
+
+/** An empty variable counts as unset. One without the other is an error that names the missing one. */
+function parseCredentials(email: string | undefined, token: string | undefined): RestCredentials | null {
+  const e = email === '' ? undefined : email;
+  const t = token === '' ? undefined : token;
+  if (e === undefined && t === undefined) return null;
+  if (e === undefined) throw new ConfigError('JIRA_EMAIL');
+  if (t === undefined) throw new ConfigError('JIRA_API_TOKEN');
+  if (!EMAIL.test(e)) throw new ConfigError('JIRA_EMAIL');
+  if (!TOKEN.test(t)) throw new ConfigError('JIRA_API_TOKEN');
+  const header = `Basic ${Buffer.from(`${e}:${t}`, 'utf8').toString('base64')}`;
+  return Object.freeze({ authorization: () => header });
+}
+
+function parseVerifiedBoards(raw: string | undefined): ReadonlySet<number> {
+  if (raw === undefined || raw.trim() === '') return new Set();
+  const ids = raw.split(',').map((part) => part.trim());
+  if (!ids.every((id) => BOARD_ID.test(id))) throw new ConfigError('JIRA_VERIFIED_BOARDS');
+  return new Set(ids.map(Number));
 }
 
 function parseDataDir(raw: string | undefined): string {
