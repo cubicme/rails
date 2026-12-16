@@ -340,3 +340,34 @@ test('two branches that the broker refuses until a time that has passed each ask
   await h.engine.tick();
   assert.deepEqual((await h.run(a)).history.map((x) => [x.stepId, x.status]), [['split', 'succeeded'], ['one', 'running'], ['two', 'running']]);
 });
+
+test('a hand-back that is slow on its way does not replace what the resumed attempt reports, and holds up nothing', async (t) => {
+  const h = await setup(t);
+  const a = await h.start([split, script('one'), agent('two')], [edge('split', 'one'), edge('split', 'two')]);
+  const lookup = h.holdLookups(a);
+  const asking = h.engine.tick();
+  await soon('the lookup', lookup.held);
+  const post = holdCalls(h.broker.report.bind(h.broker), (_id, report) => report.status === 'cancelled');
+  h.broker.report = post.through;
+  await h.finish(a, 1, 3);
+  await quiet(() => h.engine.tick());
+  lookup.release();
+  await soon('the answer', asking);
+  await soon('the hand-back', post.held);
+
+  await soon('Resume', h.engine.resume(a, { expectedUpdatedAt: (await h.run(a)).updatedAt }));
+  await soon('a tick', h.engine.tick());
+  const b = await h.start([agent('b')]);
+  await soon('a tick', h.engine.tick());
+  await h.finish(b, 0);
+  await h.finish(a, 2);
+  await h.finish(a, 3);
+  await soon('a tick', h.engine.tick());
+  assert.deepEqual([(await h.run(a)).status, (await h.run(b)).status], ['done', 'done']);
+  assert.deepEqual(h.broker.reports.map((r) => [r.assignmentId, r.report.status]), [['asg-2', 'succeeded']], 'another assignment does not wait');
+  post.release();
+  await until('the report of the attempt', () => h.broker.reports.length === 3);
+  // The broker keeps the report that arrives last.
+  const last = h.broker.reports.filter((r) => r.assignmentId === 'asg-1').at(-1)!.report;
+  assert.deepEqual([last.status, last.exitCode], ['succeeded', 0]);
+});

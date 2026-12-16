@@ -479,7 +479,8 @@ export interface RunService {
    *        sessionTokens minus the sessionTokens of the latest earlier record with the same session
    *        (per count, never below 0; the whole total when there is none); then, best effort and
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
-   *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
+   *        exitCode, failure (the classified provider failure), tokens, finishedAt }). Reports for one
+   *        assignment go out in the order they were decided in (reports.ts).
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
    *      a capacity failure with retries left queues the step with its retry, record.from and any
@@ -711,7 +712,7 @@ export interface BrokerClient {
    * BrokerRequestError carrying its problems; an unreachable broker throws `broker: request for runner <key> failed: ...`.
    */
   requestRunner(request: RunnerRequest): Promise<Assignment>;
-  /** Tells the broker how the attempt ended. Never throws: a failure is logged once. */
+  /** Tells the broker how the attempt ended, in place of an earlier report. Never throws: a failure is logged once. It settles in bounded time, also without an answer. */
   report(assignmentId: string, report: AttemptReport): Promise<void>;
 }
 

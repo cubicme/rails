@@ -64,6 +64,7 @@ import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
 import { createLocks } from './locks';
+import { createReports } from './reports';
 import { pendingTermination, TERMINAL, terminationRecords } from './termination';
 import { callResultName, messageArtifactName } from './names';
 import type {
@@ -143,15 +144,6 @@ export function runnerRecordOf(runner: Runner): RunnerRecord {
   };
   if (runner.effort !== undefined) record.effort = runner.effort;
   return record;
-}
-
-/**
- * Whether the broker knows the runner's assignment. A record migrated from before the broker
- * (server/migrations.ts, legacyRunner) carries assignmentId 'legacy'; '' is treated the same.
- * Reporting either would only get a 404.
- */
-function isReportable(runner: RunnerRecord): boolean {
-  return runner.assignmentId !== '' && runner.assignmentId !== 'legacy';
 }
 
 /** `total` minus `earlier`, count by count, never below 0. A count `earlier` lacks is 0. */
@@ -288,6 +280,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   const withLock = createLocks();
   const effects = createEffects(withLock);
   const records = terminationRecords(store);
+  const reports = createReports(broker);
 
   function executorFor({ sessionNamespace }: Pick<Run, 'sessionNamespace'>): Executor {
     const { namespace } = defaultExecutor;
@@ -460,7 +453,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     } catch {
       // Token counts are optional: a log that cannot be read only means none are reported.
     }
-    sendReport(run.id, rec.index, runner, {
+    sendReport(run.id, rec.index, runner.assignmentId, {
       status,
       ...(rec.exitCode !== undefined ? { exitCode: rec.exitCode } : {}),
       ...(rec.failure !== undefined ? { failure: { kind: rec.failure.kind, message: rec.failure.message } } : {}),
@@ -469,12 +462,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  /** Sends one report without waiting for it. The client never throws; a rejection is logged all the same. */
-  function sendReport(runId: string, index: number, runner: RunnerRecord, report: AttemptReport): void {
-    if (!isReportable(runner)) return;
-    broker.report(runner.assignmentId, report).catch((err: unknown) => {
-      console.error(`[engine] run ${runId}: report for step ${index} failed:`, err);
-    });
+  /** Sends one report without waiting for it. */
+  function sendReport(runId: string, index: number, assignmentId: string, report: AttemptReport): void {
+    reports.send(assignmentId, report, `run ${runId}: report for step ${index}`);
   }
 
   function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
@@ -1175,14 +1165,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const run = await records.get(runId);
     // Another answer to the same key was first, and its attempt uses this assignment. One that takes it later replaces this report with its own.
     if (run?.history.some((rec) => rec.runner?.assignmentId === runner.assignmentId)) return;
-    sendReport(runId, index, runnerRecordOf(runner), { status: 'cancelled', finishedAt: nowIso() });
+    sendReport(runId, index, runner.assignmentId, { status: 'cancelled', finishedAt: nowIso() });
   }
 
   async function settleLookup(run: Run, entry: PendingStep, { index, stepName, request, catalog }: Lookup, answer: LookupAnswer): Promise<void> {
     if (answer.kind === 'failed') throw answer.error;
     if (answer.kind === 'runner') {
       if (answer.problems.length === 0) return launch(run, entry, await prepareDispatch(run, entry, catalog), answer.runner);
-      sendReport(run.id, index, runnerRecordOf(answer.runner), { status: 'failed', finishedAt: nowIso() });
+      sendReport(run.id, index, answer.runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       const misfit = `broker gave step "${stepName}" a runner that does not fit its request: ${answer.problems.join('; ')}`;
       if (!answer.blockedOnly) return failRun(run, misfit);
       entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(dispatchContext(run, entry)) };
@@ -1254,7 +1244,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await executor.ensureSession(run.id, cwd);
     } catch (err) {
       if (runner === undefined) throw err;
-      sendReport(run.id, index, runnerRecordOf(runner), { status: 'failed', finishedAt: nowIso() });
+      sendReport(run.id, index, runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       await failRun(run, errorText(err));
       return;
     }
