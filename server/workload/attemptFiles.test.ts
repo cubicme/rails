@@ -977,6 +977,49 @@ test('a winner that dies before its work leaves a withdrawal that holds, also wh
   assert.deepEqual(a.starts(), []);
 });
 
+test('a slow reader does not take a withdrawal written after the work ran and ended for the truth', async () => {
+  const a = await attempt('echo $$ >> "$D/starts"; exit 3');
+  const p = a.launch({ preload: PAUSE_AFTER_LINK });
+  await until(() => existsSync(a.at('paused')), 'the pause');
+  const { readFile } = fsp;
+  let found!: Observation;
+  // The reader has seen no start yet. Before it reads claim.json, the winner runs, ends, and its claim is replaced.
+  const slow = (async (file: Parameters<typeof readFile>[0], ...rest: unknown[]) => {
+    if (String(file).endsWith('claim.json') && !existsSync(a.at('claim.away'))) {
+      writeFileSync(a.at('go'), '');
+      assert.equal(await p.done, 3);
+      renameSync(a.at('claim.json'), a.at('claim.away'));
+      writeFileSync(a.at('claim.json'), JSON.stringify({ attempt: a.attemptId, kind: 'revoked', why: 'cancelled', at: new Date().toISOString() }));
+    }
+    return (readFile as (...args: unknown[]) => Promise<string>)(file, ...rest);
+  }) as typeof readFile;
+  await withFaults({ readFile: slow }, async () => { found = await files.observe(a); });
+  assert.equal(a.starts().length, 1);
+  assert.equal(found.kind, 'unknown', JSON.stringify(found));
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 3, stopped: false });
+});
+
+test('a supervisor that saves its result late still finds a lock-only worker after the lock file was deleted', async () => {
+  const a = await attempt(`${LEFT_BEHIND['detached, with the lock but no visible environment'][0]}\nuntil [ -s "$D/worker" ] && [ -e "$D/../exit" ]; do sleep .02; done; exit 7`);
+  const p = a.launch({ preload: DISK_FULL });
+  await until(() => existsSync(a.at('worker')) && readFileSync(a.at('worker'), 'utf8'), 'the worker');
+  const worker = Number(readFileSync(a.at('worker'), 'utf8'));
+  groups.add(worker);
+  writeFileSync(a.at('full'), '');
+  rmSync(a.at('tree.lock'));
+  writeFileSync(path.join(a.stepDir, 'exit'), '');
+  await until(() => p.output().includes('cannot be saved'), 'the failed write');
+  // Its first look came before the result was written, while it still held the lock itself, so it did not ask the lock.
+  // Only a full listing of open files finds the worker now.
+  rmSync(a.at('full'));
+  await until(() => hasResult(a), 'the result');
+  await spared(worker, p.pid);
+  assertUnfinished(await files.observe(a), { at: resultAt(a), code: 7, stopped: false }, new RegExp(`process ${worker} came from this step`));
+  a.finish();
+  assert.equal(await p.done, 7);
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false });
+});
+
 // Check 15: a lock-holding worker after its supervisor died and the lock file lost its name.
 const LOCK_WRITERS = {
   'detached, so spared': [LEFT_BEHIND['detached, with the lock but no visible environment'][0], false],
