@@ -366,12 +366,37 @@ test('the owner can confirm an end only where Rails cannot tell, for the state t
   assert.deepEqual(done(unsure), { kind: 'ended', at: at(60), claimedAt: CLAIMED, end: { kind: 'lost', evidence: 'operator' } });
   // A real result stays a result, with what is not known about it.
   assert.deepEqual(done(STATES['command over, stop open']()), { kind: 'ended', at: ENDED_AT, claimedAt: CLAIMED, end: { kind: 'exited', confirmedBy: 'operator', code: 7, stopped: 'unresolved' } });
+});
 
-  // A launch that may still wait in a terminal is nothing the owner can see.
-  const waiting = STATES['sent, unsure']();
-  assert.match(refused(waiting), /Cancel the run first/);
-  const withdrawn = look(requestStop(waiting, 'cancelled', time(5)).attempt, seen.unknown, 6, { by: 'revoke' }).attempt;
-  assert.deepEqual(done(withdrawn), { kind: 'ended', at: at(60), end: { kind: 'lost', evidence: 'operator' } });
+test('while a launch may still arrive, the owner cannot confirm an end: not after a cancel, a failure, a refusal or the last try either', () => {
+  const tired = (() => { let a = authorized(); for (let n = 0; n < MAX_SENDS; n++) ({ attempt: a } = answer(a, { kind: 'sent' }, 100 * n)); return a; })();
+  const waiting: Record<string, Attempt> = {
+    cancelled: requestStop(sent(), 'cancelled', time(5)).attempt,
+    failed: requestStop(sent(), 'run-failed', time(5)).attempt,
+    refused: answer(sent(), { kind: 'refused', why: 'no tmux' }, 5).attempt,
+    'given up': STATES['given up'](),
+    'sent five times': tired,
+  };
+  for (const [name, before] of Object.entries(waiting)) {
+    assert.deepEqual(kinds(before, 1000), ['revoke'], `${name}: control`);
+    let a = before, s = 1000;
+    for (let n = 0; n < 8; n++) {
+      ({ attempt: a } = look(a, { kind: 'unknown', reason: 'EACCES: make /steps/0 readable again' }, s, { by: 'revoke' }));
+      const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, time(s));
+      assert.ok('refused' in confirmed && confirmed.refused.includes('EACCES: make /steps/0 readable again'), `${name}: ${JSON.stringify(confirmed)}`);
+      assert.equal(mayReplay([a]).ok, false, name);
+      assert.ok('refused' in authorizeAttempt({ id: 'b', replaces: [a] }, time(s)), name);
+      assert.deepEqual(kinds(a, s), [], `${name}: not at once`);
+      assert.deepEqual(soon(a, s), ['revoke'], `${name}: but again and again`);
+      s += 100;
+    }
+    assert.equal(mayReplay([look(a, seen.never, s, { by: 'revoke' }).attempt]).ok, true, `${name}: once it is withdrawn`);
+    const raced = look(a, seen.alive, s, { by: 'revoke' }).attempt;
+    assert.deepEqual(raced.intent, a.intent);
+    assert.deepEqual(kinds(raced, s), [a.intent.kind === 'stop' ? 'stop' : 'observe'], `${name}: the launch was faster`);
+  }
+  const unsure = attestEnded(STATES['sent, unsure'](), { attemptId: 'a', revision: STATES['sent, unsure']().revision }, time(60));
+  assert.ok('refused' in unsure && /[Cc]ancel the run/.test(unsure.refused), JSON.stringify(unsure));
 });
 
 test('an attempt is authorized only when every attempt that it replaces has ended, however it ended', () => {

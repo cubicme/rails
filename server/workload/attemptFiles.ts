@@ -317,9 +317,10 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         // A missing claim.json must not let started work pass for withdrawn.
         if (!hasStarted(dir) && !(await closeClaim(dir, closed)) && (await isLeftOpen(dir, ref))) await completeClosure(dir, closed);
       } catch (err) {
-        return unknown(`the launch could not be withdrawn: ${messageOf(err)}`);
+        return unknown(`the launch could not be withdrawn: ${messageOf(err)}. ${restoring(dir)}`);
       }
-      return observe(ref);
+      const found = await observe(ref);
+      return found.kind === 'unknown' && found.claimedAt === undefined ? unknown(`${found.reason}. ${restoring(dir)}`) : found;
     },
 
     async requestStop(ref) {
@@ -383,6 +384,13 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
     return !hasStarted(dir);
   }
 }
+
+/**
+ * The way on when a withdrawal does not succeed. An emptied directory is safe against a late launch: either the
+ * withdrawal takes the claim or the launch does. It only forgets work that ran already, hence the first condition.
+ */
+const restoring = (dir: string) =>
+  `Rails tries again by itself, and needs to read and write ${dir} for it. If its files cannot be restored: make sure that nothing of this step runs, then empty that directory, or create it again`;
 
 /** Adds one line to signals.log, whole and on disk before this returns. Throws otherwise. */
 function record(dir: string, entry: SignalRecord) {

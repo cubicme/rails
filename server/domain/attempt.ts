@@ -6,7 +6,7 @@
 // The rules that must hold whatever arrives, and in whatever order:
 // - An attempt is launched only while nothing is known to have claimed it and Rails wants it to run.
 // - An attempt ends by a permanent fact (completed, dead, never-started), or by the owner's word where
-//   Rails cannot tell. Never by silence, a failed check or the passing of time. An end is final.
+//   Rails cannot tell about work that was claimed. Never by silence, a failed check or the passing of time. An end is final.
 // - A permanent fact counts at any revision of its attempt. A launch answer, a doubt or an obstacle counts only
 //   at the revision it was asked for: later knowledge must not be undone by a late message.
 
@@ -101,19 +101,20 @@ export function giveUpLaunch(attempt: Attempt, { attemptId, revision, why }: Cor
 }
 
 /**
- * The owner confirms that nothing of the attempt runs, after checking it themselves. Accepted only where Rails
- * cannot tell, for exactly the state that the owner was shown. The caller looks once more before it asks for this.
+ * The owner confirms that nothing of the attempt runs, after checking it themselves. Accepted only for claimed work of which
+ * Rails cannot tell, and for exactly the state that the owner was shown. The caller looks once more before it asks for this.
  */
 export function attestEnded(attempt: Attempt, { attemptId, revision }: Correlation, now: number): Change | Refused {
   const { lifecycle, knowledge } = attempt;
   if (attempt.id !== attemptId || attempt.revision !== revision) return { refused: 'this attempt changed since you looked at it' };
   if (lifecycle.kind === 'ended') return { refused: 'this attempt has already ended' };
-  if (knowledge.kind !== 'unknown') return { refused: knowledge.blocked ? `this attempt still runs: ${knowledge.blocked.reason}` : 'this attempt has not ended, as far as Rails can see' };
   if (lifecycle.kind === 'launching') {
-    // No look at processes can show a launch that still waits in a terminal server.
-    if (withdrawal(attempt, now) === undefined) return { refused: 'a launch of this attempt may still arrive. Cancel the run first, so that Rails withdraws it' };
-    return end(attempt, iso(now), undefined, { kind: 'lost', evidence: 'operator' });
+    // A launch can still wait in a terminal server, where no look at processes shows it. Only its withdrawal rules it out.
+    const open = 'a launch of this attempt may still arrive, even if nothing of it runs now';
+    if (withdrawal(attempt, now) === undefined) return { refused: `${open}. Cancel the run, so that Rails withdraws it` };
+    return { refused: `${open}. Rails goes on trying to withdraw it${knowledge.kind === 'unknown' ? `: ${knowledge.reason}` : ''}` };
   }
+  if (knowledge.kind !== 'unknown') return { refused: knowledge.blocked ? `this attempt still runs: ${knowledge.blocked.reason}` : 'this attempt has not ended, as far as Rails can see' };
   const { ended, claimedAt } = lifecycle;
   if (!ended) return end(attempt, iso(now), claimedAt, { kind: 'lost', evidence: 'operator' });
   return end(attempt, ended.at, claimedAt, { kind: 'exited', confirmedBy: 'operator', ...resultOf(ended) });

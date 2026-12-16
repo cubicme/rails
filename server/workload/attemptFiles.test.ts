@@ -805,6 +805,28 @@ test('an incomplete claim is completed only when nothing had started', async () 
   assert.deepEqual(facts(await files.revoke(b, 'cancelled')), { kind: 'unknown', reason: 'claim.json is incomplete or damaged' });
 });
 
+test('a withdrawal that failed says what it needs, and succeeds once it has that', async () => {
+  const ways: [string, (a: Attempt) => void, (a: Attempt) => void][] = [
+    ['no access', (a) => chmodSync(a.dir, 0), (a) => chmodSync(a.dir, 0o700)],
+    ['the directory was moved', (a) => renameSync(a.dir, `${a.dir}.away`), (a) => renameSync(`${a.dir}.away`, a.dir)],
+    ['the directory was deleted', (a) => rmSync(a.dir, { recursive: true }), (a) => mkdirSync(a.dir)],
+    // Its files can say that it was started when none can say how. Nothing else would end this.
+    ['only traces of a start are left', (a) => writeFileSync(a.at('completion.json'), ''), (a) => { rmSync(a.dir, { recursive: true }); mkdirSync(a.dir); }],
+  ];
+  for (const [name, spoil, restore] of ways) {
+    const a = await attempt(LOOP);
+    spoil(a);
+    for (let n = 0; n < 2; n++) {
+      const found = await files.revoke(a, 'cancelled');
+      assert.ok(found.kind === 'unknown' && found.claimedAt === undefined && found.reason.includes(a.dir) && /tries again/.test(found.reason), `${name}: ${JSON.stringify(found)}`);
+    }
+    restore(a);
+    assert.deepEqual(await files.revoke(a, 'cancelled'), { kind: 'never-started', why: 'cancelled' }, name);
+    assert.equal(await a.launch().done, 75, `${name}: a launch that arrives now`);
+    assert.deepEqual(a.starts(), [], name);
+  }
+});
+
 test('losing or damaging the claim of running work neither withdraws nor repeats it', async () => {
   const damage: [string, (a: Attempt, claim: string) => void][] = [
     ['lost', () => {}],
