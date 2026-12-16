@@ -1,6 +1,8 @@
 // Engine (RunService): owns run lifecycle. tick() advances every active run one boundary
 // at a time; start/pause/resume/cancel and answer/decline are the only other mutations. All
 // mutations of one run are serialized through a per-run lock so a tick never overwrites an API change.
+// Different runs advance side by side. The broker is asked without the lock (effects.ts): the question is saved first, and
+// the answer finds the run as it is by then.
 // The rules of a run that asks live in requests.ts, the rules of a step that calls a tool in calls.ts,
 // and how an answered, called-back or retried step runs again in continuation.ts; this module
 // orchestrates them with the store, the broker, the harness adapters and the executor. Every agent
@@ -56,6 +58,7 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
+import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
@@ -185,6 +188,28 @@ function asRequested(step: Step, request: RunnerRequest): Step {
   return { ...rest, ...(request.needs !== undefined ? { needs: [...request.needs] } : {}) };
 }
 
+/** What a decision on a run came to: whether the run must be saved, and what to ask for once it is. */
+interface Decided {
+  changed: boolean;
+  due: Effect[];
+}
+
+const NOTHING: Decided = { changed: false, due: [] };
+
+/** The catalog as it was read for a decision, or why it could not be. */
+type CatalogRead = { catalog: Catalog } | { error: unknown };
+
+function catalogOf(read: CatalogRead): Catalog {
+  if ('error' in read) throw read.error;
+  return read.catalog;
+}
+
+/** What came of a lookup. A runner is named also when it could not be checked, so that it can be handed back. */
+type LookupAnswer =
+  | { kind: 'none'; reason: string; retryAt?: string; runner?: undefined }
+  | { kind: 'runner'; runner: Runner; problems: string[]; blockedOnly: boolean }
+  | { kind: 'failed'; error: unknown; runner?: Runner };
+
 interface AttemptPlan {
   continuation?: Continuation;
   kind?: 'capacity' | 'fresh' | 'wait';
@@ -195,6 +220,17 @@ interface AttemptPlan {
   origin?: StepRecord;
 }
 
+/** What the dispatch of an entry is decided with. It follows from the saved run, so it is worked out again when the broker has answered. */
+interface Dispatch {
+  plan: AttemptPlan;
+  step: Step;
+  index: number;
+  context: RunContext;
+  stepDir: string;
+  cwd: string;
+  /** Set when the step runs in a directory of its own. */
+  ownCwd?: string;
+}
 
 function stepFiles(stepDir: string) {
   return {
@@ -250,6 +286,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   // ---- per-run serialization ------------------------------------------------
 
   const withLock = createLocks();
+  const effects = createEffects(withLock);
   const records = terminationRecords(store);
 
   function executorFor({ sessionNamespace }: Pick<Run, 'sessionNamespace'>): Executor {
@@ -355,26 +392,24 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * of what it runs again: a pinned attempt's model, effort and driver needs (pinStep); for a fresh
    * attempt after a usage limit, the model and effort its chain's first dispatch resolved to (originOf),
    * so neither a later binding nor a fallback the broker picked opens a third model; for a saved lookup,
-   * what it asked for. `vars` are the run's variables, or those a saved lookup was decided with. Then validated: an agent step against the broker's catalog (a catalog that cannot
-   * be read fails the run with the client's error), a script step against no catalog, so it runs
-   * whatever the broker's state.
+   * what it asked for. `vars` are the run's variables, or those a saved lookup was decided with. Then
+   * validated against `catalog`: the broker's for an agent step, none for a script step.
    */
-  async function stepToDispatch(run: Run, entry: PendingStep, plan: AttemptPlan, vars: Vars): Promise<{ step: Step; catalog: Catalog }> {
+  function stepToDispatch(run: Run, entry: PendingStep, plan: AttemptPlan, vars: Vars, catalog: Catalog): Step {
     const workflowStep = findStep(run, entry.stepId);
     let step = resolveStep(workflowStep, vars);
     if (plan.pinned) step = pinStep(step, plan.pinned);
     else if (plan.origin) step = withModelOf(step, resolveStep(workflowStep, plan.origin.context.vars));
     if (entry.selection?.kind === 'asking') step = asRequested(step, entry.selection.request);
-    const catalog = step.kind === 'agent' ? await broker.catalog() : NO_CATALOG;
     const problems = validateStep(step, catalog, run.context);
     if (problems.length) {
       throw new Error(`step "${step.name}" cannot be dispatched with the current variables: ${problems.join(' ')}`);
     }
-    return { step, catalog };
+    return step;
   }
 
   /** The broker's answer for an agent step. A refusal (400) names the step; an unreachable broker throws the client's error. */
-  async function requestRunner(step: Step, request: RunnerRequest): Promise<Assignment> {
+  async function requestRunner(step: Pick<Step, 'name'>, request: RunnerRequest): Promise<Assignment> {
     try {
       return await broker.requestRunner(request);
     } catch (err) {
@@ -905,8 +940,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     throw new Error(`no free file name in ${dir} after 100 attempts at ${nameOf(1)}`);
   }
 
-  async function syncCalls(run: Run): Promise<boolean> {
+  /** `read` is the catalog, once it was read for this decision. Without it, a tool that needs it starts after it is read. */
+  async function syncCalls(run: Run, read: CatalogRead | undefined): Promise<{ changed: boolean; needsCatalog: boolean }> {
     let changed = false;
+    let needsCatalog = false;
     for (const call of run.calls ?? []) {
       if (TERMINAL.has(run.status)) break;
       if (call.status === 'ready' && call.childRunId !== undefined) {
@@ -921,18 +958,24 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       if (call.status !== 'working') continue;
       if (call.childRunId === undefined) {
         if (run.pauseRequested) continue;
-        changed = true;
         const tool = findTool(run.context.tools, call.tool);
         if (!tool || call.workflowId === undefined) {
           deliver(run, call, failedResult(`no tool is called "${call.tool}" in this run's context`, nowIso()));
+          changed = true;
           continue;
         }
         try {
-          const child = await startChild(run, call, tool);
+          const child = await startChild(run, call, tool, read);
+          if (child === 'needs the catalog') {
+            needsCatalog = true;
+            continue;
+          }
           call.childRunId = child.id;
+          changed = true;
         } catch (err) {
           if (!(err instanceof EngineError)) throw err;
           deliver(run, call, failedResult(`tool "${tool.name}" could not start: ${err.message}`, nowIso()));
+          changed = true;
         }
         continue;
       }
@@ -942,7 +985,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       deliver(run, call, await withMessage(run, call, call.waiter, call.childRunId, outcome));
       changed = true;
     }
-    return changed;
+    return { changed, needsCatalog };
   }
 
   async function syncCaller(run: Run): Promise<boolean> {
@@ -1006,84 +1049,174 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return { of: capacityLink(source.retry)?.of ?? source.index, attempt: retry.attempt, resumed };
   }
 
-  async function dispatch(run: Run, entry: PendingStep): Promise<void> {
+  /**
+   * Starts the dispatch of `entry`: a gateway fires and a script is launched at once. An agent step first needs the catalog, then a
+   * runner; the effect that gets the one it needs is returned, and the entry stays. `read` is the catalog, once it was read for this decision.
+   */
+  async function dispatch(run: Run, entry: PendingStep, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Effect | undefined> {
     if (run.history.length >= config.maxStepsPerRun) {
       await failRun(run, 'step limit reached');
-      return;
+      return undefined;
     }
-    const gateway = findStep(run, entry.stepId);
-    if (isGateway(gateway.kind)) return fireGateway(run, entry, gateway);
+    const next = findStep(run, entry.stepId);
+    if (isGateway(next.kind)) {
+      await fireGateway(run, entry, next);
+      return undefined;
+    }
+    if (next.kind !== 'agent') {
+      await launch(run, entry, await prepareDispatch(run, entry, NO_CATALOG), undefined);
+      return undefined;
+    }
+    if (!read) return readCatalog(run.id, refused);
+    const catalog = catalogOf(read);
+    const { plan, step, index, context } = await prepareDispatch(run, entry, catalog);
+    const request = entry.selection?.kind === 'asking'
+      ? entry.selection.request
+      : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
+        plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
+    entry.selection = { kind: 'asking', request, context: structuredClone(context) };
+    await save(run);
+    return askForRunner(run.id, { index, stepName: step.name, request, catalog }, refused);
+  }
+
+  async function prepareDispatch(run: Run, entry: PendingStep, catalog: Catalog): Promise<Dispatch> {
     // An answer or tool result continues the step that asked for it.
     const plan = attemptPlan(run, entry);
-    const { continuation, source } = plan;
-    const saved = entry.selection?.kind === 'asking' ? entry.selection : undefined;
-    const current = dispatchContext(run, entry);
-    const { step, catalog } = await stepToDispatch(run, entry, plan, current.vars);
+    const context: RunContext = structuredClone(dispatchContext(run, entry));
+    const step = stepToDispatch(run, entry, plan, context.vars, catalog);
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
     // A leftover exit file would make the new step look finished immediately.
     await rm(path.join(stepDir, 'exit'), { force: true });
-
     // A step with a directory of its own runs there; it never changes the run's cwd.
-    const runCwd = runCwdOf(current);
+    const runCwd = runCwdOf(context);
     const ownCwd = ownCwdOf(step, runCwd, plan.ranIn);
     const cwd = ownCwd ?? runCwd;
     await assertDirectory(cwd, ownCwd === undefined ? undefined : step.name);
+    return { plan, step, index, context, stepDir, cwd, ...(ownCwd !== undefined ? { ownCwd } : {}) };
+  }
+
+  /** What the record of an attempt keeps of the entry that led to it. */
+  function linksOf(entry: PendingStep, { plan: { continuation, source }, ownCwd }: Dispatch, resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from' | 'cwd'> {
+    return {
+      ...(continuation ? { continues: continuesOf(continuation, resumed) } : {}),
+      ...(entry.retry && source ? { retry: retryLinkOf(entry.retry, source, resumed) } : {}),
+      ...(entry.from !== undefined ? { from: entry.from } : {}),
+      ...(ownCwd !== undefined ? { cwd: ownCwd } : {}),
+    };
+  }
+
+  // ---- the broker, asked without the lock ----------------------------------------
+
+  function readCatalog(runId: string, refused: ReadonlySet<string>): Effect {
+    return {
+      key: `${runId}/catalog`,
+      async perform() {
+        const read: CatalogRead = await broker.catalog().then((catalog) => ({ catalog }), (error: unknown) => ({ error }));
+        return () => decideOn(runId, (run) => callsAndDispatch(run, read, refused));
+      },
+    };
+  }
+
+  interface Lookup {
+    index: number;
+    stepName: string;
+    request: RunnerRequest;
+    /** What the request was checked against, and the runner is. */
+    catalog: Catalog;
+  }
+
+  /** Sends a saved request. The broker's key is the effect's: the broker gives the same answer to it every time. */
+  function askForRunner(runId: string, lookup: Lookup, refused: ReadonlySet<string>): Effect {
+    return {
+      key: lookup.request.key,
+      async perform() {
+        const answer = await lookUp(lookup);
+        return () => takeAnswer(runId, lookup, answer, refused);
+      },
+    };
+  }
+
+  async function lookUp({ stepName, request, catalog }: Lookup): Promise<LookupAnswer> {
+    let runner: Runner | undefined;
+    try {
+      const assignment = await requestRunner({ name: stepName }, request);
+      if (assignment.kind === 'none') return assignment;
+      runner = assignment.runner;
+      return { kind: 'runner', runner, ...(await checkAssignedRunner(request, runner, catalog, broker)) };
+    } catch (error) {
+      return { kind: 'failed', error, ...(runner ? { runner } : {}) };
+    }
+  }
+
+  /**
+   * The answer goes to the entry that still holds its request. Meanwhile the run may have been paused: then the entry keeps its request,
+   * and Resume sends it again for the same answer. When no entry holds it any more (Cancel, a failure), a runner is handed back.
+   */
+  async function takeAnswer(runId: string, lookup: Lookup, answer: LookupAnswer, refused: ReadonlySet<string>): Promise<Effect[]> {
+    let held = false;
+    const due = await decideOn(runId, async (run) => {
+      const entry = run.pending.find(({ selection }) => selection?.kind === 'asking' && selection.request.key === lookup.request.key);
+      held = entry !== undefined;
+      if (!entry || !mayDispatch(run)) return NOTHING;
+      const stillRefused = new Set(refused);
+      await orFail(run, async () => {
+        await settleLookup(run, entry, lookup, answer);
+        if (entry.selection?.kind === 'waiting') stillRefused.add(JSON.stringify(entry));
+      });
+      return { changed: true, due: (await dispatchAndSettle(run, undefined, stillRefused)).due };
+    });
+    if (!held && answer.runner) await handBack(runId, lookup.index, answer.runner);
+    return due;
+  }
+
+  async function handBack(runId: string, index: number, runner: Runner): Promise<void> {
+    const run = await records.get(runId);
+    // Another answer to the same key was first, and its attempt uses this assignment. One that takes it later replaces this report with its own.
+    if (run?.history.some((rec) => rec.runner?.assignmentId === runner.assignmentId)) return;
+    sendReport(runId, index, runnerRecordOf(runner), { status: 'cancelled', finishedAt: nowIso() });
+  }
+
+  async function settleLookup(run: Run, entry: PendingStep, { index, stepName, request, catalog }: Lookup, answer: LookupAnswer): Promise<void> {
+    if (answer.kind === 'failed') throw answer.error;
+    if (answer.kind === 'runner') {
+      if (answer.problems.length === 0) return launch(run, entry, await prepareDispatch(run, entry, catalog), answer.runner);
+      sendReport(run.id, index, runnerRecordOf(answer.runner), { status: 'failed', finishedAt: nowIso() });
+      const misfit = `broker gave step "${stepName}" a runner that does not fit its request: ${answer.problems.join('; ')}`;
+      if (!answer.blockedOnly) return failRun(run, misfit);
+      entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(dispatchContext(run, entry)) };
+      return failRun(run, misfit, { point: pointOf(run, []) });
+    }
+    const prepared = await prepareDispatch(run, entry, catalog);
+    const { step, context } = prepared;
+    if (answer.retryAt !== undefined && waitsForRunner(run, step, entry, prepared.plan)) {
+      entry.selection = { kind: 'waiting', notBefore: answer.retryAt, reason: answer.reason };
+      return;
+    }
+    takePending(run, entry);
+    const protocol = fsm.protocolFor(run.workflow, step.id, store.artifactsDir(run.id));
+    await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...linksOf(entry, prepared, false), context, protocol }, answer.reason);
+  }
+
+  async function launch(run: Run, entry: PendingStep, prepared: Dispatch, runner: Runner | undefined): Promise<void> {
+    const { plan, step, index, context, stepDir, cwd } = prepared;
+    const { continuation, source } = plan;
     const artifactsDir = store.artifactsDir(run.id);
     await mkdir(artifactsDir, { recursive: true });
 
-    const context: RunContext = structuredClone(current);
     const protocol = fsm.protocolFor(run.workflow, step.id, artifactsDir);
     const inv: AgentInvocation = { ...stepFiles(stepDir), cwd };
     const { views: tools, shown } = await toolViews(run);
     const calls = openCallViews(run);
     const env = {
-      ...buildEnv(run, current, index, stepDir, cwd, artifactsDir),
+      ...buildEnv(run, context, index, stepDir, cwd, artifactsDir),
       // The interactive claude driver reads it to stop pointing the model at ASK.
       ...(protocol.ask === false ? { WF_ASK: '0' } : {}),
       WF_TOOLS_JSON: JSON.stringify(tools),
       WF_CALLS_JSON: JSON.stringify(calls),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
-    const attempt = (resumed: boolean): Pick<StepRecord, 'continues' | 'retry' | 'from' | 'cwd'> => ({
-      ...(continuation ? { continues: continuesOf(continuation, resumed) } : {}),
-      ...(entry.retry && source ? { retry: retryLinkOf(entry.retry, source, resumed) } : {}),
-      ...(entry.from !== undefined ? { from: entry.from } : {}),
-      ...(ownCwd !== undefined ? { cwd: ownCwd } : {}),
-    });
-
-    let runner: Runner | undefined;
-    if (step.kind === 'agent') {
-      const request = saved
-        ? saved.request
-        : runnerRequest(lookupKey(run, index), step, run.context, plan.pinned,
-          plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
-      entry.selection = { kind: 'asking', request, context: structuredClone(context) };
-      await save(run);
-      const assignment = await requestRunner(step, request);
-      if (assignment.kind === 'none') {
-        if (assignment.retryAt !== undefined && waitsForRunner(run, step, entry, plan)) {
-          entry.selection = { kind: 'waiting', notBefore: assignment.retryAt, reason: assignment.reason };
-          return;
-        }
-        takePending(run, entry);
-        await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...attempt(false), context, protocol }, assignment.reason);
-        return;
-      }
-      const { problems, blockedOnly } = await checkAssignedRunner(request, assignment.runner, catalog, broker);
-      if (problems.length > 0) {
-        sendReport(run.id, index, runnerRecordOf(assignment.runner), { status: 'failed', finishedAt: nowIso() });
-        const misfit = `broker gave step "${step.name}" a runner that does not fit its request: ${problems.join('; ')}`;
-        if (blockedOnly) {
-          entry.selection = { kind: 'asking', request: { ...request, key: freshKey(run, index) }, context: structuredClone(context) };
-          await failRun(run, misfit, { point: pointOf(run, []) });
-        } else await failRun(run, misfit);
-        return;
-      }
-      runner = assignment.runner;
-    }
-
     const executor = executorFor(run);
     let prompt: Prompt | undefined;
     let resumed = false;
@@ -1132,7 +1265,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       stepName: step.name,
       kind: step.kind,
       ...(runner ? { runner: runnerRecordOf(runner) } : {}),
-      ...attempt(resumed),
+      ...linksOf(entry, prepared, resumed),
       tools: sessionTools,
       context,
       protocol,
@@ -1192,7 +1325,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- tick ------------------------------------------------------------------
 
-  async function advance(run: Run): Promise<boolean> {
+  async function advance(run: Run): Promise<Decided> {
     const finished = await finishRunning(run);
     for (const rec of finished) {
       if (TERMINAL.has(run.status)) break;
@@ -1201,14 +1334,27 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // Starting a child saves the caller. Record a sibling's failure first so it survives a crash.
     if (fatal.has(run)) {
       await failAtPoint(run);
-      return true;
+      return { changed: true, due: [] };
     }
     const synced = await syncCaller(run);
-    const called = await syncCalls(run);
-    const dispatched = await dispatchPending(run);
+    const rest = await callsAndDispatch(run, undefined, new Set());
+    return { changed: finished.length > 0 || synced || rest.changed, due: rest.due };
+  }
+
+  async function callsAndDispatch(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
+    const calls = await syncCalls(run, read);
+    const rest = await dispatchAndSettle(run, read, refused);
+    return {
+      changed: calls.changed || rest.changed,
+      due: calls.needsCatalog ? [readCatalog(run.id, refused), ...rest.due] : rest.due,
+    };
+  }
+
+  async function dispatchAndSettle(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
+    const dispatched = await dispatchPending(run, read, refused);
     await failAtPoint(run);
     const settled = await settle(run);
-    return finished.length > 0 || synced || called || dispatched || settled;
+    return { changed: dispatched.changed || settled, due: dispatched.due };
   }
 
   /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
@@ -1239,43 +1385,43 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return finished;
   }
 
+  function mayDispatch(run: Run): boolean {
+    return !TERMINAL.has(run.status) && !fatal.has(run) && !run.pauseRequested && running(run).length < config.maxParallel;
+  }
+
   /**
    * Dispatches pending entries in order while the run goes on, no pause is requested and fewer than
-   * config.maxParallel records run. A saved lookup goes first: its key names the next index, which no
-   * other entry may take before it. An entry whose deadline is ahead (a capacity retry, a selection that
-   * waits) is skipped, not waited on, and so is one that was tried in this pass: an entry the broker
+   * config.maxParallel records run. A saved lookup goes first, and alone: its key names the next index, which no
+   * other entry may take before the broker answered. An entry whose deadline is ahead (a capacity retry, a selection that
+   * waits) is skipped, not waited on, and so is one in `refused`: an entry the broker
    * refused for now stays where it is and asks again on a later tick. Entries queued meanwhile (a
    * split's branches) are dispatched in the same pass.
    */
-  async function dispatchPending(run: Run): Promise<boolean> {
-    const tried = new Set<PendingStep>();
-    const open = () => !TERMINAL.has(run.status) && !fatal.has(run) && !run.pauseRequested && running(run).length < config.maxParallel;
+  async function dispatchPending(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
     const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
-    if (reserved && open()) {
-      tried.add(reserved);
-      await dispatchOrFail(run, reserved);
+    if (reserved?.selection?.kind === 'asking' && effects.underWay(reserved.selection.request.key)) return NOTHING;
+    let changed = false;
+    while (mayDispatch(run)) {
+      const entry = reserved ?? run.pending.find((e) => {
+        const notBefore = notBeforeOf(e);
+        return (notBefore === undefined || now() >= notBefore) && !refused.has(JSON.stringify(e));
+      });
+      if (!entry) break;
+      const due = await orFail(run, () => dispatch(run, entry, read, refused));
+      if (due) return { changed, due: [due] };
+      changed = true;
     }
-    let i = 0;
-    while (i < run.pending.length && open()) {
-      const entry = run.pending[i];
-      const notBefore = notBeforeOf(entry);
-      if (tried.has(entry) || (notBefore !== undefined && now() < notBefore)) {
-        i++;
-        continue;
-      }
-      tried.add(entry);
-      await dispatchOrFail(run, entry);
-      if (run.pending[i] === entry) i++;
-    }
-    return tried.size > 0;
+    return { changed, due: [] };
   }
 
-  async function dispatchOrFail(run: Run, entry: PendingStep): Promise<void> {
+  /** Runs a part of a dispatch. An error fails the run, with a recovery point that keeps the entry. */
+  async function orFail<T>(run: Run, part: () => Promise<T>): Promise<T | undefined> {
     try {
-      await dispatch(run, entry);
+      return await part();
     } catch (err) {
       if (TERMINAL.has(run.status) || pendingTermination(run)) throw err;
       await failRun(run, errorText(err), { point: pointOf(run, []) });
+      return undefined;
     }
   }
 
@@ -1325,17 +1471,21 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
   }
 
-  async function tickRun(runId: string): Promise<void> {
+  /** One decision on a run that goes on, under its lock: loads it, ends it if that was decided before, else applies `act` and saves. */
+  async function decideOn(runId: string, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
     const run = await records.get(runId);
-    if (!run || !ticks(run)) return;
+    if (!run || !ticks(run)) return [];
     // Leave an unverified legacy run untouched. The next tick can retry if its server returns.
     const adopted = await adoptLegacySession(run);
     announcedUpTo.set(run, run.requests.length);
     try {
-      if (await terminate(run)) return;
-      if ((await advance(run) || adopted) && run.status !== 'failed' && run.status !== 'cancelled') await save(run);
+      if (await terminate(run)) return [];
+      const { changed, due } = await act(run);
+      if ((changed || adopted) && run.status !== 'failed' && run.status !== 'cancelled') await save(run);
+      return due;
     } catch (err) {
       await failFromError(run, err);
+      return [];
     }
   }
 
@@ -1354,42 +1504,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
-  async function tickAll(): Promise<void> {
+  let listing: Promise<Run[]> | undefined;
+
+  /** Every run advances on its own. Resolves when all that this call started is done; what an earlier tick started is not waited for. */
+  async function tick(): Promise<void> {
     let runs: Run[];
     try {
-      runs = await records.list();
+      listing ??= records.list().finally(() => { listing = undefined; });
+      runs = await listing;
     } catch (err) {
       console.error('[engine] tick: could not list runs:', err);
       return;
     }
-    for (const r of runs) {
-      if (!ticks(r)) continue;
+    await Promise.all(runs.filter(ticks).map(async ({ id }) => {
       try {
-        await withLock(r.id, () => tickRun(r.id));
+        await effects.advance(id, () => decideOn(id, advance));
       } catch (err) {
-        console.error(`[engine] tick: run ${r.id}:`, err);
+        console.error(`[engine] tick: run ${id}:`, err);
       }
-    }
-  }
-
-  let inFlight: Promise<void> | undefined;
-
-  // Overlapping calls (e.g. a slow tick under setInterval) join the pass already running.
-  function tick(): Promise<void> {
-    if (!inFlight) {
-      inFlight = tickAll().finally(() => {
-        inFlight = undefined;
-      });
-    }
-    return inFlight;
+    }));
   }
 
   // ---- public API --------------------------------------------------------------
 
   /** The broker's catalog for start; 503 when it cannot be read. */
-  async function startCatalog(): Promise<Catalog> {
+  async function startCatalog(read: () => Promise<Catalog>): Promise<Catalog> {
     try {
-      return await broker.catalog();
+      return await read();
     } catch (err) {
       throw new EngineError(503, `broker unavailable: ${errorText(err)}`);
     }
@@ -1410,8 +1551,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     workflow: Workflow,
     context: Context,
     init: { id: string; request: string; variables: Record<string, string>; parent?: CallerRef },
+    readCatalog: () => Promise<Catalog>,
   ): Promise<Run> {
-    const catalog = needsCatalog(workflow) ? await startCatalog() : NO_CATALOG;
+    const catalog = needsCatalog(workflow) ? await startCatalog(readCatalog) : NO_CATALOG;
     const problems = validateWorkflow(workflow, catalog);
     if (problems.length) {
       throw new EngineError(409, `workflow ${workflow.name} is invalid: ${problems.join(' ')}`, problems);
@@ -1455,10 +1597,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!workflow) throw new EngineError(404, `workflow ${opts.workflowId} not found`);
     const context = await store.contexts.get(opts.contextId);
     if (!context) throw new EngineError(404, `context ${opts.contextId} not found`);
-    return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} });
+    return createRun(workflow, context, { id: randomUUID(), request: opts.request ?? '', variables: opts.variables ?? {} }, () => broker.catalog());
   }
 
-  async function startChild(caller: Run, call: Call, tool: Tool): Promise<Run> {
+  async function startChild(caller: Run, call: Call, tool: Tool, read: CatalogRead | undefined): Promise<Run | 'needs the catalog'> {
     await save(caller);
     const existing = await records.get(call.id);
     if (existing) return existing;
@@ -1476,12 +1618,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         `its workflow changed after the step was shown it (version ${seen.version}, now ${workflow.version}); the step sees the current listing when it continues`,
       );
     }
+    if (needsCatalog(workflow) && !read) return 'needs the catalog';
     return createRun(workflow, caller.context, {
       id: call.id,
       request: '',
       variables: { ...tool.fixed, ...call.input },
       parent: { runId: caller.id, callId: call.id, tool: tool.name, chain: lineage(caller) },
-    });
+    }, async () => catalogOf(read!));
   }
 
   function pause(runId: string): Promise<Run> {

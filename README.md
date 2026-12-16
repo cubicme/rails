@@ -643,7 +643,10 @@ pick a runner, and its HTTP routes.
    and `personal` when the run's context is personal. A continuation, a capacity retry and a Wait after a
    usage limit add a pin (see [Inbox and requests](#inbox-and-requests)). A fresh attempt after a usage limit
    has no pin: it lists the logins that ran out in `blocked` (see [Usage limits](#usage-limits)).
-   The same key always gets the same answer.
+   The same key always gets the same answer. Rails saves the request first and does not hold up anything
+   while it waits: other runs, and the steps of this run that already work, go on. No other step of this run
+   starts until the answer is there. **Pause** takes effect at once, and **Resume** sends the same request again.
+   After **Cancel** or a failure, a runner that still arrives is reported as cancelled and starts nothing.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.
 5. When the step ends, rails reads the token counts from the log and reports the attempt to the broker.
@@ -824,6 +827,7 @@ bin/                   claude-step wrapper and its hooks (interactive claude ste
 server/executor.ts     tmux
 server/fsm.ts          prompt, protocol, report parsing, transitions
 server/engine.ts       run lifecycle, artifacts, tick; asks the broker for every agent step
+server/effects.ts      how a decision under a run's lock and the slow work it asks for take turns
 server/requests.ts     the request rules of a run that asks (raise, answer, decline, cancel)
 server/calls.ts        the call rules of a step that uses a tool (make, answer, child outcome, release, caller action)
 server/continuation.ts how an answered or called-back step runs again: pinned runner, resumed or fresh

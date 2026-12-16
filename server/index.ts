@@ -40,26 +40,16 @@ app.use('/api', createApi({ store, broker, runs, reviews }));
 // Catches errors raised before the router, e.g. malformed JSON or an oversized body.
 app.use(apiErrorHandler);
 
-let ticking = false;
-
-/** One engine pass. Skipped while the previous pass is still running. */
-async function tick(): Promise<void> {
-  if (ticking) return;
-  ticking = true;
-  try {
-    await runs.tick();
-  } catch (err) {
-    console.error('[engine] tick failed:', err);
-  } finally {
-    ticking = false;
-  }
+/** One engine pass. It may overlap the one before, which can still wait for a broker or a terminal on behalf of one run. */
+function tick(): void {
+  runs.tick().catch((err) => console.error('[engine] tick failed:', err));
 }
 
 const server = app.listen(port, () => {
   console.log(`[rails] API listening on http://localhost:${port}/api, data dir ${dataDir}`);
   // Only tick once the port is ours, so a second instance cannot drive the same runs.
-  void tick();
-  setInterval(() => void tick(), config.tickMs);
+  tick();
+  setInterval(tick, config.tickMs);
   if (reviews) {
     const sync = () => runs.syncReviews().catch((err) => console.error('[plannotator] sync failed:', err));
     void sync();

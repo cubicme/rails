@@ -389,7 +389,8 @@ export interface RunService {
   start(opts: StartRunOptions): Promise<Run>;
   /**
    * Sets pauseRequested: nothing more is dispatched; the run is paused once nothing runs (pending
-   * entries stay). 409 if not running ("answer the open request" when waiting).
+   * entries stay). It does not wait for the broker: an answer that comes back to a paused run is not
+   * used, the entry keeps its request, and Resume sends that again for the same answer. 409 if not running ("answer the open request" when waiting).
    */
   pause(runId: string): Promise<Run>;
   /**
@@ -408,7 +409,8 @@ export interface RunService {
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**
    * Kills the session, marks every running record failed ('cancelled'), cancels every open request,
-   * clears pending and joins, status cancelled. 409 if finished.
+   * clears pending and joins, status cancelled. 409 if finished. It does not wait for the broker: a
+   * runner that arrives afterwards is reported as cancelled and never launched.
    */
   cancel(runId: string): Promise<Run>;
   /**
@@ -437,7 +439,20 @@ export interface RunService {
   /**
    * One pass over all runs with status running or paused, waiting child runs, waiting runs with a
    * ready call (its child may have ended), and runs with a saved failure (see failRun), which it only
-   * finishes. Per run, in four stages:
+   * finishes. Runs advance side by side, and calls may overlap: a call resolves when all that it started
+   * is done, and does not wait for what an earlier one started. It leaves out a run on which an
+   * earlier call is not past its first decision.
+   *
+   * Each decision on a run is made under its lock: load, decide, save. The broker is asked after that,
+   * without the lock (effects.ts), and its answer goes into another decision, which loads the run again:
+   *      the catalog, read only when an agent step or a tool's run is due; the calls (below) and stage 3 then go on;
+   *      a runner, once the entry is saved with its request. The answer goes to the entry that still holds that
+   *        request's key; stage 3 then goes on. When the run is paused by then, the entry stays as it is. When no
+   *        entry holds the key (Cancel, a failure), nothing changes and the runner is reported as cancelled, unless
+   *        an attempt of the run has it. While an answer is out, the same key is not sent again and the
+   *        rest of the run goes on, except stage 3: no other entry may take the index that the key names.
+   *
+   * Per run, in four stages:
    *
    *  1. Finish every running record whose exit file exists, or whose session is confirmed absent
    *     on its original server (exit 137), in history order. An inconclusive probe leaves the
@@ -503,7 +518,7 @@ export interface RunService {
    *
    *  3. Dispatch pending entries in order while the run goes on, !pauseRequested and fewer than
    *     config.maxParallel records run; entries queued meanwhile (a split's branches) go in the
-   *     same pass. Per entry:
+   *     same pass, and an agent step ends it until the broker has answered. Per entry:
    *      a split or join (gateway) fires at once: a succeeded record (exit 0, started = finished, no
    *        runner, prompt, process or window, from = entry.from); a join first writes its message
    *        <artifactsDir>/<index>-<slug(name)>.md: per joined record a heading `## <name> (#<index>,
@@ -523,7 +538,7 @@ export interface RunService {
    *        model and effort; fail the run when validateStep(step, catalog, run.context) reports problems
    *        ('step "X" cannot be dispatched with the current variables: ...'), where catalog is
    *        broker.catalog() for an agent step (a script step never asks the broker);
-   *        everything below uses this step;
+   *        everything below uses this step. This and the directory are checked again when the runner is there;
    *      cwd = the step's own directory when it has one, else current.vars.cwd. Own: a continuation's
    *        or retry's earlier record.cwd (it runs where that attempt ran); otherwise step.cwd when not
    *        blank, `~` expanded and a relative path resolved against current.vars.cwd. Fail if cwd is

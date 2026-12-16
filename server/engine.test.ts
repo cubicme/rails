@@ -2454,7 +2454,7 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     }
   });
 
-  test('R2.W: a dispatch held at the broker reserves its index for its entry alone; a concurrent tick and Pause wait', async () => {
+  test('R2.W: a dispatch held at the broker reserves its index for its entry alone; a concurrent tick and Pause do not wait for it, and Resume sends the same request', async () => {
     const h = await quotaHarness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
     const run = await h.start(wf);
@@ -2472,13 +2472,18 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     await inside;
     const stored = await h.getRun(run.id);
     assert.deepEqual(stored.pending.map((p) => p.selection), [{ kind: 'asking', request: { key: `${run.id}/0`, model: 'opus' }, context: stored.current }]);
-    const second = h.engine.tick();
-    const paused = h.engine.pause(run.id);
+    await h.engine.tick();
+    await h.engine.pause(run.id);
     release();
-    await Promise.all([first, second, paused]);
-    const r = await h.getRun(run.id);
+    await first;
+    let r = await h.getRun(run.id);
     assert.deepEqual(h.broker.requests.map((x) => x.key), [`${run.id}/0`]);
-    assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [1, true, []]);
+    assert.deepEqual([r.history.length, r.pauseRequested, r.pending], [0, true, stored.pending], 'nothing starts after Pause');
+    await h.engine.resume(run.id);
+    await h.engine.tick();
+    r = await h.getRun(run.id);
+    assert.deepEqual([r.history.length, r.history[0].runner?.assignmentId, r.pending], [1, 'asg-1', []]);
+    assert.deepEqual(h.broker.answeredKeys, [`${run.id}/0`], 'decided once');
   });
 
   test('R2.P: after a restart, Pause holds a saved lookup unsent and Resume sends it first, unchanged; Cancel discards it', async () => {
@@ -2645,8 +2650,9 @@ describe('engine quota recovery: fresh and wait attempts, delayed selection (uni
     await h.engine.tick();
     let r = await h.getRun(run.id);
     assert.deepEqual([r.status, r.pending[0].selection], ['paused', { kind: 'waiting', notBefore: opens, reason: 'every login is out' }]);
-    await Promise.all([h.engine.resume(run.id), h.engine.tick(), h.engine.tick(), createEngine(h.deps).tick()]);
+    await Promise.all([h.engine.resume(run.id), h.engine.tick(), h.engine.tick()]);
     await h.engine.tick();
+    await createEngine(h.deps).tick();
     r = await h.getRun(run.id);
     assert.deepEqual([r.history.length, h.executor.steps.length], [1, 1]);
 
@@ -3942,7 +3948,7 @@ describe('engine recovery and robustness', () => {
     assert.equal(h.executor.steps.length, 1);
   });
 
-  test('a pause issued while a tick is dispatching waits for it and is not lost', async () => {
+  test('a pause issued while a tick waits for the broker returns at once, is not lost and lets nothing start', async () => {
     const h = await harness();
     const wf = await h.addWorkflow([agentStep('a'), agentStep('b')], [edge('a', 'b')]);
     const run = await h.start(wf);
@@ -3959,15 +3965,13 @@ describe('engine recovery and robustness', () => {
 
     const ticking = h.engine.tick();
     await inside;
-    const pausing = h.engine.pause(run.id);
+    const paused = await h.engine.pause(run.id);
+    assert.equal(paused.pauseRequested, true);
     release();
     await ticking;
-    const paused = await pausing;
-    assert.equal(paused.pauseRequested, true);
-    assert.equal(paused.history.length, 1, 'pause ran after the dispatch was saved');
     const r = await h.getRun(run.id);
     assert.equal(r.pauseRequested, true);
-    assert.equal(r.history.length, 1);
+    assert.deepEqual([r.history, h.executor.steps], [[], []]);
   });
 });
 
