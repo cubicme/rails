@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -1193,7 +1193,7 @@ test('a torn result is doubt, an empty one is none, and a damaged note says noth
 });
 
 // Check 19: whether Rails' own stop ended the command is told from its records, in either order.
-const addSent = (a: Attempt, record: object) => writeFileSync(a.at('signals.log'), `${JSON.stringify({ attempt: a.attemptId, signal: 'SIGKILL', ...record })}\n`, { flag: 'a' });
+const addSent = (a: Attempt, record: object) => writeFileSync(a.at('signals.log'), `\n${JSON.stringify({ attempt: a.attemptId, signal: 'SIGKILL', ...record })}`, { flag: 'a' });
 
 test('a refused forced stop, then a kill by someone else, is no stop of Rails', async () => {
   const a = await attempt(LOOP);
@@ -1264,6 +1264,123 @@ test('a forced stop after the command ended leaves its result as it was, and a s
   addSent(a, { send: 'open', state: 'failed', pid: bystander.pid, startedAt: row?.startedAt, at: new Date().toISOString() });
   assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false });
 });
+
+// Check 22: the system can write a part of the result and report no error.
+/** While $D/full exists, the result is cut to `bytes`, or with `once` only the first time. Keeps what should have been written, and counts the tries. */
+const SHORT = (bytes: number, once: boolean) => FAULT(`const write = fs.writeSync; let cut = false; fs.writeSync = (fd, data, ...rest) => {
+  if (typeof data !== 'string' || !data.includes('"kind":"exited"')) return write(fd, data, ...rest);
+  fs.appendFileSync(process.argv[2] + '/tries', data + '\\n');
+  if (${once} ? cut : !fs.existsSync(process.argv[2] + '/full')) return write(fd, data, ...rest);
+  cut = true; return ${bytes} ? write(fd, data.slice(0, ${bytes}), ...rest) : 0; };`);
+
+test('a result that is written only in part is written again, the same, before its supervisor lets go', async () => {
+  for (const [bytes, once] of [[18, true], [18, false], [0, false]] as const) {
+    const a = await attempt(LOOP);
+    const p = a.launch({ preload: SHORT(bytes, once) });
+    await a.started();
+    const tries = () => readFileSync(a.at('tries'), 'utf8').trim().split('\n');
+    if (!once) writeFileSync(a.at('full'), '');
+    a.finish();
+    if (!once) {
+      await until(() => p.output().includes(`only ${bytes} of`), 'the notice in the window');
+      await sleep(2500);
+      assert.equal(alive(p.pid), true, 'the only one that knows the result');
+      assert.ok(tries().length >= 2 && tries().length <= 5, `it tries about once a second: ${tries().length}`);
+      const waiting = await files.observe(a);
+      assert.ok(waiting.kind === 'alive' && !waiting.orphaned, JSON.stringify(waiting));
+      assert.match(reasonOf(waiting), /exit 7.*cannot be saved.*tries again/);
+      rmSync(a.at('full'));
+    }
+    assert.equal(await p.done, 7);
+    assert.equal(new Set(tries()).size, 1, 'the same result every time');
+    assert.equal(readFileSync(a.at('completion.json'), 'utf8'), tries()[0]);
+    const over = await files.observe(a);
+    assert.ok(over.kind === 'completed', JSON.stringify(over));
+    assert.deepEqual({ ...facts(over), at: over.at }, { kind: 'completed', at: (JSON.parse(tries()[0]) as { at: string }).at, code: 7, stopped: false });
+  }
+  // With its recorder gone, a part stays a part.
+  const a = await attempt(LOOP);
+  const p = a.launch({ preload: SHORT(18, false) });
+  await a.started();
+  writeFileSync(a.at('full'), '');
+  a.finish();
+  await until(() => p.output().includes('only 18 of'), 'the notice in the window');
+  kill(p.pid);
+  await p.done;
+  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'completion.json is incomplete or damaged' });
+});
+
+// Check 23: a line of signals.log that was cut short.
+/** Cuts what this process adds to signals.log to `size(record)` bytes, or leaves it whole. */
+async function withShortLog(size: (record: Sent) => number | undefined, run: () => Promise<void>) {
+  const { writeSync } = fs;
+  fs.writeSync = ((fd: number, data: unknown, ...rest: unknown[]) => {
+    const whole = writeSync as (...args: unknown[]) => number;
+    const record = typeof data === 'string' && data.includes('"send"') ? JSON.parse(data) as Sent : undefined;
+    const cut = record && size(record);
+    return whole(fd, cut === undefined ? data : (data as string).slice(0, cut), ...rest);
+  }) as typeof fs.writeSync;
+  syncBuiltinESMExports();
+  try { await run(); } finally { fs.writeSync = writeSync; syncBuiltinESMExports(); }
+}
+/** The lines of signals.log that are whole. */
+const wholeSent = (a: Attempt) => readFileSync(a.at('signals.log'), 'utf8').split('\n').flatMap((line) => { try { return [JSON.parse(line) as Sent]; } catch { return []; } });
+
+test('a line cut short in the log of signals does not hide the next stop, also after a restart of Rails', async () => {
+  for (const torn of ['{"attempt":"a1","send":"interrupted', '\n{"attempt":"a1","send":"interrup', '']) {
+    const a = await attempt(LOOP);
+    const p = a.launch();
+    const worker = await a.started();
+    process.kill(p.pid, 'SIGSTOP');
+    writeFileSync(a.at('signals.log'), torn, { flag: 'a' });
+    await files.forceStop(a);
+    assert.equal(alive(worker), false);
+    assert.equal(await p.done, 137);
+    assert.deepEqual(wholeSent(a).filter((r) => r.pid === worker).map((r) => r.state), ['sending', 'accepted']);
+    for (const reader of [files, createAttemptFiles()]) assert.deepEqual(facts(await reader.observe(a)), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true }, JSON.stringify(torn));
+  }
+});
+
+test('a signal whose record is not whole is not sent, and an ending that follows is the command\'s own', async () => {
+  // One byte short is the most that can look whole.
+  for (const short of [20, -1]) {
+    const a = await attempt(LOOP);
+    const p = a.launch();
+    const worker = await a.started();
+    process.kill(p.pid, 'SIGSTOP');
+    await withShortLog((r) => (r.state === 'sending' ? short : undefined), async () => {
+      const found = await files.forceStop(a);
+      assert.ok(found.kind === 'alive', JSON.stringify(found));
+      assert.match(reasonOf(found), new RegExp(`process ${worker} is not stopped, because Rails cannot record the signal.*only \\d+ of \\d+ bytes`));
+    });
+    assert.equal(alive(worker), true);
+    rmSync(a.at('stop.json'));
+    process.kill(p.pid, 'SIGCONT');
+    a.finish();
+    assert.equal(await p.done, 7);
+    assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false });
+  }
+});
+
+test('an outcome that is cut short is written again, and stays open only when that never works', async () => {
+  for (const recovers of [true, false]) {
+    const a = await attempt(LOOP);
+    const p = a.launch();
+    const worker = await a.started();
+    process.kill(p.pid, 'SIGSTOP');
+    let cuts = 0;
+    await withShortLog((r) => (r.state === 'accepted' && r.pid === worker && (cuts++ < 2 || !recovers) ? 30 : undefined), async () => { await files.forceStop(a); });
+    assert.ok(cuts > 2);
+    assert.equal(await p.done, 137);
+    const found = await createAttemptFiles().observe(a);
+    if (recovers) { assert.deepEqual(facts(found), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true }); continue; }
+    assert.ok(found.kind === 'unknown' && found.ended?.stopped === 'unresolved' && found.ended.code === 137, JSON.stringify(found));
+    const [sending] = wholeSent(a).filter((r) => r.pid === worker);
+    addSent(a, { ...sending, state: 'accepted', at: new Date().toISOString() });
+    assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true }, 'a late outcome settles it');
+  }
+});
+
 
 test('inside a real terminal: the command owns it, a closed window is a real ending, and a thawed server starts work once', async () => {
   // tmux puts its socket at most about 100 characters deep.

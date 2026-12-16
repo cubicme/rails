@@ -31,7 +31,8 @@ import path from 'node:path';
 /** @typedef {{ attempt: string, at: string, why?: string }} Note What keeps the supervisor from finishing. Only for the owner: it can be half written. */
 /**
  * One line of signals.log, by Rails. `sending` is on disk before the signal is sent, and the outcome
- * after it, so a send with no outcome was cut short. `startedAt` names the target with its PID.
+ * after it, so a send with no outcome was cut short. Every line begins with its line break: one that was
+ * cut short is then never complete, and does not spoil the next. `startedAt` names the target with its PID.
  * @typedef {{ attempt: string, send: string, state: 'sending' | 'accepted' | 'failed', pid: number, startedAt: number, signal: string, at: string }} SignalRecord
  */
 
@@ -109,11 +110,21 @@ export async function syncDirectory(dir) {
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
+/**
+ * Writes all of `text`, on disk before this returns, or throws. The system may take only a part of it
+ * and report no error. `position`: null to append.
+ * @param {number} fd @param {string} text @param {number | null} position
+ */
+export function writeWhole(fd, text, position) {
+  const size = Buffer.byteLength(text), written = writeSync(fd, text, position);
+  if (written !== size) throw new Error(`only ${written} of ${size} bytes could be written`);
+  fsyncSync(fd);
+}
+
 /** Replaces the content of an open file, not in one step. @param {number} fd @param {Claim | Note} record */
 export function writeInto(fd, record) {
   ftruncateSync(fd, 0);
-  writeSync(fd, JSON.stringify(record), 0);
-  fsyncSync(fd);
+  writeWhole(fd, JSON.stringify(record), 0);
 }
 
 /**

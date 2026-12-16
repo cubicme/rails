@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto,
+  claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto, writeWhole,
 } from '../server/workload/attemptProtocol.mjs';
 import { bootSession, byLock, idOf, leftOver, listProcesses, lockHoldersOf, MARK, markOf, signal, workOf } from '../server/workload/processes.mjs';
 
@@ -189,9 +189,8 @@ async function save(completion) {
     try {
       if (slot === undefined) await replaceFile(at(FILES.completion), content);
       else {
-        // Written once. Only a write that failed is repeated, with the same bytes.
-        writeSync(slot, content, 0);
-        fsyncSync(slot);
+        // Written once. Only a write that failed or stopped halfway is repeated, with the same bytes.
+        writeWhole(slot, content, 0);
       }
       break;
     } catch (err) {

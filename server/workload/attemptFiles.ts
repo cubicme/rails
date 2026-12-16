@@ -3,13 +3,13 @@
 // to do about them is decided elsewhere.
 
 import { randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import { mkdir, open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Ending, EndingSoFar, Observation } from '../../shared/attempt';
 import {
-  closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory,
+  closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, writeWhole,
   type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
 } from './attemptProtocol.mjs';
 import * as macProcesses from './processes.mjs';
@@ -52,6 +52,8 @@ export interface ProcessLookups extends Pick<typeof macProcesses, 'bootSession' 
 
 const ATTEMPT_ID = /^[A-Za-z0-9_-]+$/;
 const FORCE_STOP_MS = 5000;
+/** How often the outcome of a signal is written again when that fails: only the sender knows it. */
+const OUTCOME_TRIES = 5;
 
 const unknown = (reason: string, ended?: EndingSoFar): Observation => ({ kind: 'unknown', reason, ...(ended ? { ended } : {}) });
 
@@ -106,7 +108,7 @@ async function readText(dir: string, name: string): Promise<string | undefined> 
   }
 }
 
-/** Rails' stop signals for this attempt. A line that was cut short is left out: it was written before its signal could be sent. */
+/** Rails' stop signals for this attempt. A line that was cut short is left out: no signal is sent before its line is whole. */
 async function readSignals(dir: string, attempt: string): Promise<SignalRecord[]> {
   const records: SignalRecord[] = [];
   for (const line of (await readText(dir, FILES.signals) ?? '').split('\n')) {
@@ -360,7 +362,7 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
         if (!work) continue;
         for (const target of work.targets) {
           const unrecorded = await kill(dir, ref, target);
-          if (unrecorded) return unknown(unrecorded, found.ended);
+          if (unrecorded) return { ...found, reason: unrecorded };
         }
         if (work.supervisor) signal(work.supervisor.pid, 'SIGCONT'); // suspended, it could not record the result
         else if (!work.targets.length) return observe(ref);
@@ -381,15 +383,22 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
     return { supervisor: work.supervisor, targets: work.targets.filter((p) => p.pid !== process.pid) };
   }
 
-  /** Sends SIGKILL, recorded before and after. The reason why not, if it could not be recorded first. */
+  /** Sends SIGKILL, recorded before and after. Returns what kept it from doing so, if anything did. */
   async function kill(dir: string, { attemptId }: AttemptRef, target: Process): Promise<string | undefined> {
     const send = { attempt: attemptId, send: randomUUID(), pid: target.pid, startedAt: target.startedAt, signal: 'SIGKILL' };
-    try { record(dir, { ...send, state: 'sending', at: new Date().toISOString() }); } catch (err) {
-      return `Rails does not stop process ${target.pid}, because it cannot record the signal in ${FILES.signals}: ${messageOf(err)}`;
+    const note = (state: SignalRecord['state']) => record(dir, { ...send, state, at: new Date().toISOString() });
+    try { note('sending'); } catch (err) {
+      // It can be in the file all the same, and must then not pass for a signal.
+      try { note('failed'); } catch { /* as above */ }
+      return `process ${target.pid} is not stopped, because Rails cannot record the signal in ${FILES.signals}: ${messageOf(err)}`;
     }
     const accepted = await lookups.signal(target.pid, 'SIGKILL');
-    // If this fails, the send stays without an outcome, which readers allow for.
-    try { record(dir, { ...send, state: accepted ? 'accepted' : 'failed', at: new Date().toISOString() }); } catch { /* as above */ }
+    for (let tries = 1; ; tries++) {
+      try { note(accepted ? 'accepted' : 'failed'); break; } catch {
+        if (tries === OUTCOME_TRIES) break; // The send stays without an outcome, which readers allow for.
+        await sleep(100);
+      }
+    }
     return undefined;
   }
 
@@ -406,13 +415,10 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
   }
 }
 
-/** Adds one line to signals.log, on disk before this returns. */
+/** Adds one line to signals.log, whole and on disk before this returns. Throws otherwise. */
 function record(dir: string, entry: SignalRecord) {
   const fd = openSync(path.join(dir, FILES.signals), 'a', 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(entry)}\n`);
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
+  try { writeWhole(fd, `\n${JSON.stringify(entry)}`, null); } finally { closeSync(fd); }
 }
 
 /** Creates stop.json unless it exists: the first request stands. */
