@@ -56,7 +56,8 @@ const FORCE_STOP_MS = 5000;
 /** How often the outcome of a signal is written again when that fails: only the sender knows it. */
 const OUTCOME_TRIES = 5;
 
-const unknown = (reason: string, ended?: EndingSoFar): Observation => ({ kind: 'unknown', reason, ...(ended ? { ended } : {}) });
+const unknown = (reason: string, claim?: StartedClaim, ended?: EndingSoFar): Observation =>
+  (claim ? { kind: 'unknown', reason, claimedAt: claim.at, ...(ended ? { ended } : {}) } : { kind: 'unknown', reason });
 
 export function attemptDir({ stepDir, attemptId }: AttemptRef): string {
   if (!ATTEMPT_ID.test(attemptId)) throw new Error(`invalid attempt id: ${JSON.stringify(attemptId)}`);
@@ -292,10 +293,10 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
           kind: 'alive', claimedAt: claim.at, orphaned, ...(claim.pane === undefined ? {} : { pane: claim.pane }), ...(ended ? { ended } : {}), ...(reason ? { reason } : {}),
         };
       }
-      if (signs.kind === 'unsure') return unknown(signs.reason, ended);
-      if (ended) return isSettled(ended) ? { kind: 'completed', claimedAt: claim.at, ...ended } : unknown(why ?? 'how this step ended is not settled', ended);
+      if (signs.kind === 'unsure') return unknown(signs.reason, claim, ended);
+      if (ended) return isSettled(ended) ? { kind: 'completed', claimedAt: claim.at, ...ended } : unknown(why ?? 'how this step ended is not settled', claim, ended);
       const doubts = [start.doubt, ...signs.doubts, damage].filter((v) => v !== undefined);
-      return doubts.length ? unknown(doubts.join('. ')) : { kind: 'dead', claimedAt: claim.at, evidence: signs.evidence };
+      return doubts.length ? unknown(doubts.join('. '), claim) : { kind: 'dead', claimedAt: claim.at, evidence: signs.evidence };
     } catch (err) {
       return unknown(messageOf(err));
     }

@@ -79,7 +79,7 @@ const kill = (pid: number) => { try { process.kill(pid, 'SIGKILL'); } catch { /*
 async function childrenOf(pid: number) { return (await macProcesses.listProcesses()).filter((p) => p.ppid === pid).map((p) => p.pid); }
 
 function assertTimes(found: Observation, from: number) {
-  assert.ok('claimedAt' in found, JSON.stringify(found));
+  assert.ok('claimedAt' in found && found.claimedAt !== undefined, JSON.stringify(found));
   const claimed = Date.parse(found.claimedAt);
   assert.ok(claimed >= from && claimed <= Date.now());
   if ('at' in found) assert.ok(Date.parse(found.at) >= claimed && Date.parse(found.at) <= Date.now());
@@ -97,6 +97,7 @@ async function settled(a: AttemptRef): Promise<Observation> {
 }
 const ANOTHER_BOOT = '00000000-1111-2222-3333-444444444444';
 interface Claimed { treeLock: string; treePosition: number }
+const claimedAtOf = (a: Attempt) => (JSON.parse(readFileSync(a.at('claim.json'), 'utf8')) as { at: string }).at;
 const claimOf = (a: Attempt): Claimed => JSON.parse(readFileSync(a.at('claim.json'), 'utf8')) as Claimed;
 /** The PIDs that hold the claimed tree lock, wherever its file is now. */
 async function holdersOf(a: Attempt, claim = claimOf(a)) {
@@ -412,6 +413,7 @@ test('a result counts when either name of the lock file is lost, but not without
   for (const found of [await files.observe(a), await files.revoke(a, 'late'), await files.forceStop(a)]) {
     assert.ok(found.kind === 'unknown', JSON.stringify(found));
     assertUnfinished(found, ended, NAMELESS);
+    assert.equal(found.claimedAt, claimedAtOf(a), 'the doubt is about its end, not about its start');
   }
   const scanless = withLookups({ lockHoldersOf: async () => { throw new Error('lsof did not answer'); } });
   assertUnfinished(await scanless.observe(a), ended, /lsof did not answer/);
@@ -423,7 +425,9 @@ test('a result counts when either name of the lock file is lost, but not without
   assert.equal(await b.launch({ preload: DIE_BEFORE_WORK }).done, 'SIGKILL');
   assert.deepEqual(facts(await files.observe(b)), RELEASED, 'control');
   unname(b);
-  assert.match(reasonOf(await files.observe(b)), NAMELESS, 'nor is a loss confirmed');
+  const doubtful = await files.observe(b);
+  assert.match(reasonOf(doubtful), NAMELESS, 'nor is a loss confirmed');
+  assert.ok(doubtful.kind === 'unknown' && doubtful.claimedAt === claimedAtOf(b));
 });
 
 test('an attempt whose lock file cannot be given its second name starts nothing', async () => {
@@ -442,10 +446,10 @@ test('evidence that cannot be read is unknown', async () => {
   const a = await attempt(LOOP);
   assert.equal(await a.launch({ preload: DIE_BEFORE_WORK }).done, 'SIGKILL');
   assert.deepEqual(facts(await files.observe(a)), RELEASED, 'control');
-  assert.deepEqual(await withLookups({ listProcesses: async () => { throw new Error('ps failed'); } }).observe(a), { kind: 'unknown', reason: 'ps failed' });
+  assert.deepEqual(facts(await withLookups({ listProcesses: async () => { throw new Error('ps failed'); } }).observe(a)), { kind: 'unknown', reason: 'ps failed' });
   let fails = true;
   const flaky = withLookups({ bootSession: async () => { if (fails) throw new Error('sysctl failed'); return macProcesses.bootSession(); } });
-  assert.deepEqual(await flaky.observe(a), { kind: 'unknown', reason: 'sysctl failed' });
+  assert.deepEqual(facts(await flaky.observe(a)), { kind: 'unknown', reason: 'sysctl failed' });
   fails = false;
   assert.deepEqual(facts(await flaky.observe(a)), RELEASED, 'a failed lookup is not remembered');
 
@@ -456,11 +460,11 @@ test('evidence that cannot be read is unknown', async () => {
     [claim.replace('"a1"', '"b2"'), 'claim.json is about another attempt'],
   ]) {
     writeFileSync(a.at('claim.json'), content);
-    assert.deepEqual(await files.observe(a), { kind: 'unknown', reason });
+    assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason });
   }
   writeFileSync(a.at('claim.json'), claim);
   writeFileSync(a.at('completion.json'), '{"attempt":"b2","kind":"exited","code":0,"stopped":false,"at":"2026-01-01T00:00:00.000Z"}');
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'completion.json is about another attempt' });
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason: 'completion.json is about another attempt' });
 
   rmSync(a.dir, { recursive: true });
   const gone = await files.observe(a);
@@ -797,7 +801,7 @@ test('an incomplete claim is completed only when nothing had started', async () 
   const b = await attempt(LOOP);
   await b.launch({ preload: DIE_BEFORE_WORK }).done;
   writeFileSync(b.at('claim.json'), '');
-  assert.deepEqual(await files.revoke(b, 'cancelled'), { kind: 'unknown', reason: 'claim.json is incomplete or damaged' });
+  assert.deepEqual(facts(await files.revoke(b, 'cancelled')), { kind: 'unknown', reason: 'claim.json is incomplete or damaged' });
 });
 
 test('losing or damaging the claim of running work neither withdraws nor repeats it', async () => {
@@ -835,7 +839,7 @@ test('without its claim a lost attempt is not confirmed as lost', async () => {
   const a = await attempt(LOOP);
   await a.launch({ preload: DIE_BEFORE_WORK }).done;
   renameSync(a.at('claim.json'), a.at('claim.away'));
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'claim.json is missing, but this attempt was started' });
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason: 'claim.json is missing, but this attempt was started' });
   for (const name of ['tree.lock', 'supervisor.lock']) {
     renameSync(a.at(name), a.at('lock.away'));
     assert.equal((await files.revoke(a, 'cancelled')).kind, 'unknown', `the rest still shows it without ${name}`);
@@ -868,7 +872,7 @@ test('only another valid boot name proves a restart', async () => {
   named(ANOTHER_BOOT);
   assert.deepEqual(facts(await files.observe(a)), { kind: 'dead', evidence: 'reboot' });
   named('broken');
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'claim.json is damaged' });
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason: 'claim.json is damaged' });
   writeFileSync(a.at('claim.json'), claim);
   assert.equal((await withLookups({ bootSession: async () => 'broken' }).observe(a)).kind, 'unknown');
 });
@@ -1256,7 +1260,7 @@ test('a torn result is doubt, an empty one is none, and a damaged note says noth
   writeFileSync(a.at('supervisor.lock'), '{"attem');
   assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 4, stopped: false });
   writeFileSync(a.at('completion.json'), result.slice(0, 20));
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'completion.json is incomplete or damaged' });
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason: 'completion.json is incomplete or damaged' });
   writeFileSync(a.at('completion.json'), '');
   assert.deepEqual(facts(await files.observe(a)), RELEASED, 'as if the supervisor died before it wrote the result');
   writeFileSync(a.at('completion.json'), result);
@@ -1549,7 +1553,7 @@ test('a result that is written only in part is written again, the same, before i
   await until(() => p.output().includes('only 18 of'), 'the notice in the window');
   kill(p.pid);
   await p.done;
-  assert.deepEqual(await files.observe(a), { kind: 'unknown', reason: 'completion.json is incomplete or damaged' });
+  assert.deepEqual(facts(await files.observe(a)), { kind: 'unknown', reason: 'completion.json is incomplete or damaged' });
 });
 
 // Check 23: a line of signals.log that was cut short.

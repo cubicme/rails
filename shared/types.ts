@@ -11,6 +11,7 @@
 
 export type { Capability, Driver, Effort, HarnessKind, TokenUsage } from './broker';
 export { DRIVERS, EFFORT_LEVELS } from './broker';
+import type { Attempt, RunEnding } from './attempt';
 import type { Capability, Effort, Runner, RunnerRequest, TokenUsage } from './broker';
 
 // ---------------------------------------------------------------------------
@@ -472,6 +473,8 @@ export interface StepRecord {
   finishedAt?: string;
   exitCode?: number;
   status: StepStatus;
+  /** Agent and script steps: the one authority on whether this record's work runs, and how it ended. Absent on records from before attempts. */
+  attempt?: Attempt;
   /** Parsed from the step's output once finished. */
   report?: Report;
   /** Name of the artifact holding the step's final message, once finished. */
@@ -541,6 +544,8 @@ export interface Run {
    * saved and not yet finished.
    */
   failedStep?: number | null;
+  /** Set while a decided end waits for attempts to stop. `status` stays as it was until they have. */
+  ending?: RunEnding;
   createdAt: string;
   /** Advances on every save, also within one millisecond, so a client can name the version it showed. */
   updatedAt: string;
