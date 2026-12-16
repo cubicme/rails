@@ -66,6 +66,12 @@ function issueKey(current, { id, outcome, evidence }) {
   return same?.id ?? id;
 }
 
+function checkReopening(prior, item) {
+  if (prior?.status !== 'rejected' && prior?.status !== 'fixed') return;
+  check(nonempty(item.new_evidence) && normalize(item.new_evidence) !== normalize(prior.evidence),
+    'Reopening ' + prior.id + ' requires new evidence');
+}
+
 const ledger = dir && resolve(dir, 'review-ledger.json');
 
 function publish(path, content) {
@@ -146,10 +152,12 @@ function rework(state, prior, lap) {
     const key = issueKey(current, item);
     check(nonempty(item.directive), `Missing directive for ${key}`);
     const previous = current.get(key);
+    checkReopening(previous, item);
     check(previous?.lap !== round, `Duplicate repair issue ${key}`);
     const externalRejections = (previous?.externalRejections ?? 0) + 1;
     const issue = { id: key, lap: round, externalRejections, status: 'open',
-      outcome: item.outcome, evidence: item.evidence, directive: item.directive };
+      outcome: item.outcome, evidence: item.evidence, directive: item.directive,
+      ...(item.new_evidence && {new_evidence:item.new_evidence}) };
     if (previous?.decided) {
       issue.decided = true;
       issue.binding = true;
@@ -186,7 +194,10 @@ function assess(issues, verdict, lap, bindingIds, concerns) {
     check(!seen.has(key), `Duplicate issue ${key}`);
     seen.add(key);
     check(!required.has(key) || status !== 'risk', `Cannot defer open issue ${key}`);
-    if (status === 'open') check(nonempty(directive), `Missing directive for ${key}`);
+    if (status === 'open') {
+      check(nonempty(directive), `Missing directive for ${key}`);
+      checkReopening(prior, item);
+    }
     const externalRejections = prior?.externalRejections ?? 0;
     const decided = !!prior?.decided || !!bindingIds?.includes(key);
     const issue = { ...item, id: key, lap, externalRejections, decided, binding: status === 'open' && decided };
@@ -243,9 +254,11 @@ function route(action) {
   bounds(pending_ends);
   const bindingIds = final ? prior.result[1].dispute_ids.split(',') : undefined;
   const { issues, disputes, unresolved } = assess(state.issues, verdict, lap, bindingIds, concerns);
+  const coverage = reviewCoverage(verdict, lap + (final ? '-final' : ''));
   const outcome = disputes.length ? 'OPINION' : verdict.decision.toUpperCase();
-  const changed = plan_check === 'adjust' || disputes.length > 0;
+  const changed = plan_check === 'adjust' || disputes.length > 0 || !!coverage.coverage_file;
   const result = [outcome, { ledger, directive: '', dispute_ids: disputes.join(','), plan_check, pending_ends,
+    ...coverage,
     ...(changed && { contested: 'yes' }) }];
   state.issues = issues;
   return record(state, { lap, final, concerns, verdict, result }, unresolved);

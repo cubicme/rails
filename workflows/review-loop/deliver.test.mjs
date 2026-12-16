@@ -26,15 +26,35 @@ function fixture(t, mode = 'feature', noFixes = false) {
   const plan = {mode, publish:mode, work_branch:'local', branch:'topic', base_branch:'main',
     origin:hash(origin), source_sha:source, pr_url:mode === 'fixes' ? url : ''};
   const step = (stepId, report) => ({stepId, status:'succeeded', report});
-  const run = {id, variables:{mode, delivery:'auto'}, history:[
-    step('prepare', {vars:{delivery_digest:hash(JSON.stringify(plan))}}),
-    noFixes ? step('draft', {outcome:'NONE'}) : step('checked', {vars:{verified_sha:sha}}),
-    {...step('report', {}), from:1},
-  ]};
+  const setup = {delivery_digest:hash(JSON.stringify(plan))};
+  const history = [step('prepare', {vars:setup})];
+  const rows = [];
+  if (mode === 'fixes') {
+    const findings = [{id:'F1', severity:'important'}, {id:'F2', severity:'minor'}];
+    const triage = [{id:'F1', status:noFixes ? 'disproved' : 'active', evidence:'probe'},
+      {id:'F2', status:'deferred', evidence:'below scope'}];
+    rows.push(triage[1], noFixes ? triage[0] : {id:'F1',status:'fixed',commit:head,evidence:'test | passed'});
+    if (noFixes) {
+      findings.push({id:'F3', severity:'blocking'});
+      triage.push({id:'F3', status:'already-fixed', evidence:'regression passed'});
+      rows.push({...triage[2], commit:source});
+      history.push(step('draft', {outcome:'CHALLENGE'}), step('settle', {}));
+    }
+    setup.findings_digest = hash(JSON.stringify(findings));
+    history.push(step(noFixes ? 'settled' : 'draft', {
+      outcome:noFixes ? 'NONE' : 'READY', vars:{triage_digest:hash(JSON.stringify(triage))},
+    }));
+    write('findings.json', JSON.stringify(findings));
+    write('triage.json', JSON.stringify(triage));
+    write('dispositions.json', JSON.stringify(rows));
+  }
+  if (!noFixes) history.push(step('checked', {vars:{verified_sha:sha}}));
+  history.push({...step('report', {}), from:history.length - 1});
+  const run = {id, variables:{mode, delivery:'auto'}, history};
   write('delivery.json', JSON.stringify(plan));
   write('pr-title.txt', 'feat(api): support batching');
   write('pr-body.md', '## Why\nEfficiency\n## What changed\nBatching\n## Verification\nAPI test.');
-  write('dispositions.md', 'One finding disproven.');
+  write('dispositions.md', 'Unvalidated prose must never be posted');
   write('calls', '');
   const ref = {repo:{full_name:'org/repo'}};
   const pr = {number:4, html_url:url, state:'open', head:{...ref, ref:'topic', sha}, base:{...ref, ref:'main'}};
@@ -73,7 +93,8 @@ esac
       return JSON.parse(result.stdout.match(/^VARS: (.+)$/m)[1]);
     }
   }
-  return {deliver, run, write, calls:() => readFileSync(join(dir, 'calls'), 'utf8')};
+  const read = name => readFileSync(join(dir, name), 'utf8');
+  return {deliver, run, rows, read, write, calls:() => read('calls')};
 }
 
 test('local preference and review mode preclude all Git and hosting activity at delivery', t => {
@@ -103,10 +124,50 @@ test('drift, unverified commits and invalid PR text stop before publication', t 
 });
 
 test('zero fixes comment on the original PR once even if the response is lost', t => {
-  const {deliver, calls} = fixture(t, 'fixes', true);
+  const {deliver, calls, read} = fixture(t, 'fixes', true);
   deliver({REMOTE:other}, /branch moved/);
   deliver({}, /gh api POST failed/);
   assert.deepEqual(deliver(), {delivery_status:'commented', pr_url:url, delivered_sha:source});
   assert.equal(calls().match(/gh POST/g).length, 1);
   assert.doesNotMatch(calls(), /git push/);
+  const table = read('dispositions.md');
+  assert.match(table, /^0 fixed, 1 already-fixed, 1 disproved, 1 deferred/);
+  assert.deepEqual(table.trim().split('\n').slice(4), [
+    '| F1 | important | disproved | - | probe |',
+    '| F2 | minor | deferred | - | below scope |',
+    '| F3 | blocking | already-fixed | ' + source + ' | regression passed |',
+  ]);
+  assert.ok(JSON.parse(read('../note')).body.startsWith(table));
+});
+
+test('incomplete or reversed dispositions stop before a push or comment, including a zero-fix dismissal', t => {
+  const {deliver, rows, write, calls} = fixture(t, 'fixes', true);
+  for (const [bad, error] of [
+    [rows.slice(1), /Missing finding/], [[...rows, rows[0]], /unique/],
+    [[{...rows[0], status:'disproved'}, ...rows.slice(1)], /disagrees/],
+    [[...rows.slice(0,2), {...rows[2], commit:'abc'}], /full fixing commit/],
+  ]) {
+    write('dispositions.json', JSON.stringify(bad));
+    deliver({}, error);
+  }
+  write('triage.json', JSON.stringify(rows));
+  deliver({}, /changed accepted triage/);
+  write('findings.json', '[]');
+  deliver({}, /findings changed/);
+  assert.doesNotMatch(calls(), /git push|gh /);
+});
+
+test('only the verifier can disprove an active finding and local delivery still produces the table', t => {
+  const {deliver, run, write, read, rows, calls} = fixture(t, 'fixes');
+  run.variables.delivery = 'local';
+  assert.deepEqual(deliver(), {delivery_status:'local'});
+  assert.ok(read('dispositions.md').includes('| F1 | important | fixed | ' + head + ' | test \\| passed |'));
+  write('dispositions.json', JSON.stringify([rows[0], {id:'F1',status:'disproved',evidence:'negative control'}]));
+  deliver({}, /disagrees/);
+  run.history.find(s => s.stepId === 'checked').report.vars.disproved_ids = '["F1"]';
+  assert.deepEqual(deliver(), {delivery_status:'local'});
+  assert.match(read('dispositions.md'), /disproved .*negative control/);
+  write('dispositions.json', JSON.stringify(rows));
+  deliver({}, /disagrees/);
+  assert.equal(calls(), '');
 });

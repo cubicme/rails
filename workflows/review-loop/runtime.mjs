@@ -47,7 +47,7 @@ function checkout(path, sha, branch = '') {
   return path;
 }
 const digest = data => createHash('sha256').update(data).digest('hex');
-const planFile = /^(brief\.md|design\.md|plan\.json|unit-[1-9]\d*\.md|challenge\.md|repro-[a-zA-Z0-9_.-]+)$/;
+const planFile = /^(brief\.md|design\.md|plan\.json|triage\.json|unit-[1-9]\d*\.md|challenge\.md|repro-[a-zA-Z0-9_.-]+)$/;
 const stages = ['challenge', 'settle', 'ready'];
 function checkpoint(stage) {
   // Freeze bytes before later reviewers amend cards. Never reuse a prior branch or proof cache.
@@ -79,19 +79,19 @@ function pinDelivery(mode, runId) {
   const topic = 'rails-loop-' + runId;
   const feature = mode === 'feature';
   const work_branch = feature ? branchName(v('branch') || topic) : mode === 'fixes' ? topic : '';
-  const pr_url = mode === 'fixes' ? v('pr_url') : '';
+  const pr_url = feature ? '' : v('pr_url');
   const local = { mode, publish: 'local', work_branch, origin: '', base_branch: '', branch: '', pr_url };
   if (feature && v('start_revision')) {
     const sha = pinned(v('start_revision'));
     return { ...local, branch: work_branch, source_sha: sha, target_sha: sha };
   }
-  if (!feature && !pr_url) {
-    return { ...local, source_sha: pinned(v('source_ref')), target_sha: pinned(v('target_ref')) };
-  }
   if (pr_url) {
     if (!URL.canParse(pr_url)) throw Error('Expected a canonical PR URL');
     const url = new URL(pr_url);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw Error('Expected a canonical PR URL');
+  }
+  if (mode === 'review' || (!feature && !pr_url)) {
+    return { ...local, source_sha: pinned(v('source_ref')), target_sha: pinned(v('target_ref')) };
   }
   const branch = feature ? work_branch : branchName(v('branch'));
   const explicit = v('base_branch');
@@ -129,10 +129,17 @@ function prepare() {
   const { source_sha: sha, target_sha, work_branch, base_branch, branch, pr_url } = inputs;
   const base = mode === 'feature' ? sha : git('merge-base', sha, target_sha);
   const seed = read('run.json', runDir);
+  const framed = {};
+  if (mode === 'feature') {
+    requirements();
+    framed.requirements_digest = digest(text('requirements.json'));
+  } else if (mode === 'fixes') {
+    framed.findings_digest = triageInputs();
+  } else Object.assign(framed, reviewInputs(seed, repo, delivery));
   const decisions = run => (run.requests ?? []).filter(r => r.purpose !== 'quota').map(r => [r.title, r.answer?.option, r.answer?.text]);
   const key = digest(JSON.stringify([repo, origin, sha, target_sha, base_branch, pr_url, mode === 'fixes' ? branch : '', base,
     mode, v('fix_level'), env.WF_REQUEST, seed.contextId, seed.context,
-    decisions(seed),
+    decisions(seed), framed,
     seed.workflow.id, seed.workflow.version, mode === 'fixes' ? digest(text('findings.md')) : null]));
   text('goal.md');
   let restored;
@@ -156,7 +163,7 @@ function prepare() {
   write('delivery.json', delivery);
   const cwd = checkout(join(runDir, 'checkout'), sha, work_branch);
   report(mode === 'review' ? 'INSPECT' : restored?.stage.toUpperCase() || 'PLAN', {
-    cwd, repo, ...inputs, delivery_digest: digest(text('delivery.json')), merge_base: base,
+    cwd, repo, ...inputs, ...framed, delivery_digest: digest(text('delivery.json')), merge_base: base,
     diff_base: mode === 'review' ? base : sha, planning_key: key, phase: 'plan',
     lap: '0', panel_done: 'no', dispute_ids: '', opinion_lap: '', directive: '',
   });
@@ -169,11 +176,12 @@ function findingIds(ids, units) {
   return ids;
 }
 function plan() {
-  const { units, pending_ends, contested, finding_ids } = read('plan.json');
+  const { units, pending_ends, contested, finding_ids, criteria } = read('plan.json');
   if (!Number.isSafeInteger(units) || units < 0 || units > 100 || typeof pending_ends !== 'string' ||
       typeof contested !== 'boolean' || (!units && (v('mode') !== 'fixes' || pending_ends))) throw Error('Invalid plan.json');
   const fixes = v('mode') === 'fixes';
-  if (fixes) findingIds(finding_ids, units);
+  const challenge = fixes && triagePlan(findingIds(finding_ids, units));
+  const covered = plannedCriteria(criteria, units);
   if (units) {
     const ends = pending_ends.split(',');
     if (ends.at(-1) !== String(units) || ends.some((n, i) => !/^[1-9]\d*$/.test(n) || (i && +n <= +ends[i - 1]))) {
@@ -183,14 +191,16 @@ function plan() {
     for (let i = 1; i <= units; i++) text('unit-' + i + '.md');
   }
   text('design.md');
-  if (action === 'draft' && units && contested) {
+  if (action === 'draft' && (contested || challenge)) {
     checkpoint('challenge');
     report('CHALLENGE');
   } else {
+    if (contested || challenge) text('challenge.md');
     checkpoint('ready');
     report(units ? 'READY' : 'NONE', {
       units: String(units), pending_ends, contested: contested ? 'yes' : 'no',
-      ...(fixes && { finding_ids: JSON.stringify(finding_ids) }),
+      ...saveCoverage(covered, '0', write),
+      ...(fixes && { finding_ids: JSON.stringify(finding_ids), triage_digest: digest(text('triage.json')) }),
     });
   }
 }
@@ -217,11 +227,13 @@ function collect() {
     }
     for (const name of probes) text(name);
   }
+  const review = v('mode') === 'review';
+  const candidates = review ? {candidate_digest: reviewCandidates().digest} : {};
   for (const n of [1, 2]) {
     const wt = join(runDir, 'seat-' + n);
     if (existsSync(wt)) git('worktree', 'remove', wt);
   }
-  report(v('mode') === 'review' ? 'REVIEW' : 'PANEL', { panel_done: 'yes' });
+  report(review ? 'REVIEW' : 'PANEL', { panel_done: 'yes', ...candidates });
 }
 function evidence(name) {
   if (typeof name !== 'string' || !/^[\w-][\w.-]*$/.test(name)) throw Error('Expected an evidence filename');
@@ -280,13 +292,15 @@ function dispatch() {
       if (proof.head !== v('verify_sha') || proof.pass !== true ||
           !Array.isArray(proof.evidence) || !proof.evidence.includes('verify-' + v('lap') + '.md')) throw Error('Missing verification on the final clean head');
       for (const name of proof.evidence) evidence(name);
-      if (v('mode') === 'fixes') verifyFindings(proof.findings);
+      const fixes = v('mode') === 'fixes';
+      if (fixes) verifyFindings(proof.findings);
+      verifyCoverage(proof.criteria);
       if (cleanHead() !== proof.head) throw Error('Checkout changed during verification');
-      return report('VERIFIED', { verified_sha: proof.head });
+      return report('VERIFIED', { verified_sha: proof.head,
+        ...(fixes && {disproved_ids: JSON.stringify(proof.findings.filter(f => f.disproved === true).map(f => f.id))}) });
     }
     case 'verdict':
-      text('engineering.md');
-      return report(v('guide') === 'true' ? 'GUIDE' : 'DONE');
+      return report(v('guide') === 'true' ? 'GUIDE' : 'DONE', reviewVerdict());
     default: throw Error('Unknown action');
   }
 }

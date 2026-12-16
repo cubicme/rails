@@ -1,7 +1,7 @@
 // Embedded after hosting.mjs. The agent writes prose. Only this step can publish.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const dir = process.env.WF_ARTIFACTS_DIR;
@@ -35,6 +35,49 @@ function api(provider, method, path, body) {
   try { return JSON.parse(raw); } catch { throw Error('Unexpected hosting response. Check remote state before retrying delivery.'); }
 }
 
+function dispositions(run, result, source, sha, local) {
+  const setup = run.history.findLast(s => s.stepId === 'prepare' && s.status === 'succeeded');
+  const plan = run.history.findLast(s => s.status === 'succeeded' && ['draft','settled'].includes(s.stepId));
+  const findings = artifact('findings.json');
+  const triage = artifact('triage.json');
+  if (hash(findings) !== setup?.report?.vars?.findings_digest) throw Error('Original findings changed after setup');
+  if (plan?.report?.outcome !== (result.stepId === 'checked' ? 'READY' : 'NONE') ||
+      hash(triage) !== plan.report.vars?.triage_digest) throw Error('Missing or changed accepted triage');
+  const original = findingRows(findings, 'findings.json');
+  const decisions = findingRows(triage, 'triage.json', original);
+  const rows = findingRows(artifact('dispositions.json'), 'dispositions.json', original);
+  const disproved = new Set(JSON.parse(result.report.vars?.disproved_ids ?? '[]'));
+  const counts = { fixed:0, 'already-fixed':0, disproved:0, deferred:0 };
+  const lines = ['| ID | Severity | Disposition | Commit | Evidence |', '| --- | --- | --- | --- | --- |'];
+  const cell = value => value.trim().replace(/\s+/g, ' ').replace(/[\\|]/g, '\\$&')
+    .replace(/</g, '&lt;').replace(/@/g, '&#64;');
+  for (const [id, {severity}] of original) {
+    const decision = decisions.get(id).status;
+    const {status, commit, evidence} = rows.get(id);
+    // The reporter may describe a decision, but only verification can disprove an active finding.
+    const expected = decision === 'active' ? (disproved.delete(id) ? 'disproved' : 'fixed') : decision;
+    if (status !== expected) throw Error('Disposition disagrees with triage or verification for ' + id);
+    if (status === 'fixed' || status === 'already-fixed') {
+      if (typeof commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) ||
+          (status === 'fixed' && commit === source)) throw Error('Expected a full fixing commit for ' + id);
+      if (!local) {
+        if (status === 'fixed') git('merge-base', '--is-ancestor', source, commit);
+        git('merge-base', '--is-ancestor', commit, status === 'fixed' ? sha : source);
+      }
+    } else if (commit !== undefined) throw Error('Unexpected commit for ' + id);
+    counts[status]++;
+    lines.push('| ' + [cell(id), severity, status, commit || '-', cell(evidence)].join(' | ') + ' |');
+  }
+  if (disproved.size) throw Error('Unexpected disproved IDs from verification');
+  const summary = Object.entries(counts).map(([status, count]) => count + ' ' + status).join(', ');
+  const body = summary + '\n\n' + lines.join('\n');
+  const file = join(dir, 'dispositions.md');
+  const tmp = file + '.' + randomUUID();
+  writeFileSync(tmp, body + '\n', { flag:'wx', mode:0o600 });
+  renameSync(tmp, file);
+  return body;
+}
+
 function delivery() {
   const run = JSON.parse(readFileSync(join(dirname(dir), 'run.json'), 'utf8'));
   const last = id => run.history.findLast(s => s.stepId === id && s.status === 'succeeded');
@@ -44,21 +87,27 @@ function delivery() {
   }
   const plan = JSON.parse(pinned);
   const { mode, publish, branch, base_branch: base, source_sha: source, pr_url: url } = plan;
-  if (publish === 'local' || run.variables.delivery === 'local' || run.variables.mode === 'review' || mode === 'review') {
+  const fixes = mode === 'fixes';
+  const local = publish === 'local' || run.variables.delivery === 'local';
+  if (run.variables.mode === 'review' || mode === 'review' || (local && !fixes)) {
     return { delivery_status: 'local' };
   }
-  if (run.variables.mode !== mode || publish !== mode || !['feature', 'fixes'].includes(mode) || !branch || !base || branch === base) {
+  if (run.variables.mode !== mode || (!local && (publish !== mode || !['feature', 'fixes'].includes(mode) ||
+      !branch || !base || branch === base))) {
     throw Error('Invalid delivery destination');
   }
 
   // A zero-fix review still owes the original PR its dispositions, never a push.
-  const fixes = mode === 'fixes';
   const report = last('report');
   const result = run.history[report?.from];
   const noFixes = fixes && ['draft','settled'].includes(result?.stepId) && result.report?.outcome === 'NONE';
   const sha = noFixes ? source : result?.report?.vars?.verified_sha;
-  if (!sha || result.status !== 'succeeded' || (!noFixes && result.stepId !== 'checked') ||
-      git('branch', '--show-current') !== plan.work_branch || git('rev-parse', 'HEAD') !== sha ||
+  if (!sha || result.status !== 'succeeded' || (!noFixes && result.stepId !== 'checked')) {
+    throw Error('Expected a clean, verified delivery branch or a zero-fix decision');
+  }
+  const body = fixes ? dispositions(run, result, source, sha, local) : artifact('pr-body.md').trim();
+  if (local) return { delivery_status: 'local' };
+  if (git('branch', '--show-current') !== plan.work_branch || git('rev-parse', 'HEAD') !== sha ||
       git('status', '--porcelain')) throw Error('Expected the clean, verified delivery branch');
   git('merge-base', '--is-ancestor', source, sha);
   if (!fixes && sha === source) throw Error('Feature has no changes to publish');
@@ -69,7 +118,6 @@ function delivery() {
   }
   const host = hosting(origin, api);
   const title = fixes ? '' : artifact('pr-title.txt').trim();
-  const body = artifact(fixes ? 'dispositions.md' : 'pr-body.md').trim();
   if (!fixes && (/\r|\n|^[[(]?(?:draft|wip)\b/i.test(title) || body.split('\n').length >= 40 ||
       !/^## Why\s*$/m.test(body) || !/^## What changed\s*$/m.test(body) || !/^## Verification\s*$/m.test(body))) {
     throw Error('Expected a ready PR title and a short body with Why, What changed and Verification');

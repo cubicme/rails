@@ -14,21 +14,22 @@ import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/f
 const modulePath = '../workflows/review-loop/build.mjs';
 const prUrl = 'https://gitlab.com/cubicme/rails/-/merge_requests/17';
 const prBody = '## Why\nKeep work.\n## What changed\nWait for the work.\n## Verification\nTested recovery.';
-const dispositions = '1 fixed, 0 deferred, 0 rejected\n\n| Finding | Disposition | Evidence |\n| --- | --- | --- |\n| F1 | Fixed | Recovery test |';
 
 // Only the provider lookup sees a hosted URL. Every fetch and push uses the bare fixture.
 async function gitFixture(root: string, mode: string) {
   const repo = join(root, 'project');
   const origin = join(root, 'origin.git');
   const calls = join(root, 'calls.jsonl');
+  const pushes = join(root, 'pushes.log');
   const branch = mode === 'feature' ? 'loop/feature' : 'topic';
   const env = {
     HOME: root, PATH: root + ':' + process.env.PATH, REAL_PATH: process.env.PATH,
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file',
-    ORIGIN: origin, CALLS: calls, BRANCH: branch, MODE: mode, PR_URL: prUrl,
+    ORIGIN: origin, CALLS: calls, PUSHES: pushes, BRANCH: branch, MODE: mode, PR_URL: prUrl,
   };
   await writeFile(calls, '');
   await writeFile(join(root, 'git'), `#!/bin/sh
+if [ "$1" = push ]; then echo "$@" >> "$PUSHES"; fi
 if [ "$1" = remote ] && [ "$2" = get-url ]; then
   echo git@gitlab.com:cubicme/rails.git
 else
@@ -71,15 +72,18 @@ else process.exit(1);
   git(repo, 'commit', '-qm', 'unrelated local work', '--allow-empty');
   const source = git(repo, 'rev-parse', 'HEAD');
   git(repo, 'update-ref', 'refs/remotes/origin/trunk', source);
-  return { repo, git, origin, base, topic, source, branch, calls, env };
+  await writeFile(pushes, '');
+  return { repo, git, origin, base, topic, source, branch, calls, pushes, env };
 }
 
-for (const mode of ['feature', 'fixes', 'review']) {
-  test('review loop in Rails with real script steps and scripted agent responses — ' + mode, async t => {
+for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
+  const zeroFixes = scenario === 'contested zero fixes';
+  const mode = zeroFixes ? 'fixes' : scenario;
+  test('review loop in Rails with real script steps and scripted agent responses — ' + scenario, async t => {
     const { build } = await import(modulePath) as {build: () => WorkflowInput};
     const root = await mkdtemp(join(tmpdir(), 'rails-loop-'));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const { repo, git, origin, base, topic, source, branch, calls, env } = await gitFixture(root, mode);
+    const { repo, git, origin, base, topic, source, branch, calls, pushes, env } = await gitFixture(root, mode);
     const remoteHeads = () => git(origin, 'show-ref', '--heads');
     const before = remoteHeads();
     const store = createStore(join(root, 'data'));
@@ -175,19 +179,37 @@ for (const mode of ['feature', 'fixes', 'review']) {
           switch (key) {
             case 'frame':
               await put('goal.md');
-              if (mode === 'fixes') await put('findings.md');
+              if (mode === 'feature') await put('requirements.json', JSON.stringify([{id:'A1',expected:'recover'}]));
+              if (mode === 'fixes') {
+                await put('findings.md', 'F1 blocking: recovery loses work');
+                await put('findings.json', JSON.stringify([{id:'F1', severity:'blocking'}]));
+              }
               message = 'VARS: ' + JSON.stringify(mode === 'feature' ? { branch }
                 : mode === 'fixes' ? { branch, base_branch: 'trunk', pr_url: prUrl, source_ref: topic }
                 : { source_ref: source, target_ref: base });
               break;
             case 'plan':
               await put('design.md');
-              await put('brief.md');
-              await put('unit-1.md');
-              await put('plan.json', JSON.stringify({units:1, pending_ends:'1', contested:mode === 'fixes',
-                ...(mode === 'fixes' && {finding_ids:['F1']})}));
+              if (!zeroFixes) {
+                await put('brief.md');
+                await put('unit-1.md');
+              }
+              if (mode === 'fixes') {
+                await put('triage.json', JSON.stringify([{id:'F1', status:zeroFixes ? 'disproved' : 'active', evidence:'repro'}]));
+              }
+              await put('plan.json', JSON.stringify({
+                units:zeroFixes ? 0 : 1, pending_ends:zeroFixes ? '' : '1',
+                // Dismissing a blocker must trigger review even if the planner marked the work uncontested.
+                contested:mode === 'fixes' && !zeroFixes,
+                criteria:mode === 'feature' ? [{id:'A1',unit:1}, {id:'C1',unit:1,caller:'job retry',expected:'recovers'}] : [],
+                ...(mode === 'fixes' && {finding_ids:zeroFixes ? [] : ['F1']}),
+              }));
               break;
             case 'challenge': await put('challenge.md'); break;
+            case 'settle':
+              assert.equal(record.runner?.model, 'gpt-6-astra');
+              if (zeroFixes) await put('design.md', 'The recovery test disproved F1.');
+              break;
             case 'implement':
               implementationLaps.push(lap);
               if (lap === 1) assert.equal(git(step.cwd, 'rev-parse', 'HEAD'), mode === 'feature' ? base : topic);
@@ -201,8 +223,10 @@ for (const mode of ['feature', 'fixes', 'review']) {
               const unresolved = mode === 'fixes' ? lap < 4 : key === 'final';
               if (mode === 'fixes' && lap === 5) Object.assign(repair, {id:'new-problem', outcome:'another problem'});
               const issues = mode === 'fixes' || lap > 1 ? [{...repair, status: unresolved ? 'open' : 'fixed'}] : [];
+              const callers = mode === 'feature' && !unresolved
+                ? [{id:'C1', disposition:'updated', evidence:'handoff-1.md'}] : [];
               await put('verdict-' + lap + (key === 'final' ? '-final' : '') + '.json',
-                JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues}));
+                JSON.stringify({decision:unresolved ? 'rework':'accept', plan_check:'keep', issues, callers}));
               break;
             }
             case 'opinion':
@@ -219,7 +243,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
               assert.equal(step.cwd, vars['wt_' + seat]);
               await put('seat-' + seat + '.md');
               await put('seat-' + seat + '-result.log');
-              await put('seat-' + seat + '.json', JSON.stringify({probes:['seat-' + seat + '-result.log']}));
+              await put('seat-' + seat + '.json', JSON.stringify({probes:['seat-' + seat + '-result.log'], candidates:[]}));
               break;
             }
             case 'reconcile':
@@ -237,26 +261,35 @@ for (const mode of ['feature', 'fixes', 'review']) {
                 await put('inconclusive-' + lap + '.md', 'Test fixture unavailable');
                 message = 'OUTCOME: INCONCLUSIVE';
               } else if (mode === 'feature' && lap <= 2) {
-                await put('repair-' + lap + '.json', JSON.stringify({issues:[repair]}));
+                const issue = lap === 1 ? repair : {...repair, new_evidence:'Fresh probe lost work during a retry.'};
+                await put('repair-' + lap + '.json', JSON.stringify({issues:[issue]}));
                 message = 'OUTCOME: DEFECT';
               } else {
                 const report = 'verify-' + lap + '.md';
                 await put(report);
                 const findings = mode === 'fixes' ? [{id:'F1', expected:'once', actual:'once', evidence:report}] : [];
-                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:[report],findings}));
+                const criteria = mode === 'feature' ? [
+                  {id:'A1',actual:'ok',evidence:report}, {id:'C1',actual:'ok',evidence:report,disposition:'updated'},
+                ] : [];
+                await put('verification-' + lap + '.json', JSON.stringify({head:vars.verify_sha,pass:true,evidence:[report],findings,criteria}));
                 message = 'OUTCOME: PASS';
               }
               break;
             case 'report':
-              assert.equal(vars.verified_sha, git(step.cwd, 'rev-parse','HEAD'));
+              assert.equal(zeroFixes ? topic : vars.verified_sha, git(step.cwd, 'rev-parse','HEAD'));
               assert.equal(remoteHeads(), before);
               assert.equal(vars.publish, mode);
               if (mode === 'feature') {
                 await put('pr-title.txt', 'Wait for work');
                 await put('pr-body.md', prBody);
-              } else await put('dispositions.md', dispositions);
+              } else {
+                const item = zeroFixes ? {status:'disproved'} : {status:'fixed',commit:vars.verified_sha};
+                await put('dispositions.json', JSON.stringify([{id:'F1', evidence:'Recovery test', ...item}]));
+              }
               break;
-            case 'engineering': await put('engineering.md'); break;
+            case 'engineering':
+              await put('engineering.json', JSON.stringify({head:vars.panel_head, summary:'coverage checked', decisions:[]}));
+              break;
           }
           await writeFile(join(step.stepDir, 'last.md'), message);
         }
@@ -268,8 +301,11 @@ for (const mode of ['feature', 'fixes', 'review']) {
     assert.equal(git(repo, 'rev-parse','HEAD'), source);
     const api = (await readFile(calls, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
     const writes = api.filter(call => call.method !== 'GET');
+    const pushCalls = (await readFile(pushes, 'utf8')).split('\n').filter(Boolean);
+    assert.equal(pushCalls.length, mode === 'review' || zeroFixes ? 0 : 1);
     if (mode === 'review') {
       assert.deepEqual(agents, ['frame','designSeat','behaviorSeat','engineering']);
+      assert.match(await readFile(join(a,'engineering.md'), 'utf8'), /coverage checked/);
       assert.equal(remoteHeads(), before);
       assert.deepEqual(api, []);
     } else {
@@ -277,8 +313,9 @@ for (const mode of ['feature', 'fixes', 'review']) {
       assert.equal(saved.history.at(-1)?.stepId, 'deliver');
       assert.equal(saved.current.vars.pr_url, prUrl);
       assert.equal(saved.current.vars.delivery_status, mode === 'feature' ? 'published' : 'commented');
-      assert.equal(saved.current.vars.delivered_sha, saved.current.vars.verified_sha);
-      assert.equal(git(origin, 'rev-parse', 'refs/heads/' + branch), saved.current.vars.verified_sha);
+      const delivered = zeroFixes ? topic : saved.current.vars.verified_sha;
+      assert.equal(saved.current.vars.delivered_sha, delivered);
+      assert.equal(git(origin, 'rev-parse', 'refs/heads/' + branch), delivered);
       assert.equal(git(origin, 'rev-parse', 'refs/heads/trunk'), base);
       assert.equal(writes.length, 1);
       assert.equal(writes[0].method, 'POST');
@@ -293,8 +330,19 @@ for (const mode of ['feature', 'fixes', 'review']) {
     }
     if (mode === 'fixes') {
       assert.match(writes[0].path, /\/merge_requests\/17\/notes$/);
+      const dispositions = (await readFile(join(a,'dispositions.md'), 'utf8')).trim();
+      const disposition = zeroFixes ? 'disproved | -' : 'fixed | ' + saved.current.vars.verified_sha;
+      assert.ok(dispositions.includes('| F1 | blocking | ' + disposition + ' | Recovery test |'));
       assert.ok(writes[0].body.body.includes(dispositions));
       assert.ok(writes[0].body.body.includes(id));
+      if (zeroFixes) {
+        assert.deepEqual(agents, ['frame', 'plan', 'challenge', 'settle', 'report']);
+        assert.equal(saved.history.find(s => s.stepId === 'settled')?.report?.outcome, 'NONE');
+        assert.equal(verificationAttempts, 0);
+        assert.deepEqual(implementationLaps, []);
+        assert.equal(remoteHeads(), before);
+        return;
+      }
       assert.deepEqual(implementationLaps, [1, 2, 3, 4, 5]);
       assert.equal(saved.requests.length, 1);
       assert.equal(saved.requests[0].status, 'answered');

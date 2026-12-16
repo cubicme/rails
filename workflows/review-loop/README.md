@@ -60,6 +60,21 @@ force pushes or merges. A moved source branch stops delivery for reconciliation.
   Standalone reviews, explicit local feature starts by commit and fixes to local
   ranges without a PR always stay local. Preserve the checkout until you collect the work.
 
+## Tracking requirements and callers
+
+Frame records the feature's required outcomes and failure cases in `requirements.json`.
+Planning assigns each ID to a unit in `plan.json`. Each significant hazard and each
+caller of a changed shared mechanism gets a testable outcome. For example, first load,
+refresh and pagination may all invoke session recovery. Exercising refresh alone leaves
+the other two callers unverified.
+
+The file named by `coverage_file` holds the settled expectations. The reviewer can add
+new criteria in a verdict's `additions` array. Rails saves a new revision and pins its
+digest. Editing a unit card cannot remove a requirement. Before accepting a batch the
+reviewer records evidence for each affected caller as updated, removed or unaffected.
+Whole-change repairs revisit all callers. Final verification covers every criterion
+exactly once on the verified commit, including anything added during rework.
+
 ## Decisions and rework
 
 The planner writes one design with short cards, numbered from 1. Adjacent low-risk units
@@ -70,11 +85,18 @@ For a change in ownership or state, compare extending the current design with re
 duplicated decisions. Check what other readers observe when an operation stops halfway.
 For risky tests, try a plausible broken implementation to see whether the test detects it.
 
+- In fixes mode, Frame records original finding IDs and severities in `findings.json`.
+  `triage.json` must account for each one. A disputed decision or an in-scope dismissal
+  triggers an independent challenge and reviewer settlement even with zero proposed
+  fixes. Deferring an in-scope issue requires an explicit owner decision. Delivery
+  validates `dispositions.json` against triage and verification before generating the
+  local report and any PR comment.
 - The builder can submit `concerns-N.json` with a stable issue ID, observable consequence
   and evidence. It records the implementation summary in `handoff-N.md`.
 - The reviewer owns the plan, including necessary changes to earlier units. A verdict must
   explicitly address raised concerns, open issues and the latest external repair directive.
   A reviewer can reject a claim with evidence. A required change cannot be silently deferred.
+  Reopening a fixed or rejected issue requires new evidence.
 - The controller keeps unresolved risks in `review-ledger.json`. The second unresolved exchange
   on one issue, or a second external rejection even across accepted fixes, triggers an
   independent opinion before further implementation. Matching uses the stable ID or the same
@@ -107,11 +129,25 @@ Each reviewer saves a report and a list of reproducible probes in `seat-N.md` an
 prefix. Both reports and all listed files must exist before Rails releases either worktree.
 The reviewer who reconciles the findings can then rerun consequential claims.
 
+For standalone reviews, each seat also identifies its candidates in `seat-N.json`.
+The reconciler accounts for all candidates and all prior decisions in `engineering.json`.
+Rails generates `engineering.md` and a reusable `review.json`. A blocker must identify
+an introduced or amplified defect, cite a changed line in the pinned diff and include
+the impact, evidence and remedy. Unresolved findings yield **Needs evidence** unless
+a confirmed blocker already requires changes.
+
+Repeated PR reviews pick up the latest completed review from this workflow with the
+same project, repository and PR URL whose head is an ancestor of the current head.
+For local ranges, set `prior_review` to a previous structured review run ID to opt in.
+For older or external reports, supply the report in the request so Frame can record
+the prior decisions and counterevidence. Reopening a rejected, fixed or deferred claim
+requires fresh evidence. A new review still checks the current source.
+
 Verify reports one of three outcomes.
 
 | Outcome | What happens |
 |---|---|
-| PASS | Rails checks the commit and evidence files. In fixes mode the report must cover each active ID from the settled plan exactly once, with expected and actual observations. |
+| PASS | Rails checks the commit, criterion IDs, actual observations, caller dispositions and evidence files. In fixes mode the report must also cover each active finding ID exactly once. |
 | DEFECT | A demonstrated failure enters the review ledger. Repeated failures go straight to the independent opinion. |
 | INCONCLUSIVE | The verifier records the missing prerequisite in `inconclusive-N.md` and retries once on the same commit. Another inconclusive result waits for an owner response. The response retries verification and cannot waive it. |
 
@@ -128,8 +164,8 @@ For a fresh run after cancellation or failure, enter the earlier run ID in `resu
 repeat the same request. Only this workflow's completed planning checkpoints are supported.
 The importer requires the same project context, owner decisions, workflow version, source
 and target commits, base branch, PR identity, merge base, mode, fix level, request and
-review bytes. A changed input stops the
-import. Start without `resume_plan` to plan afresh. The snapshot holds the draft, challenge
+original requirements or findings files. A changed input stops the import.
+Start without `resume_plan` to plan afresh. The snapshot holds the draft, challenge
 or settled cards and flat `repro-*` files. A new run builds in a new checkout. It never imports
 old commits, task execution history or proof results.
 

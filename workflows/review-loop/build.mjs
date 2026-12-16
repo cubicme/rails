@@ -6,10 +6,26 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const proof = read('../../bin/rails-proof.mjs');
 const runtime = read('./runtime.mjs');
 const control = read('./control.mjs');
-const delivery = read('./hosting.mjs') + '\n' + read('./deliver.mjs');
+const coverage = read('./coverage.mjs');
+const triage = read('./triage.mjs');
+const review = read('./review.mjs');
+const delivery = [read('./hosting.mjs'), triage, read('./deliver.mjs')].join('\n');
+
+// Embed only the helpers used by this action. The installed graph is self-contained.
+export function embedded(action) {
+  if (action === 'deliver') return delivery;
+  if (action === 'route') return coverage + '\n' + control;
+  if (['next', 'rework'].includes(action)) return control;
+  return [
+    ...(['prepare', 'draft', 'settled', 'checked'].includes(action) ? [coverage] : []),
+    ...(['prepare', 'draft', 'settled'].includes(action) ? [triage] : []),
+    ...(['prepare', 'collect', 'verdict'].includes(action) ? [review] : []),
+    runtime,
+  ].join('\n');
+}
 
 function shell(action) {
-  const body = action === 'deliver' ? delivery : ['next', 'route', 'rework'].includes(action) ? control : runtime;
+  const body = embedded(action);
   if (action === 'opinionReady') action = 'opinion';
   const install = action === 'prepare'
     ? 'cat > "$WF_ARTIFACTS_DIR/rails-proof.mjs" <<\'END_PROOF\'\n' + proof + '\nEND_PROOF\n' : '';
@@ -26,6 +42,8 @@ const variables = [
     description: 'Fixes mode includes this severity and higher.' },
   { name: 'resume_plan', type: 'string', default: '',
     description: 'Optional previous run ID for the same planning inputs. Resume within a run needs no ID.' },
+  { name: 'prior_review', type: 'string', default: '',
+    description: 'Review mode only. Optional earlier review run ID. PR reviews automatically reuse matching previous decisions.' },
   { name: 'interrogate', type: 'enum', options: ['auto', 'always', 'never'], default: 'auto',
     description: 'Run the independent panel once for contested work, for every change, or skip. Review mode always runs it.' },
   { name: 'guide', type: 'boolean', default: 'false', description: 'In review mode add a guide after the engineering verdict.' },

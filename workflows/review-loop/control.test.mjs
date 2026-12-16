@@ -4,8 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { embedded } from './build.mjs';
 
-const script = readFileSync(new URL('./control.mjs', import.meta.url), 'utf8');
 
 // Exercise the embedded script via stdin, including how Rails carries string variables forward.
 function fixture(t) {
@@ -13,13 +14,19 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const write = (name, data) => writeFileSync(join(dir, name), typeof data === 'string' ? data : JSON.stringify(data));
   const vars = { phase: 'plan', units: '3', pending_ends: '2,3' };
+  function coverage(rows) {
+    vars.coverage_file = 'coverage-0.json';
+    vars.coverage_digest = createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    write(vars.coverage_file, rows);
+  }
+  coverage([]);
   for (const name of ['brief', 'unit-1', 'unit-2', 'unit-3']) write(name + '.md', name);
   function run(action, error, request) {
     const env = { PATH: process.env.PATH, WF_ARTIFACTS_DIR: dir, WF_CWD: process.cwd(), WF_RUN_ID: 'test-run' };
     if (request) env.WF_REQUEST_JSON = JSON.stringify(request);
     for (const [key, value] of Object.entries(vars)) env['WF_VAR_' + key.toUpperCase()] = value;
     const result = spawnSync(process.execPath, ['--input-type=module', '-', action],
-      { input: script, env, cwd: dir, encoding: 'utf8' });
+      { input: embedded(action), env, cwd: dir, encoding: 'utf8' });
     if (error) {
       assert.equal(result.status, 1, result.stdout);
       assert.match(result.stderr, error);
@@ -34,7 +41,7 @@ function fixture(t) {
     Object.assign(vars, updates);
     return outcome;
   }
-  return { vars, run, write, dir };
+  return { vars, run, write, dir, coverage };
 }
 
 function answered(ask, text = 'Preserve completed work and verify the original result.') {
@@ -281,7 +288,8 @@ function whole(t) {
   f.repair = (...items) => {
     const { id, outcome, evidence, directive } = open;
     f.write(`repair-${f.vars.lap}.json`, {
-      issues: items.map(item => ({ id, outcome, evidence, directive, ...item })),
+      issues: items.map(item => ({ id, outcome, evidence, directive,
+        ...(f.vars.lap !== '1' && {new_evidence:'Failed again on lap ' + f.vars.lap}), ...item })),
     });
   };
   f.startRepair = (item = {}) => {
@@ -418,4 +426,63 @@ test('review explicitly resolves every external rejection and clears old directi
   write('verdict-3.json', verdict(fixed));
   assert.equal(run('route'), 'ACCEPT');
   assert.equal(ledger().issues[0].externalRejections, 1);
+});
+
+test('each caller in the accepted batch must be resolved and a new caller stays required across retries', t => {
+  const {vars, write, run, coverage, dir} = review(t);
+  const refresh = {id:'C1',unit:1,caller:'refresh',expected:'retry enabled'};
+  const more = {...refresh,id:'C2',caller:'loadMore'};
+  const later = {...refresh,id:'C3',unit:3,caller:'next view'};
+  const checked = {id:'C1',disposition:'updated',evidence:'refresh failed, then retry enabled'};
+  coverage([refresh,later]);
+  write('verdict-1.json', verdict());
+  run('route', /Missing caller check for C1/);
+  write('verdict-1.json', {...verdict(),callers:[{...checked,disposition:'assumed'}]});
+  run('route', /caller disposition/);
+  write('verdict-1.json', {...verdict(),additions:[refresh],callers:[checked]});
+  run('route', /Cannot replace criterion/);
+  write('verdict-1.json', {...verdict(open),additions:[more]});
+  const before = {...vars};
+  assert.equal(run('route'),'REWORK');
+  assert.equal(vars.coverage_file,'coverage-1.json');
+  const digest = vars.coverage_digest;
+  Object.assign(vars,before);
+  assert.equal(run('route'),'REWORK');
+  assert.equal(vars.coverage_digest,digest);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir,vars.coverage_file),'utf8')), [refresh,later,more]);
+  vars.lap = '2';
+  write('verdict-2.json', {...verdict(fixed),callers:[checked]});
+  run('route', /Missing caller check for C2/);
+  write('verdict-2.json', {...verdict(fixed),callers:[checked,{...checked,id:'C2',evidence:'load more recovers'}]});
+  assert.equal(run('route'),'ACCEPT');
+  assert.equal(run('next'),'MORE');
+  vars.lap = '3';
+  write('verdict-3.json', verdict());
+  run('route', /Missing caller check for C3/);
+  write(vars.coverage_file,[refresh]);
+  run('route', /Coverage changed/);
+});
+
+test('a rejected finding cannot be reopened by renaming or repeating its evidence', t => {
+  const {vars,write,run} = review(t);
+  write('verdict-1.json', verdict({...open,status:'rejected',evidence:'One start'}));
+  assert.equal(run('route'),'ACCEPT');
+  assert.equal(run('next'),'MORE');
+  vars.lap = '2';
+  const renamed = {...open,id:'new-name'};
+  for (const new_evidence of [undefined,'  ONE  start ']) {
+    write('verdict-2.json',verdict({...renamed,new_evidence}));
+    run('route', /Reopening duplicate-work/);
+  }
+  write('verdict-2.json',verdict({...renamed,new_evidence:'Restart after timeout duplicated work in new trace'}));
+  assert.equal(run('route'),'REWORK');
+});
+
+test('a repair after acceptance must say what changed', t => {
+  const {startRepair,write,run,repair} = whole(t);
+  startRepair();
+  write('verdict-2.json',verdict(fixed));
+  assert.equal(run('route'),'ACCEPT');
+  repair({new_evidence:''});
+  run('rework', /Reopening duplicate-work/);
 });
