@@ -5,17 +5,18 @@ import type { ListStore, Loaded } from './listStore';
 import { problemText } from './problemText';
 import { useStore } from './store';
 
-/** What a row needs from the drop zone (unit 7). Without it a row has no handle action and no button. */
+/** What a row needs from the drop zone. Without it a row has no drag handle and no button. */
 export interface RowActions {
   stage(issueId: string): void;
-  /** Where the run of this issue started in this session can be opened, if one was. */
-  runLink(issueId: string): string | undefined;
   /** The MIME type of the private drag data. */
   dragType: string;
 }
 
+/** Runs started in this session, by issue ID: the cards show a link to each. */
+export type StartedRuns = Readonly<Record<string, { runUrl: string }>>;
+
 /** The rows of the selected view and the state of the read behind them. Ticket text is only ever text. */
-export const TicketList = memo(function TicketList({ list, site, actions }: { list: ListStore; site: Site; actions?: RowActions }) {
+export const TicketList = memo(function TicketList({ list, site, actions, runs }: { list: ListStore; site: Site; actions?: RowActions; runs?: StartedRuns }) {
   const state = useStore(list.store);
 
   if (state.kind === 'loading') {
@@ -35,10 +36,10 @@ export const TicketList = memo(function TicketList({ list, site, actions }: { li
       </div>
     );
   }
-  return <Rows list={list} state={state} site={site} actions={actions} />;
+  return <Rows list={list} state={state} site={site} actions={actions} runs={runs} />;
 });
 
-function Rows({ list, state, site, actions }: { list: ListStore; state: Loaded; site: Site; actions?: RowActions }) {
+function Rows({ list, state, site, actions, runs }: { list: ListStore; state: Loaded; site: Site; actions?: RowActions; runs?: StartedRuns }) {
   const dateLabel = state.query.sort === 'created' ? 'Created' : 'Updated';
   const dateOf = (t: Ticket) => (state.query.sort === 'created' ? t.created : t.updated);
   return (
@@ -60,7 +61,7 @@ function Rows({ list, state, site, actions }: { list: ListStore; state: Loaded; 
       {state.rows.length === 0 && !state.stale && <p data-testid="empty">No tickets match this view.</p>}
       <ul className="rows">
         {state.rows.map((t) => {
-          const run = actions?.runLink(t.id);
+          const run = runs?.[t.id]?.runUrl;
           const date = dateOf(t);
           return (
             <li key={t.id} data-issue-id={t.id}>

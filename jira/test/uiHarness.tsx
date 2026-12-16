@@ -5,7 +5,7 @@ import './dom';
 import { afterEach } from 'node:test';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { IssueId, IssueKey, IssueQuery, Site, Ticket } from '../src/domain';
+import { composeRequest, type IssueId, type IssueKey, type IssueQuery, type Site, type Ticket } from '../src/domain';
 import { DEFAULT_VIEWS, type View, type ViewsFile } from '../src/views';
 import { App } from '../src/ui/App';
 import { createApi } from '../src/ui/api';
@@ -163,6 +163,69 @@ export const rowKeys = (host: ParentNode): string[] => [...host.querySelectorAll
 export const tabNames = (host: ParentNode): string[] => [...host.querySelectorAll('nav[aria-label="Saved views"] button')].map((b) => b.textContent ?? '');
 export const listState = (host: ParentNode): string | null => host.querySelector('[data-state]:not([data-state="stale"])')?.getAttribute('data-state') ?? null;
 
+export const CONTEXTS = [
+  { id: 'ctx-a', name: 'Orbit', cwd: '/work/orbit' },
+  { id: 'ctx-b', name: 'Notes', cwd: '/home/me/notes', personal: true },
+];
+export const WORKFLOWS = [
+  { id: 'wf-a', name: 'Fix an issue' },
+  { id: 'wf-b', name: 'Task' },
+];
+
+/** What a drag carries, as far as the tab reads it. */
+export interface FakeTransfer {
+  data: Record<string, string>;
+  types: string[];
+  dropEffect: string;
+  effectAllowed: string;
+  setData(type: string, value: string): void;
+  getData(type: string): string;
+  setDragImage(): void;
+}
+
+export function transfer(data: Record<string, string> = {}): FakeTransfer {
+  const t: FakeTransfer = {
+    data: { ...data },
+    get types() {
+      return Object.keys(this.data);
+    },
+    dropEffect: 'none',
+    effectAllowed: 'all',
+    setData(type, value) {
+      this.data[type] = value;
+    },
+    getData(type) {
+      return this.data[type] ?? '';
+    },
+    setDragImage() {},
+  };
+  return t;
+}
+
+/** Fires a drag event of `type` on `el` carrying `dt`. Returns the event, to read `defaultPrevented`. */
+export function drag(type: 'dragstart' | 'dragover' | 'drop', el: Element, dt: FakeTransfer): Promise<Event> {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'dataTransfer', { value: dt });
+  return run(() => void el.dispatchEvent(event)).then(() => event);
+}
+
+/** A key on a real element, as a browser acts on it: Enter presses a button on keydown, Space on keyup. */
+export async function press(el: HTMLElement, key: 'Enter' | ' '): Promise<void> {
+  await run(() => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    if (key === 'Enter' && el instanceof HTMLButtonElement) el.click();
+  });
+  await run(() => {
+    el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+    if (key === ' ' && el instanceof HTMLButtonElement) el.click();
+  });
+}
+
+/** The request text the fake server would send to Rails for a launch body. */
+export const requestOf = (body: { issueKey: string; note: string }) => composeRequest(SITE, body.issueKey as IssueKey, body.note);
+
+export const startedAnswer = (n = 1) => ({ kind: 'started', runId: `run-${n}`, runUrl: `${RAILS_WEB}/runs/run-${n}` });
+
 /** A server with the standard routes, in the default state. Tests override single routes. */
 export function standardRoutes(over: Record<string, Handler> = {}): Record<string, Handler> {
   return {
@@ -174,6 +237,9 @@ export function standardRoutes(over: Record<string, Handler> = {}): Record<strin
         { key: 'UMP', name: 'Unified Mobile Platform' },
       ]),
     'POST issues': () => json(200, { items: [ticket(1), ticket(2)] }),
+    'GET contexts': () => json(200, CONTEXTS),
+    'GET workflows': () => json(200, WORKFLOWS),
+    'POST launches': () => json(200, startedAnswer()),
     ...over,
   };
 }

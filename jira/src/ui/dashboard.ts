@@ -6,6 +6,7 @@
 import type { IssueQuery } from '../domain';
 import type { ViewInput, ViewsFile } from '../views';
 import type { Api, Result } from './api';
+import { createDraftStore } from './draftStore';
 import { createListStore } from './listStore';
 import { createProjectsStore } from './projectsStore';
 import { createSessionStore } from './sessionStore';
@@ -13,9 +14,10 @@ import { createSessionStore } from './sessionStore';
 export interface DashboardDeps {
   api: Api;
   now?: () => Date;
+  newLaunchId?: () => string;
 }
 
-export function createDashboard({ api, now }: DashboardDeps) {
+export function createDashboard({ api, now, newLaunchId }: DashboardDeps) {
   let recovering = false;
   /** Reloads the session and then the view. False when one is already running. */
   const recover = (): boolean => {
@@ -34,6 +36,19 @@ export function createDashboard({ api, now }: DashboardDeps) {
   const session = createSessionStore(api, () => void recover());
   const list = createListStore({ api, onAccountChanged: recover, now });
   const projects = createProjectsStore(api);
+  // The draft is its own store: a refresh or a view change never touches it. It stages only IDs of the rows on screen.
+  const draft = createDraftStore({
+    api,
+    newLaunchId,
+    findIssue(id) {
+      const s = list.store.get();
+      return s.kind === 'loaded' ? s.rows.find((t) => t.id === id) : undefined;
+    },
+    site() {
+      const s = session.store.get();
+      return s.kind === 'ready' ? s.site : undefined;
+    },
+  });
 
   const viewById = (id: string) => {
     const s = session.store.get();
@@ -63,6 +78,7 @@ export function createDashboard({ api, now }: DashboardDeps) {
     session,
     list,
     projects,
+    draft,
     /** On entry: the session, then the selected view. */
     async enter(): Promise<void> {
       if (await session.load()) await syncList();

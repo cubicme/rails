@@ -30,3 +30,6 @@ export function createStore<T>(initial: T): Store<T> {
 }
 
 export const useStore = <T,>(store: Store<T>): T => useSyncExternalStore(store.subscribe, store.get, store.get);
+
+/** Reads one part of a store. The component renders again only when that part is a different value. */
+export const useSelected = <T, S>(store: Store<T>, select: (state: T) => S): S => useSyncExternalStore(store.subscribe, () => select(store.get()), () => select(store.get()));

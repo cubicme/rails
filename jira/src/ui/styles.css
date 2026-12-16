@@ -52,3 +52,9 @@ fieldset { border: 1px solid var(--edge); border-radius: 8px; margin: 0 0 12px; 
 aside.box { position: sticky; top: 16px; }
 @media (max-width: 850px) { .grid { grid-template-columns: 1fr; } aside.box { position: static; } }
 @media (max-width: 510px) { .two { grid-template-columns: 1fr; } .rows li { gap: 8px; } }
+
+.target { padding: 18px 14px; border-radius: 9px; text-align: center; border: 2px dashed #9eb8e3; background: #f5f9ff; margin: 14px 0; color: var(--blue); overflow-wrap: anywhere; }
+.target strong { color: #17283e; }
+.ask { border: 1px solid #e5881e; border-radius: 9px; padding: 10px 12px; margin: 10px 0; background: #fff8ee; }
+pre { margin: 6px 0 12px; background: #f4f6f9; font: 12px/1.6 ui-monospace, monospace; border-radius: 7px; overflow-wrap: anywhere; white-space: pre-wrap; padding: 12px; max-height: 180px; overflow: auto; }
+textarea { resize: vertical; min-height: 82px; }
