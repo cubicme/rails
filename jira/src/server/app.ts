@@ -10,15 +10,18 @@
 
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Failure, type FailureCode, type IssuePage, type JiraReader, type RailsList } from '../domain';
+import { composeRequest, Failure, parseIssueKey, RAILS_ID, type FailureCode, type IssuePage, type JiraReader, type Outcome, type RailsList, type StartInput } from '../domain';
 import { parseIssueQuery } from '../views';
 import type { Config } from './config';
 import { isRecord, parseJson } from './json';
+import { createLaunches } from './launches';
 import { TAG, ViewError, type ViewStore } from './viewStore';
 
-/** The Rails reads the dashboard needs. Unit 4 adds the start call beside them. */
+/** What the dashboard asks of Rails: two lists, and starting one run. */
 export interface RailsReads {
   list(name: RailsList, signal?: AbortSignal): Promise<unknown[]>;
+  /** Never rejects and takes no signal: a closed browser request must not abort a start Rails may have stored. */
+  start(input: StartInput): Promise<Outcome>;
 }
 
 export interface LogEntry {
@@ -49,6 +52,8 @@ const ACCOUNT_TTL_MS = 5 * 60_000;
 const MAX_TOKENS = 256;
 const MAX_BODY_BYTES = 256 * 1024;
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
+const LAUNCH_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const MAX_NOTE_CHARS = 20_000;
 
 const STATUS: Record<FailureCode, number> = {
   malformed: 502,
@@ -94,6 +99,7 @@ export function createApp(parts: AppParts): App {
   const { config, reader, views, rails, log } = parts;
   const now = parts.now ?? Date.now;
 
+  const launches = createLaunches((input) => rails.start(input));
   const hosts = allowedHosts(config);
   const origins = allowedOrigins(config);
 
@@ -224,6 +230,23 @@ export function createApp(parts: AppParts): App {
         trimmed('workflows', await rails.list('workflows', signal), (row) =>
           typeof row.id === 'string' && typeof row.name === 'string' ? { id: row.id, name: row.name } : undefined,
         ),
+    },
+    {
+      method: 'POST',
+      path: 'launches',
+      // The one write that leaves the dashboard. It takes no abort signal: the launch runs to its own
+      // outcome (its deadline) even when the tab that asked has gone, and the table keeps that outcome.
+      handler: async ({ body }) => {
+        const f = exactly(body, ['launchId', 'issueKey', 'contextId', 'workflowId', 'note']);
+        const key = parseIssueKey(f.issueKey);
+        const { launchId, contextId, workflowId, note } = f;
+        const is = (v: unknown, re: RegExp): v is string => typeof v === 'string' && re.test(v);
+        if (!key || !is(launchId, LAUNCH_ID) || !is(contextId, RAILS_ID) || !is(workflowId, RAILS_ID)) throw new Refusal(400, 'invalid');
+        if (typeof note !== 'string' || note.length > MAX_NOTE_CHARS) throw new Refusal(400, 'invalid');
+        const outcome = await launches.run(launchId, { contextId, workflowId, request: composeRequest(config.site, key, note) });
+        if (outcome === 'conflict') throw new Refusal(409, 'launch_conflict');
+        return outcome;
+      },
     },
   ];
 

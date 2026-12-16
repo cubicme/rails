@@ -2,7 +2,7 @@
 // process, because two store objects on one folder lose overlapping writes.
 
 import { parseConfig, ConfigError } from './config';
-import { getRailsList } from './rails';
+import { getRailsList, startRun } from './rails';
 import { createTwgReader } from './twg';
 import { createViewStore } from './viewStore';
 import { startDashboard } from './start';
@@ -15,7 +15,7 @@ try {
     config,
     reader: createTwgReader(config),
     views: createViewStore(config.dataDir),
-    rails: { list: (name, signal) => getRailsList(config.railsApiUrl, name, { signal }) },
+    rails: { list: (name, signal) => getRailsList(config.railsApiUrl, name, { signal }), start: (input) => startRun(config, input) },
     // One JSON line per request. The entry has fixed fields only (app.ts).
     log: (entry) => console.log(JSON.stringify(entry)),
     ui: (req, res) => ui.middleware(req, res, () => res.writeHead(404).end()),

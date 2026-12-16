@@ -11,13 +11,13 @@ import type { AccountTag } from '../src/domain';
 import type { LogEntry, RailsReads } from '../src/server/app';
 import { parseConfig } from '../src/server/config';
 import { parseJson } from '../src/server/json';
-import { getRailsList } from '../src/server/rails';
+import { getRailsList, startRun } from '../src/server/rails';
 import { startDashboard } from '../src/server/start';
 import { accountTag } from '../src/server/twg';
 import { createViewStore, type ViewStore } from '../src/server/viewStore';
 import { createFakeReader, type FakeReader } from './fakeReader';
 import { SITE } from './fakeTwg';
-import { railsPeer } from './railsPeer';
+import { railsPeer, type RailsPeer } from './railsPeer';
 
 export interface Answer {
   status: number;
@@ -31,6 +31,8 @@ export interface Harness {
   port: number;
   fake: FakeReader;
   logs: LogEntry[];
+  /** The Rails peer the default lists and starts go to; undefined when the test gave its own `rails`. */
+  peer: RailsPeer | undefined;
   /** The folder the real view store writes to. */
   dataDir: string;
   /** Every answer this harness received, for checks that span a whole test. */
@@ -57,6 +59,10 @@ export interface Request {
 export interface HarnessOptions {
   views?: ViewStore;
   rails?: RailsReads;
+  /** The peer's answer to `POST /api/runs`. */
+  runs?: Parameters<typeof railsPeer>[1]['runs'];
+  /** The deadline of a start, in milliseconds. */
+  startDeadlineMs?: number;
   dataDir?: string;
   now?: () => number;
   ui?: (req: http.IncomingMessage, res: http.ServerResponse) => void;
@@ -77,7 +83,7 @@ export async function startApp(t: TestContext, options: HarnessOptions = {}): Pr
   if (!options.dataDir) t.after(() => rm(dataDir, { recursive: true, force: true }));
   const fake = createFakeReader();
   const logs: LogEntry[] = [];
-  const peer = options.rails ? undefined : await railsPeer(t, { contexts: RAILS_CONTEXTS, workflows: RAILS_WORKFLOWS });
+  const peer = options.rails ? undefined : await railsPeer(t, { contexts: RAILS_CONTEXTS, workflows: RAILS_WORKFLOWS, runs: options.runs });
   const config = parseConfig({
     HOME: '/home/fictional',
     JIRA_PORT: '3101',
@@ -88,7 +94,10 @@ export async function startApp(t: TestContext, options: HarnessOptions = {}): Pr
     config: { ...config, port: 0 },
     reader: fake,
     views: options.views ?? createViewStore(dataDir),
-    rails: options.rails ?? { list: (name, signal) => getRailsList(config.railsApiUrl, name, { signal }) },
+    rails: options.rails ?? {
+      list: (name, signal) => getRailsList(config.railsApiUrl, name, { signal }),
+      start: (input) => startRun(config, input, { deadlineMs: options.startDeadlineMs }),
+    },
     log: (entry) => logs.push(entry),
     now: options.now,
     ui: options.ui,
@@ -125,6 +134,7 @@ export async function startApp(t: TestContext, options: HarnessOptions = {}): Pr
   return {
     port: dashboard.port,
     fake,
+    peer,
     logs,
     dataDir,
     answers,

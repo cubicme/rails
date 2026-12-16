@@ -42,6 +42,22 @@ JSON in and out. A failure is `{ "error": code }` (and `retryAfterSeconds` when 
 | `POST issues` | `{ query }` | `{ items, next? }` |
 | `POST issues/more` | `{ next }` | `{ items, next? }` |
 | `GET contexts`, `GET workflows` | | `[{ id, name, cwd, personal? }]`, `[{ id, name }]` |
+| `POST launches` | `{ launchId, issueKey, contextId, workflowId, note }` | an outcome, below |
+
+`POST launches` is the one call that changes anything outside the dashboard. The server builds the request text
+(the ticket's URL, then a blank line and the trimmed note when it is not empty) and posts exactly
+`{ contextId, workflowId, request }` to Rails `POST /api/runs`, once, on a new connection, with a 30 s deadline.
+`launchId` is 8 to 64 of `A-Za-z0-9_-`, `issueKey` a Jira key, `note` text of at most 20 000 characters (use `""` for none).
+The server remembers the last 100 launches: the same `launchId` gets the same outcome and no second request, and
+the same `launchId` with another ticket, note or choice is a 409 `launch_conflict`. A closed browser request does not
+stop a launch. Nothing retries.
+
+| `kind` | Meaning | Other fields |
+| --- | --- | --- |
+| `started` | Rails answered 201 with a run ID | `runId`, `runUrl` (`${railsWebUrl}/runs/{id}`) |
+| `rejected` | Rails answered 4xx, which it raises before storing a run | `status`, `message`, `problems` |
+| `offline` | the connection was never made: nothing was sent | |
+| `unconfirmed` | the request may have arrived and no usable answer came back: a run may exist | `message?` |
 
 `query` is `{ scope, relationship, sort, hideFinished }`. There is no query-text field; a body with one is a 400.
 `next` is an opaque token. It stays valid until 256 newer ones exist, the server restarts, or the login changes (then 410 `list_expired`).
@@ -54,7 +70,7 @@ A write carries `account` from the last `session`; another login answers 409 `ac
 | 403 | `forbidden`, `forbidden_host`, `forbidden_origin` |
 | 404 | `scope_unavailable`, `board_unavailable`, `view_not_found`, `not_found` |
 | 405, 413, 415 | `method_not_allowed`, `too_large`, `unsupported_media_type` |
-| 409 | `account_changed`, `last_view`, `too_many` |
+| 409 | `account_changed`, `last_view`, `too_many`, `launch_conflict` |
 | 410 | `list_expired` |
 | 429 | `throttled` |
 | 500 | `storage_failed`, `internal` |

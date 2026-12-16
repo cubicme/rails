@@ -161,7 +161,7 @@ test('U03.2 the Rails lists are trimmed, and a failed list names its own failure
   assert.ok(!contexts.text.includes('PRIVATE') && !workflows.text.includes('PRIVATE'));
 
   const closed = await closedPort();
-  const down = await startApp(t, { rails: { list: (name, signal) => getRailsList(`${closed}/api`, name, { signal }) } });
+  const down = await startApp(t, { rails: { list: (name, signal) => getRailsList(`${closed}/api`, name, { signal }), start: async () => ({ kind: 'offline' }) } });
   for (const list of ['contexts', 'workflows']) {
     const answer = await down.get(list);
     assert.deepEqual([answer.status, answer.json], [503, { error: 'offline' }], list);
@@ -169,7 +169,7 @@ test('U03.2 the Rails lists are trimmed, and a failed list names its own failure
 });
 
 test('U03.2 a Rails list that is not a list of rows with the needed fields is malformed, never a short list', async (t) => {
-  const bad = (rows: unknown[]) => ({ list: async () => rows });
+  const bad = (rows: unknown[]) => ({ list: async () => rows, start: async () => ({ kind: 'offline' as const }) });
   for (const rows of [[{ id: 'c1' }], [{ id: 1, name: 'x', cwd: '/x' }], [null], ['text'], [{ id: 'c1', name: 'x' }]]) {
     const h = await startApp(t, { rails: bad(rows) });
     const answer = await h.get('contexts');

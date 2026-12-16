@@ -118,6 +118,8 @@ export class Failure extends Error {
 
 const KEY = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
 const PROJECT_KEY = /^[A-Z][A-Z0-9_]{0,49}$/;
+/** Rails' context, workflow and run IDs, and the IDs of a launch. */
+export const RAILS_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ISSUE_ID = /^[1-9][0-9]{0,18}$/;
 const CURSOR = /^[A-Za-z0-9+/=_-]{1,4096}$/;
 
@@ -138,3 +140,29 @@ export const parseCursor = (v: unknown): Cursor | undefined =>
 
 /** The canonical browse URL, the only Jira address the dashboard hands on. */
 export const browseUrl = (site: Site, key: IssueKey): string => `https://${site}/browse/${key}`;
+
+/** The request text of a run: the ticket's URL, then a blank line and the note when the trimmed note is not empty. */
+export function composeRequest(site: Site, key: IssueKey, note: string): string {
+  const trimmed = note.trim();
+  return trimmed === '' ? browseUrl(site, key) : `${browseUrl(site, key)}\n\n${trimmed}`;
+}
+
+/** What `POST /api/runs` is sent. Nothing else is: a run starts with the workflow's own defaults. */
+export interface StartInput {
+  contextId: string;
+  workflowId: string;
+  request: string;
+}
+
+/**
+ * What a start came to, from what the dashboard could observe.
+ *  - `started`: Rails answered 201 with a run ID.
+ *  - `rejected`: Rails answered 4xx, which it raises before it stores a run. Nothing was started.
+ *  - `offline`: the connection was never made. Nothing was sent.
+ *  - `unconfirmed`: the request may have reached Rails and no usable answer came back. A run may exist.
+ */
+export type Outcome =
+  | { kind: 'started'; runId: string; runUrl: string }
+  | { kind: 'rejected'; status: number; message: string; problems: string[] }
+  | { kind: 'offline' }
+  | { kind: 'unconfirmed'; message?: string };
