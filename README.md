@@ -163,6 +163,32 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   The source run is not changed, even when it is still running or waiting.
 - `maxStepsPerRun` in config.json stops runaway loops.
 
+### Processes that a step starts
+
+A step says that it is done by ending. Before that, it must do one of these for every process it started:
+
+- wait for it,
+- end it, or
+- hand it over.
+
+Agent steps are told this in `How to finish`. Scripts must do it themselves.
+
+Work that a step leaves behind without handing it over keeps the step open, also when its command has
+already ended. Rails keeps the real exit code and time, names the process, and counts them once it has
+ended. A stop ends what is still in the step's own process group. It spares what left that group, because
+other work may use it, such as a tmux server.
+
+To hand a process over, start it in a process group of its own, without file descriptor 3, `WF_ATTEMPT`
+and `WF_STEP_DIR`:
+
+```bash
+env -u WF_ATTEMPT -u WF_STEP_DIR /bin/bash -c 'set -m; my-service < /dev/null > service.log 2>&1 &' 3>&-
+```
+
+From then on it is not work of the step. Rails does not wait for it, stop it or report it, and a step that
+runs again can meet it. A process that closes the descriptor and hides its identity in some other way
+breaks this rule. Rails does not promise to find it.
+
 ### Parallel steps: split and join
 
 A run may have several steps in flight. Two step kinds express it. They have no model, dispatch,
@@ -802,6 +828,7 @@ server/requests.ts     the request rules of a run that asks (raise, answer, decl
 server/calls.ts        the call rules of a step that uses a tool (make, answer, child outcome, release, caller action)
 server/continuation.ts how an answered or called-back step runs again: pinned runner, resumed or fresh
 server/retries.ts      the capacity retry policy
+server/workload/       one attempt's claim, lock, result and stop: the files shared with bin/attempt-supervisor.mjs
 server/hooks.ts        onRequest, run detached
 server/api.ts          Express routes
 web/                   React + React Flow UI; reads the broker through the Vite proxy /broker

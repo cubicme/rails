@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import type { Answer, Artifact, CallResult, Edge, EdgeRule, OpenCallView, Prompt, Protocol, Report, Request, RunContext, Step, ToolView, Workflow } from '../shared/types';
-import { createFsm, messageBody } from './fsm';
+import { createFsm, HAND_OVER, messageBody } from './fsm';
 import type { PromptInput } from './interfaces';
 
 const fsm = createFsm();
@@ -336,6 +336,15 @@ describe('renderPrompt', () => {
     assert.ok(!/OUTCOME \((required|optional)\)/.test(finish));
   });
 
+  test('protocol: a step is told what it owes for the processes it starts, whether or not it may ask', () => {
+    for (const p of [protocol(['approved']), { ...protocol([]), ask: false as const }]) {
+      const finish = section(full(p), 'How to finish');
+      assert.match(finish, /Before you finish, wait for it or stop it/);
+      assert.match(finish, /hand it over: .*process group of its own, without file descriptor 3, WF_ATTEMPT and WF_STEP_DIR/);
+      assert.ok(finish.includes(HAND_OVER));
+    }
+  });
+
   test('protocol: placement, VARS, the cwd key and the artifacts directory are explained', () => {
     const finish = section(full(), 'How to finish');
     assert.match(finish, /very end of the message, each on its own line/);
@@ -616,7 +625,7 @@ describe('parseReport', () => {
       outcome: 'done',
       vars: { a: '1' },
     });
-    assert.deepEqual(fsm.parseReport('ASK: Does it work?', { ...protocol([]), ask: false }), { vars: {} });
+    assert.deepEqual(fsm.parseReport('ASK: Does it work?', { ...protocol([]), ask: false as const }), { vars: {} });
   });
 
   test('long decoration-only lines parse quickly', () => {
@@ -865,7 +874,7 @@ describe('tools and calls', () => {
   });
 
   test('a step that may not ask still calls and answers; its ASK line never wins', () => {
-    const p: Protocol = { ...protocol([]), ask: false };
+    const p: Protocol = { ...protocol([]), ask: false as const };
     assert.equal(parse('CALL: {"tool": "echo"}', p).call?.ok, true);
     assert.equal(parse('ANSWER: {"call": "c1", "request": "q9", "text": "go"}', p).answer?.ok, true);
     const r = parse('CALL: {"tool": "echo"}\nASK: Ready?', p);

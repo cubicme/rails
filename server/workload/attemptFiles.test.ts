@@ -13,6 +13,7 @@ import { after, test as nodeTest } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Observation } from '../../shared/attempt';
+import { HAND_OVER } from '../fsm';
 import { attemptDir, createAttemptFiles, type AttemptRef, type ProcessLookups } from './attemptFiles';
 import * as macProcesses from './processes.mjs';
 
@@ -1598,6 +1599,27 @@ test('an outcome that is cut short is written again, and stays open only when th
     const [sending] = wholeSent(a).filter((r) => r.pid === worker);
     addSent(a, { ...sending, state: 'accepted', at: new Date().toISOString() });
     assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 137, signal: 'SIGKILL', stopped: true }, 'a late outcome settles it');
+  }
+});
+
+// What a step owes: wait for what it starts, end it, or hand it over.
+test('a service that a step hands over is no longer its work: the step is over at once and no stop touches it', async () => {
+  // As the prompt says it, in the shells that a script and an agent's tools use.
+  for (const shell of ['/bin/bash', '/bin/zsh']) {
+    const a = await attempt(`cd "$D"; ${shell} hand-over.sh; until [ -s "$D/worker" ]; do sleep .02; done; exit 0`);
+    writeFileSync(a.at('hand-over.sh'), `${HAND_OVER.replace('<command>', `"${process.execPath}" service.cjs`)}\n`);
+    writeFileSync(a.at('service.cjs'), `require('fs').writeFileSync('worker', String(process.pid)); setTimeout(() => {}, 60_000)`);
+    const p = a.launch();
+    const service = await workerOf(a);
+    groups.add(service);
+    assert.equal(await p.done, 0, shell);
+    assert.equal(alive(service), true);
+    const over = { kind: 'completed', code: 0, stopped: false };
+    assert.deepEqual(facts(await files.observe(a)), over, shell);
+    await files.requestStop(a);
+    assert.deepEqual(facts(await files.forceStop(a)), over, shell);
+    assert.equal(alive(service), true);
+    kill(service);
   }
 });
 

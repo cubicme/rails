@@ -303,12 +303,22 @@ const ASK_MESSAGE_SHAPE: readonly string[] = [
   '  - One line on what already works, one on what is unverified. Nothing unrelated to the question: no recap, no closer.',
 ];
 
+/**
+ * How a step hands a process over, so that it is no longer work of the step (see server/workload/attemptProtocol.mjs).
+ * Through bash, because an agent's shell can be zsh, which refuses `set -m` in a script.
+ */
+export const HAND_OVER = "env -u WF_ATTEMPT -u WF_STEP_DIR /bin/bash -c 'set -m; <command> < /dev/null > service.log 2>&1 &' 3>&-";
+
 function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string {
   const { outcomes, outcomeRequired, artifactsDir } = s.protocol;
   const files = [
     `Artifacts directory: ${artifactsDir}`,
     'Save any file that later steps should have (a plan, notes, a report) in this directory: every file in it is passed on to the steps after you. Your final message is saved there automatically.',
   ].join('\n');
+  const processes =
+    'You are responsible for every process you start. Before you finish, wait for it or stop it: Rails keeps the step open while one still runs. ' +
+    'Only if a service has to keep running after this step, hand it over: start it in a process group of its own, without file descriptor 3, WF_ATTEMPT and WF_STEP_DIR, ' +
+    `and say in your final message how to stop it. For example: \`${HAND_OVER}\``;
 
   const intro =
     'When you are done, end your final message with the reporting lines below. ' +
@@ -348,7 +358,7 @@ function renderProtocol(s: Extract<PromptSection, { kind: 'protocol' }>): string
     );
   }
 
-  return `# How to finish\n\n${files}\n\n${intro}\n\n${lines.join('\n')}`;
+  return `# How to finish\n\n${files}\n\n${processes}\n\n${intro}\n\n${lines.join('\n')}`;
 }
 
 function renderPrompt(prompt: Prompt): string {
