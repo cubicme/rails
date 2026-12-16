@@ -10,7 +10,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { composeRequest, Failure, parseIssueKey, RAILS_ID, type FailureCode, type IssuePage, type JiraReader, type Outcome, type RailsList, type StartInput } from '../domain';
+import { composeRequest, Failure, MAX_NOTE_CHARS, parseIssueKey, RAILS_ID, type FailureCode, type IssuePage, type JiraReader, type Outcome, type RailsList, type StartInput } from '../domain';
 import { parseIssueQuery } from '../views';
 import type { Config } from './config';
 import { isRecord, parseJson } from './json';
@@ -53,7 +53,6 @@ const MAX_TOKENS = 256;
 const MAX_BODY_BYTES = 256 * 1024;
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 const LAUNCH_ID = /^[A-Za-z0-9_-]{8,64}$/;
-const MAX_NOTE_CHARS = 20_000;
 
 const STATUS: Record<FailureCode, number> = {
   malformed: 502,

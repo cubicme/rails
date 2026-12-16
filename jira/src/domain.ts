@@ -120,6 +120,8 @@ const KEY = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
 const PROJECT_KEY = /^[A-Z][A-Z0-9_]{0,49}$/;
 /** Rails' context, workflow and run IDs, and the IDs of a launch. */
 export const RAILS_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** The longest note a launch may carry, in characters. The tab limits its field to this and the server refuses more. */
+export const MAX_NOTE_CHARS = 20_000;
 const ISSUE_ID = /^[1-9][0-9]{0,18}$/;
 const CURSOR = /^[A-Za-z0-9+/=_-]{1,4096}$/;
 
