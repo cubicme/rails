@@ -31,6 +31,7 @@ export interface ListDeps {
   /**
    * The login changed under a running read: the caller reloads the session and then the view, and returns
    * true. It returns false when it is already doing that, and the list then shows the failure itself.
+   * When the caller's reload fails it calls `recoveryFailed()` on this store, so the list never waits for it for good.
    */
   onAccountChanged: () => boolean;
   now?: () => Date;
@@ -47,6 +48,8 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
   let generation = 0;
   /** The query of the current view, set by `load` and used by `refresh`. */
   let current: IssueQuery | undefined;
+  /** The generation whose read answered account_changed and is waiting for the caller's session reload. */
+  let parkedAt: number | undefined;
 
   const loaded = (): Loaded | undefined => {
     const s = store.get();
@@ -54,9 +57,16 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
   };
   const stamp = () => now().toISOString();
 
-  function fresh(query: IssueQuery, result: Result<Page>): void {
+  /** The login changed under a read: the caller reloads the session, and the list waits (as `loading` or `refreshing`) for it. */
+  function parked(g: number): boolean {
+    if (!onAccountChanged()) return false;
+    parkedAt = g;
+    return true;
+  }
+
+  function fresh(query: IssueQuery, result: Result<Page>, g: number): void {
     if (!result.ok) {
-      if (result.problem.code === 'account_changed' && onAccountChanged()) return;
+      if (result.problem.code === 'account_changed' && parked(g)) return;
       return store.set({ kind: 'failed', problem: result.problem });
     }
     store.set({ kind: 'loaded', query, rows: appended([], result.value.items), next: result.value.next, loadedAt: stamp(), refreshing: false, more: 'idle' });
@@ -66,26 +76,54 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
   async function load(query: IssueQuery): Promise<void> {
     const g = ++generation;
     current = query;
+    parkedAt = undefined;
     store.set({ kind: 'loading' });
     const result = await api.issues(query);
-    if (g === generation) fresh(query, result);
+    if (g === generation) fresh(query, result, g);
   }
 
   /** The same query again. Keeps the rows while it runs and, if it fails, says the rows are stale. */
   async function refresh(): Promise<void> {
     if (!current) return;
     const s = loaded();
-    if (!s) return load(current);
+    if (!s) return retry(current);
     if (s.refreshing) return;
     const g = ++generation;
     store.set({ ...s, refreshing: true, more: 'idle' });
+    // A list that failed on a changed login is read again only after the session was reloaded: the
+    // views on screen belong to the old login.
+    if (s.stale?.code === 'account_changed' && parked(g)) return;
     const result = await api.issues(s.query);
     if (g !== generation) return;
     const latest = loaded();
     if (!latest) return;
-    if (result.ok) return fresh(s.query, result);
-    if (result.problem.code === 'account_changed' && onAccountChanged()) return;
+    if (result.ok) return fresh(s.query, result, g);
+    if (result.problem.code === 'account_changed' && parked(g)) return;
     store.set({ ...latest, refreshing: false, stale: result.problem });
+  }
+
+  /** Try again on a list that has no rows: after a changed login the session comes first. */
+  async function retry(query: IssueQuery): Promise<void> {
+    const s = store.get();
+    if (s.kind === 'failed' && s.problem.code === 'account_changed') {
+      const g = ++generation;
+      store.set({ kind: 'loading' });
+      if (parked(g)) return;
+    }
+    return load(query);
+  }
+
+  /**
+   * The caller's session reload after a changed login did not work. The read it waits for is shown as a
+   * failure: `failed` with Try again for a first load, the rows kept and marked stale for a refresh.
+   */
+  function recoveryFailed(): void {
+    if (parkedAt === undefined || parkedAt !== generation) return;
+    parkedAt = undefined;
+    const problem: Problem = { code: 'account_changed', status: 409 };
+    const s = store.get();
+    if (s.kind === 'loading') store.set({ kind: 'failed', problem });
+    else if (s.kind === 'loaded' && s.refreshing) store.set({ ...s, refreshing: false, stale: problem });
   }
 
   async function loadMore(): Promise<void> {
@@ -109,7 +147,7 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
     }
   }
 
-  return { store, load, refresh, loadMore, query: () => current };
+  return { store, load, refresh, loadMore, recoveryFailed, query: () => current };
 }
 
 export type ListStore = ReturnType<typeof createListStore>;

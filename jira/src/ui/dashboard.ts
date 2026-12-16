@@ -26,6 +26,7 @@ export function createDashboard({ api, now, newLaunchId }: DashboardDeps) {
     void (async () => {
       try {
         if (await session.load()) await syncList(true);
+        else list.recoveryFailed();
       } finally {
         recovering = false;
       }

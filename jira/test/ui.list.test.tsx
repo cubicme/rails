@@ -411,3 +411,81 @@ test('U06.12 a view write refused with 409 account_changed keeps the editor valu
   assert.equal(server.to('GET session').length, 2);
   assert.match(text(tab.host, '[data-testid="notice"]'), /login changed/);
 });
+
+// Unit 9, amended in lap 7: a changed login followed by a session reload that fails must end in a failure
+// the user can see and act on, never in a list that stays loading or refreshing for good.
+
+test('U09.9a a refresh answering account_changed, then a failed session reload: Refresh is enabled again and the stale text is shown', async () => {
+  let refreshing = false;
+  let sessions = 0;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (++sessions === 1 ? json(200, sessionBody()) : json(503, { error: 'offline' })),
+      'POST issues': () => (refreshing ? json(409, { error: 'account_changed' }) : json(200, { items: [ticket(1), ticket(2)] })),
+    }),
+  );
+  const tab = await mountTab(server);
+  refreshing = true;
+  await click(button(tab.host, 'Refresh'));
+  assert.equal(server.to('GET session').length, 2, 'the session was read again');
+  assert.deepEqual(rowKeys(tab.host), ['UMP-1', 'UMP-2'], 'the rows stay');
+  assert.equal(button(tab.host, 'Refresh').disabled, false, 'Refresh is not stuck as "Refreshing…"');
+  assert.match(text(tab.host, '[data-state="stale"]'), /out of date.*login changed/);
+  assert.equal(tab.host.querySelector('[data-testid="empty"]'), null);
+});
+
+test('U09.9b a first load answering account_changed, then a failed session reload: the failure text and Try again, never the empty text', async () => {
+  let sessions = 0;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (++sessions === 1 ? json(200, sessionBody()) : json(503, { error: 'offline' })),
+      'POST issues': () => json(409, { error: 'account_changed' }),
+    }),
+  );
+  const tab = await mountTab(server);
+  assert.equal(server.to('GET session').length, 2);
+  assert.equal(listState(tab.host), 'failed-account_changed');
+  assert.match(text(tab.host, '[role="alert"] p'), /login changed/);
+  assert.ok(maybeButton(tab.host, 'Try again'), 'Try again is offered');
+  assert.equal(tab.host.querySelector('[data-testid="empty"]'), null);
+  assert.doesNotMatch(tab.host.textContent ?? '', /No tickets match|Loading tickets/);
+});
+
+test('U09.9c control: when the session reload succeeds the list loads once more', async () => {
+  let issues = 0;
+  const server = fakeServer(
+    standardRoutes({ 'POST issues': () => (++issues === 1 ? json(409, { error: 'account_changed' }) : json(200, { items: [ticket(7)] })) }),
+  );
+  const tab = await mountTab(server);
+  assert.equal(server.to('GET session').length, 2);
+  assert.equal(server.to('POST issues').length, 2);
+  assert.deepEqual(rowKeys(tab.host), ['UMP-7']);
+});
+
+test('U09.9d Try again after a failed recovery reloads the session before it reads the list', async () => {
+  let sessions = 0;
+  let issues = 0;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (sessions++ === 1 ? json(503, { error: 'offline' }) : json(200, sessionBody())),
+      'POST issues': () => (++issues === 1 ? json(409, { error: 'account_changed' }) : json(200, { items: [ticket(8)] })),
+    }),
+  );
+  const tab = await mountTab(server);
+  assert.equal(listState(tab.host), 'failed-account_changed');
+  await click(button(tab.host, 'Try again'));
+  assert.equal(server.to('GET session').length, 3, 'the session was read before the list');
+  assert.deepEqual(rowKeys(tab.host), ['UMP-8']);
+});
+
+test('U09.10 an empty list whose refresh fails shows the stale text, not "No tickets match this view."', async () => {
+  let fail = false;
+  const server = fakeServer(standardRoutes({ 'POST issues': () => (fail ? json(503, { error: 'offline' }) : json(200, { items: [] })) }));
+  const tab = await mountTab(server);
+  assert.equal(listState(tab.host), 'empty');
+  fail = true;
+  await click(button(tab.host, 'Refresh'));
+  assert.match(text(tab.host, '[data-state="stale"]'), /out of date.*Jira cannot be reached/);
+  assert.equal(tab.host.querySelector('[data-testid="empty"]'), null);
+  assert.doesNotMatch(tab.host.textContent ?? '', /No tickets match/);
+});

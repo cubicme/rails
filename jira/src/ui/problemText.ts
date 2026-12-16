@@ -15,7 +15,7 @@ const TEXT: Record<string, string> = {
   list_expired: 'This list has expired, for example after a restart of the dashboard. Press Refresh to load it again.',
   scope_unavailable: 'A project in this view is not available to your Jira account. Edit the view and choose another project.',
   board_unavailable: 'The board of this view cannot be read yet, so no list is shown. Project-wide unassigned tickets are a separate view; this view stays saved.',
-  account_changed: 'Your Jira login changed while this was running. The views were reloaded; try again.',
+  account_changed: 'Your Jira login changed while this was running. Press Refresh or Try again to reload your views.',
   view_not_found: 'That view no longer exists. The views were reloaded.',
   last_view: 'The last view cannot be removed.',
   too_many: 'There are too many saved views. Remove one first.',
