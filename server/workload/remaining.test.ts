@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { tick } from './attemptProtocol.mjs';
 import { isUnchanged, listProcesses, type Process } from './processes.mjs';
 import { judge, signalTarget } from './remaining.mjs';
 
@@ -26,16 +28,23 @@ test('a process is unchanged only with the same start and in the same group', as
   assert.equal(await isUnchanged({ ...self, pid: 99_999_999 }).catch(() => 'refused'), 'refused', 'a PID that ps does not take is no answer');
 });
 
-test('a target is signalled only after it was asked again', async () => {
+test('a target is signalled only after it was asked again, and the moment of the send is taken in between', async () => {
   const sent: string[] = [];
-  const send = (isUnchanged: () => Promise<boolean>, accepts = true) =>
-    signalTarget(proc, ['SIGTERM', 'SIGHUP'], { isUnchanged, signal: (pid, name) => { sent.push(`${pid} ${name}`); return accepts; } });
-  assert.deepEqual(await send(async () => false), { accepted: false });
+  let checked = 0, answered = 0;
+  const send = (isUnchanged: () => Promise<boolean>, accepts = (_name: string) => true) =>
+    signalTarget(proc, ['SIGTERM', 'SIGHUP'], {
+      isUnchanged: async () => { const same = await isUnchanged(); await sleep(5); checked = tick(); return same; },
+      signal: async (pid, name) => { sent.push(`${pid} ${name}`); answered ||= tick(); await sleep(5); return accepts(name); },
+    });
+  assert.deepEqual(await send(async () => false), {});
   const failed = await send(async () => { throw new Error('ps failed'); });
-  assert.equal(failed.accepted, false);
+  assert.equal(failed.sent, undefined);
   assert.match(failed.why ?? '', /process 10 is not stopped.*ps failed/);
   assert.deepEqual(sent, []);
-  assert.deepEqual(await send(async () => true), { accepted: true });
+  const both = await send(async () => true);
+  assert.ok(both.sent !== undefined && both.sent >= checked && both.sent <= answered, 'the first of the two, at its call');
   assert.deepEqual(sent, ['10 SIGTERM', '10 SIGHUP']);
-  assert.deepEqual(await send(async () => true, false), { accepted: false });
+  const second = await send(async () => true, (name) => name === 'SIGHUP');
+  assert.ok(second.sent !== undefined && second.sent - checked >= 5000, 'the one that was accepted, not the refused one before it');
+  assert.deepEqual(await send(async () => true, () => false), {});
 });

@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  anchorTreeLock, claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, writeInto, writeWhole,
+  anchorTreeLock, claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, tick, writeInto, writeWhole,
 } from '../server/workload/attemptProtocol.mjs';
 import { bootSession, idOf, isUnchanged, listProcesses, lockHoldersOf, MARK, markOf, signal } from '../server/workload/processes.mjs';
 import { lookForWork, signalTarget } from '../server/workload/remaining.mjs';
@@ -151,7 +151,7 @@ async function runCommand() {
       child = undefined;
       ended = {
         attempt, kind: 'exited', code: code ?? 128 + os.constants.signals[/** @type {NodeJS.Signals} */ (name)], ...(name ? { signal: name } : {}),
-        stopped, at: now(),
+        stopped, at: now(), tick: tick(),
       };
       resolve(ended);
     });
@@ -165,7 +165,7 @@ function isStillOurs() {
 
 /** The command, until it has ended. @type {import('node:child_process').ChildProcess | undefined} */
 let child;
-/** Whether a stop signal that this process sent was accepted before the command ended. */
+/** Whether a termination that this process sent was accepted before the command ended. */
 let stopped = false;
 /** @type {Exited | undefined} */
 let ended;
@@ -244,9 +244,9 @@ async function attend() {
     for (const target of stopping ? targets : []) {
       const force = firstSent > 0 && Date.now() - firstSent >= STOP_GRACE_MS;
       if (!force && asked.has(idOf(target))) continue;
-      const { accepted, why } = await signalTarget(target, force ? ['SIGKILL'] : ['SIGTERM', 'SIGHUP'], { isUnchanged, signal });
+      const { sent, why } = await signalTarget(target, force ? ['SIGKILL'] : ['SIGTERM', 'SIGHUP'], { isUnchanged, signal });
       if (why) waiting.work = `Stopping, but ${why}. Trying again.`;
-      if (!accepted) continue;
+      if (sent === undefined) continue;
       // Suspended, it could not answer. Only for a target that was asked to end: waking it is no stop by itself.
       if (!force) signal(target.pid, 'SIGCONT');
       firstSent ||= Date.now();

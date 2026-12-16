@@ -7,7 +7,7 @@
 // show that something remains, and what, but finding nothing proves nothing while the lock does not answer.
 
 import path from 'node:path';
-import { FILES, lockState, messageOf } from './attemptProtocol.mjs';
+import { FILES, lockState, messageOf, tick } from './attemptProtocol.mjs';
 import { byLock, describe, idOf, leftOver, workOf } from './processes.mjs';
 
 /** @typedef {import('./attemptProtocol.mjs').StartedClaim} StartedClaim */
@@ -91,15 +91,20 @@ export async function lookForWork(dir, { claim, stepDir, holding = false, seen =
  * that depends on the group.
  * @param {Process} target @param {import('./attemptProtocol.mjs').Termination[]} names sent together
  * @param {{ isUnchanged: (p: Process) => Promise<boolean>, signal: (pid: number, name: NodeJS.Signals) => boolean | Promise<boolean> }} lookups
- * @returns {Promise<{ accepted: boolean, why?: string }>} `accepted`: whether the system accepted one of them. `why`: what kept this from asking.
+ * @returns {Promise<{ sent?: number, why?: string }>} `sent`: the tick at which the first one that the system accepted was sent,
+ *   undefined when it accepted none. `why`: what kept this from sending.
  */
 export async function signalTarget(target, names, { isUnchanged, signal }) {
   try {
-    if (!(await isUnchanged(target))) return { accepted: false };
+    if (!(await isUnchanged(target))) return {};
   } catch (err) {
-    return { accepted: false, why: `process ${target.pid} is not stopped, because Rails cannot check that it still belongs to this step: ${messageOf(err)}` };
+    return { why: `process ${target.pid} is not stopped, because Rails cannot check that it still belongs to this step: ${messageOf(err)}` };
   }
-  let accepted = false;
-  for (const name of names) if (await signal(target.pid, name)) accepted = true;
-  return { accepted };
+  /** @type {number | undefined} */
+  let sent;
+  for (const name of names) {
+    const now = tick(); // before the call: what the signal causes comes after it, the answer may come after that
+    if (await signal(target.pid, name)) sent ??= now;
+  }
+  return sent === undefined ? {} : { sent };
 }

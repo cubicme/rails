@@ -9,7 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Ending, EndingSoFar, Observation } from '../../shared/attempt';
 import {
-  closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, writeWhole,
+  closeClaim, codeOf, completeClosure, FILES, fillDurably, hasStarted, lockState, messageOf, PROBE_LOCK, replaceFile, syncDirectory, tick, writeWhole,
   type Claim, type ClosedClaim, type Completion, type Exited, type Note, type SignalRecord, type StartedClaim,
 } from './attemptProtocol.mjs';
 import * as macProcesses from './processes.mjs';
@@ -74,12 +74,12 @@ function isClaim(v: Partial<Record<string, unknown>>): boolean {
 }
 function isCompletion(v: Partial<Record<string, unknown>>): boolean {
   if (v.kind === 'never-ran') return isText(v.why);
-  return v.kind === 'exited' && Number.isSafeInteger(v.code) && typeof v.stopped === 'boolean' && (v.signal === undefined || isText(v.signal));
+  return v.kind === 'exited' && Number.isSafeInteger(v.code) && Number.isSafeInteger(v.tick) && typeof v.stopped === 'boolean' && (v.signal === undefined || isText(v.signal));
 }
 const isNote = (v: Partial<Record<string, unknown>>) => v.why === undefined || isText(v.why);
 function isSignalRecord(v: Partial<Record<string, unknown>>): boolean {
-  return isText(v.send) && (v.state === 'sending' || v.state === 'accepted' || v.state === 'failed') && isPid(v.pid) &&
-    Number.isSafeInteger(v.startedAt) && isText(v.signal) && isTime(v.at);
+  return isText(v.send) && (v.state === 'failed' || ((v.state === 'sending' || v.state === 'accepted') && Number.isSafeInteger(v.tick))) && isPid(v.pid) &&
+    Number.isSafeInteger(v.startedAt) && v.signal === 'SIGKILL' && isTime(v.at);
 }
 
 /**
@@ -169,22 +169,25 @@ async function readStart(dir: string, attempt: string): Promise<Start> {
   return { kind: 'unclaimed' };
 }
 
-/** Whether a stop of Rails may have ended the command: a send began before the recorded ending. */
+/** Whether Rails sent a kill that was accepted before the recorded ending. That is no proof of what ended the command. */
 interface Attribution { stopped: boolean | 'unresolved'; why?: string }
 /**
+ * Only the moment of the send counts. One that was prepared before the ending can have been sent after
+ * it, to a worker that was left, and the outcome of an earlier one can be recorded after it.
  * `processes`, listed after `records` were read, settles a send with no outcome: SIGKILL has not
  * reached a process that still runs, and that process cannot have ended the command, whose exit came first.
  */
 function attribute(exited: Exited, records: SignalRecord[], processes?: Process[]): Attribution {
-  const end = Date.parse(exited.at);
-  const outcomes = new Map(records.filter((r) => r.state !== 'sending').map((r) => [r.send, r.state]));
+  const settled = new Set<string>();
+  for (const r of records) {
+    if (r.state === 'sending') continue;
+    if (r.state === 'accepted' && r.tick < exited.tick) return { stopped: true };
+    settled.add(r.send);
+  }
   let open: SignalRecord | undefined;
   for (const r of records) {
-    if (r.state !== 'sending' || Date.parse(r.at) > end) continue;
-    const outcome = outcomes.get(r.send);
-    if (outcome === 'accepted') return { stopped: true };
-    if (outcome === 'failed') continue;
-    if (r.signal === 'SIGKILL' && processes?.some((p) => p.pid === r.pid && p.startedAt === r.startedAt)) continue;
+    if (r.state !== 'sending' || r.tick > exited.tick || settled.has(r.send)) continue;
+    if (processes?.some((p) => p.pid === r.pid && p.startedAt === r.startedAt)) continue;
     open ??= r;
   }
   return open
@@ -349,16 +352,16 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
 
   /** Sends SIGKILL, recorded before and after. Returns what kept it from doing so, if anything did. */
   async function kill(dir: string, { attemptId }: AttemptRef, target: Process): Promise<string | undefined> {
-    const send = { attempt: attemptId, send: randomUUID(), pid: target.pid, startedAt: target.startedAt, signal: 'SIGKILL' };
-    const note = (state: SignalRecord['state']) => record(dir, { ...send, state, at: new Date().toISOString() });
-    try { note('sending'); } catch (err) {
+    const send = { attempt: attemptId, send: randomUUID(), pid: target.pid, startedAt: target.startedAt, signal: 'SIGKILL' as const };
+    const note = (what: { state: 'sending' | 'accepted'; tick: number } | { state: 'failed' }) => record(dir, { ...send, ...what, at: new Date().toISOString() });
+    try { note({ state: 'sending', tick: tick() }); } catch (err) {
       // It can be in the file all the same, and must then not pass for a signal.
-      try { note('failed'); } catch { /* as above */ }
+      try { note({ state: 'failed' }); } catch { /* as above */ }
       return `process ${target.pid} is not stopped, because Rails cannot record the signal in ${FILES.signals}: ${messageOf(err)}`;
     }
-    const { accepted, why } = await signalTarget(target, ['SIGKILL'], lookups);
+    const { sent, why } = await signalTarget(target, ['SIGKILL'], lookups);
     for (let tries = 1; ; tries++) {
-      try { note(accepted ? 'accepted' : 'failed'); break; } catch {
+      try { note(sent === undefined ? { state: 'failed' } : { state: 'accepted', tick: sent }); break; } catch {
         if (tries === OUTCOME_TRIES) break; // The send stays without an outcome, which readers allow for.
         await sleep(100);
       }

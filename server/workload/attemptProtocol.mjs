@@ -32,15 +32,21 @@ import path from 'node:path';
  */
 /** @typedef {{ attempt: string, kind: 'refused' | 'revoked', why: string, at: string }} ClosedClaim No work runs under it. */
 /** @typedef {StartedClaim | ClosedClaim} Claim */
-/** `stopped`: a stop signal that the supervisor sent was accepted before the command ended. Rails' own signals are in signals.log. @typedef {{ attempt: string, kind: 'exited', code: number, signal?: string, stopped: boolean, at: string }} Exited */
+/**
+ * `stopped`: a termination that the supervisor sent was accepted before the command ended. Rails' own are in signals.log.
+ * `at` and `tick`: when the supervisor saw the end.
+ * @typedef {{ attempt: string, kind: 'exited', code: number, signal?: string, stopped: boolean, at: string, tick: number }} Exited
+ */
 /** @typedef {{ attempt: string, kind: 'never-ran', why: string, at: string }} NeverRan The claim was won, but the command could not be started. */
 /** @typedef {Exited | NeverRan} Completion */
 /** @typedef {{ attempt: string, at: string, why?: string }} Note What keeps the supervisor from finishing. Only for the owner: it can be half written. */
 /**
- * One line of signals.log, by Rails. `sending` is on disk before the signal is sent, and the outcome
- * after it, so a send with no outcome was cut short. Every line begins with its line break: one that was
- * cut short is then never complete, and does not spoil the next. `startedAt` names the target with its PID.
- * @typedef {{ attempt: string, send: string, state: 'sending' | 'accepted' | 'failed', pid: number, startedAt: number, signal: string, at: string }} SignalRecord
+ * One line of signals.log, by Rails. `sending` is on disk before the target is checked and signalled, and
+ * the outcome after it, so a send with no outcome was cut short. Every line begins with its line break: one
+ * that was cut short is then never complete, and does not spoil the next. `startedAt` names the target with
+ * its PID. `at` is when the line was written. `tick` is when the signal was prepared for `sending`, and when
+ * it was sent for `accepted`, however late that line was written.
+ * @typedef {{ attempt: string, send: string, pid: number, startedAt: number, signal: 'SIGKILL', at: string } & ({ state: 'sending' | 'accepted', tick: number } | { state: 'failed' })} SignalRecord
  */
 /** What asks or makes a process end. SIGCONT is none: it only wakes one. @typedef {'SIGTERM' | 'SIGHUP' | 'SIGKILL'} Termination */
 
@@ -114,6 +120,13 @@ export function lockState(file, id) {
  * @param {{ dev: bigint, ino: bigint }} stats
  */
 export const fileId = (stats) => `${stats.dev}:${stats.ino}`;
+
+/**
+ * Microseconds on the clock that all processes of one boot share. It puts a signal of Rails and the end
+ * that the supervisor saw in order. The time of day cannot: both often fall into one millisecond, and
+ * it can be set in between.
+ */
+export const tick = () => Number(process.hrtime.bigint() / 1000n);
 
 /** @param {unknown} err */
 export const codeOf = (err) => /** @type {NodeJS.ErrnoException} */ (err)?.code;

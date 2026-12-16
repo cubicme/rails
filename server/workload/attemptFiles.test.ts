@@ -108,7 +108,7 @@ async function inheritorsOf(a: Attempt, claim = claimOf(a)) {
 }
 /** When the command ended, as the supervisor recorded it. */
 const resultAt = (a: Attempt) => (JSON.parse(readFileSync(a.at('completion.json'), 'utf8')) as { at: string }).at;
-interface Sent { send: string; state: string; pid: number; at: string }
+interface Sent { send: string; state: string; pid: number; at: string; tick?: number }
 const sentTo = (a: Attempt) => readFileSync(a.at('signals.log'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as Sent);
 /** Waits a moment in which a supervisor could act, and checks that what it must spare still runs. */
 async function spared(...pids: number[]) {
@@ -1326,7 +1326,7 @@ test('a forced stop after the command ended leaves its result as it was, and a s
   const bystander = tracked(spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' }));
   await until(async () => (await ps(bystander.pid))?.args.includes('sleep'), 'the bystander');
   const row = await ps(bystander.pid);
-  addSent(a, { send: 'open', state: 'sending', pid: bystander.pid, startedAt: row?.startedAt, at: '2000-01-01T00:00:00.000Z' });
+  addSent(a, { send: 'open', state: 'sending', pid: bystander.pid, startedAt: row?.startedAt, at: '2000-01-01T00:00:00.000Z', tick: 1 });
   assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false }, 'its target still runs, so the kill never reached it');
   kill(bystander.pid);
   await bystander.done;
@@ -1650,6 +1650,73 @@ test('a stop wakes a suspended command only after it was asked to end, and wakin
     assert.equal(await p.done, 0);
     if (stopped) assert.deepEqual(sent(), [`${command} SIGTERM ${accepted.test('SIGTERM')}`, `${command} SIGHUP true`, `${command} SIGCONT true`]);
     for (const reader of [files, createAttemptFiles()]) assert.deepEqual(facts(await reader.observe(a)), { kind: 'completed', code: 0, stopped }, String(accepted));
+  }
+});
+
+test('a forced stop counts when it was sent before the command ended, not when it was only prepared or confirmed then', async () => {
+  for (const first of ['send', 'exit'] as const) {
+    const a = await attempt('/bin/sleep 60 &\necho "$$ $!" > "$D/ids"\nwait "$!"\nexit 0');
+    const p = a.launch({ preload: DENIED });
+    await until(() => existsSync(a.at('ids')) && readFileSync(a.at('ids'), 'utf8').endsWith('\n'), 'the worker');
+    const [command, worker] = readFileSync(a.at('ids'), 'utf8').trim().split(' ').map(Number);
+    let before = '', killed = 0;
+    const changed = withLookups({
+      // The worker is stopped first. Its end lets the command end by itself.
+      listProcesses: async () => (await macProcesses.listProcesses()).sort((x, y) => Number(y.pid === worker) - Number(x.pid === worker)),
+      isUnchanged: async (target) => {
+        if (target.pid === worker && first === 'exit') {
+          assert.deepEqual(sentTo(a).map((r) => [r.pid, r.state]), [[worker, 'sending']], 'the signal is prepared');
+          assert.equal(hasResult(a), false);
+          process.kill(command, 'SIGKILL');
+          await until(() => hasResult(a), 'the result');
+        }
+        return macProcesses.isUnchanged(target);
+      },
+      signal: async (pid, name) => {
+        if (pid !== worker) return macProcesses.signal(pid, name);
+        killed++;
+        before = readFileSync(a.at('completion.json'), 'utf8');
+        const accepted = macProcesses.signal(pid, name);
+        await until(() => hasResult(a), 'the result'); // so the outcome is always recorded after it
+        return accepted;
+      },
+    });
+    const found = await changed.forceStop(a);
+    await p.done;
+    assert.equal(killed, 1);
+    assert.equal(before !== '', first === 'exit', 'the order that this case is about');
+    const at = resultAt(a);
+    const outcome = sentTo(a).find((r) => r.pid === worker && r.state === 'accepted');
+    assert.ok(outcome && Date.parse(outcome.at) >= Date.parse(at));
+    const ending = first === 'send' ? { code: 0, stopped: true } : { code: 137, signal: 'SIGKILL', stopped: false };
+    for (const seen of [found, await files.observe(a), await createAttemptFiles().observe(a)]) {
+      assert.ok(seen.kind === 'completed', JSON.stringify(seen));
+      assert.deepEqual({ ...facts(seen), at: seen.at }, { kind: 'completed', at, ...ending }, first);
+    }
+  }
+});
+
+test('what came first is told by a clock that nobody sets, finer than the time of day', async () => {
+  const a = await attempt('exit 5');
+  assert.equal(await a.launch().done, 5);
+  const { at, tick } = JSON.parse(readFileSync(a.at('completion.json'), 'utf8')) as { at: string; tick: number };
+  const shifted = (ms: number) => new Date(Date.parse(at) + ms).toISOString();
+  const log = readFileSync(a.at('signals.log'), 'utf8');
+  // The same millisecond, and a clock that was set an hour back or forward in between.
+  for (const shown of [at, shifted(-3_600_000), shifted(3_600_000)]) {
+    for (const [sent, stopped] of [[tick - 1, true], [tick + 1, false]] as const) {
+      writeFileSync(a.at('signals.log'), log);
+      const send = { send: 'x', pid: 99_999, startedAt: 0, at: shown };
+      addSent(a, { ...send, state: 'sending', tick: tick - 2 });
+      const open = await files.observe(a);
+      assert.ok(open.kind === 'unknown' && open.ended?.stopped === 'unresolved' && open.ended.code === 5, JSON.stringify(open));
+      addSent(a, { ...send, state: 'accepted', at: shifted(9_000_000), tick: sent });
+      assert.deepEqual(facts(await createAttemptFiles().observe(a)), { kind: 'completed', code: 5, stopped });
+      // Prepared only after the end: no outcome is needed to tell.
+      writeFileSync(a.at('signals.log'), log);
+      addSent(a, { ...send, state: 'sending', tick: tick + 1 });
+      assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 5, stopped: false });
+    }
   }
 });
 

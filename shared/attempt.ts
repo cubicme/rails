@@ -1,8 +1,8 @@
 // What Rails can learn about one attempt at a step. Facts only: no policy, no clock.
 
 /**
- * The command's real ending. `stopped`: the system accepted a stop signal of Rails for it or its
- * children before it ended. That is no proof of what ended it.
+ * The command's real ending. `stopped`: before that, Rails sent a signal to end it or other work of the
+ * step, and the system accepted it. That is no proof of what ended it.
  */
 export interface Ending { at: string; code: number; signal?: string; stopped: boolean }
 /**
