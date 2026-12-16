@@ -1,7 +1,7 @@
 // Unit 6: the ticket list, the views and the editor, through the real tab on a fake dashboard server.
 // Events are simulated; a real browser is not used.
 
-import { button, changeSelect, click, deferred, file, fakeServer, json, listState, maybeButton, mountTab, rowKeys, same, RAILS_WEB, sessionBody, standardRoutes, tabNames, text, ticket, typeInto, VIEWS, ACCOUNT, run, nameInput, editorBox } from './uiHarness';
+import { button, changeSelect, click, deferred, file, fakeServer, json, listState, maybeButton, mountTab, rowKeys, same, RAILS_WEB, sessionBody, standardRoutes, tabNames, text, ticket, typeInto, VIEWS, ACCOUNT, run, nameInput, editorBox, editorRadio } from './uiHarness';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IssueQuery, ProjectKey } from '../src/domain';
@@ -194,7 +194,7 @@ test('U06.6 the projects control offers all or the listed projects, and keeps a 
   const server = fakeServer(standardRoutes({ 'GET session': () => json(200, sessionBody([odd])) }));
   const tab = await mountTab(server);
   await click(button(tab.host, 'Edit view'));
-  const labels = [...tab.host.querySelectorAll('[data-testid="editor"] fieldset label')].map((l) => l.textContent?.trim());
+  const labels = [...tab.host.querySelectorAll('[data-testid="editor"] fieldset.projects label')].map((l) => l.textContent?.trim());
   assert.deepEqual(labels, ['All projects', 'AJNOW · AJNOW-ORBIT', 'UMP · Unified Mobile Platform', 'GONE']);
 });
 
@@ -284,7 +284,7 @@ test('U06.9 every failure code has its own text; throttled shows the seconds', a
     [504, 'timeout', /took too long/],
     [502, 'malformed', /could not use/],
     [502, 'failed', /could not complete the read/],
-    [404, 'scope_unavailable', /project in this view is not available/],
+    [404, 'scope_unavailable', /project or board in this view is not available/],
     [404, 'board_unavailable', /Project-wide unassigned tickets are a separate view; this view stays saved/],
     [410, 'list_expired', /list has expired/],
     [500, 'internal', /\(internal\)/],
@@ -318,7 +318,9 @@ test('U06.9 a saved board view stays and says why it shows no list', async () =>
   assert.deepEqual(tabNames(tab.host), ['Board unassigned', 'Created by me · All']);
   assert.match(text(tab.host, '[role="alert"] p'), /separate view/);
   await click(button(tab.host, 'Edit view'));
-  assert.match(text(tab.host, '[data-testid="editor"] fieldset'), /Board: UMP Kanban/);
+  const picked = tab.host.querySelector<HTMLSelectElement>('[data-testid="editor"] .boardpick select')!;
+  assert.equal(picked.selectedOptions[0].textContent?.startsWith('UMP Kanban'), true, 'the saved board is the chosen one');
+  assert.equal(editorRadio(tab.host, 'Board').checked, true);
   await click(button(tab.host, 'Save changes'));
   assert.deepEqual((server.to('PUT views/v1')[0].body as { view: { query: IssueQuery } }).view.query.scope, { kind: 'board', boardId: 186, boardName: 'UMP Kanban' }, 'saving keeps the board scope');
 });

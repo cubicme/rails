@@ -21,6 +21,8 @@ export function App({ dashboard }: { dashboard: Dashboard }) {
     setEditing(true);
     const projects = dashboard.projects.store.get();
     if (projects.kind === 'idle' || projects.kind === 'failed') void dashboard.projects.load();
+    const boards = dashboard.boards.store.get();
+    if (boards.kind === 'idle' || boards.kind === 'failed') void dashboard.boards.load();
   };
 
   return (

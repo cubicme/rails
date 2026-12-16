@@ -2,7 +2,7 @@
 // Every answer is decoded here. A body that does not fit is a `bad_answer` problem (or, for a launch,
 // an unconfirmed start), never a half-trusted object. The shapes are in jira/README.md.
 
-import { MAX_NOTE_CHARS, parseIssueId, parseIssueKey, parseProjectKey, type IssueKey, type IssueQuery, type Outcome, type Project, type Site, type Ticket } from '../domain';
+import { MAX_NOTE_CHARS, parseIssueId, parseIssueKey, parseProjectKey, type Board, type IssueKey, type IssueQuery, type Outcome, type Project, type Site, type Ticket } from '../domain';
 import { parseViewsFile, type ViewInput, type ViewsFile } from '../views';
 
 /** `network` and `bad_answer` come from this file; every other code is the `error` token the server sent. */
@@ -65,6 +65,7 @@ export interface Api {
   removeView(account: string, id: string): Promise<Result<ViewsFile>>;
   select(account: string, id: string): Promise<Result<ViewsFile>>;
   projects(): Promise<Result<Project[]>>;
+  boards(): Promise<Result<Board[]>>;
   issues(query: IssueQuery): Promise<Result<Page>>;
   more(next: string): Promise<Result<Page>>;
   contexts(): Promise<Result<ContextRow[]>>;
@@ -110,6 +111,16 @@ const decodeWorkflow = (v: unknown): WorkflowRow | undefined => (isRec(v) && str
 function decodeProject(v: unknown): Project | undefined {
   const key = isRec(v) ? parseProjectKey(v.key) : undefined;
   return key && isRec(v) && str(v.name) ? { key, name: v.name } : undefined;
+}
+
+function decodeBoard(v: unknown): Board | undefined {
+  if (!isRec(v) || typeof v.id !== 'number' || !Number.isSafeInteger(v.id) || v.id < 1 || !str(v.name) || v.name === '' || !str(v.type) || typeof v.available !== 'boolean') return undefined;
+  const projectKey = v.projectKey === undefined ? undefined : parseProjectKey(v.projectKey);
+  if (v.projectKey !== undefined && !projectKey) return undefined;
+  const base = { id: v.id, name: v.name, type: v.type, ...(projectKey ? { projectKey } : {}) };
+  // A board that cannot be read says why, and one that can says nothing.
+  if (v.available) return v.reason === undefined ? { ...base, available: true } : undefined;
+  return v.reason === 'no_credentials' || v.reason === 'not_verified' ? { ...base, available: false, reason: v.reason } : undefined;
 }
 
 /** The four outcomes, strictly. A run link must be an http(s) address, because it becomes an anchor. */
@@ -184,6 +195,7 @@ export function createApi(fetchImpl: typeof fetch = (input, init) => globalThis.
     removeView: (account, id) => read('DELETE', `views/${enc(id)}`, { account }, viewsFile),
     select: (account, id) => read('PUT', 'selection', { account, id }, viewsFile),
     projects: () => read('GET', 'projects', undefined, (j) => list(j, decodeProject)),
+    boards: () => read('GET', 'boards', undefined, (j) => list(j, decodeBoard)),
     issues: (query) => read('POST', 'issues', { query }, decodePage),
     more: (next) => read('POST', 'issues/more', { next }, decodePage),
     contexts: () => read('GET', 'contexts', undefined, (j) => list(j, decodeContext)),

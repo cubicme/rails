@@ -6,6 +6,7 @@
 import type { IssueQuery } from '../domain';
 import type { ViewInput, ViewsFile } from '../views';
 import type { Api, Result } from './api';
+import { createBoardsStore } from './boardsStore';
 import { createDraftStore } from './draftStore';
 import { createListStore } from './listStore';
 import { createProjectsStore } from './projectsStore';
@@ -37,6 +38,7 @@ export function createDashboard({ api, now, newLaunchId }: DashboardDeps) {
   const session = createSessionStore(api, () => void recover());
   const list = createListStore({ api, onAccountChanged: recover, now });
   const projects = createProjectsStore(api);
+  const boards = createBoardsStore(api);
   // The draft is its own store: a refresh or a view change never touches it. It stages only IDs of the rows on screen.
   const draft = createDraftStore({
     api,
@@ -79,6 +81,7 @@ export function createDashboard({ api, now, newLaunchId }: DashboardDeps) {
     session,
     list,
     projects,
+    boards,
     draft,
     /** On entry: the session, then the selected view. */
     async enter(): Promise<void> {

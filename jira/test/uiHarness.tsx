@@ -158,6 +158,10 @@ export const nameInput = (host: ParentNode) => host.querySelector<HTMLInputEleme
 export const editorBox = (host: ParentNode, label: string) =>
   [...host.querySelectorAll<HTMLInputElement>('[data-testid="editor"] input[type="checkbox"]')].find((b) => b.closest('label')?.textContent?.trim().startsWith(label))!;
 
+/** The scope radio of the editor ("Projects" or "Board"). */
+export const editorRadio = (host: ParentNode, label: string) =>
+  [...host.querySelectorAll<HTMLInputElement>('[data-testid="editor"] input[type="radio"]')].find((r) => r.closest('label')?.textContent?.trim() === label)!;
+
 export const text = (host: ParentNode, selector: string): string => host.querySelector(selector)?.textContent?.trim() ?? '';
 export const rowKeys = (host: ParentNode): string[] => [...host.querySelectorAll('ul.rows li .key')].map((a) => a.textContent ?? '');
 export const tabNames = (host: ParentNode): string[] => [...host.querySelectorAll('nav[aria-label="Saved views"] button')].map((b) => b.textContent ?? '');
@@ -236,6 +240,7 @@ export function standardRoutes(over: Record<string, Handler> = {}): Record<strin
         { key: 'AJNOW', name: 'AJNOW-ORBIT' },
         { key: 'UMP', name: 'Unified Mobile Platform' },
       ]),
+    'GET boards': () => json(200, []),
     'POST issues': () => json(200, { items: [ticket(1), ticket(2)] }),
     'GET contexts': () => json(200, CONTEXTS),
     'GET workflows': () => json(200, WORKFLOWS),
