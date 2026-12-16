@@ -87,9 +87,17 @@ export function createDashboard({ api, now, newLaunchId }: DashboardDeps) {
     async enter(): Promise<void> {
       if (await session.load()) await syncList();
     },
+    /**
+     * Shows the chosen view's rows now, from the copy of the file on screen. The save's answer is the whole
+     * file: if another tab changed this view's query, the list is loaded again for the query now stored.
+     * A running account recovery reloads the session and the list itself, so it is left alone.
+     */
     selectView(id: string): void {
-      session.select(id);
+      const answer = session.select(id);
       void syncList();
+      void answer.then((result) => {
+        if (result?.ok && !recovering) return syncList();
+      });
     },
     saveChanges(id: string, query: IssueQuery): Promise<Result<ViewsFile>> {
       const view = viewById(id);

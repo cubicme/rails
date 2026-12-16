@@ -66,12 +66,15 @@ export function createSessionStore(api: Api, onAccountChanged: () => void) {
   return {
     store,
     load,
-    /** Shows the choice now and saves it in the background. */
-    select(id: string): void {
+    /**
+     * Shows the choice now and saves it. The answer is the whole file, which may hold a newer query for the
+     * chosen view than the copy shown so far (another tab saved it): the caller waits for it to compare.
+     */
+    select(id: string): Promise<Result<ViewsFile> | undefined> {
       const s = ready();
-      if (!s || s.selectedId === id || !s.views.some((v) => v.id === id)) return;
+      if (!s || s.selectedId === id || !s.views.some((v) => v.id === id)) return Promise.resolve(undefined);
       store.set({ ...s, selectedId: id });
-      void write((account) => api.select(account, id), false);
+      return write((account) => api.select(account, id), false);
     },
     create: (input: ViewInput) => write((account) => api.createView(account, input), true),
     update: (id: string, input: ViewInput) => write((account) => api.updateView(account, id, input), true),

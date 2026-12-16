@@ -1,7 +1,7 @@
 // Unit 6: the ticket list, the views and the editor, through the real tab on a fake dashboard server.
 // Events are simulated; a real browser is not used.
 
-import { button, changeSelect, click, deferred, file, fakeServer, json, listState, maybeButton, mountTab, rowKeys, same, RAILS_WEB, sessionBody, standardRoutes, tabNames, text, ticket, typeInto, VIEWS, ACCOUNT, run, nameInput, editorBox, editorRadio } from './uiHarness';
+import { type Handler, button, changeSelect, click, deferred, file, fakeServer, json, listState, maybeButton, mountTab, rowKeys, same, RAILS_WEB, sessionBody, standardRoutes, tabNames, text, ticket, typeInto, VIEWS, ACCOUNT, run, nameInput, editorBox, editorRadio } from './uiHarness';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IssueQuery, ProjectKey } from '../src/domain';
@@ -490,4 +490,161 @@ test('U09.10 an empty list whose refresh fails shows the stale text, not "No tic
   assert.match(text(tab.host, '[data-state="stale"]'), /out of date.*Jira cannot be reached/);
   assert.equal(tab.host.querySelector('[data-testid="empty"]'), null);
   assert.doesNotMatch(tab.host.textContent ?? '', /No tickets match/);
+});
+
+// Repair lap 9: the list answers the stored query of the selected view, also when another tab changed that
+// view before this tab selected it; and a load more across a changed login ends like a refresh does.
+
+const PROJECT_WITNESS = ticket(2);
+const queryTicket = (q: IssueQuery) => ticket(q.scope.kind === 'board' ? 50 : q.relationship === 'unassigned' ? 40 : 1);
+
+/** A tab whose saved view v2 was changed elsewhere: the first session answer still has the old query, the selection answer has `revised`. */
+async function viewChangedElsewhere(revised: IssueQuery, over: Record<string, Handler> = {}) {
+  const changed: View[] = [VIEWS[0], { ...VIEWS[1], query: revised }, VIEWS[2]];
+  const server = fakeServer(
+    standardRoutes({
+      'PUT selection': (c) => json(200, file(changed, (c.body as { id: string }).id)),
+      'POST issues': (c) => json(200, { items: [queryTicket(queryOf(c.body))] }),
+      ...over,
+    }),
+  );
+  return { server, tab: await mountTab(server), changed };
+}
+
+const projectRevision: IssueQuery = { scope: { kind: 'projects', keys: ['UMP' as ProjectKey] }, relationship: 'unassigned', sort: 'updated', hideFinished: false };
+const boardRevision: IssueQuery = { scope: { kind: 'board', boardId: 42, boardName: 'Blue' }, relationship: 'unassigned', sort: 'created', hideFinished: true };
+
+for (const [name, revised, witness] of [
+  ['a project view', projectRevision, 'UMP-40'],
+  ['a board view', boardRevision, 'UMP-50'],
+] as const) {
+  test(`U09.11a ${name} changed in another tab, then selected here: the list answers the stored query, also after Refresh`, async () => {
+    const { server, tab } = await viewChangedElsewhere(revised);
+    await click(button(tab.host, 'Created by me · All'));
+    assert.deepEqual(rowKeys(tab.host), [witness], 'the rows answer the revised query');
+    assert.deepEqual(tab.dashboard.list.query(), revised);
+    assert.deepEqual(queryOf(server.to('POST issues').at(-1)!.body), revised);
+    await click(button(tab.host, 'Refresh'));
+    assert.deepEqual(rowKeys(tab.host), [witness]);
+    assert.deepEqual(queryOf(server.to('POST issues').at(-1)!.body), revised, 'Refresh reads the revised query');
+    assert.notEqual(PROJECT_WITNESS.key, witness);
+  });
+}
+
+test('U09.11b the selection answer is late: the list shows the revised query after it, and the old query\'s answer is dropped', async () => {
+  const old = deferred<Response>();
+  const { tab } = await viewChangedElsewhere(projectRevision, {
+    'POST issues': (c) => (same(queryOf(c.body), VIEWS[1].query) ? old.promise : json(200, { items: [queryTicket(queryOf(c.body))] })),
+  });
+  await click(button(tab.host, 'Created by me · All'));
+  assert.deepEqual(rowKeys(tab.host), ['UMP-40']);
+  old.resolve(json(200, { items: [ticket(1)] }));
+  await run(() => {});
+  assert.deepEqual(rowKeys(tab.host), ['UMP-40'], 'the late answer for the old query was dropped');
+});
+
+test('U09.11c control: a view that did not change is read exactly once when selected', async () => {
+  const { server, tab } = await viewChangedElsewhere(VIEWS[1].query);
+  const before = server.to('POST issues').length;
+  await click(button(tab.host, 'Created by me · All'));
+  assert.equal(server.to('POST issues').length - before, 1);
+  assert.deepEqual(rowKeys(tab.host), ['UMP-1']);
+});
+
+test('U09.11d a selection answer during a running account recovery sends no read of its own', async () => {
+  let sessions = 0;
+  let issues = 0;
+  const sessionGate = deferred<Response>();
+  const putGate = deferred<Response>();
+  const changed: View[] = [VIEWS[0], { ...VIEWS[1], query: projectRevision }, VIEWS[2]];
+  const { server, tab } = await viewChangedElsewhere(projectRevision, {
+    'GET session': () => (++sessions === 1 ? json(200, sessionBody()) : sessionGate.promise),
+    'PUT selection': () => putGate.promise,
+    'POST issues': (c) => (++issues === 2 ? json(409, { error: 'account_changed' }) : json(200, { items: [queryTicket(queryOf(c.body))] })),
+  });
+  await click(button(tab.host, 'Created by me · All'));
+  assert.equal(server.to('GET session').length, 2, 'the recovery waits for the session');
+  const during = server.to('POST issues').length;
+  putGate.resolve(json(200, file(changed, 'v2')));
+  await run(() => {});
+  assert.equal(server.to('POST issues').length, during, 'the selection answer did not read the list while the recovery runs');
+  sessionGate.resolve(json(200, sessionBody(changed, 'v2')));
+  await run(() => {});
+  assert.equal(server.to('POST issues').length - during, 1, 'the recovery reads the list once');
+  assert.deepEqual(rowKeys(tab.host), ['UMP-40']);
+});
+
+const PAGED = { items: [ticket(1)], next: 'tok-page-2-aaaaaaaa' };
+
+test('U09.12a a load more answering account_changed, then a failed session reload: the rows stay stale, Load more works again', async () => {
+  let sessions = 0;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (++sessions === 1 ? json(200, sessionBody()) : json(503, { error: 'offline' })),
+      'POST issues': () => json(200, PAGED),
+      'POST issues/more': () => json(409, { error: 'account_changed' }),
+    }),
+  );
+  const tab = await mountTab(server);
+  await click(button(tab.host, 'Load more'));
+  assert.equal(server.to('GET session').length, 2, 'the session was read again');
+  assert.deepEqual(rowKeys(tab.host), ['UMP-1'], 'the rows stay');
+  assert.match(text(tab.host, '[data-state="stale"]'), /out of date.*login changed/);
+  const more = maybeButton(tab.host, 'Load more');
+  assert.ok(more, 'the control is still offered');
+  assert.equal(more.disabled, false, 'and is not stuck on Loading…');
+  assert.doesNotMatch(tab.host.textContent ?? '', /Loading…/);
+});
+
+test('U09.12b after that failure Refresh reloads the session before the list', async () => {
+  let sessions = 0;
+  let first = true;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (++sessions === 2 ? json(503, { error: 'offline' }) : json(200, sessionBody())),
+      'POST issues': () => (first ? ((first = false), json(200, PAGED)) : json(200, { items: [ticket(7)] })),
+      'POST issues/more': () => json(409, { error: 'account_changed' }),
+    }),
+  );
+  const tab = await mountTab(server);
+  await click(button(tab.host, 'Load more'));
+  assert.equal(server.to('GET session').length, 2);
+  const reads = server.to('POST issues').length;
+  await click(button(tab.host, 'Refresh'));
+  assert.equal(server.to('GET session').length, 3, 'Refresh read the session first');
+  assert.equal(server.to('POST issues').length - reads, 1);
+  assert.deepEqual(rowKeys(tab.host), ['UMP-7']);
+});
+
+test('U09.12d after that failure the next Load more reloads the session first instead of sending the old continuation', async () => {
+  let sessions = 0;
+  let first = true;
+  const server = fakeServer(
+    standardRoutes({
+      'GET session': () => (++sessions === 2 ? json(503, { error: 'offline' }) : json(200, sessionBody())),
+      'POST issues': () => (first ? ((first = false), json(200, PAGED)) : json(200, { items: [ticket(7)] })),
+      'POST issues/more': () => json(409, { error: 'account_changed' }),
+    }),
+  );
+  const tab = await mountTab(server);
+  await click(button(tab.host, 'Load more'));
+  await click(button(tab.host, 'Load more'));
+  assert.equal(server.to('GET session').length, 3, 'the session was read before anything else');
+  assert.equal(server.to('POST issues/more').length, 1, 'the old continuation was not sent again');
+  assert.deepEqual(rowKeys(tab.host), ['UMP-7']);
+});
+
+test('U09.12c control: a load more answering account_changed with a session reload that works reloads the view', async () => {
+  let issues = 0;
+  const server = fakeServer(
+    standardRoutes({
+      'POST issues': () => (++issues === 1 ? json(200, PAGED) : json(200, { items: [ticket(9)] })),
+      'POST issues/more': () => json(409, { error: 'account_changed' }),
+    }),
+  );
+  const tab = await mountTab(server);
+  await click(button(tab.host, 'Load more'));
+  assert.equal(server.to('GET session').length, 2);
+  assert.deepEqual(rowKeys(tab.host), ['UMP-9']);
+  assert.equal(listState(tab.host), 'loaded');
 });

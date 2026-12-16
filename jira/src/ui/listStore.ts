@@ -115,7 +115,7 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
 
   /**
    * The caller's session reload after a changed login did not work. The read it waits for is shown as a
-   * failure: `failed` with Try again for a first load, the rows kept and marked stale for a refresh.
+   * failure: `failed` with Try again for a first load, the rows kept and marked stale for a refresh or a load more.
    */
   function recoveryFailed(): void {
     if (parkedAt === undefined || parkedAt !== generation) return;
@@ -123,7 +123,7 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
     const problem: Problem = { code: 'account_changed', status: 409 };
     const s = store.get();
     if (s.kind === 'loading') store.set({ kind: 'failed', problem });
-    else if (s.kind === 'loaded' && s.refreshing) store.set({ ...s, refreshing: false, stale: problem });
+    else if (s.kind === 'loaded' && (s.refreshing || s.more === 'loading')) store.set({ ...s, refreshing: false, more: 'idle', stale: problem });
   }
 
   async function loadMore(): Promise<void> {
@@ -131,14 +131,16 @@ export function createListStore({ api, onAccountChanged, now = () => new Date() 
     if (!s || !s.next || s.refreshing || s.more === 'loading') return;
     const g = generation;
     store.set({ ...s, more: 'loading' });
+    // After a changed login the continuation belongs to the old login: the session is reloaded first, as for Refresh.
+    if (s.stale?.code === 'account_changed' && parked(g)) return;
     const result = await api.more(s.next);
     if (g !== generation) return;
     const latest = loaded();
     if (!latest) return;
     if (result.ok) {
       store.set({ ...latest, rows: appended(latest.rows, result.value.items), next: result.value.next, more: 'idle' });
-    } else if (result.problem.code === 'account_changed' && onAccountChanged()) {
-      // The session and the view reload from the start.
+    } else if (result.problem.code === 'account_changed' && parked(g)) {
+      // The session and the view reload from the start. If the session reload fails, `recoveryFailed` ends the loading state.
     } else if (result.problem.code === 'list_expired') {
       // The continuation is gone for good: keep the rows, mark them stale and let Refresh start over.
       store.set({ ...latest, next: undefined, more: 'idle', stale: result.problem });
