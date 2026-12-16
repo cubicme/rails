@@ -4,7 +4,7 @@
 // for the next call of an operation, and a hook can hold a call until the test lets it go.
 
 import { Failure, type Board, type AccountId, type AccountTag, type FailureCode, type Identity, type IssueId, type IssueKey, type IssuePage, type IssueQuery, type JiraReader, type Project, type ProjectKey, type Site, type Ticket } from '../src/domain';
-import { accountTag } from '../src/server/twg';
+import { accountTag } from '../src/server/account';
 import { SITE } from './fakeTwg';
 
 export const ME = 'acct-me' as AccountId;

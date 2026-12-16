@@ -24,8 +24,13 @@ The Rails dev server proxies `/jira/` to this process, so `http://localhost:5173
 | `JIRA_DATA_DIR` | `jira/data` | Where saved views are kept. Ignored by git. |
 | `JIRA_PAGE_SIZE` | `50` | Tickets per page, 1 to 100. |
 | `TWG_PATH` | first `twg` on `PATH` | Absolute path of `twg`. |
+| `JIRA_EMAIL`, `JIRA_API_TOKEN` | unset | Your own Jira login for the board list only (see Boards). Both or neither. |
+| `JIRA_VERIFIED_BOARDS` | empty | Board IDs you enabled after `check:board` passed, comma-separated, such as `186,268`. |
 
-No Jira credential is read from the environment. `twg` keeps its own login; the child process gets only `HOME`, a fixed `PATH` and `TWG_CONFIG_DIR`.
+Tickets are read through `twg`, which keeps its own login: the child process gets only `HOME`, a fixed `PATH` and `TWG_CONFIG_DIR`.
+`JIRA_EMAIL` and `JIRA_API_TOKEN` are used by the dashboard process alone, for the board list. They are never passed to `twg`,
+never sent anywhere but `https://ajdigital.atlassian.net`, and never shown in the page, an answer or a log. A bad value is
+reported by variable name only.
 
 ## API under `/jira/api`
 
@@ -39,6 +44,7 @@ JSON in and out. A failure is `{ "error": code }` (and `retryAfterSeconds` when 
 | `DELETE views/:id` | `{ account }` | the whole views file |
 | `PUT selection` | `{ account, id }` | the whole views file |
 | `GET projects` | | `[{ key, name }]` |
+| `GET boards` | | `[{ id, name, type, projectKey?, available, reason? }]`; `reason` is `no_credentials` or `not_verified` when `available` is false |
 | `POST issues` | `{ query }` | `{ items, next? }` |
 | `POST issues/more` | `{ next }` | `{ items, next? }` |
 | `GET contexts`, `GET workflows` | | `[{ id, name, cwd, personal? }]`, `[{ id, name }]` |
@@ -70,11 +76,46 @@ A write carries `account` from the last `session`; another login answers 409 `ac
 | 403 | `forbidden`, `forbidden_host`, `forbidden_origin` |
 | 404 | `scope_unavailable`, `board_unavailable`, `view_not_found`, `not_found` |
 | 405, 413, 415 | `method_not_allowed`, `too_large`, `unsupported_media_type` |
-| 409 | `account_changed`, `last_view`, `too_many`, `launch_conflict` |
+| 409 | `account_changed`, `account_mismatch`, `last_view`, `too_many`, `launch_conflict` |
 | 410 | `list_expired` |
 | 429 | `throttled` |
 | 500 | `storage_failed`, `internal` |
 | 502, 503, 504 | `malformed` or `failed`; `offline` or `cli_missing`; `timeout` |
+
+## Boards
+
+A view can list the **unassigned** issues of one Jira board. Jira decides which issues belong to a board, so the dashboard asks
+Jira for the board's own issue list (`GET /rest/software/1.0/board/{id}/issue`) with your REST login. It never works
+membership out from a project, a status or a filter. Project-wide unassigned tickets are a different choice (Projects, then
+Unassigned) and are never called a board.
+
+A board is **off until you turn it on**, one board at a time. Both of these must hold for a board, or it cannot be chosen
+and a view that holds it shows "board not available" and keeps its saved choice:
+
+1. `JIRA_EMAIL` and `JIRA_API_TOKEN` are set. Create the token at <https://id.atlassian.com/manage-profile/security/api-tokens>
+   with the same Atlassian account that `twg` is signed in as. A different account is refused (`account_mismatch`).
+2. The board's ID is in `JIRA_VERIFIED_BOARDS`.
+
+To verify a board, then enable it:
+
+```sh
+export JIRA_EMAIL=you@example.com JIRA_API_TOKEN=...      # in your shell only
+npm --prefix jira run check:board -- 186                   # the board ID is in its URL
+# pass: add the ID and restart the dashboard
+JIRA_VERIFIED_BOARDS=186 npm --prefix jira run dev
+```
+
+`check:board` starts its own dashboard with only that board enabled, reads the board's complete list for both sorts, and
+compares the complete set of issue IDs with a second computation of the documented rule through `twg` (the board's saved
+filter, the statuses of its columns, no epics on a scrum board, unassigned, not finished). It prints counts only. `pass` needs
+equal sets, no duplicates, newest first, at least one member outside the first column and at least one issue of the board's
+project that is not on the board, so a list that is only the backlog, or only the project, cannot pass. `fail` means the
+lists differ. `inconclusive` means the check could not tell: a failed or incomplete read, Jira changing between reads, a missing
+login, or a missing witness. Only `pass` exits 0. Neither `fail` nor `inconclusive` is a reason to enable the board.
+A pass describes the board as it was when the check ran. If the board's filter or columns change, run the check again.
+
+The board list in the editor comes from `twg jira board query`. The issue list also needs the REST login, because `twg` cannot
+list a board's issues.
 
 ## Local access
 
@@ -88,6 +129,7 @@ the route pattern, the status, the duration and a failure code, and nothing else
 env -u FORCE_COLOR npm --prefix jira test       # module tests
 npm --prefix jira run typecheck
 npm --prefix jira run check:live                # opt-in: reads Jira and Rails (GET only)
+npm --prefix jira run check:board -- 186        # opt-in: needs JIRA_EMAIL and JIRA_API_TOKEN, see Boards
 FLOW_RAILS_API_URL=http://127.0.0.1:3391/api npm --prefix jira run check:flow   # opt-in: see below
 ```
 

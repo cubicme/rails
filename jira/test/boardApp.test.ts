@@ -8,7 +8,7 @@ import { createTwgReader } from '../src/server/twg';
 import { parseConfig } from '../src/server/config';
 import type { View } from '../src/views';
 import { startApp, type Answer, type Harness } from './appHarness';
-import { fakeTwg, SITE, withBoards } from './fakeTwg';
+import { fakeTwg, withBoards } from './fakeTwg';
 import { restIssue, restPeer } from './restPeer';
 
 const LOGIN = { JIRA_EMAIL: 'owner@example.test', JIRA_API_TOKEN: 'SENTINEL-REST-TOKEN-4711' };
@@ -129,5 +129,4 @@ test('U09.7 end to end with the real reader: boards, a board page and its next p
   const everything = JSON.stringify([h.answers.map((a) => a.text), h.logs, fake.calls()]);
   const basic = Buffer.from(`${LOGIN.JIRA_EMAIL}:${LOGIN.JIRA_API_TOKEN}`).toString('base64');
   for (const secret of [LOGIN.JIRA_EMAIL, LOGIN.JIRA_API_TOKEN, basic, 'Basic ']) assert.ok(!everything.includes(secret), `a secret appears: ${secret.slice(0, 6)}`);
-  void SITE;
 });

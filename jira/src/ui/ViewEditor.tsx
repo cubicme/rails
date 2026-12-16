@@ -54,13 +54,12 @@ export function ViewEditor({ dashboard, session, view, onClose }: { dashboard: D
   });
 
   const known: Board[] = boards.kind === 'ready' ? boards.items : [];
-  const chosen = known.filter((b) => b.available);
   // A saved board the list does not hold stays visible, so saving never drops it unseen.
   const boardOptions = [
     ...known,
     ...(savedBoard && !known.some((b) => b.id === savedBoard.boardId) ? [{ id: savedBoard.boardId, name: savedBoard.boardName, type: '', available: false } satisfies Board] : []),
   ];
-  const boardChoiceOpen = boards.kind === 'ready' && chosen.length > 0;
+  const boardChoiceOpen = boards.kind === 'ready' && known.some((b) => b.available);
 
   const listed = projects.kind === 'ready' ? projects.items : [];
   const choices = [

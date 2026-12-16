@@ -36,7 +36,6 @@ import { createGate, MAX_RETRY_AFTER_SECONDS } from './gate';
 import { isRecord, parseJson } from './json';
 import { toJql } from './jql';
 
-export { accountTag };
 
 /** The fields a ticket row needs. Category and resolution are type-checked, then dropped. */
 export const TICKET_FIELDS = ['summary', 'status', 'resolution', 'created', 'updated'] as const;
@@ -272,6 +271,11 @@ export async function queryPage(
   return { raw, page: parseIssuePage(raw, config.site) };
 }
 
+/** One twg read for a check: the parsed answer of a clean exit, or a Failure. No gate, no cache. */
+export function readTwg(config: Pick<Config, 'twg'>, operation: Operation, args: readonly string[], limits: Limits = DEFAULT_LIMITS, signal?: AbortSignal): Promise<unknown> {
+  return runTwg(config.twg, operation, args, limits, signal);
+}
+
 /**
  * Run twg once. Resolves with the parsed stdout of a clean exit. Rejects with the signal's reason when
  * aborted, or with a Failure. Once settled, later output is ignored; an early stop also ends the child.
@@ -412,9 +416,9 @@ async function readAllProjects(site: Site, read: (args: readonly string[]) => Pr
 }
 
 /** Every board, page after page. A page that does not advance is malformed, never a loop. */
-async function readAllBoards(site: Site, read: (args: readonly string[]) => Promise<unknown>): Promise<Array<Omit<Board, 'available' | 'reason'>>> {
+async function readAllBoards(site: Site, read: (args: readonly string[]) => Promise<unknown>): Promise<BoardInfo[]> {
   const malformed = () => new Failure('boards', 'malformed');
-  const all: Array<Omit<Board, 'available' | 'reason'>> = [];
+  const all: BoardInfo[] = [];
   const seen = new Set<number>();
   for (let startAt = 0, pages = 0; ; pages++) {
     if (pages >= MAX_BOARD_PAGES) throw malformed();
@@ -436,8 +440,10 @@ async function readAllBoards(site: Site, read: (args: readonly string[]) => Prom
 }
 
 const BOARD_TYPE = /^[a-z]{1,20}$/;
+/** A board as `jira board query` lists it, before the dashboard decides whether it can be read. */
+type BoardInfo = Omit<Board, 'available' | 'reason'>;
 
-function parseBoard(v: unknown): Omit<Board, 'available' | 'reason'> | undefined {
+function parseBoard(v: unknown): BoardInfo | undefined {
   if (!isRecord(v)) return undefined;
   const { id, name, type } = v;
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return undefined;

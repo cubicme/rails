@@ -13,7 +13,7 @@ import { parseConfig } from '../src/server/config';
 import { parseJson } from '../src/server/json';
 import { getRailsList, startRun } from '../src/server/rails';
 import { startDashboard } from '../src/server/start';
-import { accountTag } from '../src/server/twg';
+import { accountTag } from '../src/server/account';
 import { createViewStore, type ViewStore } from '../src/server/viewStore';
 import { createFakeReader, type FakeReader } from './fakeReader';
 import { SITE } from './fakeTwg';

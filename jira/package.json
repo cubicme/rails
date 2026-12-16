@@ -11,7 +11,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:live": "node --import tsx checks/live.ts",
     "check:flow": "node --import tsx checks/flow.ts",
-    "dev": "node --import tsx src/server/index.ts"
+    "dev": "node --import tsx src/server/index.ts",
+    "check:board": "node --import tsx checks/board.ts"
   },
   "dependencies": {
     "react": "^18.3.1",

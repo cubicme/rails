@@ -139,7 +139,7 @@ export function createBoardRest(options: BoardRestOptions): BoardRest {
   }
 
   /** The page and its continuation, reported only when the confirmations succeeded beside the read. */
-  async function page(boardId: number, query: IssueQuery, jql: string, token: string | undefined, signal?: AbortSignal): Promise<IssuePage> {
+  async function page(boardId: number, jql: string, token: string | undefined, signal?: AbortSignal): Promise<IssuePage> {
     const inner = new AbortController();
     const both = signal ? AbortSignal.any([signal, inner.signal]) : inner.signal;
     let decoded;
@@ -152,13 +152,13 @@ export function createBoardRest(options: BoardRestOptions): BoardRest {
     const result: IssuePage = { items: decoded.items };
     if (decoded.next) {
       const next = decoded.next;
-      result.next = (nextSignal) => page(boardId, query, jql, next, nextSignal);
+      result.next = (nextSignal) => page(boardId, jql, next, nextSignal);
     }
     return result;
   }
 
   return {
-    search: async (boardId, query, signal) => page(boardId, query, toBoardJql(query), undefined, signal),
+    search: (boardId, query, signal) => page(boardId, toBoardJql(query), undefined, signal),
     forgetConfirmations: () => confirmations.clear(),
   };
 }
