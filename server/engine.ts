@@ -314,10 +314,15 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   const announcedUpTo = new WeakMap<Run, number>();
+  /** The assignments that the end of a run leaves unused, until that end is saved. */
+  const unused = new WeakMap<Run, string[]>();
 
+  /** Saves a decision on a run, then makes known outside what it settled: after the write that succeeds, also when an earlier one was rejected. */
   async function save(run: Run): Promise<void> {
     const before = Date.parse(run.updatedAt);
     await records.put(run, now() > before ? nowIso() : new Date(before + 1).toISOString());
+    for (const assignmentId of unused.get(run) ?? []) handBack(run.id, run.history.length, assignmentId);
+    unused.delete(run);
     const from = announcedUpTo.get(run);
     if (from === undefined) return;
     for (const request of run.requests.slice(from)) announce(run, request);
@@ -472,13 +477,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /**
-   * The assignments of the entries that a run drops when it ends: no step will use them. The recovery point forgets them too, so that
-   * they are handed back once. Resume asks with the same key, and the broker gives the same runner.
+   * Lets go of the assignments of the entries that a run drops when it ends: no step will use them, and the save of that end hands them
+   * back. The recovery point forgets them too, so that they are handed back once. Resume asks with the same key, and the broker gives the same runner.
    */
-  function releaseAssignments(run: Run): string[] {
-    const unused = run.pending.flatMap(({ selection }) => (selection?.kind === 'asking' && selection.assignmentId !== undefined ? [selection.assignmentId] : []));
+  function releaseAssignments(run: Run): void {
+    unused.set(run, run.pending.flatMap(({ selection }) => (selection?.kind === 'asking' && selection.assignmentId !== undefined ? [selection.assignmentId] : [])));
     for (const { selection } of run.resumePoint?.pending ?? []) if (selection?.kind === 'asking') delete selection.assignmentId;
-    return unused;
   }
 
   function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
@@ -543,7 +547,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
     await Promise.all(live.map((rec) => reportAttempt(run, rec, 'cancelled')));
     cancelOpenRequests(run);
-    const unused = releaseAssignments(run);
+    releaseAssignments(run);
     if (intent.kind === 'cancel') {
       const error = intent.reason && killError ? `${intent.reason} (${killError})` : intent.reason ?? killError;
       endRun(run, 'cancelled', error);
@@ -556,7 +560,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       console.error(`[engine] run ${run.id}: run failed: ${intent.reason}${marked}${kill}`);
     }
     await save(run);
-    for (const assignmentId of unused) handBack(run.id, run.history.length, assignmentId);
     return true;
   }
 

@@ -559,7 +559,8 @@ export interface RunService {
    *        context it was decided with (its step, directory, env, prompt and record context). An answer that
    *        comes while the run is paused starts nothing: the entry keeps the runner's assignmentId, and Resume
    *        sends the same request. When the run ends with that entry, or had already dropped it when the answer
-   *        came, the runner is reported as cancelled, after the save. A fresh attempt after a usage limit
+   *        came, the runner is reported as cancelled, once, after the write that saves the end, also when an
+   *        earlier write was rejected. A fresh attempt after a usage limit
    *        asks for the model and effort its chain first resolved to and blocks the logins that ran
    *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';

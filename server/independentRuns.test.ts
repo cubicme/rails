@@ -413,6 +413,44 @@ test('a failure saved just before a crash still hands back the runner that came 
   assert.deepEqual([(await h.run(h.a)).status, h.statuses()], ['failed', [['asg-1', 'cancelled']]]);
 });
 
+for (const rejected of [0, 1, 2, 3, 4]) {
+  test(`after ${rejected} rejected write(s) of a run's failure, the write that succeeds hands back the unused runner once, and none before it does`, async (t) => {
+    const h = await pausedWithRunner(t);
+    const put = h.store.runs.put.bind(h.store.runs);
+    const writes: string[] = [];
+    h.store.runs.put = async (run) => {
+      if (run.status === 'failed') {
+        assert.deepEqual(h.statuses(), [], 'nothing is reported before the failure is saved');
+        writes.push(writes.length < rejected ? 'rejected' : 'saved');
+        if (writes.at(-1) === 'rejected') throw new Error('EACCES');
+      }
+      await put(run);
+    };
+    await h.finish(h.a, 1, 3);
+    await quiet(() => h.engine.tick());
+    // Later ticks come from an engine that knows only what was saved.
+    const fresh = createEngine(h.deps);
+    for (let i = 0; i < 3; i++) await quiet(() => fresh.tick());
+    assert.deepEqual(writes, [...Array<string>(rejected).fill('rejected'), 'saved']);
+    const r = await h.run(h.a);
+    assert.deepEqual([r.status, r.error, h.statuses()], ['failed', 'step exited 3', [['asg-1', 'cancelled']]]);
+    assert.ok(!JSON.stringify(r).includes('asg-1'), 'the recovery point does not name the returned runner');
+    assert.deepEqual([h.broker.requests.length, h.launched(h.a)], [1, [1]]);
+  });
+}
+
+test('Cancel again after its write was rejected hands back the unused runner once', async (t) => {
+  const h = await pausedWithRunner(t);
+  const put = h.store.runs.put.bind(h.store.runs);
+  h.store.runs.put = async () => { throw new Error('EACCES'); };
+  await assert.rejects(h.engine.cancel(h.a), /EACCES/);
+  assert.deepEqual(h.statuses(), []);
+  h.store.runs.put = put;
+  assert.equal((await h.engine.cancel(h.a)).status, 'cancelled');
+  await h.engine.tick();
+  assert.deepEqual([h.statuses(), h.broker.requests.length, h.launched(h.a)], [[['asg-1', 'cancelled']], 1, [1]]);
+});
+
 test('Cancel while the runner that is known already is asked for again hands it back once', async (t) => {
   const h = await pausedWithRunner(t);
   const again = h.holdLookups(h.a);
