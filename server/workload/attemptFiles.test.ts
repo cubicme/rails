@@ -371,6 +371,23 @@ test('a lock file that is moved or replaced is still asked by its identity', asy
   assert.equal(a.starts().length, 1);
 });
 
+/** Makes this process see a disk without /.vol, where only names lead to a file. */
+async function withoutVol(run: () => Promise<void>) {
+  const { openSync } = fs;
+  let asked = false;
+  fs.openSync = ((file, ...rest) => {
+    if (String(file).startsWith('/.vol/')) { asked = true; throw Object.assign(new Error('ENOENT: injected'), { code: 'ENOENT' }); }
+    return openSync(file, ...rest);
+  }) as typeof fs.openSync;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => fs.openSync('/.vol/1/2', 'r'), /injected/);
+    asked = false;
+    await run();
+    assert.equal(asked, false, 'the names answer first');
+  } finally { fs.openSync = openSync; syncBuiltinESMExports(); }
+}
+
 test('a result counts when either name of the lock file is lost, but not without both: then only a restart proves the end', async () => {
   for (const lost of ['tree.lock', 'tree.lock.anchor']) {
     const a = await attempt(LOOP);
@@ -379,7 +396,9 @@ test('a result counts when either name of the lock file is lost, but not without
     rmSync(a.at(lost));
     a.finish();
     assert.equal(await p.done, 7);
-    assert.deepEqual(facts(await files.observe(a)), { kind: 'completed', code: 7, stopped: false }, lost);
+    const over = { kind: 'completed', code: 7, stopped: false };
+    assert.deepEqual(facts(await files.observe(a)), over, lost);
+    await withoutVol(async () => { assert.deepEqual(facts(await files.observe(a)), over, `${lost}, on a disk that /.vol does not show`); });
   }
 
   const a = await attempt(LOOP);
@@ -1346,7 +1365,9 @@ for (const lost of ['nothing', 'tree.lock', 'both names'] as const) {
       await p.done;
       const signalled: number[] = [];
       const reader = withLookups({ signal: (pid) => { signalled.push(pid); return false; } });
-      for (const look of [() => reader.observe(a), () => reader.revoke(a, 'late'), () => reader.forceStop(a), () => reader.observe(a)]) {
+      // A listing that succeeds and still misses the worker.
+      const missed = withLookups({ lockHoldersOf: async () => [] });
+      for (const look of [() => reader.observe(a), () => reader.revoke(a, 'late'), () => reader.forceStop(a), () => missed.observe(a)]) {
         const before = writes().length;
         const found = await look();
         await until(() => writes().length > before + 2, 'more writes');
