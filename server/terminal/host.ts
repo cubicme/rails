@@ -18,7 +18,7 @@ import { readJson, writeJsonAtomic } from '../store';
 import { bootSession, processWith, signal } from '../workload/processes.mjs';
 import { attachCommand } from './attach';
 import { hasSocketAt } from './serverProcess';
-import { argv as asArgv, createTmux, literal, queue, type Address, type Answer, type Tmux, type TmuxOptions } from './tmux';
+import { createTmux, literal, queue, type Address, type Answer, type Tmux, type TmuxOptions } from './tmux';
 
 /** What the host asks the system, so that tests can see and change the answers. */
 export interface TerminalSystem {
@@ -111,9 +111,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
    */
   async function adopt(path: string, server: TerminalServer): Promise<Failure | undefined> {
     // Rails makes its servers where it looks for them. This one was not made there, so it came in the place of one that may still run.
-    if (server.path !== path) {
-      return { kind: 'unknown', why: `another terminal server listens at ${path}, and Rails does not use it: process ${server.pid}, which was made at ${server.path}. Once nothing in it is needed any more, end it: kill ${server.pid}` };
-    }
+    if (server.path !== path) return madeElsewhere(path, server);
     const now = known.get(path);
     if (now && same(now, server)) return undefined;
     return withLock('file', async () => {
@@ -127,6 +125,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       return undefined;
     });
   }
+  const madeElsewhere = (path: string, other: { pid: number; path: string }): Failure => ({ kind: 'unknown', why: `another terminal server listens at ${path}, and Rails does not use it: process ${other.pid}, which was made at ${other.path}. Once nothing in it is needed any more, end it: kill ${other.pid}` });
   async function displaced(server: TerminalServer): Promise<string> {
     const proof = await proofOf(server);
     return `another terminal server listens at ${server.path}, and Rails does not use it. ${proof.ok
@@ -216,7 +215,8 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
         if (now.kind !== 'ended') return { kind: 'unknown' as const, why: now.why };
       }
       if (budget.spent) return { kind: 'unknown' as const, why: LATE.why };
-      const answer = await tmux.start({ name: socket }, asArgv(...newSession(runId, cwd), ['display-message', '-p', IDENTITY], ['display-message', '-p', sessionsOf(runId)]), budget.left);
+      const answer = await tmux.start(socket, [...newSession(runId, cwd), ['display-message', '-p', IDENTITY], ['display-message', '-p', sessionsOf(runId)]], budget.left);
+      if (answer.kind === 'elsewhere') return madeElsewhere(path, answer);
       if (answer.kind !== 'ok') return notDone(answer);
       const [line, session] = answer.out.split('\n');
       const server = await serverOf(line);

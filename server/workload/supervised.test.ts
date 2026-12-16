@@ -255,6 +255,56 @@ for (const made of ['alias', 'moved'] as const) {
   });
 }
 
+for (const made of ['alias', 'moved', undefined] as const) {
+  inTerminal(`a server that comes to listen just before Rails starts its own is left as it is (${made ?? 'control: none comes'})`, async (s) => {
+    const { dir, env, file, socketPath } = s.tmux;
+    const first = await s.tmux.show('old', '0-x'), list = readFileSync(file, 'utf8');
+    await s.tmux.end();
+    rmSync(socketPath);
+    // Rails has looked twice by the time that it runs the one client without -N. The other server starts right before that one.
+    const at = made === 'moved' ? `${socketPath}-elsewhere` : socketPath.replace(/^\/private/, ''), format = '#{pid} #{socket_path} #{session_name} [#{@rails_run}] #{window_id} #{pane_id} #{pane_pid}';
+    const bin = path.join(dir, 'client'), seen = path.join(dir, 'before'), starts = path.join(dir, 'server-starts');
+    writeFileSync(bin, `#!/bin/bash
+if [[ " $* " != *" -N "* ]]; then
+  echo start >> ${starts}
+  ${made ? `if [ ! -e ${seen} ]; then
+    tmux -f /dev/null -S ${at} new-session -d -s outside /bin/sleep 60 || exit 66
+    ${made === 'moved' ? `mv ${at} ${socketPath}` : ''}
+    tmux -f /dev/null -N -L ${s.tmux.socket} list-panes -a -F '${format}' > ${seen}
+  fi` : ''}
+fi
+exec tmux "$@"
+`, { mode: 0o755 });
+    const ref = await s.attempt(), plan = { ...s.plan, runId: 'next' };
+    const racing = createSupervisedWorkload({ host: s.tmux.another({ tmux: { bin, flags: ['-f', '/dev/null'], env } }) });
+    const answer = await racing.launch(ref, plan);
+    assert.equal(linesOf(starts).length, 1, 'control: the start itself ran');
+    if (made) {
+      const look = () => s.tmux.tmux('-N', 'list-panes', '-a', '-F', format), before = linesOf(seen).join('\n'), other = s.tmux.serverPid();
+      assert.match(before, new RegExp(`^${other} ${at} outside \\[\\] \\S+ \\S+ \\d+$`), 'control: only its own session');
+      assert.ok(answer.kind === 'unknown' && answer.why.includes(`kill ${other}`) && answer.why.includes(at), JSON.stringify(answer));
+      for (const again of [racing, s.restarted(), s.restarted()]) {
+        assert.equal(look(), before);
+        assert.equal((await again.launch(ref, plan)).kind, 'unknown');
+      }
+      await sleep(300);
+      assert.deepEqual([look(), readFileSync(file, 'utf8'), s.starts(ref)], [before, list, 0]);
+      assert.deepEqual(await s.restarted().terminalOf(ref), { kind: 'none' });
+      assert.deepEqual(await s.restarted().observe(ref), { kind: 'unclaimed' });
+      await s.tmux.end();
+      rmSync(socketPath);
+      assert.equal((await s.restarted().launch(ref, plan)).kind, 'sent', 'once that one has ended');
+    } else assert.equal(answer.kind, 'sent', JSON.stringify(answer));
+    await until(() => s.writers(ref) === 1, 'the work');
+    const bound = await s.restarted().terminalOf(ref);
+    assert.ok(bound.kind === 'known' && bound.terminal.server.path === socketPath && bound.terminal.server.pid !== first.server.pid);
+    await s.finish(ref, 7);
+    const done = await settled(s, ref);
+    assert.ok(done.kind === 'completed' && done.code === 7, JSON.stringify(done));
+    assert.equal(s.starts(ref), 1);
+  });
+}
+
 inTerminal('once the server of an unanswered launch has ended, the next one is used and saved', async (s) => {
   const ref = await s.attempt();
   await s.hold();

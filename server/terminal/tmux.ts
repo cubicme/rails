@@ -31,6 +31,9 @@ export type Answer =
   /** tmux itself cannot be run, so nothing was sent. */
   | { kind: 'unavailable'; why: string };
 
+/** The server that answered a start was made at another path than the one that was asked for. Nothing was carried out. */
+export interface Elsewhere { kind: 'elsewhere'; pid: number; path: string }
+
 /** Trying again would not help. Anything else, such as too many open files, can pass. */
 const CANNOT_RUN: readonly unknown[] = ['ENOENT', 'EACCES', 'EPERM', 'ENOEXEC'];
 
@@ -42,12 +45,13 @@ const quote = (word: string) => `'${word.replace(/'/g, `'\\''`)}'`;
 /** One or more tmux commands as the single argument of another, such as if-shell. They run in one go, in order, up to the first that fails. */
 export const queue = (...commands: string[][]): string => commands.map((words) => words.map(quote).join(' ')).join(' ; ');
 
-/** The same as arguments of a client of its own. An argument that ends in `;` would otherwise separate commands. */
-export const argv = (...commands: string[][]): string[] =>
-  commands.flatMap((words, i) => [...(i ? [';'] : []), ...words.map((word) => word.replace(/;$/, '\\;'))]);
-
 /** For the arguments that tmux expands as a format: labels and start directories. */
 export const literal = (text: string): string => text.replace(/#/g, '##');
+
+/** This text inside a format, whatever is in it. For paths in a comparison: literal() leaves `,` and `}`, and keeps `##[`. */
+const formatText = (text: string): string => `#{l:${text.replace(/[#,}]/g, '#$&')}}`;
+
+const ELSEWHERE = 'rails: made elsewhere';
 
 export interface Tmux {
   /**
@@ -57,8 +61,12 @@ export interface Tmux {
   socketPath(name: string): Promise<string>;
   /** Sends a command to a running server. Starts none. Settles soon after `timeoutMs` at the latest. */
   ask(to: Address, args: string[], timeoutMs: number): Promise<Answer>;
-  /** The same, but starts the server if nothing accepts a connection. */
-  start(to: Address, args: string[], timeoutMs: number): Promise<Answer>;
+  /**
+   * Starts the server of this name if nothing accepts a connection, and carries out `commands` on it. Another one can have
+   * come to listen since the caller looked. So whoever answers first checks that its socket was made at socketPath(name),
+   * in the same step as the commands, and otherwise does nothing.
+   */
+  start(name: string, commands: string[][], timeoutMs: number): Promise<Answer | Elsewhere>;
 }
 
 export function createTmux({ bin = 'tmux', flags = [], env = process.env }: TmuxOptions = {}): Tmux {
@@ -85,13 +93,22 @@ export function createTmux({ bin = 'tmux', flags = [], env = process.env }: Tmux
     });
   }
 
+  // As tmux does it, and checked against tmux in host.test.ts: the first of the two that exists, without symbolic links.
+  async function socketPath(name: string): Promise<string> {
+    const base = await realpath(clean.TMUX_TMPDIR || '/tmp').catch(() => realpath('/tmp'));
+    return `${base}/tmux-${process.getuid!()}/${name}`;
+  }
+
   return {
-    // As tmux does it, and checked against tmux in host.test.ts: the first of the two that exists, without symbolic links.
-    async socketPath(name) {
-      const base = await realpath(clean.TMUX_TMPDIR || '/tmp').catch(() => realpath('/tmp'));
-      return `${base}/tmux-${process.getuid!()}/${name}`;
-    },
+    socketPath,
     ask: (to, args, timeoutMs) => call(to, args, timeoutMs, false),
-    start: (to, args, timeoutMs) => call(to, args, timeoutMs, true),
+    async start(name, commands, timeoutMs) {
+      const answer = await call({ name }, [
+        'start-server', ';', // if-shell alone would start none
+        'if-shell', '-F', `#{==:#{socket_path},${formatText(await socketPath(name))}}`, queue(...commands), queue(['display-message', '-p', `${ELSEWHERE} #{pid} #{socket_path}`]),
+      ], timeoutMs, true);
+      const [, pid, path] = (answer.kind === 'ok' && new RegExp(`^${ELSEWHERE} (\\d+) (/.*)$`).exec(answer.out)) || [];
+      return path === undefined ? answer : { kind: 'elsewhere', pid: Number(pid), path };
+    },
   };
 }

@@ -114,8 +114,8 @@ onTmux('a repair works after a restart of Rails, and after the directory of the 
   assert.ok(alive(a.panePid), 'what ran there still runs');
 });
 
-onTmux('a socket below a directory with any name is known and repaired', async (s) => {
-  const home = path.join(s.dir, 'é ünï "x"');
+for (const name of ['é ünï "x"', `,}#{pid}#[a{b%H'`, '#(touch canary);']) onTmux(`a socket below a directory with any name is known and repaired: ${name}`, async (s) => {
+  const home = path.join(s.dir, name);
   mkdirSync(home);
   const host = s.another({ tmux: { flags: ['-f', '/dev/null'], env: { ...s.env, TMUX_TMPDIR: home } } });
   const opened = await openFor(host, planOn(s));
@@ -125,6 +125,7 @@ onTmux('a socket below a directory with any name is known and repaired', async (
     assert.ok(server.path.includes(home) && existsSync(server.path), server.path);
     rmSync(server.path);
     assert.deepEqual(await host.repair(server), { kind: 'connected' });
+    assert.deepEqual([path.join(s.dir, 'canary'), 'canary'].filter((f) => existsSync(f)), []);
   } finally { process.kill(server.pid, 'SIGKILL'); }
 });
 
