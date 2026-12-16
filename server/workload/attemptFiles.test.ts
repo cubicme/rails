@@ -132,8 +132,8 @@ const DIE_BEFORE_RESULT = FAULT(`const write = fs.writeSync; fs.writeSync = (fd,
 const DISK_FULL = FAULT(`const write = fs.writeSync; fs.writeSync = (fd, data, ...rest) => { if (typeof data === 'string' && data.includes('"kind":"exited"') && fs.existsSync(process.argv[2] + '/full')) throw fail('ENOSPC'); return write(fd, data, ...rest); };`);
 /** Every signal the supervisor sends is refused. */
 const DENIED = FAULT(`const kill = process.kill.bind(process); process.kill = (pid, name) => { if (name === 0) return kill(pid, name); fs.appendFileSync(process.argv[2] + '/denied', name + ' '); throw fail('EPERM'); };`);
-/** Waits for $D/go, and says so with $D/paused. Blocks: nothing else may happen in between. */
-const PAUSE = `fs.writeFileSync(process.argv[2] + '/paused', ''); while (!fs.existsSync(process.argv[2] + '/go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`;
+/** Waits for $D/go, at most 30 s, and says so with $D/paused. Blocks: nothing else may happen in between. */
+const PAUSE = `fs.writeFileSync(process.argv[2] + '/paused', ''); for (let n = 0; n < 1500 && !fs.existsSync(process.argv[2] + '/go'); n++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`;
 const PAUSE_AFTER_LINK = FAULT(`const link = fsp.link; fsp.link = async (a, b) => { await link(a, b); if (String(b).endsWith('claim.json')) { ${PAUSE} } };`);
 const PAUSE_BEFORE_LAST_LOOK = FAULT(`const stat = fs.statSync; fs.statSync = (f, ...rest) => { if (String(f).endsWith('claim.json')) { ${PAUSE} } return stat(f, ...rest); };`);
 const PAUSE_BEFORE_SPAWN = FAULT(`const spawn = cp.spawn; cp.spawn = (f, ...rest) => { if (f === '/bin/bash') { ${PAUSE} } return spawn(f, ...rest); };`);
@@ -706,9 +706,10 @@ test('a withdrawal that fails halfway never lets the attempt start, and can be f
     await withFaults(fault(a), async () => {
       let done = false;
       const reader = (async () => { while (!done) { seen.push(await files.observe(a)); await sleep(0); } })();
-      seen.push(await files.revoke(a, 'cancelled'));
-      done = true;
-      await reader;
+      try { seen.push(await files.revoke(a, 'cancelled')); } finally {
+        done = true;
+        await reader;
+      }
     });
     seen.push(await files.observe(a));
     const first = seen.findIndex((o) => o.kind === 'never-started');
@@ -931,16 +932,25 @@ test('a winner whose claim is taken away before its work starts nothing, and no 
     const seen: Observation[] = [];
     let done = false;
     const reader = (async () => { while (!done) { seen.push(await files.observe(a)); await sleep(5); } })();
-    const revoked = await files.revoke(a, 'cancelled');
-    seen.push(revoked);
-    // Before its copy is in the lock file, only the held locks show the winner. After it, the copy does.
-    assert.equal(revoked.kind, name === 'after the link, claim moved' ? 'unknown' : 'alive', `${name}: ${JSON.stringify(revoked)}`);
-    assert.equal(await a.launch().done, 75, `${name}: a repeated launch`);
-    writeFileSync(a.at('go'), '');
-    if (runs) { await a.started(); a.finish(); }
-    assert.equal(await p.done, runs ? 7 : 78, name);
-    done = true;
-    await reader;
+    try {
+      try {
+        const revoked = await files.revoke(a, 'cancelled');
+        seen.push(revoked);
+        // Before its copy is in the lock file, only the held locks show the winner. After it, the copy does.
+        assert.equal(revoked.kind, name === 'after the link, claim moved' ? 'unknown' : 'alive', `${name}: ${JSON.stringify(revoked)}`);
+        assert.equal(await a.launch().done, 75, `${name}: a repeated launch`);
+      } finally { writeFileSync(a.at('go'), ''); }
+      if (runs) { await a.started(); a.finish(); }
+      else {
+        // A winner that wrongly starts the work is ended at once, so that the failure shows without waiting for its loop.
+        await Promise.race([p.done, until(() => a.starts().length > 0, 'a wrong start', 20_000).catch(() => {})]);
+        a.finish();
+      }
+      assert.equal(await p.done, runs ? 7 : 78, name);
+    } finally {
+      done = true;
+      await reader;
+    }
     const after = await files.observe(a);
     seen.push(after);
     assert.deepEqual(a.starts().length, runs ? 1 : 0, name);
