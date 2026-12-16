@@ -6,9 +6,10 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const proof = read('../../bin/rails-proof.mjs');
 const runtime = read('./runtime.mjs');
 const control = read('./control.mjs');
+const delivery = read('./hosting.mjs') + '\n' + read('./deliver.mjs');
 
 function shell(action) {
-  const body = ['next', 'route', 'rework'].includes(action) ? control : runtime;
+  const body = action === 'deliver' ? delivery : ['next', 'route', 'rework'].includes(action) ? control : runtime;
   if (action === 'opinionReady') action = 'opinion';
   const install = action === 'prepare'
     ? 'cat > "$WF_ARTIFACTS_DIR/rails-proof.mjs" <<\'END_PROOF\'\n' + proof + '\nEND_PROOF\n' : '';
@@ -19,6 +20,8 @@ function shell(action) {
 const variables = [
   { name: 'mode', type: 'enum', options: ['feature', 'fixes', 'review'], default: 'feature',
     description: 'Build a feature, fix a supplied review, or independently review a pinned change.' },
+  { name: 'delivery', type: 'enum', options: ['auto', 'local'], default: 'auto',
+    description: 'Auto opens a ready PR for a feature or pushes fixes and comments on the existing PR. Local skips publication. Reviews always stay local.' },
   { name: 'fix_level', type: 'enum', options: ['blocking', 'important', 'all'], default: 'important',
     description: 'Fixes mode includes this severity and higher.' },
   { name: 'resume_plan', type: 'string', default: '',
@@ -110,11 +113,13 @@ export function build() {
   script('inconclusive', 'Retry blocked verification', 9, 4);
   script('checked', 'Match evidence to final commit', 8, 3);
   agent('report', 'Report results', 7, 3, 'builder');
+  script('deliver', 'Deliver verified changes', 6, 3);
   branch('clean',{ CLEAN:'pin', REPAIR:'rework' });
   link('pin','verify');
   branch('verify',{ PASS:'checked', DEFECT:'rework', INCONCLUSIVE:'inconclusive' });
   branch('inconclusive',{ RETRY:'verify' });
   link('checked','report');
+  link('report','deliver');
 
   agent('engineering', 'Reconcile engineering verdict', 11, -1, 'independent');
   script('verdict', 'Engineering verdict ready', 10, -2);

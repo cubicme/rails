@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 
 const runtime = readFileSync(new URL('./runtime.mjs', import.meta.url), 'utf8');
@@ -28,11 +28,12 @@ export function project(t) {
     write('goal.md','build it');
     write('findings.md','prior review');
     const vars = {mode, source_ref:source, target_ref:target, resume_plan:resume, interrogate:'auto'};
+    if (mode === 'feature') vars.start_revision = source;
     function run(action, error, extra = {}) {
       const env = { PATH:process.env.PATH, WF_RUN_ID:id, WF_ARTIFACTS_DIR:a, WF_REQUEST:'do it', ...extra };
       for (const [key, value] of Object.entries(vars)) env['WF_VAR_' + key.toUpperCase()] = value;
       const r = spawnSync(process.execPath, ['--input-type=module','-', action],
-        { input: runtime, cwd: vars.cwd || repo, env, encoding:'utf8' });
+        { input: runtime, cwd: action === 'prepare' ? repo : vars.cwd || repo, env, encoding:'utf8' });
       if (error) {
         assert.notEqual(r.status, 0);
         assert.match(r.stderr, error);
@@ -45,9 +46,164 @@ export function project(t) {
       Object.assign(vars, JSON.parse(json));
       return outcome;
     }
-    return {run, vars, write, id, source, target, a};
+    return {run, vars, write, id, source, target, a, repo, git};
   };
 }
+
+function withOrigin(t) {
+  const make = project(t);
+  const {repo, git, source, target} = make();
+  const bare = join(repo, '..', 'origin.git');
+  git('init', '--bare', '-q', '--initial-branch=stable', bare);
+  git('remote', 'add', 'origin', bare);
+  git('push', '-q', 'origin', target + ':refs/heads/stable', source + ':refs/heads/topic',
+    target + ':refs/heads/other', source + ':refs/heads/alias');
+  // The caller, local origin/HEAD and remote-tracking tips all disagree with the server.
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/topic');
+  git('update-ref', 'refs/remotes/origin/stable', source);
+  git('update-ref', 'refs/remotes/origin/topic', target);
+  git('switch', '-q', '-c', 'unrelated');
+  git('commit', '-qm', 'unrelated', '--allow-empty');
+  const original = git('rev-parse', 'HEAD');
+  return (mode = 'feature', resume) => {
+    const f = make(mode, resume);
+    delete f.vars.start_revision;
+    Object.assign(f.vars, mode === 'feature' ? {branch:'feat/demo'} :
+      {branch:'topic', base_branch:'stable', pr_url:'https://gitlab.com/test/repo/-/merge_requests/1'});
+    return {...f, bare, original};
+  };
+}
+
+test('feature pins the fresh origin default and leaves the caller on its own branch', t => {
+  const {run, vars, a, bare, git, original, target, source} = withOrigin(t)();
+  assert.equal(run('prepare'), 'PLAN');
+  assert.equal(git('-C', vars.cwd, 'rev-parse', 'HEAD'), target);
+  assert.equal(git('-C', vars.cwd, 'branch', '--show-current'), 'feat/demo');
+  assert.equal(git('branch', '--show-current'), 'unrelated');
+  assert.equal(git('rev-parse', 'HEAD'), original);
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const snapshot = readFileSync(join(a, 'delivery.json'), 'utf8');
+  assert.deepEqual(JSON.parse(snapshot), {
+    mode:'feature', publish:'feature', work_branch:'feat/demo', branch:'feat/demo',
+    base_branch:'stable', source_sha:target, target_sha:target, pr_url:'', origin:hash(bare),
+  });
+  assert.equal(vars.delivery_digest, hash(snapshot));
+  assert.equal(vars.diff_base, target);
+  assert.equal(vars.publish, 'feature');
+  assert.equal(run('prepare'), 'PLAN');
+  git('-C', bare, 'update-ref', 'refs/heads/stable', source);
+  run('prepare', /Delivery inputs changed/);
+  assert.equal(readFileSync(join(a, 'delivery.json'), 'utf8'), snapshot);
+  assert.equal(git('-C', vars.cwd, 'rev-parse', 'HEAD'), target);
+});
+
+test('feature accepts an explicit remote base, local delivery or an explicit pinned local start', t => {
+  const make = withOrigin(t);
+  const f = make();
+  Object.assign(f.vars, {branch:'', base_branch:'topic', delivery:'local'});
+  f.run('prepare');
+  assert.equal(f.vars.work_branch, 'rails-loop-' + f.id);
+  assert.equal(f.vars.source_sha, f.source);
+  assert.equal(f.vars.base_branch, 'topic');
+  assert.equal(f.vars.publish, 'local');
+  assert.equal(JSON.parse(readFileSync(join(f.a,'delivery.json'))).origin, '');
+  const local = make();
+  local.vars.start_revision = 'HEAD';
+  local.run('prepare', /full commit SHA/);
+  local.vars.start_revision = local.original;
+  local.run('prepare');
+  assert.equal(local.vars.publish, 'local');
+  assert.equal(local.vars.source_sha, local.original);
+});
+
+test('feature fails closed on missing origin, unknown HEAD, invalid and conflicting branches', t => {
+  const offline = project(t)();
+  delete offline.vars.start_revision;
+  offline.run('prepare', /failed for origin/);
+  const make = withOrigin(t);
+  for (const [changes, error] of [
+    [{branch:'refs/heads/bad'}, /plain branch/],
+    [{base_branch:'--upload-pack=bad'}, /plain branch/],
+    [{base_branch:'stable:refs/heads/unrelated'}, /check-ref-format/],
+    [{branch:'stable'}, /target branch/],
+    [{base_branch:'absent'}, /fetch failed/],
+    [{branch:'topic'}, /already exists on origin/],
+    [{branch:'unrelated'}, /already exists/],
+    [{local_only:'yes'}, /Invalid delivery/],
+  ]) {
+    const f = make();
+    Object.assign(f.vars, changes);
+    f.run('prepare', error);
+    assert.equal(f.git('rev-parse', 'HEAD'), f.original);
+  }
+  const f = make();
+  f.git('-C', f.bare, 'symbolic-ref', 'HEAD', 'refs/heads/nonexistent');
+  f.run('prepare', /default branch/);
+});
+
+test('PR fixes fetch both tips and isolate edits on a run branch, local ranges need pinned commits', t => {
+  const make = withOrigin(t);
+  const {vars, run, git, source, target, id} = make('fixes');
+  run('prepare');
+  assert.equal(vars.branch, 'topic');
+  assert.equal(vars.work_branch, 'rails-loop-' + id);
+  assert.equal(git('-C', vars.cwd, 'branch', '--show-current'), vars.work_branch);
+  assert.equal(git('-C', vars.cwd, 'rev-parse', 'HEAD'), source);
+  assert.equal(vars.target_sha, target);
+  assert.equal(vars.publish, 'fixes');
+  const blocked = make('fixes');
+  blocked.vars.local_only = 'true';
+  blocked.run('prepare');
+  assert.equal(blocked.vars.publish, 'local');
+  for (const [changes, error] of [
+    [{branch:''}, /plain branch/],
+    [{base_branch:''}, /plain branch/],
+    [{branch:'stable'}, /target branch/],
+    [{source_ref:''}, /Missing PR head/],
+    [{source_ref:target}, /PR head changed/],
+  ]) {
+    const f = make('fixes');
+    Object.assign(f.vars, changes);
+    f.run('prepare', error);
+  }
+  for (const mode of ['fixes','review']) {
+    const local = project(t)(mode);
+    local.vars.target_ref = '';
+    local.run('prepare', /full commit SHA/);
+    local.vars.target_ref = local.target;
+    local.run('prepare');
+    assert.equal(local.vars.publish, 'local');
+    if (mode === 'review') assert.equal(local.git('-C', local.vars.cwd, 'branch', '--show-current'), '');
+  }
+});
+
+test('resuming checks the PR identity and base and allows a fresh feature topic', t => {
+  const make = withOrigin(t);
+  function draft(f) {
+    f.run('prepare');
+    f.write('design.md','design');
+    f.write('brief.md','brief');
+    f.write('unit-1.md','unit');
+    f.write('plan.json', {units:1,pending_ends:'1',contested:true,finding_ids:['F1']});
+    assert.equal(f.run('draft'), 'CHALLENGE');
+  }
+  const fix = make('fixes');
+  draft(fix);
+  assert.equal(make('fixes', fix.id).run('prepare'), 'CHALLENGE');
+  for (const changes of [{pr_url:fix.vars.pr_url + '2'}, {base_branch:'other'}, {branch:'alias'}]) {
+    const f = make('fixes', fix.id);
+    Object.assign(f.vars, changes);
+    f.run('prepare', /Cannot import/);
+  }
+  const feature = make();
+  draft(feature);
+  const resumed = make('feature', feature.id);
+  resumed.vars.branch = 'feat/new';
+  assert.equal(resumed.run('prepare'), 'CHALLENGE');
+  const retargeted = make('feature', feature.id);
+  Object.assign(retargeted.vars, {branch:'feat/newer',base_branch:'other'});
+  retargeted.run('prepare', /Cannot import/);
+});
 
 test('resumes at the last complete planning stage and pins the exact review input', t => {
   const make = project(t);

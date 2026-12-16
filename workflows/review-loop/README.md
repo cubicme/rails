@@ -25,16 +25,40 @@ and a panel can exceed a 30-step limit. The installer never changes that limit.
 
 | Mode | What to supply | Result |
 |---|---|---|
-| feature | Requested behavior and optional starting revision | A local branch with verified commits |
-| fixes | The review text, report path or readable review link and the PR or branch | A local branch based on the reviewed head or requested revision and a disposition for each finding |
+| feature | Requested behavior and any explicit base branch | Verified commits on a new branch and a ready PR or MR targeting the selected base |
+| fixes | Review text, report path or readable review link and the existing PR or MR | Verified fixes on the original source branch and one comment covering the findings |
 | review | A local `BASE..HEAD` range or head and target revisions, optionally a prior review | An independent engineering verdict in `engineering.md`, followed by `guide.md` if requested |
 
-Frame pins the revisions. Review compares the merge base with the selected head. Use an
-ancestor as BASE to review exactly that range. Setup creates a Git worktree at
-`data/runs/<id>/checkout` in Rails. It leaves the project checkout alone. The branch for changes is
-`rails-loop-<run-id>`. Review mode uses a detached checkout. Each independent reviewer works
-in a separate temporary worktree. Review output is local. No automatic push, PR creation or
-external posting occurs. Preserve the checkout until the work has been collected.
+## Branches and delivery
+
+For a feature, Frame looks for a base in the request, then the ticket, then the project
+instructions. Otherwise setup asks `origin` for its live default branch and fetches that tip.
+The caller's current branch and cached `origin/HEAD` do not select the base. Setup rejects
+an unknown base or an existing topic branch. Frame names the branch using project
+conventions, with `rails-loop-<run-id>` as a fallback.
+
+For PR fixes, setup fetches the source and target tips and starts an isolated
+`rails-loop-<run-id>` branch at the PR head. For review, use an ancestor as BASE
+to review exactly `BASE..HEAD`. Otherwise the comparison starts at the merge base.
+Setup creates a Git worktree at `data/runs/<id>/checkout` and leaves the project
+checkout alone. Review uses a detached checkout. Each independent reviewer works in
+a separate temporary worktree.
+
+`delivery=auto` is the default. Use an authenticated Git remote on GitHub.com or
+GitLab.com and the corresponding CLI (`gh` or `glab` with API access). Source and
+target must be in the same repository on origin. Only the final script publishes.
+It checks the pinned destination, branch, clean tree and verified commit. It never
+force pushes or merges. A moved source branch stops delivery for reconciliation.
+
+- Features push the verified commit and open a ready request. On retry, a matching
+  open request at that commit gets its title and description updated.
+- Fixes push new commits and post a disposition table on the existing request.
+  A zero-fix plan posts the table without pushing. Retries check the run marker
+  before posting. The final step reports the URL and delivered commit.
+- Choose `delivery=local` to keep the results in Rails. A prohibition on publication
+  in the request or project rules also directs Frame to choose local delivery.
+  Standalone reviews, explicit local feature starts by commit and fixes to local
+  ranges without a PR always stay local. Preserve the checkout until you collect the work.
 
 ## Decisions and rework
 
@@ -103,7 +127,8 @@ a controller step returns its recorded result without incrementing the dispute c
 For a fresh run after cancellation or failure, enter the earlier run ID in `resume_plan` and
 repeat the same request. Only this workflow's completed planning checkpoints are supported.
 The importer requires the same project context, owner decisions, workflow version, source
-commit, merge base, mode, fix level, request and review bytes. A changed input stops the
+and target commits, base branch, PR identity, merge base, mode, fix level, request and
+review bytes. A changed input stops the
 import. Start without `resume_plan` to plan afresh. The snapshot holds the draft, challenge
 or settled cards and flat `repro-*` files. A new run builds in a new checkout. It never imports
 old commits, task execution history or proof results.

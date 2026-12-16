@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const env = process.env;
 const v = key => env['WF_VAR_' + key.toUpperCase()] ?? '';
@@ -33,13 +34,13 @@ function report(outcome, vars = {}) {
   console.log('VARS: ' + JSON.stringify(vars));
   console.log('OUTCOME: ' + outcome);
 }
-function checkout(path, sha, branch) {
+function checkout(path, sha, branch = '') {
   if (!existsSync(path)) {
     git('worktree', 'add', '-q', ...(branch ? ['-b', branch] : ['--detach']), path, sha);
   }
   if (realpathSync(git('-C', path, 'rev-parse', '--show-toplevel')) !== realpathSync(path) ||
       git('-C', path, 'rev-parse', 'HEAD') !== sha ||
-      (branch && git('-C', path, 'branch', '--show-current') !== branch) ||
+      git('-C', path, 'branch', '--show-current') !== branch ||
       git('-C', path, 'status', '--porcelain')) {
     throw Error('Cannot reuse a changed or unrelated checkout at ' + path);
   }
@@ -53,17 +54,84 @@ function checkpoint(stage) {
   const files = Object.fromEntries(readdirSync(a).filter(f => planFile.test(f)).map(f => [f, text(f)]));
   write('planning-checkpoint.json', { key: v('planning_key'), stage, files });
 }
+
+function pinned(ref) {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref) || commit(ref) !== ref) throw Error('Expected a full commit SHA');
+  return ref;
+}
+function branchName(name) {
+  if (!name || /^(?:-|origin\/|refs\/|HEAD$|@$)/i.test(name)) throw Error('Expected a plain branch name');
+  git('check-ref-format', 'refs/heads/' + name);
+  return name;
+}
+// Keep credentials from a private origin out of script output, including Git errors.
+function remote(...args) {
+  try {
+    return execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe' }).trim();
+  } catch {
+    throw Error('Git ' + args[0] + ' failed for origin. Check the remote, access and branch names.');
+  }
+}
+function pinDelivery(mode, runId) {
+  if (!['', 'auto', 'local'].includes(v('delivery')) || !['', 'true', 'false'].includes(v('local_only'))) {
+    throw Error('Invalid delivery preference');
+  }
+  const topic = 'rails-loop-' + runId;
+  const feature = mode === 'feature';
+  const work_branch = feature ? branchName(v('branch') || topic) : mode === 'fixes' ? topic : '';
+  const pr_url = mode === 'fixes' ? v('pr_url') : '';
+  const local = { mode, publish: 'local', work_branch, origin: '', base_branch: '', branch: '', pr_url };
+  if (feature && v('start_revision')) {
+    const sha = pinned(v('start_revision'));
+    return { ...local, branch: work_branch, source_sha: sha, target_sha: sha };
+  }
+  if (!feature && !pr_url) {
+    return { ...local, source_sha: pinned(v('source_ref')), target_sha: pinned(v('target_ref')) };
+  }
+  if (pr_url) {
+    if (!URL.canParse(pr_url)) throw Error('Expected a canonical PR URL');
+    const url = new URL(pr_url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw Error('Expected a canonical PR URL');
+  }
+  const branch = feature ? work_branch : branchName(v('branch'));
+  const explicit = v('base_branch');
+  if (explicit || !feature) branchName(explicit);
+  const origin = digest(remote('remote', 'get-url', 'origin'));
+  const refs = feature ? remote('ls-remote', '--symref', 'origin', 'HEAD', 'refs/heads/' + branch) : '';
+  const base_branch = explicit || refs.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1];
+  if (!base_branch) throw Error('Cannot determine the default branch of origin');
+  if (!explicit) branchName(base_branch);
+  if (base_branch === branch) throw Error('The task branch cannot be the target branch');
+  if (feature && refs.split('\n').some(row => row.endsWith('\trefs/heads/' + branch))) {
+    throw Error('Feature branch already exists on origin');
+  }
+  // Fetch exact branch tips. Neither a stale origin/HEAD nor the caller's checkout chooses the base.
+  const names = feature ? [base_branch] : [base_branch, branch];
+  remote('fetch', '--quiet', '--atomic', '--no-write-fetch-head', '--no-tags', '--refmap=', 'origin',
+    ...names.map(name => '+refs/heads/' + name + ':refs/remotes/origin/' + name));
+  const target_sha = commit('refs/remotes/origin/' + base_branch);
+  const source_sha = feature ? target_sha : commit('refs/remotes/origin/' + branch);
+  if (!feature && v('source_ref') !== source_sha) throw Error('Missing PR head or PR head changed since Frame');
+  const publish = v('delivery') === 'local' || v('local_only') === 'true' ? 'local' : mode;
+  return { mode, publish, work_branch, branch, base_branch, source_sha, target_sha, pr_url, origin: publish === 'local' ? '' : origin };
+}
+
 function prepare() {
   const runId = env.WF_RUN_ID;
   const mode = v('mode');
   if (!/^[0-9a-f-]{36}$/.test(runId) || !['feature','fixes','review'].includes(mode)) throw Error('Invalid run or mode');
   const repo = git('rev-parse', '--show-toplevel');
-  const sha = commit(v('source_ref') || 'HEAD');
-  const base = mode === 'feature' ? sha : git('merge-base', sha, commit(v('target_ref')));
-  const branch = mode === 'review' ? '' : 'rails-loop-' + runId;
+  const delivery = pinDelivery(mode, runId);
+  if (existsSync(join(a, 'delivery.json')) && !isDeepStrictEqual(read('delivery.json'), delivery)) {
+    throw Error('Delivery inputs changed since setup. The existing checkout must keep its pinned revisions.');
+  }
+  const { origin, ...inputs } = delivery;
+  const { source_sha: sha, target_sha, work_branch, base_branch, branch, pr_url } = inputs;
+  const base = mode === 'feature' ? sha : git('merge-base', sha, target_sha);
   const seed = read('run.json', runDir);
   const decisions = run => (run.requests ?? []).filter(r => r.purpose !== 'quota').map(r => [r.title, r.answer?.option, r.answer?.text]);
-  const key = digest(JSON.stringify([repo, sha, base, mode, v('fix_level'), env.WF_REQUEST, seed.contextId, seed.context,
+  const key = digest(JSON.stringify([repo, origin, sha, target_sha, base_branch, pr_url, mode === 'fixes' ? branch : '', base,
+    mode, v('fix_level'), env.WF_REQUEST, seed.contextId, seed.context,
     decisions(seed),
     seed.workflow.id, seed.workflow.version, mode === 'fixes' ? digest(text('findings.md')) : null]));
   text('goal.md');
@@ -85,9 +153,10 @@ function prepare() {
     for (const [name, data] of Object.entries(restored.files)) write(name, data);
     write('planning-checkpoint.json', restored);
   }
-  const cwd = checkout(join(runDir, 'checkout'), sha, branch);
+  write('delivery.json', delivery);
+  const cwd = checkout(join(runDir, 'checkout'), sha, work_branch);
   report(mode === 'review' ? 'INSPECT' : restored?.stage.toUpperCase() || 'PLAN', {
-    cwd, repo, work_branch: branch, source_sha: sha, merge_base: base,
+    cwd, repo, ...inputs, delivery_digest: digest(text('delivery.json')), merge_base: base,
     diff_base: mode === 'review' ? base : sha, planning_key: key, phase: 'plan',
     lap: '0', panel_done: 'no', dispute_ids: '', opinion_lap: '', directive: '',
   });
