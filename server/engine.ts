@@ -1508,7 +1508,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     try {
       for (const before of earlier) {
         const found = await workload.terminalOf(before);
-        if (found.kind === 'known') return await workload.launch(ref, { ...plan, bound: found.terminal.server });
+        if (found.kind === 'known') return await workload.launch(ref, { ...plan, bound: found.terminal });
       }
       return await workload.launch(ref, plan);
     } catch (err) {

@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -296,7 +296,7 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
     assert.ok(['unknown', 'not-sent', 'failed', 'replaced'].includes(kind) && why, `${what}: ${kind}`);
   };
   const everything = async (host = s.another()) => {
-    await refused('ensureSession', host.ensureSession({ ...planOn(s), runId: 'a', bound }));
+    await refused('ensureSession', host.ensureSession({ ...planOn(s), runId: 'a', bound: { server: bound, repair: false } }));
     await refused('open', host.open({ ...planOn(s), terminal: a }));
     await refused('find', host.find({ socket: s.socket, runId: 'a', bound }));
     await refused('locate', host.locate(bound, { id: a.pane, pid: a.panePid }));
@@ -317,7 +317,7 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
   await everything();
 
   await s.endReplaced();
-  const next = await s.another().ensureSession({ ...planOn(s), runId: 'a', bound });
+  const next = await s.another().ensureSession({ ...planOn(s), runId: 'a', bound: { server: bound, repair: false } });
   assert.ok(next.kind === 'ready' && next.terminal.server.pid === s.serverPid(), JSON.stringify(next));
   assert.equal(await s.nameOf(next.terminal), `wf-a ${next.terminal.session}`, 'not the one that only has its name');
 });
@@ -440,4 +440,27 @@ onTmux('tmux that cannot be run is a refusal. A server that cannot be started no
   assert.equal((await openFor(s.another({ tmux: { env: { ...s.env, TMUX_TMPDIR: notADirectory } } }), planOn(s))).kind, 'unknown');
   for (const wrong of [{ socket: 'a b' }, { runId: 'a:b' }]) assert.equal((await openFor(s.host, { ...planOn(s), ...wrong })).kind, 'unknown');
   assert.equal(existsSync(s.file), false);
+});
+
+onTmux('a different listener answering the bound session lookup is reported even after a good probe', async (s) => {
+  const { server } = await s.show('a', 'first');
+  const socket = s.socketPath;
+  const bin = path.join(s.dir, 'swap-on-list');
+  writeFileSync(bin, `#!/bin/bash
+if [[ "$*" == *list-sessions* ]]; then
+  mv "${socket}" "${socket}.away" && mv "${socket}.foreign" "${socket}" || exit 1
+fi
+exec tmux "$@"
+`, { mode: 0o755 });
+  const swap = s.another({ tmux: { bin, flags: ['-f', '/dev/null'], env: s.env } });
+  const move = (from: string, to: string) => renameSync(socket + from, socket + to);
+  move('', '.away');
+  s.tmux('new-session', '-d', '-s', 'foreign', ...reader(path.join(s.dir, 'stray')));
+  const other = s.serverPid();
+  move('', '.foreign');
+  move('.away', '');
+  assert.equal(s.serverPid(), server.pid);
+  const answer = await swap.ensureSession({ ...planOn(s), runId: 'a', bound: { server, repair: true } });
+  assert.deepEqual([s.serverPid(), await s.names()], [other, ['foreign']]);
+  assert.equal(answer.kind, 'replaced');
 });

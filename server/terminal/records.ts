@@ -1,6 +1,6 @@
 // The run's terminal record (`<runDir>/terminal.json`, domain/terminal.ts) with the one lock for it. The owner's view of the terminal
-// (access.ts) keeps it, and the close of an interactive agent (workload/close.ts) shares one fact in it through TerminalReplacements:
-// that another server took the place of a binding. Both go through this lock, so that neither loses what the other saved.
+// (access.ts), launch and interactive close share one fact through TerminalReplacements. Once another server took the
+// place of a binding, none of them can authorize repair or automatic input there again.
 
 import path from 'node:path';
 import { emptyRecord, replacementOf, replacementSeen, type TerminalRecord } from '../domain/terminal';

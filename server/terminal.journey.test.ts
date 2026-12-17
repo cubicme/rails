@@ -14,7 +14,7 @@ import type { Run } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { until } from './testing/contracts';
 import { linesOf, reader } from './testing/privateTmux';
-import { assertFinished, journey, over, script, working, type Stage } from './testing/journey';
+import { agent, assertFinished, journey, over, script, working, type Stage } from './testing/journey';
 
 const terminals = { terminals: true };
 
@@ -339,4 +339,52 @@ journey('a replacement seen by the close first: once the other server moved asid
   assert.ok([original, foreign].every((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } }), 'both servers still run');
   renameSync(`${s.tmux.socketPath}.foreign`, s.tmux.socketPath);
   assert.deepEqual([s.tmux.serverPid(), sessionNames(s), await s.tmux.strayKeys()], [foreign, ['foreign'], []], 'the other server is as it was');
+}, terminals);
+
+for (const first of ['none', 'access', 'launch']) journey(`a later launch after socket loss, replacement seen by ${first}`, async (s) => {
+  const id = await s.start([script('x'), agent('a')], [['x', 'a']]);
+  await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers('x') === 1, 'the first writer');
+  const call = await api(s.t, s);
+  await viewed(call, id, (v) => !!v.attachCommand, 'the first binding');
+  const { binding } = saved(s, id);
+  const socket = s.tmux.socketPath;
+  const snapshot = () => s.tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_id} #{session_name} [#{@rails_run}] #{window_id} #{pane_id} #{pane_pid}');
+  const answered = (r: Run, sends: number) => {
+    const launch = r.history[1]?.attempt?.lifecycle;
+    return launch?.kind === 'launching' && launch.sends >= sends && !!launch.problem;
+  };
+  let foreign: string | undefined;
+  if (first === 'none') await s.tmux.lose();
+  else {
+    await s.tmux.replace('foreign');
+    assert.notEqual(s.tmux.serverPid(), binding.server.pid);
+    foreign = snapshot();
+    if (first === 'access') {
+      assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).body.state, 'replaced');
+    } else {
+      s.go('x');
+      await s.reach(id, (r) => answered(r, 1), 'the first launch problem');
+    }
+    assert.deepEqual(saved(s, id).replaced?.map((r: { binding: unknown }) => r.binding), [binding]);
+    renameSync(socket, `${socket}.foreign`);
+  }
+
+  s.engine = s.boot();
+  s.skip(30_000);
+  if (first !== 'none') assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).status, 409);
+  assert.equal(existsSync(socket), false);
+  if (first !== 'launch') s.go('x');
+  const count = first === 'launch' ? 2 : 1;
+  const run = await s.reach(id, (r) => answered(r, count) || s.writers('a') > 0 || over(r), 'the launch answer');
+  assert.equal(s.writers('x'), 0);
+  if (first === 'none') {
+    assert.deepEqual([s.tmux.serverPid(), s.writers('a'), s.pids('a').length], [binding.server.pid, 1, 1]);
+    const { server, session } = JSON.parse(readFileSync(await s.attemptFile(id, 1, 'terminal.json'), 'utf8'));
+    assert.deepEqual({ server, session }, binding);
+  } else {
+    assert.ok(answered(run, count), 'the launch was tried and its problem saved');
+    assert.deepEqual([existsSync(socket), s.pids('a'), saved(s, id).access.state], [false, [], 'replaced']);
+    renameSync(`${socket}.foreign`, socket);
+    assert.deepEqual([snapshot(), await s.tmux.strayKeys()], [foreign, []]);
+  }
 }, terminals);

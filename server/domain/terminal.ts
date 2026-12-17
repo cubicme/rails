@@ -3,7 +3,7 @@
 //
 // - The binding is the session on the server that the run's steps were started on (TerminalSession). It changes only when a launch
 //   bound a later attempt elsewhere, or once, for a run from before bindings, when its session is found by name.
-// - Replacement is final for that binding. Keep the fact across restarts and binding changes so the terminal view and
+// - Replacement is final for that binding. Keep the fact across restarts and binding changes so the terminal view, launch and
 //   interactive close agree even if the original server returns.
 // - The name the owner asks for is saved first, with a revision. An answer counts only for the revision it was asked with.
 

@@ -67,14 +67,14 @@ export function createTurnCloser({ host, observe, terminalOf, replacements, now 
     const blocked = await closeBlockedByReplacement(runId, bound.terminal);
     if (blocked) return { access: blocked };
     const access = await host.probe(server);
-    // Saved before the refusal, so that the owner's view never offers to repair what is refused here. A failure to save types nothing.
-    if (access.kind === 'replaced') {
-      await replacements.recordReplacement(runId, bound.terminal, access.why);
-      return { access };
-    }
     if (access.kind === 'disconnected') return unreachable(access.why, access.repairable);
     if (access.kind === 'ended') return unreachable(access.why);
-    const located = await host.locate(server, seen.pane);
+    const located = access.kind === 'connected' ? await host.locate(server, seen.pane) : access;
+    // Either check can prove replacement. Save it before the refusal so the owner's view cannot offer repair.
+    if (located.kind === 'replaced') {
+      await replacements.recordReplacement(runId, bound.terminal, located.why);
+      return { access: located };
+    }
     if (located.kind !== 'found') return unreachable(located.kind === 'unknown' ? located.why : 'its pane is closed');
     if (located.window.session !== bound.terminal.session) return unreachable('the step’s pane is no longer in its original session');
     return { access: { kind: 'ready' }, window: located.window };

@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { TerminalAccess, TerminalHost, TerminalServer, TerminalSession, TerminalWindow } from '../interfaces';
+import type { SessionRequest, TerminalAccess, TerminalHost, TerminalReplacement, TerminalServer, TerminalSession, TerminalWindow } from '../interfaces';
 import { createLocks } from '../locks';
 import { readJson, writeJsonAtomic } from '../store';
 import { bootSession, processWith, signal } from '../workload/processes.mjs';
@@ -75,13 +75,13 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
    * Carries out `commands` on this server and no other. `on`: the target whose formats `and` checks as well.
    * `mismatch` means that nothing was carried out.
    */
-  async function onServer(budget: Budget, server: TerminalServer, commands: string[][], { on, and }: { on?: string; and?: string } = {}): Promise<Answer | { kind: 'mismatch'; source: 'boot' | 'guard' }> {
+  async function onServer(budget: Budget, server: TerminalServer, commands: string[][], { on, and }: { on?: string; and?: string } = {}): Promise<Answer | { kind: 'mismatch'; source: 'boot' | 'identity' | 'combined' }> {
     // A PID and start time of another boot can come again.
     if (server.boot !== (await currentBoot())) return { kind: 'mismatch', source: 'boot' };
     const it = `#{==:#{pid}/#{start_time},${server.pid}/${server.startedAt}}`;
     const answer = await ask(budget, { path: server.path }, 'if-shell', '-F', ...(on === undefined ? [] : ['-t', on]), and === undefined ? it : `#{&&:${it},${and}}`,
       queue(...commands), queue(['display-message', '-p', MISMATCH]));
-    return answer.kind === 'ok' && answer.out === MISMATCH ? { kind: 'mismatch', source: 'guard' } : answer;
+    return answer.kind === 'ok' && answer.out === MISMATCH ? { kind: 'mismatch', source: and === undefined ? 'identity' : 'combined' } : answer;
   }
 
   /** The server that answers at this address. */
@@ -195,7 +195,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
   }
 
   type Failure = { kind: 'refused' | 'unknown'; why: string };
-  const isFailure = (v: object): v is Failure => 'kind' in v;
+  const isFailure = (v: object): v is Failure | TerminalReplacement => 'kind' in v;
 
   /** The server for new windows. One that has to be started for this comes with the run's session. */
   async function connect(budget: Budget, { socket, runId, cwd }: { socket: string; runId: string; cwd: string }): Promise<TerminalServer | TerminalSession | Failure> {
@@ -225,11 +225,16 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     return 'kind' in made && made.kind === 'silent' ? { kind: 'unknown', why: made.why } : made;
   }
   /** The server for this run: the one it is bound to for as long as that runs, else the one that Rails uses on the socket. */
-  async function serverFor(budget: Budget, run: { socket: string; runId: string; cwd: string; bound?: TerminalServer }): Promise<TerminalServer | TerminalSession | Failure> {
+  async function serverFor(budget: Budget, run: SessionRequest): Promise<TerminalServer | TerminalSession | Failure | TerminalReplacement> {
     if (run.bound) {
-      let now = await access(budget, run.bound);
-      if (now.kind === 'disconnected' && now.repairable) now = await repaired(budget, run.bound);
-      if (now.kind === 'connected') return (await adopt(run.bound.path, run.bound)) ?? run.bound;
+      const { server, repair } = run.bound;
+      let now = await access(budget, server);
+      if (now.kind === 'disconnected' && now.repairable) {
+        if (!repair) return { kind: 'unknown', why: 'the original terminal is unreachable and its socket repair is disabled for this session' };
+        now = await repaired(budget, server);
+      }
+      if (now.kind === 'connected') return (await adopt(server.path, server)) ?? server;
+      if (now.kind === 'replaced') return now;
       if (now.kind !== 'ended') return { kind: 'unknown', why: now.why };
     }
     return connect(budget, run);
@@ -239,17 +244,21 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     if (found.kind !== 'server') return notDone(found);
     return (await adopt(path, found.server)) ?? found.server;
   }
+  const otherListener = (): TerminalReplacement => ({ kind: 'replaced', why: 'another terminal server listens at the path of the original one' });
   const notDone = (answer: Answer | { kind: 'mismatch' }): Failure => ({ kind: answer.kind === 'unavailable' ? 'refused' : 'unknown', why: said(answer) });
 
   // ---- sessions -------------------------------------------------------------------
 
   /** A list from this server. `missing`: the server has ended, and everything in it. */
-  async function listOf(budget: Budget, server: TerminalServer, ...command: string[]): Promise<{ kind: 'ok'; lines: string[] } | { kind: 'missing' } | { kind: 'unknown'; why: string }> {
+  async function listOf(budget: Budget, server: TerminalServer, ...command: string[]): Promise<{ kind: 'ok'; lines: string[] } | TerminalReplacement | { kind: 'missing' } | { kind: 'unknown'; why: string }> {
     const answer = await onServer(budget, server, [command]);
     if (answer.kind === 'ok') return { kind: 'ok', lines: answer.out.split('\n') };
     if (answer.kind === 'failed' || answer.kind === 'unavailable') return { kind: 'unknown', why: answer.why };
     const now = await access(budget, server);
-    return now.kind === 'ended' ? { kind: 'missing' } : { kind: 'unknown', why: 'why' in now ? now.why : said(answer) };
+    if (now.kind === 'ended') return { kind: 'missing' };
+    if (now.kind === 'replaced') return now;
+    if (answer.kind === 'mismatch' && answer.source === 'identity') return otherListener();
+    return { kind: 'unknown', why: 'why' in now ? now.why : said(answer) };
   }
 
   /** Expands to the ids of the sessions that belong to this run. */
@@ -266,7 +275,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
   };
 
   /** `byName`: also one from before sessions were marked. It has the name, and nobody renamed it. */
-  async function sessionOf(budget: Budget, server: TerminalServer, runId: string, byName: boolean): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }> {
+  async function sessionOf(budget: Budget, server: TerminalServer, runId: string, byName: boolean): Promise<{ kind: 'found'; terminal: TerminalSession } | TerminalReplacement | { kind: 'missing' } | { kind: 'unknown'; why: string }> {
     const list = await listOf(budget, server, 'list-sessions', '-F', '#{session_id} #{@rails_run} #{session_name}');
     if (list.kind !== 'ok') return list;
     const sessions = list.lines.flatMap((line) => { const [, id, tag, name] = /^(\$\d+) (\S*) (.*)$/.exec(line) ?? []; return id === undefined ? [] : [{ id, tag, name }]; });
@@ -299,12 +308,16 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       const connection = await serverFor(budget, run);
       if (isFailure(connection)) return connection;
       if ('session' in connection) return { kind: 'ready' as const, terminal: connection };
+      // After the previous server ended we may be looking at a new one. Its replies cannot retire the old binding.
+      const forBound = run.bound && same(run.bound.server, connection);
       const found = await sessionOf(budget, connection, runId, !run.bound);
+      if (found.kind === 'replaced') return forBound ? found : { kind: 'unknown' as const, why: found.why };
       if (found.kind === 'found') return { kind: 'ready' as const, terminal: found.terminal };
       if (found.kind === 'unknown') return found;
       // The server makes sure in the same step that the run has none: a call that timed out can have made one since.
       const ids = ['display-message', '-p', sessionsOf(runId)];
       const made = await onServer(budget, connection, [['if-shell', '-F', `#{?${sessionsOf(runId)},1,0}`, queue(ids), queue(...newSession(runId, run.cwd), ids)]]);
+      if (forBound && made.kind === 'mismatch' && made.source === 'identity') return otherListener();
       return made.kind === 'ok' ? { kind: 'ready' as const, terminal: { server: connection, session: firstId(made.out) } } : notDone(made);
     })()),
 
@@ -317,6 +330,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
         ['set-option', '-w', '-t', `${session}:=${temporary}`, 'remain-on-exit', 'on'],
         ['rename-window', '-t', `${session}:=${temporary}`, literal(label)],
       ]);
+      if (opened.kind === 'mismatch' && opened.source === 'identity') return otherListener();
       if (opened.kind !== 'ok') return notDone(opened);
       const window = windowOf(server, opened.out);
       return window ? { kind: 'opened' as const, window } : { kind: 'unknown' as const, why: 'the terminal server gave an unexpected answer' };
@@ -326,7 +340,9 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       sessionName(runId);
       const budget = new Budget();
       const server = bound ?? await answering(await tmux.socketPath(socket), await identify(budget, { name: socket }));
-      return isFailure(server) ? { kind: 'unknown' as const, why: server.why } : sessionOf(budget, server, runId, !bound);
+      if (isFailure(server)) return { kind: 'unknown' as const, why: server.why };
+      const found = await sessionOf(budget, server, runId, !bound);
+      return found.kind === 'replaced' ? { kind: 'unknown' as const, why: found.why } : found;
     })()),
 
     locate: (server, pane) => orUnknown((async () => {
@@ -356,7 +372,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
         // The combined guard can also reject the session or revision. Only this second guard tests identity alone.
         const list = await onServer(budget, server, [['list-sessions', '-F', '#{session_id}']]);
         if (list.kind === 'ok') return { kind: list.out.split('\n').includes(session) ? 'superseded' : 'gone' };
-        if (list.kind === 'mismatch' && list.source === 'guard') return { kind: 'replaced', why: 'another terminal server listens at the path of the original one' };
+        if (list.kind === 'mismatch' && list.source === 'identity') return otherListener();
         return { kind: 'failed', why: said(list) };
       } catch (err) { return { kind: 'failed', why: why(err) }; }
     },

@@ -243,7 +243,7 @@ for (const made of ['alias', 'moved'] as const) {
     await s.tmux.replace('wf-next', made);
     const look = () => s.tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
     const before = look();
-    for (const to of [plan, { ...plan, bound: bound.terminal.server }, { ...s.plan, bound: bound.terminal.server }]) {
+    for (const to of [plan, { ...plan, bound: bound.terminal }, { ...s.plan, bound: bound.terminal }]) {
       assert.equal((await s.restarted().launch(ref, to)).kind, 'unknown');
       assert.deepEqual(await s.restarted().terminalOf(ref), { kind: 'none' });
     }
@@ -342,7 +342,7 @@ inTerminal('a replacement with the same ids gets no keys, and the agent stays op
   const pane = await paneOf(s, ref), window = await located(s, ref);
   await s.tmux.replace();
   assert.equal((await s.tmux.host.sendExit(window)).kind, 'not-sent');
-  assert.equal((await s.tmux.host.locate(window.server, pane)).kind, 'unknown');
+  assert.equal((await s.tmux.host.locate(window.server, pane)).kind, 'replaced');
   await sleep(500);
   assert.deepEqual(await s.tmux.strayKeys(), []);
   assert.equal((await s.workload.observe(ref)).kind, 'alive');
@@ -375,4 +375,35 @@ inTerminal('of two windows for one launch only the one that runs the agent is lo
   const over = await settled(s, ref);
   assert.ok(over.kind === 'completed' && over.code === 0, JSON.stringify(over));
   assert.equal(s.starts(ref), 1);
+});
+
+inTerminal('replacement at window open blocks repair for the saved attempt, even with a different prior session', async (s) => {
+  const { tmux, plan } = s;
+  const ref = await s.attempt();
+  const { server, session } = await tmux.show('other', 'independent');
+  const prior = { server, session };
+  const records = recordsFor(tmux);
+  const swapped = createSupervisedWorkload({ replacements: records, host: {
+    ...tmux.host,
+    async open(window) {
+      await tmux.replace('foreign');
+      return tmux.host.open(window);
+    },
+  } });
+  assert.equal((await swapped.launch(ref, plan)).kind, 'unknown');
+  const saved = await s.restarted().terminalOf(ref);
+  assert.ok(saved.kind === 'known');
+  assert.notEqual(saved.terminal.session, session);
+  assert.ok(await records.replacementReason(plan.runId, saved.terminal));
+  assert.equal(await records.replacementReason(plan.runId, prior), undefined);
+  assert.deepEqual(await tmux.names(), ['foreign']);
+  renameSync(tmux.socketPath, `${tmux.socketPath}.foreign`);
+  const retry = await s.restarted().launch(ref, { ...plan, bound: prior });
+  assert.ok(retry.kind === 'unknown' && retry.why);
+  assert.deepEqual([existsSync(tmux.socketPath), s.starts(ref)], [false, 0]);
+
+  const other = await s.attempt();
+  assert.equal((await s.restarted().launch(other, { ...plan, runId: 'other', bound: prior })).kind, 'sent');
+  await until(() => s.writers(other) === 1, 'the independent session can still repair');
+  assert.deepEqual([tmux.serverPid(), s.starts(ref), s.starts(other)], [server.pid, 0, 1]);
 });

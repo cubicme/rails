@@ -37,6 +37,7 @@ async function stage(t: TestContext) {
         probe: async (server) => { assert.deepEqual(server, SERVER); return s.access; },
         locate: async (server, { id, pid }) => {
           await s.located();
+          if (s.access.kind === 'replaced') return s.access;
           return { kind: 'found', window: { server, session: s.locatedSession, window: '@1', pane: id, panePid: pid } };
         },
         sendExit: (window) => s.sendExit(window),
@@ -209,6 +210,15 @@ test('a replacement that the owner\'s view saved refuses the close, also when th
   await t2.close();
   assert.deepEqual([t2.typed, t2.saved().state, t2.saved().action], [[], 'refused', 'cancel']);
   assert.match(t2.saved().reason!, /Rails cannot close it: another server listens at \/s\. Its message is saved/);
+});
+
+test('a replacement during pane lookup is saved even after a successful probe', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  s.now += 1000;
+  s.located = async () => { s.access = { kind: 'replaced', why: 'other listener' }; };
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().state, await s.records.replacementReason('r1', { server: SERVER, session: '$1' })], [[], 'refused', 'other listener']);
 });
 
 test('a replacement seen here is saved for the owner\'s view before the refusal; a record that cannot be read types nothing', async (t) => {

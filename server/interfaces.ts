@@ -7,7 +7,7 @@
 //                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
 //   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort, TerminalRecords
-//   WorkloadPort (close of interactive agents) ──> TerminalReplacements (the same TerminalRecords instance)
+//   WorkloadPort (launch and interactive close) ──> TerminalReplacements (the same TerminalRecords instance)
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
 // Store, BrokerClient, HarnessAdapters, ScriptRunner, WorkloadPort and Fsm
@@ -15,7 +15,7 @@
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 // TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
 // name, the session its launches were bound to and what was seen there. It never writes a run, and the engine never waits for it.
-// TerminalReplacements is the part of that record that the close of an interactive agent shares (terminal/records.ts): that
+// TerminalReplacements is the part of that record that launch and interactive close share (terminal/records.ts): that
 // another server took the place of a binding. Whoever sees it first saves it, and neither types into nor repairs that binding again.
 
 import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
@@ -130,8 +130,8 @@ export interface TerminalPlan {
   runId: string;
   label: string;
   cwd: string;
-  /** The server that this run was shown on before. While it runs, no other one is used. */
-  bound?: TerminalServer;
+  /** The last session of this run. The attempt's own saved session takes precedence on retry. */
+  bound?: TerminalSession;
 }
 
 export interface WorkloadPort {
@@ -198,7 +198,7 @@ export interface TerminalSession { server: TerminalServer; session: string }
 export interface TerminalWindow extends TerminalSession { window: string; pane: string; panePid: number }
 
 /**
- * Both terminal access and interactive close honor a replacement for the lifetime of the binding.
+ * Terminal access, launch and interactive close honor a replacement for the lifetime of the binding.
  * The same socket or session ID on a different server does not inherit that decision.
  */
 export interface TerminalReplacements {
@@ -231,25 +231,32 @@ export type RenameAnswer =
 
 type NotDone = Exclude<LaunchAnswer, { kind: 'sent' }>;
 
+export interface SessionRequest {
+  socket: string;
+  runId: string;
+  cwd: string;
+  bound?: { server: TerminalServer; repair: boolean };
+}
+
 export interface TerminalHost {
   /**
    * The run's session. Starts the server and makes the session if they are missing. Save what it returns before opening
    * anything there: it is the only proof of where that went if the answer is lost.
    * `bound`: the server that the run was shown on before. Another one is used only once that one has ended. Without it, a
    * session that an older Rails made is recognised by its name.
-   * Never starts a server while the one that Rails used on this socket still runs: it tries to repair that one, and answers
-   * `unknown` when it cannot.
+   * Never starts over a live server. Only repair a bound server with explicit permission. Report a different
+   * listener on that binding separately from uncertain failures, including when opening a window.
    */
-  ensureSession(run: { socket: string; runId: string; cwd: string; bound?: TerminalServer }): Promise<{ kind: 'ready'; terminal: TerminalSession } | NotDone>;
+  ensureSession(run: SessionRequest): Promise<{ kind: 'ready'; terminal: TerminalSession } | TerminalReplacement | NotDone>;
   /** Opens a window in exactly this session and runs `argv` in it, without a shell. The window stays after its process ended. */
-  open(window: { terminal: TerminalSession; label: string; cwd: string; argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | NotDone>;
+  open(window: { terminal: TerminalSession; label: string; cwd: string; argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | TerminalReplacement | NotDone>;
   /** The run's session, also after a rename. `bound` as for ensureSession, but then no other server is looked at. Starts nothing. */
   find(run: { socket: string; runId: string; bound?: TerminalServer }): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
   /**
    * The window on this server whose pane an attempt's supervisor reported, also when the launch was never answered. `pid`
    * is the supervisor's. `missing` only if the server says so, or has ended.
    */
-  locate(server: TerminalServer, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  locate(server: TerminalServer, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | TerminalReplacement | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
   probe(server: TerminalServer): Promise<TerminalAccess>;
   /** Makes a server whose socket file is gone listen again. Does nothing unless probe() says `repairable`. Returns the access after that. */
   repair(server: TerminalServer): Promise<TerminalAccess>;

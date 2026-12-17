@@ -44,12 +44,23 @@ export function createSupervisedWorkload({ host, replacements, files = createAtt
       if (found.kind !== 'unclaimed') return { kind: 'sent' };
       try {
         const before = await files.terminalOf(ref);
-        const session = await host.ensureSession({ ...run, bound: before?.server ?? run.bound });
+        const binding = before ?? run.bound;
+        const replaced = binding && await replacements.replacementReason(run.runId, binding);
+        const bound = binding && { server: binding.server, repair: replaced === undefined };
+        const session = await host.ensureSession({ ...run, bound });
+        if (session.kind === 'replaced') {
+          if (binding) await replacements.recordReplacement(run.runId, binding, session.why);
+          return { kind: 'unknown', why: session.why };
+        }
         if (session.kind !== 'ready') return session;
         const { terminal } = session;
         // First, so that a lost answer does not lose where the launch went.
         if (!isDeepStrictEqual(before, terminal)) await files.bindTerminal(ref, terminal);
         const opened = await host.open({ terminal, label, cwd: run.cwd, argv: [process.execPath, SUPERVISOR, attemptDir(ref), ref.attemptId] });
+        if (opened.kind === 'replaced') {
+          await replacements.recordReplacement(run.runId, terminal, opened.why);
+          return { kind: 'unknown', why: opened.why };
+        }
         return opened.kind === 'opened' ? { kind: 'sent' } : opened;
       } catch (err) { return { kind: 'unknown', why: messageOf(err) } satisfies LaunchAnswer; }
     },

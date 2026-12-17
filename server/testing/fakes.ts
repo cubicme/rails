@@ -238,7 +238,12 @@ export class FakeTerminalHost implements TerminalHost {
   private free(it: FakeServer, name: string, session: string): string { return it.sessions.some((s) => s.session !== session && s.name === name) ? `${name} ${session}` : name; }
 
   ensureSession: TerminalHost['ensureSession'] = async ({ socket, runId, bound }) => {
-    const it = this.serverFor(socket, bound, true);
+    if (bound) {
+      const seen = this.access(bound.server);
+      if (seen.kind === 'replaced') return seen;
+      if (seen.kind === 'disconnected' && !bound.repair) return { kind: 'unknown', why: seen.why };
+    }
+    const it = this.serverFor(socket, bound?.server, true);
     if ('why' in it) return { kind: 'unknown', why: it.why };
     let session = this.sessionOf(it, runId, !bound);
     if (!session) {
@@ -257,6 +262,7 @@ export class FakeTerminalHost implements TerminalHost {
       to?.windows.push(made);
       window = to && made;
     });
+    if (access.kind === 'replaced') return access;
     if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
     return window ? { kind: 'opened', window: { server, session, window: window.window, pane: window.pane, panePid: window.panePid } } : { kind: 'unknown', why: 'no such session' };
   };
@@ -272,6 +278,7 @@ export class FakeTerminalHost implements TerminalHost {
   locate: TerminalHost['locate'] = async (server, pane) => {
     const access = this.access(server);
     if (access.kind === 'ended') return { kind: 'missing' };
+    if (access.kind === 'replaced') return access;
     if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
     for (const s of this.running(server)!.sessions) {
       const w = s.windows.find((x) => x.pane === pane.id && x.panePid === pane.pid);
@@ -391,7 +398,7 @@ export class FakeWorkload implements WorkloadPort {
     if (it.claimedAt !== undefined || it.withdrawn !== undefined) return { kind: 'sent' };
     if (this.terminal === 'broken') return { kind: 'refused', why: 'the fake terminal cannot be run' };
     it.launches.push(structuredClone(plan));
-    it.terminal ??= { server: plan.bound ?? { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
+    it.terminal ??= plan.bound ?? { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
     const start = () => {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
       it.claimedAt = this.iso();
