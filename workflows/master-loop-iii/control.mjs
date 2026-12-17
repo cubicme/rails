@@ -54,7 +54,9 @@ function byId(rows) {
   const items = new Map();
   for (const row of rows) {
     const id = row?.id;
-    check(typeof id === 'string' && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id), 'Expected a stable kebab-case issue id');
+    // dispute_ids carries the original IDs as a comma-separated workflow variable.
+    check(nonempty(id) && id === id.trim() && !/[,\x00-\x1f\x7f]/.test(id),
+      'Invalid issue ID ' + JSON.stringify(id) + '. Use a nonempty, trimmed string without commas or control characters.');
     check(!items.has(id), 'Duplicate issue ' + id);
     check(nonempty(row.outcome) && nonempty(row.evidence), 'Missing outcome or evidence for ' + id);
     items.set(id, row);

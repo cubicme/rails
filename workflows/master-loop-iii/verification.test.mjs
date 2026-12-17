@@ -9,6 +9,13 @@ import { build } from './build.mjs';
 
 const workflow = build();
 const step = id => workflow.steps.find(s => s.id === id);
+test('issue writers preserve the same IDs that the controller accepts', () => {
+  for (const id of ['implement','review','final','reconcile','clean','verify']) {
+    assert.doesNotMatch(step(id).dispatch, /kebab-case/i);
+    assert.match(step(id).dispatch, /Preserve each existing issue ID exactly/);
+  }
+});
+
 test('native decisions stay with the agents and no retry script handles a human reply', () => {
   for (const id of ['verify','final','review','clean','reconcile']) assert.notEqual(step(id).ask,false);
   const routes = id => Object.fromEntries(workflow.edges.filter(e => e.from === id).map(e => [e.rule.label,e.to]));

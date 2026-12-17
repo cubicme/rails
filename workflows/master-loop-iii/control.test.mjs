@@ -47,6 +47,43 @@ function fixture(t, criteria = []) {
   return {dir, vars, put, run, ledger};
 }
 
+test('UMP-8091 preserves the builder’s H1 through rework, opinion and binding review', t => {
+  const {vars, put, run, ledger} = fixture(t, [{id:'H1',unit:1,expected:'Detect a silent call'}]);
+  const issue = {...open, id:'H1'};
+  run('next', 'MORE');
+  put('concerns-1.json', [{id:'H1',outcome:issue.outcome,evidence:issue.evidence}]);
+  put('verdict-1.json', verdict({...issue,id:'h1'}));
+  run('route', /Missing resolution for H1/);
+  put('verdict-1.json', verdict(issue));
+  run('route', 'REWORK');
+  run('route', 'REWORK');
+  vars.lap = '2';
+  put('verdict-2.json', verdict(issue));
+  run('route', 'OPINION');
+  assert.equal(vars.dispute_ids,'H1');
+  vars.opinion_lap = '2';
+  put('opinion-2.md', 'The new probe distinguishes a silent call from idle.');
+  put('verdict-2-final.json', verdict({...fixed,id:'H1'}));
+  run('route', 'ACCEPT');
+  assert.deepEqual(ledger().issues.map(i => [i.id,i.status]), [['H1','fixed']]);
+});
+
+test('dispute IDs round-trip exactly through a comma-separated workflow variable', t => {
+  const {put, run, vars} = fixture(t);
+  run('next', 'MORE');
+  for (const id of [undefined, 1, '', ' ', ' H1', 'H1,H2', 'H1\nH2', 'H1\0H2']) {
+    put('verdict-1.json', verdict({...open,id}));
+    run('route', /Invalid issue ID/);
+  }
+  const issues = ['android:call_H1','iOS.2'].map(id => ({...open,id}));
+  put('verdict-1.json', verdict(...issues));
+  run('route', 'REWORK');
+  vars.lap = '2';
+  put('verdict-2.json', verdict(...issues));
+  run('route', 'OPINION');
+  assert.equal(vars.dispute_ids, 'android:call_H1,iOS.2');
+});
+
 test('UMP-9977 keeps distinct fixed IDs when the reviewer repeats the same outcome', t => {
   const {vars, put, run, ledger} = fixture(t);
   run('next', 'MORE');
