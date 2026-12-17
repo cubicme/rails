@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import type { Run, Step } from '../shared/types';
 import { createEngine, EngineError } from './engine';
@@ -83,6 +84,27 @@ async function fixture(t: TestContext, moved = false, code = 137) {
   };
 }
 
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/**
+ * After the writer dies, Cancel may need more than one tick: its last stop scan can still answer "alive" after the
+ * death and only reschedule the check. Every tick must show no live writer, one start and the same retry.
+ */
+async function cancelledAfterDeath(h: Fixture, retry?: unknown): Promise<Run> {
+  for (let i = 0; i < 5; i++) {
+    const run = await h.tick();
+    const starts = linesOf(path.join(h.stage.dir, 'starts')).map(Number);
+    assert.deepEqual([starts.length, starts.filter(alive)], [1, []]);
+    if (retry) assert.deepEqual(run.history[1], retry);
+    if (run.status !== 'running') {
+      assert.equal(run.status, 'cancelled');
+      return run;
+    }
+    await sleep(100);
+  }
+  assert.fail('Cancel did not finish within 5 ticks after the writer ended');
+}
+
 test('a missing socket and a new port cannot end a legacy writer, and real 137 retains its time', smoke, async (t) => {
   const h = await fixture(t);
   h.stage.serverPid();
@@ -108,7 +130,7 @@ test('a marker-only writer under a moved root blocks Resume, confirmation and Ca
   assert.deepEqual([stopping.status, stopping.ending?.kind, h.writers()], ['running', 'cancel', [h.pid]]);
   process.kill(h.pid, 'SIGKILL');
   await until(() => !alive(h.pid), 'writer death');
-  assert.equal((await h.tick()).status, 'cancelled');
+  await cancelledAfterDeath(h);
 });
 
 test('an old inferred 137 needs fresh evidence and concurrent Resume launches just one replacement', smoke, async (t) => {
@@ -250,7 +272,7 @@ for (const end of ['loss', 'success', 'cancel']) {
     if (end === 'success') await h.finish();
     else process.kill(h.pid, 'SIGKILL');
     await until(() => !alive(h.pid), 'old writer death');
-    const done = await h.tick();
+    const done = end === 'cancel' ? await cancelledAfterDeath(h) : await h.tick();
     assert.deepEqual(done.pending, []);
     if (end === 'loss') {
       assert.equal(done.history[1].attempt?.host, 'supervised');
@@ -361,7 +383,6 @@ test('Cancel before the first tick waits for a marker-only writer behind a faile
   assert.deepEqual(held.history[1], retry);
   process.kill(h.pid, 'SIGKILL');
   await until(() => !alive(h.pid), 'old writer death');
-  const done = await h.tick();
-  assert.deepEqual([done.status, done.history.length, done.pending, done.history[1]], ['cancelled', 2, [], retry]);
-  assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, 1);
+  const done = await cancelledAfterDeath(h, retry);
+  assert.deepEqual([done.history.length, done.pending], [2, []]);
 });
