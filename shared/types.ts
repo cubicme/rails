@@ -500,7 +500,7 @@ export interface ResumePoint {
 
 export interface Run {
   id: string;
-  /** Executor namespace pinned at start. Older runs may predate it. */
+  /** Terminal namespace pinned at start. Older runs may predate it. */
   sessionNamespace?: string;
   workflowId: string;
   /** Immutable snapshot taken at start. */

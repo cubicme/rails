@@ -5,7 +5,7 @@
 // the answer finds the run as it is by then.
 // The rules of a run that asks live in requests.ts, the rules of a step that calls a tool in calls.ts,
 // and how an answered, called-back or retried step runs again in continuation.ts; this module
-// orchestrates them with the store, the broker, the harness adapters and the executor. Every agent
+// orchestrates them with the store, the broker, the harness adapters and the workload ports. Every agent
 // step asks the broker for a runner; every attempt that ran (or was
 // assigned) is reported back to it, best effort.
 
@@ -17,7 +17,7 @@ import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { attemptCwd, dispatchContext, endingOf, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
+import { attemptCwd, dispatchContext, endingOf, isQuotaStop, needsEvidence, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -58,14 +58,13 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
-import { authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
+import { adoptLegacy, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
-import { createLegacySteps, isLegacy, leavesSession, LOST_SESSION_EXIT_CODE, type LegacyLook } from './legacySteps';
 import { createLocks } from './locks';
 import { createReports } from './reports';
 import { terminationRecords } from './termination';
@@ -75,10 +74,10 @@ import type {
   AppConfig,
   AttemptRef,
   BrokerClient,
-  Executor,
   Fsm,
   HarnessAdapter,
   HarnessAdapters,
+  LegacyWorkload,
   PromptInput,
   RunService,
   ScriptRunner,
@@ -101,7 +100,7 @@ export interface EngineDeps {
   /** The name of the terminal server's socket for new runs. A run keeps the one it was started with. */
   terminalSocket: string;
   /** Only for steps that were started before attempts had a supervisor. */
-  executor: Executor;
+  legacy: LegacyWorkload;
   fsm: Fsm;
   config: AppConfig;
   /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
@@ -205,7 +204,7 @@ const newPass = (): Pass => ({ asked: new Set(), looked: false });
 /** How a record's work ended. `at` is missing when only the time of the look is known. */
 type Over =
   | { kind: 'exited'; code: number; at?: string; stopped: boolean | 'unresolved' }
-  | { kind: 'lost'; why: string; /** Only for steps from before attempts. */ code?: number }
+  | { kind: 'lost'; why: string }
   | { kind: 'never-started'; why: string };
 
 interface Finished { rec: StepRecord; over: Over }
@@ -323,7 +322,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   const records = terminationRecords(store);
   const reports = createReports(broker);
 
-  const legacy = createLegacySteps(deps.executor, store, nowIso);
+  const { legacy } = deps;
 
   async function loadRun(runId: string): Promise<Run> {
     const run = await records.get(runId);
@@ -506,6 +505,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Decides that the run fails, unless its end is decided already. Nothing is stopped before this is saved. */
   async function failRun(run: Run, reason: string, { point, cause }: { point?: ResumePoint; cause?: StepRecord } = {}): Promise<void> {
     fatal.delete(run);
+    adoptRunning(run);
     decideEnding(run, { kind: 'failure', reason, ...(point ? { point } : {}), ...(cause ? { failedStep: cause.index } : {}) }, now());
     await continueEnding(run, []);
   }
@@ -513,12 +513,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** The same for a cancel. */
   async function cancelRun(run: Run, reason?: string): Promise<void> {
     fatal.delete(run);
+    adoptRunning(run);
     decideEnding(run, { kind: 'cancel', ...(reason === undefined ? {} : { reason }) }, now());
     await continueEnding(run, []);
   }
 
   /** Takes in what ended since, and ends the run once nothing of it runs. Whether the run changed. */
-  async function continueEnding(run: Run, ended: Finished[], legacyStopped = false): Promise<boolean> {
+  async function continueEnding(run: Run, ended: Finished[]): Promise<boolean> {
     const adopted = adoptEnding(run, now());
     const ending = endingOf(run);
     if (!ending) return false;
@@ -543,7 +544,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.error = stoppedText(ending);
     }
     await Promise.all(stopped.map(({ rec }) => reportAttempt(run, rec, 'cancelled')));
-    if (running(run).length > 0 || (leavesSession(run) && !legacyStopped)) return adopted || known.length > 0;
+    if (running(run).length > 0) return adopted || known.length > 0;
     releaseAssignments(run);
     completeEnding(run, now());
     if (run.status === 'failed') {
@@ -660,7 +661,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   /** Takes the end of a step's work into its record and the run. Only this and continueEnding end a record whose work ran. */
   async function finishStep(run: Run, rec: StepRecord, over: Exclude<Over, { kind: 'never-started' }>, knownFailure?: StepRecord['failure']): Promise<void> {
-    const exitCode = over.code;
+    // An older Rails may already have reported a failure inferred from the session.
+    const alreadyReported = rec.status !== 'running';
+    const exitCode = over.kind === 'exited' ? over.code : undefined;
     // Where the step ran: a relative cwd it reports resolves against it.
     const stepCwd = attemptCwd(rec);
     const inv: AgentInvocation = { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: stepCwd };
@@ -712,7 +715,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (message) rec.messageArtifact = messageName;
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
-    await reportAttempt(run, rec, exitCode === 0 ? 'succeeded' : 'failed');
+    if (!alreadyReported) await reportAttempt(run, rec, exitCode === 0 ? 'succeeded' : 'failed');
   }
 
   /**
@@ -1404,6 +1407,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- attempts ----------------------------------------------------------------
 
+  /** Older records had no attempt ID. Save one before the first observation or stop. */
+  function adoptRunning(run: Run): boolean {
+    let changed = false;
+    for (const rec of running(run)) {
+      if (rec.attempt) continue;
+      rec.attempt = adoptLegacy(randomUUID(), rec.startedAt);
+      changed = true;
+    }
+    return changed;
+  }
+
   /** The looks that are being taken, as `<attempt>/<kind>`. Another pass does not repeat them, but it can ask for something else. */
   const underWay = new Set<string>();
   let lookCount = 0;
@@ -1425,20 +1439,20 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function looksDue(run: Run, pass: Pass): Effect[] {
     if (pass.looked) return [];
     pass.looked = true;
-    return [...lookAt(run, dueFor(run, pass, (kind) => kind !== 'launch'), pass), ...closeTurns(run), ...lookAtLegacy(run, pass)];
+    return [...lookAt(run, dueFor(run, pass, (kind) => kind !== 'launch'), pass), ...closeTurns(run)];
   }
 
   /** What a decision that is now saved asks for: to start attempts, and to stop or withdraw them. */
   function attemptsDue(run: Run, pass: Pass): Effect[] {
     const launches = dueFor(run, pass, (kind) => kind === 'launch').map(({ rec, effect }) => startAttempt(run, rec, effect, pass));
     const stops = dueFor(run, pass, (kind) => kind !== 'launch' && kind !== 'observe');
-    return [...launches, ...lookAt(run, stops, pass), ...(endingOf(run) ? lookAtLegacy(run, pass) : [])];
+    return [...launches, ...lookAt(run, stops, pass)];
   }
 
   /** Interactive agents wait at their prompt after their turn until someone ends them. That they ended is seen like any other end. */
   function closeTurns(run: Run): Effect[] {
     const { id: runId } = run;
-    const isOpen = (rec: StepRecord | undefined) => rec?.status === 'running' && rec.attempt?.intent.kind === 'run' && rec.attempt.lifecycle.kind === 'running';
+    const isOpen = (rec: StepRecord | undefined) => rec?.status === 'running' && rec.attempt?.host === 'supervised' && rec.attempt.intent.kind === 'run' && rec.attempt.lifecycle.kind === 'running';
     return running(run).filter((rec) => rec.runner?.driver === 'interactive' && isOpen(rec)).map((rec) => {
       const ref = refOf(run, rec);
       const mayClose = async () => {
@@ -1460,7 +1474,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const { index } = rec;
     const ref = refOf(run, rec);
     const plan: TerminalPlan = { socket: sessionNamespace ?? terminalSocket, runId, label: stepLabel(index, rec.stepName), cwd: attemptCwd(rec) };
-    const earlier = run.history.slice(0, index).filter((r) => r.attempt).map((r) => refOf(run, r)).reverse();
+    const earlier = run.history.slice(0, index).filter((r) => r.attempt?.host === 'supervised').map((r) => refOf(run, r)).reverse();
     return {
       key: `${ref.attemptId}/launch`,
       async perform() {
@@ -1497,23 +1511,38 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   function lookAt(run: Run, due: { rec: StepRecord; effect: AttemptEffect }[], pass: Pass): Effect[] {
     if (due.length === 0) return [];
     const { id: runId } = run;
-    const looks = due.map(({ rec, effect }) => ({ index: rec.index, effect, ref: refOf(run, rec) }));
+    const looks = due.map(({ rec, effect }) => ({ index: rec.index, effect, perform: observation(run, rec, effect) }));
     return [{
       key: `${runId}/looks/${++lookCount}`,
       async perform() {
         const keys = looks.map(({ effect }) => lookKey(effect));
         for (const key of keys) underWay.add(key);
-        const seen = await Promise.all(looks.map(async ({ index, effect, ref }): Promise<Look> => ({ index, effect, seen: await carryOut(effect, ref) })));
+        const seen = await Promise.all(looks.map(async ({ index, effect, perform }): Promise<Look> => ({ index, effect, seen: await perform() })));
         for (const key of keys) underWay.delete(key);
         return () => decideOn(runId, pass, (live) => takeLooks(live, seen, pass));
       },
     }];
   }
 
-  function carryOut(effect: AttemptEffect, ref: AttemptRef): Promise<Observation> {
-    const act = { launch: () => workload.observe(ref), observe: () => workload.observe(ref), stop: () => workload.stop(ref), forceStop: () => workload.forceStop(ref),
-      revoke: () => workload.revoke(ref, effect.kind === 'revoke' ? effect.why : '') }[effect.kind];
-    return act().catch((err: unknown) => ({ kind: 'unknown', reason: errorText(err) }));
+  /** Capture only the address and the action. The run is loaded again for the answer. */
+  function observation(run: Run, rec: StepRecord, effect: AttemptEffect): () => Promise<Observation> {
+    const ref = refOf(run, rec);
+    const step = { stepDir: ref.stepDir, runId: run.id, index: rec.index, startedAt: rec.startedAt };
+    const old = rec.attempt!.host === 'legacy';
+    return async () => {
+      try {
+        if (old) return await (effect.kind === 'stop' || effect.kind === 'forceStop'
+          ? legacy.stop(step, effect.kind === 'forceStop') : legacy.observe(step));
+        switch (effect.kind) {
+          case 'revoke': return await workload.revoke(ref, effect.why);
+          case 'stop': return await workload.stop(ref);
+          case 'forceStop': return await workload.forceStop(ref);
+          default: return await workload.observe(ref);
+        }
+      } catch (err) {
+        return { kind: 'unknown', reason: old ? 'Could not inspect the legacy step' : errorText(err) };
+      }
+    };
   }
 
   async function takeLooks(run: Run, looks: Look[], pass: Pass): Promise<Decided> {
@@ -1537,40 +1566,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   const claimOf = (lifecycle: Lifecycle): string | undefined => (lifecycle.kind === 'launching' ? undefined : lifecycle.claimedAt);
 
-  async function afterLooks(run: Run, ended: Finished[], changed: boolean, pass: Pass, legacyStopped = false): Promise<Decided> {
-    if (isOver(run)) return { changed: (await continueEnding(run, ended, legacyStopped)) || changed, due: [] };
+  async function afterLooks(run: Run, ended: Finished[], changed: boolean, pass: Pass): Promise<Decided> {
+    if (isOver(run)) return { changed: (await continueEnding(run, ended)) || changed, due: [] };
     const rest = await goOn(run, ended, pass);
     return { changed: changed || rest.changed, due: rest.due };
-  }
-
-  /** The steps from before attempts, all at once: they share a session. */
-  function lookAtLegacy(run: Run, pass: Pass): Effect[] {
-    const stop = endingOf(run) !== undefined;
-    const key = `legacy/${stop ? 'stop' : 'look'}`;
-    if (pass.asked.has(key) || !(stop ? leavesSession(run) : running(run).some(isLegacy))) return [];
-    pass.asked.add(key);
-    const { id: runId } = run;
-    return [{
-      key: `${runId}/${key}`,
-      async perform() {
-        const found = await legacy.look(run, stop).catch((err: unknown) => {
-          console.warn(`[engine] run ${runId}: cannot ${stop ? 'stop' : 'check'} its steps, will retry: ${errorText(err)}`);
-          return undefined;
-        });
-        return () => decideOn(runId, pass, (live) => takeLegacyLook(live, found, pass, stop));
-      },
-    }];
-  }
-
-  async function takeLegacyLook(run: Run, found: LegacyLook | undefined, pass: Pass, stopped: boolean): Promise<Decided> {
-    const ended = (found?.over ?? []).flatMap(({ index, exit }): Finished[] => {
-      const rec = run.history[index];
-      if (rec?.status !== 'running' || !isLegacy(rec)) return [];
-      return [{ rec, over: exit ? { kind: 'exited', ...exit, stopped: false } : { kind: 'lost', code: LOST_SESSION_EXIT_CODE, why: 'session ended before the step wrote an exit code' } }];
-    });
-    const pins = found?.socket !== undefined && run.sessionNamespace === undefined;
-    if (pins) run.sessionNamespace = found.socket;
-    return afterLooks(run, ended, pins, pass, stopped && found !== undefined);
   }
 
   function mayDispatch(run: Run): boolean {
@@ -1672,7 +1671,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (!run || !ticks(run)) return [];
     announcedUpTo.set(run, run.requests.length);
     try {
-      const { changed, due } = await act(run);
+      const adopted = adoptRunning(run);
+      const result = await act(run);
+      const { due } = result;
+      const changed = adopted || result.changed;
       if (isOver(run) && run.status !== 'done') {
         if ((await continueEnding(run, [])) || changed) await saveEnding(run);
       } else if (changed) await save(run);
@@ -1865,7 +1867,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // Asked before the lock is taken, and only believed for the version it was asked for.
     const before = await loadRun(runId);
     const steps = before.status === 'failed' && before.updatedAt === opts.expectedUpdatedAt && resumePlan(before).ok
-      ? await legacy.confirmEnded(before).then((found) => found, (err: unknown) => ({ open: errorText(err) })) : undefined;
+      ? await checkOldFailures(before) : undefined;
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       refuseWhileEnding(run, 'resume');
@@ -1878,6 +1880,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       if (run.status === 'failed') return recover(run, steps);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
+      const old = running(run).filter((rec) => !rec.attempt || rec.attempt.host === 'legacy');
+      if (old.length) {
+        const replay = mayReplay(old.flatMap((rec) => rec.attempt ?? []));
+        throw new EngineError(409, replay.ok ? 'Rails must check the running legacy step first' : replay.reason);
+      }
       if (run.status === 'running' && !run.pauseRequested) return run;
       run.pauseRequested = false;
       run.status = 'running';
@@ -1886,21 +1893,58 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  async function recover(run: Run, steps: { socket?: string } | { open: string } | undefined): Promise<Run> {
+  // Earlier Rails inferred 137 from a missing session. A stopped sibling may have no code at all.
+  // An ordinary recorded exit is already a fact. Gather the missing facts before taking the lock.
+  async function checkOldFailures(run: Run): Promise<Map<number, Attempt>> {
+    const checks = run.history.filter(needsEvidence).map(async (rec) => {
+      const attempt = adoptLegacy(randomUUID(), rec.startedAt);
+      const effect = { kind: 'observe', attemptId: attempt.id, revision: attempt.revision } as const;
+      const seen = await observation(run, { ...rec, attempt }, effect)();
+      return [rec.index, observeAttempt(attempt, { ...effect, by: 'observe', seen }, now()).attempt] as const;
+    });
+    return new Map(await Promise.all(checks));
+  }
+
+  async function recover(run: Run, steps: Map<number, Attempt> | undefined): Promise<Run> {
     const refuse = (why: string) => new EngineError(409, `cannot resume this failed run: ${why}`);
     const plan = resumePlan(run);
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
+    const late: Finished[] = [];
+    for (const rec of run.history.filter(needsEvidence)) {
+      const attempt = steps?.get(rec.index);
+      if (!attempt) throw refuse('it changed while Rails checked its steps: try again');
+      rec.attempt = attempt;
+      const over = overOf(attempt);
+      if (over?.kind === 'lost') {
+        delete rec.exitCode;
+        rec.error = over.why;
+      } else if (over?.kind === 'exited') {
+        rec.exitCode = over.code;
+        rec.finishedAt = over.at;
+        delete rec.error;
+        if (plan.pending.some((entry) => entry.retry?.stepIndex === rec.index)) late.push({ rec, over });
+      }
+    }
     const replay = mayReplay(run.history.flatMap((rec) => rec.attempt ?? []));
     if (!replay.ok) throw refuse(replay.reason);
-    if (!steps) throw refuse('it changed while Rails checked its steps: try again');
-    if ('open' in steps) throw refuse(`cannot verify that its steps ended: ${steps.open}`);
-    if (steps.socket !== undefined) run.sessionNamespace ??= steps.socket;
     // Freeze the call's result before reissuing questions or clearing the failure. The caller
     // can read it on either side of this save, and the resumed run answers to the user.
     if (run.parent) run.parent.returned ??= await freezeFailedOutcome(store, run);
     const tail = run.history.at(-1)!;
-    const limit = plan.legacy ? await unclassifiedLimit(run, tail) : undefined;
+    // A result written after the old engine inferred loss can change what is left to do.
+    // Apply a success exactly as during sibling failure. A real refusal goes through Resume's quota policy.
+    const successes = late.filter(({ over }) => over.kind === 'exited' && over.code === 0);
+    const before = run.requests.length;
+    if (successes.length) {
+      run.joins = plan.joins;
+      await finishLate(run, plan, successes);
+    }
+    for (const { rec } of late) {
+      const failure = await unclassifiedLimit(run, rec);
+      if (failure) rec.failure = failure;
+    }
+    const limit = plan.legacy && !late.some(({ rec }) => rec === tail) ? await unclassifiedLimit(run, tail) : undefined;
     if (limit) tail.failure = limit;
     if (plan.legacy) upgradeLegacyReleases(run);
     const questions: [StepRecord, Ask][] = [];
@@ -1912,13 +1956,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       questions.push([source, quotaAsk(source, next.workedMs)]);
       return false;
     });
-    const before = run.requests.length;
     for (const id of plan.reopen) await reissue(run, id);
     for (const [source, question] of questions) await raise(run, source, question, 'quota');
     run.pending = pending;
     run.joins = plan.joins;
     run.pauseRequested = false;
-    run.status = pending.length > 0 ? 'running' : 'waiting';
+    run.status = pending.length > 0 || !openRequestOf(run) ? 'running' : 'waiting';
     delete run.error;
     delete run.failedStep;
     delete run.resumePoint;
@@ -1928,7 +1971,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   async function unclassifiedLimit(run: Run, rec: StepRecord, exit = rec.exitCode): Promise<StepRecord['failure']> {
-    if (rec.failure !== undefined || exit === undefined || exit === 0 || (isLegacy(rec) && exit === LOST_SESSION_EXIT_CODE)) return undefined;
+    if (rec.failure !== undefined || exit === undefined || exit === 0) return undefined;
     try {
       const failure = await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
       return failure?.kind === 'usage_limit' ? failure : undefined;

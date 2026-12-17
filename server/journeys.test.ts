@@ -6,6 +6,7 @@
 // files claude-step's Stop hook writes (interactive), or the -o file and the JSONL log of
 // `codex exec --json`.
 
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -21,7 +22,7 @@ import type { BrokerConfig } from '../broker/config.types';
 import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
-import { CLAUDE_LIMIT_TEXT, claudeLog, FakeExecutor, FakeWorkload, type FakeStep } from './testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog, FakeWorkload, type FakeStep } from './testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, StepRecord, Workflow } from '../shared/types';
@@ -114,7 +115,7 @@ async function app(
       scripts: createScriptRunner(),
       workload,
       terminalSocket: 'rails-test',
-      executor: new FakeExecutor(),
+      legacy: createLegacyWorkload(),
       fsm: createFsm(),
       config,
       now: opts.now ?? Date.now,

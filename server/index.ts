@@ -8,7 +8,7 @@ import { apiErrorHandler, createApi } from './api';
 import { createBrokerClient } from './brokerClient';
 import { loadConfig } from './config';
 import { createEngine } from './engine';
-import { createExecutor } from './executor';
+import { createLegacyWorkload } from './workload/legacy';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createReviewInbox } from './plannotator';
@@ -34,10 +34,10 @@ const terminalSocket = config.tmuxSocket ?? `rails-${port}`;
 const terminals = createTerminalHost({ file: path.join(dataDir, 'terminal-servers.json') });
 const workload = createSupervisedWorkload({ host: terminals });
 // Only for steps that were started before attempts had a supervisor.
-const executor = createExecutor({ socketName: terminalSocket });
+const legacy = createLegacyWorkload();
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
-const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, executor, fsm, config });
+const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, legacy, fsm, config });
 
 const app = express();
 app.use(cors());

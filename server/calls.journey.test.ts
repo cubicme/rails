@@ -1,3 +1,4 @@
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -11,7 +12,7 @@ import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import { createStore } from './store';
 import type { AppConfig } from './interfaces';
-import { FakeBrokerClient, FakeExecutor, FakeWorkload, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeWorkload, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
   const logged: string[] = [];
@@ -56,7 +57,7 @@ async function harness(tools: Tool[] = []) {
   const notify = (_command: string, env: Record<string, string>) => void hookTitles.push(env.WF_REQUEST_TITLE);
   const harnesses = new FakeHarnessAdapters();
   let skew = 0;
-  const make = () => createEngine({ store, broker, harnesses, now: () => Date.now() + skew, scripts: new FakeScriptRunner(), workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), config, notify });
+  const make = () => createEngine({ store, broker, harnesses, now: () => Date.now() + skew, scripts: new FakeScriptRunner(), workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(), fsm: createFsm(), config, notify });
   let engine = make();
   const context: Context = { id: 'ctx', name: 'tools test', cwd: projectDir, text: '', tools, createdAt: T0, updatedAt: T0 };
   await store.contexts.put(context);
@@ -1503,7 +1504,7 @@ test('an upgrade: an open request to "caller" that a run a person started stored
   roots.push(root);
   const store = createStore(root);
   const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 };
-  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), workload: new FakeWorkload(), terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), config });
+  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), workload: new FakeWorkload(), terminalSocket: 'rails-test', legacy: createLegacyWorkload(), fsm: createFsm(), config });
   const step = script('s1');
   const workflow = { id: 'solo', name: 'solo', version: 1, initialStepId: 's1', variables: [], steps: [step], edges: [], createdAt: T0, updatedAt: T0 };
   const context = { id: 'ctx', name: 'old', cwd: root, text: '', createdAt: T0, updatedAt: T0 };

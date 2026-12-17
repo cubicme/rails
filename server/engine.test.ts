@@ -14,9 +14,10 @@ import { createHarnessAdapters } from './harness/index';
 import { migrateRun } from './migrations';
 import { messageArtifactName, slug, stepLabel } from './names';
 import type { AppConfig } from './interfaces';
+import { createLegacyWorkload } from './workload/legacy';
 import { openRequestOf } from './requests';
 import { capacityLink, isCapacityRetry, restartEntry } from './retries';
-import { CLAUDE_LIMIT_TEXT, claudeLog, FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog, FakeBrokerClient, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 function continuedRequest(rec: StepRecord): string | undefined {
   return rec.continues && 'request' in rec.continues ? rec.continues.request : undefined;
@@ -40,7 +41,7 @@ async function harness(
   const scripts = new FakeScriptRunner();
   const workload = new FakeWorkload(opts.now);
   /** Only for steps from before attempts had a supervisor. */
-  const executor = new FakeExecutor();
+  const legacy = createLegacyWorkload(async () => []);
   const fsm = new FakeFsm();
   const config: AppConfig = {
     port: 0,
@@ -61,7 +62,7 @@ async function harness(
   const failNotify = (message: string) => {
     notifyError = message;
   };
-  const deps = { store, broker, harnesses, scripts, workload, terminalSocket: 'rails-test', executor, fsm, config, notify, now: opts.now };
+  const deps = { store, broker, harnesses, scripts, workload, terminalSocket: 'rails-test', legacy, fsm, config, notify, now: opts.now };
   const engine = createEngine(deps);
 
   const now = new Date().toISOString();
@@ -141,7 +142,7 @@ async function harness(
     codex: harnesses.get('codex'),
     scripts,
     workload,
-    executor,
+    legacy,
     fsm,
     config,
     deps,
@@ -250,13 +251,12 @@ function holdKill(h: { workload: FakeWorkload }) {
   return { entered, release };
 }
 
-/** Makes the run one that was started before attempts had a supervisor. Its session is alive until a test ends it. */
-async function asLegacy(h: { store: MemoryStore; executor: FakeExecutor }, runId: string) {
+/** Makes the run one that was started before attempts had a supervisor. */
+async function asLegacy(h: { store: MemoryStore }, runId: string) {
   const run = structuredClone(h.store.runs.items.get(runId)!);
   for (const rec of run.history) delete rec.attempt;
   delete run.sessionNamespace;
   h.store.runs.items.set(runId, run);
-  h.executor.sessions.add(runId);
 }
 
 async function rejectsWithStatus(p: Promise<unknown>, status: number) {
@@ -3625,7 +3625,7 @@ describe('engine parallel steps (round 10)', () => {
     assert.deepEqual(h.broker.reports.filter((x) => x.assignmentId === b).map((x) => x.report.status), ['cancelled']);
   });
 
-  test('a run from before attempts had a supervisor closes its session when it ends with nothing running, so that Resume can go on', async () => {
+  test('a run from before attempts had a supervisor ends as soon as nothing runs, so Resume can go on', async () => {
     for (const how of ['failure', 'cancel'] as const) {
       const h = await harness();
       const run = await h.start(await h.addWorkflow([agentStep('a')], []));
@@ -3633,11 +3633,11 @@ describe('engine parallel steps (round 10)', () => {
       await asLegacy(h, run.id);
       if (how === 'failure') await writeFile(path.join(h.store.stepDir(run.id, 0), 'last.md'), 'Broke.');
       else await writeFile(path.join(h.store.stepDir(run.id, 0), 'last.md'), 'ASK: Go?');
-      await h.executor.finish(h.store.stepDir(run.id, 0), how === 'failure' ? 1 : 0);
+      await writeFile(path.join(h.store.stepDir(run.id, 0), 'exit'), how === 'failure' ? '1' : '0');
       await quiet(() => h.engine.tick());
       if (how === 'cancel') await h.engine.cancel(run.id);
       const ended = await h.getRun(run.id);
-      assert.deepEqual([ended.status, h.executor.killed], [how === 'failure' ? 'failed' : 'cancelled', [run.id]]);
+      assert.equal(ended.status, how === 'failure' ? 'failed' : 'cancelled');
       if (how === 'failure') assert.equal((await h.engine.resume(run.id, { expectedUpdatedAt: ended.updatedAt })).status, 'running');
     }
   });
@@ -3913,45 +3913,55 @@ describe('engine recovery and robustness', () => {
     assert.deepEqual([r.error, r.history[0].exitCode, r.history[0].error], ['step exited 137', 137, undefined]);
   });
 
-  test('a step from before attempts had a supervisor: its session is what tells, and it ends with 137 when that is gone', async () => {
+  test('a step from before attempts had a supervisor: a failed scan cannot take the error edge, two clean scans establish loss without a code', async () => {
     for (const rescue of [false, true]) {
       const h = await harness();
       const run = await h.start(await threeSteps(h, rescue));
       await h.engine.tick();
       await asLegacy(h, run.id);
-      const restarted = createEngine(h.deps);
+      let time = Date.now();
+      let readable = false;
+      const restarted = createEngine({ ...h.deps, now: () => time, legacy: createLegacyWorkload(async () => {
+        if (!readable) throw new Error('ps failed');
+        return [];
+      }) });
       await restarted.tick();
-      assert.equal((await h.getRun(run.id)).history[0].status, 'running');
-      h.executor.sessions.clear(); // the session died with the machine
+      const waiting = await h.getRun(run.id);
+      assert.deepEqual([waiting.history.length, waiting.history[0].status, waiting.history[0].attempt?.knowledge.kind], [1, 'running', 'unknown']);
+      readable = true;
+      time += 60_000;
       await quiet(() => restarted.tick());
       const r = await h.getRun(run.id);
-      assert.deepEqual([r.history[0].status, r.history[0].exitCode], ['failed', 137]);
-      assert.match(r.history[0].error ?? '', /session ended/);
+      assert.deepEqual([r.history[0].status, r.history[0].exitCode], ['failed', undefined]);
+      assert.match(r.history[0].error ?? '', /lost:.*where Rails cannot see it/);
       if (rescue) assert.deepEqual([r.history[1].stepId, r.history[1].attempt?.host], ['rescue', 'supervised'], 'the next step has a supervisor');
-      else assert.deepEqual([r.status, r.error], ['failed', 'step exited 137']);
+      else assert.equal(r.status, 'failed');
     }
   });
 
-  test('a step from before attempts had a supervisor: its exit file is applied, and Cancel waits until its session is gone', async () => {
-    const h = await harness();
+  test('a step from before attempts had a supervisor: its exit file is applied, and Cancel waits for process evidence', async () => {
+    let time = Date.now();
+    const h = await harness({ now: () => time });
     let run = await h.start(await threeSteps(h, false));
     await h.engine.tick();
     await asLegacy(h, run.id);
     await writeFile(path.join(h.store.stepDir(run.id, 0), 'last.md'), 'A.');
-    await h.executor.finish(h.store.stepDir(run.id, 0), 0);
+    await writeFile(path.join(h.store.stepDir(run.id, 0), 'exit'), '0');
     await h.engine.tick();
     assert.deepEqual((await h.getRun(run.id)).history.map((x) => [x.stepId, x.status]), [['a', 'succeeded'], ['b', 'running']]);
 
     run = await h.start(await threeSteps(h, false));
     await h.engine.tick();
     await asLegacy(h, run.id);
-    h.executor.failSessionProbe = 'no answer from tmux';
+    const stop = h.legacy.stop;
+    h.legacy.stop = async () => ({ kind: 'unknown', reason: 'cannot list' });
     const { value } = await capture(() => h.engine.cancel(run.id));
     assert.deepEqual([value.status, value.ending?.kind, value.history[0].status], ['running', 'cancel', 'running']);
-    h.executor.failSessionProbe = undefined;
+    h.legacy.stop = stop;
+    time += 5000;
     await h.engine.tick();
     const r = await h.getRun(run.id);
-    assert.deepEqual([r.status, r.history[0].error, h.executor.killed], ['cancelled', 'cancelled', [run.id]]);
+    assert.deepEqual([r.status, r.history[0].error], ['cancelled', 'cancelled']);
   });
 
   test('a run that fails does not stop the pass: it is failed with its error and the others advance', async () => {
@@ -5753,8 +5763,13 @@ describe('engine resume after a failure (unit 4)', () => {
     await assert.rejects(h.engine.resume(run.id, shown), /cannot resume this failed run/);
     await h.store.runs.put(failed);
     await asLegacy(h, run.id);
-    await assert.rejects(h.engine.resume(run.id, shown), /its session is still alive/);
-    h.executor.sessions.delete(run.id);
+    const old = await h.getRun(run.id);
+    old.history[1].exitCode = 137;
+    await h.store.runs.put(old);
+    const observe = h.legacy.observe;
+    h.legacy.observe = async () => ({ kind: 'unknown', reason: 'cannot list' });
+    await assert.rejects(h.engine.resume(run.id, shown), /cannot list/);
+    h.legacy.observe = observe;
     await h.store.runs.put(failed);
     const bad = structuredClone(failed);
     bad.resumePoint!.pending[0].stepId = 'gone';

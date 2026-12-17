@@ -1,7 +1,6 @@
 // In-memory fakes of the engine's dependencies, for tests only.
 // Run, step and artifact directories are real (under a temp root) because the engine writes
-// prompt and message files there and the fake executor signals completion through the same
-// `exit` file as the real one.
+// prompt and message files there.
 
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
@@ -44,12 +43,10 @@ import type {
   AttemptRef,
   BrokerClient,
   Collection,
-  Executor,
   Fsm,
   HarnessAdapter,
   HarnessAdapters,
   PromptInput,
-  RunStepOptions,
   ScriptRunner,
   Store,
   TerminalAccess,
@@ -143,59 +140,6 @@ export class FakeScriptRunner implements ScriptRunner {
   }
   async readLastMessage(inv: AgentInvocation): Promise<string | undefined> {
     return (await readIfExists(inv.logFile))?.trim();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Executor: sessions are a set of run ids; nothing is executed.
-// ---------------------------------------------------------------------------
-
-export class FakeExecutor implements Executor {
-  /** Run ids whose session is "alive". */
-  readonly sessions = new Set<string>();
-  readonly ensured: { runId: string; cwd: string }[] = [];
-  readonly steps: RunStepOptions[] = [];
-  readonly killed: string[] = [];
-  /** When set, runStep rejects with this message. */
-  failRunStep?: string;
-  /** An inconclusive session probe must prevent both cleanup and new launches. */
-  failSessionProbe?: string;
-
-  async ensureSession(runId: string, cwd: string): Promise<void> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    this.ensured.push({ runId, cwd });
-    this.sessions.add(runId);
-  }
-  async runStep(opts: RunStepOptions): Promise<void> {
-    if (this.failRunStep) throw new Error(this.failRunStep);
-    if (!this.sessions.has(opts.runId)) throw new Error(`no session for run ${opts.runId}`);
-    this.steps.push(structuredClone(opts));
-  }
-  async stepExit(stepDir: string): Promise<number | undefined> {
-    const raw = await readIfExists(path.join(stepDir, 'exit'));
-    if (raw === undefined || !/^\s*-?\d+\s*$/.test(raw)) return undefined;
-    return Number.parseInt(raw, 10);
-  }
-  async isSessionAlive(runId: string): Promise<boolean> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    return this.sessions.has(runId);
-  }
-  async killSession(runId: string): Promise<void> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    this.killed.push(runId);
-    this.sessions.delete(runId);
-  }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
-  }
-
-  /** The options the step with `index` of `runId` was launched with (latest launch wins). */
-  launched(runId: string, index: number): RunStepOptions | undefined {
-    return [...this.steps].reverse().find((s) => s.runId === runId && s.stepIndex === index);
-  }
-  /** Test helper: simulates the step's run.sh finishing with `code`. */
-  async finish(stepDir: string, code: number): Promise<void> {
-    await writeFile(path.join(stepDir, 'exit'), `${code}\n`);
   }
 }
 

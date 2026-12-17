@@ -2,6 +2,7 @@
 // supervisor and Claude wrapper with its Stop hook, on private tmux servers. Only `claude` and the broker are stubs. Whether work runs is
 // asked of the work itself, by the PIDs that it wrote.
 
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -16,7 +17,7 @@ import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createStore } from './store';
 import { until } from './testing/contracts';
-import { FakeBrokerClient, FakeExecutor } from './testing/fakes';
+import { FakeBrokerClient } from './testing/fakes';
 import { linesOf, privateTmux } from './testing/privateTmux';
 import { attemptDir } from './workload/attemptFiles';
 import { createSupervisedWorkload } from './workload/supervised';
@@ -67,7 +68,7 @@ async function stage(t: TestContext) {
     const host = tmux.another({ timeoutMs: 1500 });
     return createEngine({
       store, broker, fsm: createFsm(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(), config, now,
-      workload: createSupervisedWorkload({ host, now }), terminalSocket: tmux.socket, executor: new FakeExecutor(),
+      workload: createSupervisedWorkload({ host, now }), terminalSocket: tmux.socket, legacy: createLegacyWorkload(),
     });
   };
   const at = new Date().toISOString();

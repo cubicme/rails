@@ -36,7 +36,7 @@ export type Observation =
    * The main command ended without a result. `released` does not prove that every process it started
    * ended: a detached one that hides its environment is invisible to Rails.
    */
-  | { kind: 'dead'; claimedAt: string; evidence: 'reboot' | 'released' }
+  | { kind: 'dead'; claimedAt: string; evidence: 'reboot' | 'released' | 'no-process' }
   /** Its command did not run and never will. */
   | { kind: 'never-started'; why: string }
   | ({ kind: 'unknown'; reason: string } & ({ claimedAt: string; ended?: EndingSoFar } | { claimedAt?: undefined; ended?: undefined }));

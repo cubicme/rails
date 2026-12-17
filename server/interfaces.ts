@@ -4,11 +4,11 @@
 // Dependency direction (arrows = "uses"):
 //
 //   api ──> RunService (engine) ──> Store, BrokerClient, HarnessAdapters,
-//                                   ScriptRunner, Executor, Fsm, validateWorkflow
+//                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
-// Store, BrokerClient, HarnessAdapters, ScriptRunner, Executor and Fsm
+// Store, BrokerClient, HarnessAdapters, ScriptRunner, WorkloadPort and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 
@@ -75,7 +75,7 @@ export interface AgentInvocation {
 
 /**
  * Runs a script step. Same shape as a harness adapter so the engine treats both
- * alike: build a command, run it through the executor, read the last message.
+ * alike: build a command, run it through the workload port, read the last message.
  */
 export interface ScriptRunner {
   /**
@@ -89,42 +89,12 @@ export interface ScriptRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Executor: the steps that were started before attempts had a supervisor. It starts no new ones.
-// One tmux session per run, one window per step. Windows stay open after exit
-// (remain-on-exit) so the user can inspect scrollback. The executor owns
-// session naming; the domain never sees tmux.
-// ---------------------------------------------------------------------------
-
-export interface RunStepOptions {
-  runId: string;
-  /** Step index; with the step name the executor derives the window name. */
-  stepIndex: number;
-  /** Step name; the window is named `<stepIndex>-<slug(stepName)>`. */
-  stepName: string;
-  cwd: string;
-  /** Bash command line from HarnessAdapter.command or ScriptRunner.command. */
-  command: string;
-  /** Exported in run.sh before the command. Values are single-quote escaped by the executor. */
-  env?: Record<string, string>;
-  /** Directory where the executor writes run.sh and, on completion, `exit` (the numeric exit code). */
-  stepDir: string;
-}
-
-export interface Executor {
-  /** Named executors can reconnect to the namespace saved by a previous instance. */
-  readonly namespace?: { name: string; bind(name: string): Executor };
-  /** Create the run's detached session if missing. Idempotent. */
-  ensureSession(runId: string, cwd: string): Promise<void>;
-  /** Start the command in a new window of the run's session and return immediately. */
-  runStep(opts: RunStepOptions): Promise<void>;
-  /** Exit code once the step finished, undefined while running or not started. */
-  stepExit(stepDir: string): Promise<number | undefined>;
-  /** False only for confirmed absence. Rejects when the session's state is unknown. */
-  isSessionAlive(runId: string): Promise<boolean>;
-  /** Idempotent. Rejects unless the session was killed or confirmed absent. */
-  killSession(runId: string): Promise<void>;
-  /** e.g. `tmux attach -t wf-abc123` */
-  attachCommand(runId: string): string;
+// A legacy step has no supervisor or durable terminal identity. It can only be observed or stopped.
+export interface LegacyStep { stepDir: string; runId: string; index: number; startedAt: string }
+export interface LegacyWorkload {
+  observe(step: LegacyStep): Promise<Observation>;
+  /** Signal only verified work in the original run.sh tree. A path or environment match alone only blocks replay. */
+  stop(step: LegacyStep, force: boolean): Promise<Observation>;
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +375,7 @@ export interface RunService {
   /**
    * Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting.
    * A failed run is resumed in place when shared/recovery.ts resumePlan finds what to restore, its step limit is
-   * not spent and its session is gone (else 409 with the reason): its saved work, joins and the questions its
+   * not spent and every prior attempt is known to have ended (else 409 with the reason): its saved work, joins and the questions its
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
    * questions remain; nothing dispatches before the next tick. An older failure of a Claude step is classified
    * from its log first, so a usage limit asks or switches as a new one would. Done and cancelled runs: 409.
@@ -471,9 +441,8 @@ export interface RunService {
    *     was seen through domain/attempt.ts observeAttempt. A record finishes only when its attempt
    *     ended by a fact: an exit, a confirmed loss (no exit code; the error edge if there is one, else
    *     the run fails) or never started (the run fails, no error edge). Unknown leaves it running
-   *     and backs off. startedAt is the claim's time. Records from before attempts (legacySteps.ts)
-   *     keep their exit file, or exit 137 when their session is confirmed absent on its original
-   *     server. Interactive agents whose turn is over are closed by closeTurn. Finishing:
+   *     and backs off. startedAt is the claim's time. Legacy steps use the exit file and process evidence,
+   *     independent of the terminal. Interactive supervised agents whose turn is over are closed by closeTurn. Finishing:
    *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
@@ -663,7 +632,7 @@ export interface RunService {
    *        fresh attempt of it. With a recovery point, a late nonzero exit confirmed as a usage limit
    *        follows the normal quota policy. Other ends stay stopped. When that apply throws,
    *        resumePoint is null and the error is '<reason> (<apply error>)'; the run still ends.
-   *     3. Once no record runs (and the session of records from before attempts is gone), in one
+   *     3. Once no record runs, in one
    *        save: mark every record that was stopped failed with 'run failed: <reason>' (never an
    *        exit code it did not have) and report it to the broker as cancelled; clear pending and
    *        joins, status failed. Log one line '[engine] run <id>: run failed: <reason>[; marked <n>

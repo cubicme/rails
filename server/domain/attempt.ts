@@ -77,6 +77,12 @@ export function authorizeAttempt({ id, replaces }: { id: string; replaces: reado
   return { id, revision: 1, host: 'supervised', intent: { kind: 'run' }, lifecycle: { kind: 'launching', sends: 0, nextSendAt: iso(now) }, knowledge: KNOWN };
 }
 
+/** Adopt already dispatched work. It can never be launched or revoked by this host. */
+export function adoptLegacy(id: string, claimedAt: string): Attempt {
+  return { id, revision: 1, host: 'legacy', intent: { kind: 'run' },
+    lifecycle: { kind: 'running', claimedAt, orphaned: false }, knowledge: KNOWN };
+}
+
 /** Says yes only when every one of these attempts has ended. Whether repeating ended work is wise is for someone else to decide. */
 export function mayReplay(attempts: readonly Attempt[]): { ok: true } | { ok: false; reason: string } {
   const open = attempts.find((a) => a.lifecycle.kind !== 'ended');

@@ -1,3 +1,4 @@
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createScriptRunner } from './harness';
 import { createStore } from './store';
-import { FakeBrokerClient, FakeExecutor, FakeWorkload, FakeHarnessAdapters } from './testing/fakes';
+import { FakeBrokerClient, FakeWorkload, FakeHarnessAdapters } from './testing/fakes';
 
 const modulePath = '../workflows/review-loop/build.mjs';
 
@@ -35,7 +36,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
     await store.workflows.put(workflow);
     await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
     const engine = createEngine({
-      store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
+      store, broker, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(), harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 120, maxParallel: 2, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
     const { id } = await engine.start({ workflowId: workflow.id, contextId: 'project', request: 'Test', variables: {mode} });

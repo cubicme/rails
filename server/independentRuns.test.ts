@@ -1,6 +1,7 @@
 // Runs progress independently: what one run waits for outside (the broker, its catalog, a terminal that does not answer) never
 // holds up another run, nor the owner's decision on that same run. And what comes back late finds the run as it is then.
 
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import { test, type TestContext } from 'node:test';
 import type { Assignment, RunnerRequest } from '../shared/broker';
 import type { Context, Edge, Run, Step, Workflow } from '../shared/types';
 import { createEngine } from './engine';
-import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 const agent = (id: string, extra: Partial<Step> = {}): Step => ({ id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 }, ...extra });
 const script = (id: string): Step => ({ id, name: id, kind: 'script', model: '', dispatch: '', script: 'true', position: { x: 0, y: 0 } });
@@ -37,7 +38,7 @@ async function setup(t: TestContext) {
   const broker = new FakeBrokerClient();
   const workload = new FakeWorkload();
   const deps = {
-    store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: new FakeFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
+    store, broker, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(), fsm: new FakeFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
     config: { port: 0, broker: { url: 'http://127.0.0.1:3002/broker' }, tickMs: 1000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 },
   };
   const engine = createEngine(deps);

@@ -1,9 +1,10 @@
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 // Use the HTTP client's real cache with a broker that can change between Start and dispatch.
 async function start(t: TestContext) {
@@ -31,7 +32,7 @@ async function start(t: TestContext) {
     },
   });
   const engine = createEngine({
-    store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
+    store, broker, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(), fsm: createFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
     config: { port: 0, broker: { url }, tickMs: 1000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 },
   });
   const dates = { createdAt: time.toISOString(), updatedAt: time.toISOString() };

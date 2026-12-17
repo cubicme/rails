@@ -117,6 +117,13 @@ function isExecutable(rec: StepRecord): boolean {
   return rec.kind === 'agent' || rec.kind === 'script';
 }
 
+/** Before attempts, a lost session was recorded as 137 and a stopped sibling had no result.
+ * Neither establishes that the work ended. A runner refusal never launched work. */
+export function needsEvidence(rec: StepRecord): boolean {
+  return !rec.attempt && isExecutable(rec) && rec.status === 'failed' &&
+    (rec.exitCode === 137 || rec.exitCode === undefined) && !rec.error?.startsWith('no runner: ');
+}
+
 function liveWork(run: Run): string | undefined {
   if (run.pending.length > 0 || Object.keys(run.joins).length > 0) return 'it still has queued work';
   if (run.history.some((rec) => rec.status === 'running')) return 'a step still runs';
