@@ -1474,9 +1474,8 @@ async function incident(
   return { run, file, bytes };
 }
 
-test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; Resume switches Review by itself and asks about Settle design (U4.1)', async (t) => {
-  let time = Date.parse('2026-12-15T08:00:00.000Z');
-  const h = await app(t, { now: () => time });
+test('journey (unit 4): both pre-upgrade failures remain unchanged after GET, Resume and restart', async (t) => {
+  const h = await app(t);
   const context = await h.createProject();
   const review = await incident(h, context, {
     id: 'a1061dba-review', name: 'pstack - review fixes', model: 'opus', asked: true,
@@ -1500,35 +1499,16 @@ test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; 
   const bare = await h.call('POST', `/runs/${review.run.id}/resume`);
   assert.equal(bare.status, 409, `R25-F2: a Resume that names no version is refused: ${bare.text}`);
   assert.equal(await readFile(review.file, 'utf8'), review.bytes, 'R25-F2: the refusal leaves the file as it was');
-  const resumed = await h.call<Run>('POST', `/runs/${review.run.id}/resume`, { expectedUpdatedAt: review.run.updatedAt });
-  assert.equal(resumed.status, 200, resumed.text);
-  let r = await h.getRun(review.run.id);
-  assert.deepEqual([r.status, r.error, r.resumePoint, r.history.length], ['running', undefined, undefined, 8]);
-  assert.deepEqual(r.history[7].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: '2026-12-14T20:30:00.000Z' });
-  assert.deepEqual(r.pending, [{ stepId: 'review', from: 6, retry: { kind: 'fresh', stepIndex: 7 } }]);
-  assert.deepEqual(r.requests.map((q) => [q.id, q.status]), [[`${review.run.id}-q0`, 'answered']], "Review's earlier answer stays");
-  assert.equal(h.workload.steps.length, 0, 'nothing launches before a tick');
-  r = await h.settle(review.run.id, h.dispatched(8), 'the fresh attempt starts');
-  assert.deepEqual([r.history[8].retry, r.history[8].runner?.model, r.history[8].runner?.account], [{ kind: 'fresh', of: 7, resumed: false }, 'opus', 'claude-personal']);
-  assert.doesNotMatch(h.launch(review.run.id, 8).command, /--resume/);
-
-  const asked = await h.call<Run>('POST', `/runs/${settle.run.id}/resume`, { expectedUpdatedAt: settle.run.updatedAt });
-  assert.equal(asked.status, 200, asked.text);
-  r = await h.getRun(settle.run.id);
-  assert.deepEqual([r.status, r.pending, r.requests.length], ['waiting', [], 1]);
-  const [question] = r.requests;
-  assert.deepEqual([question.purpose, question.stepIndex, question.status, r.history[4].asked], ['quota', 4, 'open', question.id]);
-  assert.equal(question.title,
-    'Settle design used 33 minutes on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?');
-  const open = (await h.call<RequestSummary[]>('GET', '/requests?status=open')).body;
-  assert.deepEqual(open.map((s) => s.request.id), [question.id]);
-
-  assert.equal((await h.call('POST', `/requests/${question.id}/answer`, { option: 'Wait', text: '' })).status, 200);
-  time += 1_000;
-  r = await h.settle(settle.run.id, h.dispatched(5), 'the wait attempt starts');
-  assert.deepEqual([r.history[5].retry, r.history[5].runner?.account, r.history[5].runner?.model], [{ kind: 'wait', of: 4, resumed: true }, 'claude-work', 'fable']);
-  assert.match(h.launch(settle.run.id, 5).command, /--resume "5cf18e7b-settle-session"/);
-  assert.equal((await h.call('POST', `/runs/${settle.run.id}/resume`)).status, 200, 'a bodyless Resume of a running run does nothing');
+  h.restart();
+  for (const { run, file, bytes } of [review, settle]) {
+    const reply = await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: run.updatedAt });
+    assert.equal(reply.status, 409, reply.text);
+    assert.match(reply.text, /predates supervised execution/);
+    await h.tick();
+    assert.equal(await readFile(file, 'utf8'), bytes);
+  }
+  assert.equal(h.workload.steps.length, 0);
+  assert.deepEqual((await h.call<RequestSummary[]>('GET', '/requests?status=open')).body, []);
 });
 
 test('journey (unit 4): Resume over HTTP checks its body and version, restores once under racing calls, and survives a lost answer or a crash (U4.4)', async (t) => {
