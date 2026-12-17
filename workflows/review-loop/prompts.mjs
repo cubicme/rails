@@ -120,7 +120,8 @@ Prepare the following files in the artifacts directory for the delivery script a
 - local: Keep the results local. Do not claim that any external action has already happened.`,
 };
 
-export { cause, risk, scope, brief, callers, verdict, checks };
+export const ownerGuidance = 'If present, owner_guidance is the owner’s reply for owner_round. Read reviews[].owner in review-ledger.json for the affected IDs and earlier decisions. Apply the owner’s clarification over conflicting directives. Keep requirements the owner did not change. The builder explains the correction in the handoff. The reviewer updates affected plans and verifies the agreed behavior with evidence. A reply alone never proves a fix.';
+export { cause, risk, scope, brief, callers, verdict, checks, decisions };
 
 export function instructions(key, task = prompts[key], seatFolder = 'the shared run artifacts', rules = roleRules()) {
   const seat = key === 'designSeat' ? 'seat-1' : key === 'behaviorSeat' ? 'seat-2' : '';
@@ -131,7 +132,7 @@ export function instructions(key, task = prompts[key], seatFolder = 'the shared 
 ${scope}
 Save ${seat}.md in ${seatFolder} with revisions, commands, expected and actual results, counterevidence and residual risks. Preserve runnable probes, patches and logs there under flat filenames prefixed ${seat}-. Your checkout will be removed. Write ${seat}.json last with the exact artifact names, for example {"probes":["${seat}-repro.mjs","${seat}-output.log"]}. Use [] for no probes. In standalone review mode also include a candidates array in ${seat}.json, e.g. [{"id":"${seat === 'seat-1' ? 'D' : 'B'}1","claim":"A retry duplicates work"}]. Prefix IDs with ${seat === 'seat-1' ? 'D' : 'B'} and list each distinct proposed finding once, [] if none. Each listed file must be nonempty. Do not read the other seat's report or change the project.`;
   const guidance = ['implement', 'review', 'opinion', 'final', 'designSeat', 'behaviorSeat', 'reconcile', 'clean', 'verify', 'report'].includes(key)
-    ? 'If present, owner_guidance is the owner’s reply for owner_round. Read reviews[].owner in review-ledger.json for the affected IDs and earlier decisions. Apply the owner’s clarification over conflicting directives. Keep requirements the owner did not change. The builder explains the correction in the handoff. The reviewer updates affected plans and verifies the agreed behavior with evidence. A reply alone never proves a fix.'
+    ? ownerGuidance
     : '';
   return [rules, guidance, task, repair, repair && decisions, evidence].filter(Boolean).join('\n\n');
 }
