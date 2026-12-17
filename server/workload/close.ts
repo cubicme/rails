@@ -3,8 +3,8 @@
 // The rules are in server/domain/close.ts. How far it got is saved before and after each step, so a restart of Rails goes on from there.
 
 import path from 'node:path';
-import type { CloseDelivery, CloseRequest } from '../../shared/close';
-import { decideClose, deliveryOf, exitAnswered, isCloseDue, type CloseAccess, type ExitAnswer } from '../domain/close';
+import type { CloseRequest, CloseState } from '../../shared/close';
+import { decideClose, deliveryOf, exitAnswered, isCloseDue, requestUnreadable, type CloseAccess, type ExitAnswer } from '../domain/close';
 import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort } from '../interfaces';
 import { readJson, writeJsonAtomic } from '../store';
 import { attemptDir } from './attemptFiles';
@@ -15,6 +15,8 @@ const REQUEST = 'close.json';
 const DELIVERY = 'close-delivery.json';
 
 type Found = { access: CloseAccess; window?: TerminalWindow };
+/** A missing file is no request. A file that cannot be read or parsed is not that: the hook did ask, and Rails cannot tell what. */
+type Asked = { kind: 'none' } | { kind: 'unreadable'; why: string } | { kind: 'request'; request: CloseRequest };
 
 export interface TurnCloser {
   closeTurn: WorkloadPort['closeTurn'];
@@ -26,9 +28,16 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
 } & Pick<WorkloadPort, 'observe' | 'terminalOf'>): TurnCloser {
   const deliveryFile = (ref: AttemptRef) => path.join(attemptDir(ref), DELIVERY);
 
-  async function requestOf(ref: AttemptRef): Promise<CloseRequest | undefined> {
-    const request = await readJson<CloseRequest>(path.join(attemptDir(ref), REQUEST));
-    return request?.attempt === ref.attemptId && typeof request.id === 'string' && !Number.isNaN(Date.parse(request.notBefore)) ? request : undefined;
+  async function requestOf(ref: AttemptRef): Promise<Asked> {
+    const file = path.join(attemptDir(ref), REQUEST);
+    let request: CloseRequest | undefined;
+    try {
+      request = await readJson<CloseRequest>(file);
+    } catch (err) {
+      return { kind: 'unreadable', why: err instanceof SyntaxError ? `${file}: ${err.message}` : messageOf(err) };
+    }
+    const valid = request?.attempt === ref.attemptId && typeof request.id === 'string' && !Number.isNaN(Date.parse(request.notBefore));
+    return valid ? { kind: 'request', request: request! } : { kind: 'none' };
   }
   const unreachable = (why: string, repairable = false): Found => ({ access: { kind: 'unreachable', why, repairable } });
 
@@ -50,44 +59,50 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
     return { access: { kind: 'ready' }, window: located.window };
   }
 
-  /**
-   * Whether the hook asked again since `request` was read: the agent ended another turn. The new request then goes on from its own
-   * delay, and what this pass found or typed counts for nothing. Also when no other pass has seen the new request yet.
-   * `unreadable`: no request can be read now. Nothing is typed then.
-   */
-  async function supersede(ref: AttemptRef, request: CloseRequest, delivery: CloseDelivery): Promise<'current' | 'replaced' | 'unreadable'> {
-    const latest = await requestOf(ref);
-    if (!latest) return 'unreadable';
-    if (latest.id === request.id) return 'current';
-    await writeJsonAtomic(deliveryFile(ref), deliveryOf(latest, delivery));
-    return 'replaced';
-  }
-
   return {
     async closeTurn(ref, mayClose) {
-      const request = await requestOf(ref);
-      if (!request) return;
       const file = deliveryFile(ref);
-      const before = await readJson<CloseDelivery>(file);
+      const save = (state: CloseState) => writeJsonAtomic(file, state);
+      const before = await readJson<CloseState>(file);
+      // Not looked at again before its retry time.
+      if (before?.state === 'unreadable' && !isCloseDue(before, now())) return;
+      const asked = await requestOf(ref);
+      if (asked.kind === 'unreadable') return save(requestUnreadable({ attempt: ref.attemptId, saved: before }, asked.why, now()));
+      if (asked.kind === 'none') return;
+      const { request } = asked;
       const delivery = deliveryOf(request, before);
       if (!isCloseDue(delivery, now())) {
-        if (delivery !== before) await writeJsonAtomic(file, delivery);
+        if (delivery !== before) await save(delivery);
         return;
       }
+      /**
+       * Before keys: whether the hook still asks for `request`, as when this pass began. It did not when it asked again (the agent
+       * ended another turn: the new request goes on from its own delay, also when no other pass has seen it yet), or when its request
+       * cannot be read now (what was under way goes on once it can). `saved`: what is saved now. Nothing is typed then.
+       */
+      const stillAsked = async (saved: CloseState) => {
+        const latest = await requestOf(ref);
+        if (latest.kind === 'request' && latest.request.id === request.id) return true;
+        if (latest.kind === 'request') await save(deliveryOf(latest.request, saved));
+        if (latest.kind === 'unreadable') await save(requestUnreadable({ attempt: ref.attemptId, saved, held: delivery }, latest.why, now()));
+        return false;
+      };
       const found = await find(ref);
-      if (!found || (await supersede(ref, request, delivery)) !== 'current') return;
+      if (!found || !(await stillAsked(delivery))) return;
       const next = decideClose(delivery, found.access, now());
-      if (!next.type) return writeJsonAtomic(file, next.delivery);
-      await writeJsonAtomic(file, next.delivery);
+      await save(next.delivery);
+      if (!next.type) return;
       // Nothing is typed for a step that is to stop, or was repeated, or for a turn that the agent ended again, since this pass began.
-      if (!(await mayClose()) || (await supersede(ref, request, next.delivery)) !== 'current') return;
+      if (!(await mayClose()) || !(await stillAsked(next.delivery))) return;
       const answer: ExitAnswer = await host.sendExit(found.window!).catch((err: unknown) => ({ kind: 'unknown', why: messageOf(err) }));
-      const saved = await readJson<CloseDelivery>(file);
-      // What was typed is kept unless the hook asked again: a request that cannot be read now has not replaced this one.
-      if (!saved || (await supersede(ref, request, saved)) === 'replaced') return;
+      const saved = await readJson<CloseState>(file);
+      if (!saved) return;
+      // What was typed is kept unless the hook asked again: a request that cannot be read, or is gone, has not replaced this one.
+      const latest = await requestOf(ref);
+      if (latest.kind === 'request' && latest.request.id !== request.id) return save(deliveryOf(latest.request, saved));
       const answered = exitAnswered(saved, { request: request.id, revision: next.delivery.revision, answer }, now());
-      if (answered) await writeJsonAtomic(file, answered);
+      if (answered) await save(answered);
     },
-    closeOf: (ref) => readJson<CloseDelivery>(deliveryFile(ref)),
+    closeOf: (ref) => readJson<CloseState>(deliveryFile(ref)),
   };
 }

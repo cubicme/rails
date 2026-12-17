@@ -1,13 +1,13 @@
 // How the delivery is saved around typing, with a terminal and an attempt that the test plays. With real ones: execution.journey.test.ts.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { Observation } from '../../shared/attempt';
-import type { CloseDelivery } from '../../shared/close';
+import type { CloseDelivery, CloseUnreadable } from '../../shared/close';
 import type { TerminalAccess, TerminalHost } from '../interfaces';
 import { attemptDir } from './attemptFiles';
 import { createTurnCloser } from './close';
@@ -149,4 +149,109 @@ test('a terminal in the way is saved with the reason, and a replaced one is neve
   s.now += 60_000;
   await s.close();
   assert.deepEqual([s.typed, s.saved().state, s.saved().action], [[], 'refused', 'cancel']);
+});
+
+// Unit 5 check 10 (close-request-read-error): the hook's request is there, but cannot be read now. That is not the same as no request.
+const deny = (s: { ref: { stepDir: string; attemptId: string } }) => chmodSync(path.join(attemptDir(s.ref), 'close.json'), 0);
+const allow = (s: { ref: { stepDir: string; attemptId: string } }) => chmodSync(path.join(attemptDir(s.ref), 'close.json'), 0o600);
+const hold = (s: { saved: () => unknown }) => s.saved() as CloseUnreadable;
+
+test('a request that cannot be read types nothing, says why with a retry time that backs off, and goes on once it can be read', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  deny(s);
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, hold(s).state, hold(s).tries, hold(s).nextTryAt, hold(s).action, hold(s).held], [[], 'unreadable', 1, new Date(s.now + 2000).toISOString(), 'exit-by-hand', undefined]);
+  assert.match(hold(s).reason, /cannot read .*EACCES.*close\.json/);
+  assert.deepEqual(await s.closer().closeOf(s.ref), s.saved(), 'closeOf shows it');
+  const first = s.saved();
+  s.now += 1999;
+  await s.close();
+  assert.deepEqual(s.saved(), first, 'not looked at again before the retry time');
+  s.now += 1;
+  await s.close();
+  assert.deepEqual([hold(s).tries, hold(s).nextTryAt, hold(s).since], [2, new Date(s.now + 4000).toISOString(), first.since], 'the retry backs off');
+  allow(s);
+  await s.close();
+  assert.deepEqual(s.typed, [], 'not before the retry time, also once it can be read');
+  s.now += 4000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state], [['%3'], 'r1', 'sent']);
+  for (let n = 0; n < 3; n++) { s.now += 20_000; await s.close(); }
+  assert.deepEqual([s.typed, s.saved().action], [['%3'], 'exit-by-hand'], 'and only once');
+});
+
+for (const when of ['after the lookup', 'after Rails was allowed to close the step'] as const) {
+  test(`a request that cannot be read ${when} types nothing, and what was under way goes on when it can be read`, async (t) => {
+    const s = await stage(t);
+    await s.request('r1');
+    s.now += 1000;
+    if (when === 'after the lookup') s.located = async () => { s.located = async () => {}; deny(s); };
+    await s.closer().closeTurn(s.ref, async () => { if (when !== 'after the lookup') deny(s); return true; });
+    assert.deepEqual([s.typed, hold(s).state, hold(s).held?.request, hold(s).held?.state], [[], 'unreadable', 'r1', 'waiting']);
+    allow(s);
+    s.now += 2000;
+    await s.close();
+    assert.deepEqual([s.typed, s.saved().request, s.saved().state], [['%3'], 'r1', 'sent']);
+  });
+}
+
+test('keys that the terminal took still count when the request cannot be read again after them, also after a restart', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  s.now += 1000;
+  const { sendExit } = s;
+  s.sendExit = async (window) => { s.sendExit = sendExit; const answer = await sendExit(window); deny(s); return answer; };
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state, s.saved().tries], [['%3'], 'r1', 'sent', 1]);
+  await s.close();
+  assert.deepEqual([hold(s).state, hold(s).held?.state], ['unreadable', 'sent'], 'what was typed is kept while it cannot be read');
+  allow(s);
+  for (let n = 0; n < 3; n++) { s.now += 11_000; await s.close(); }
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state, s.saved().action], [['%3'], 'r1', 'sent', 'exit-by-hand'], 'the same request is not typed again');
+  assert.match(s.saved().reason ?? '', /still runs/);
+  deny(s);
+  s.now += 1000;
+  await s.close();
+  s.now += 2000;
+  allow(s);
+  await s.request('r2');
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state, s.saved().nextTryAt], [['%3'], 'r2', 'waiting', new Date(s.now + 1000).toISOString()], 'another turn waits for its own delay');
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state], [['%3', '%3'], 'r2', 'sent']);
+});
+
+test('a request of another turn that can be read again waits for its own delay', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  s.now += 1000;
+  await s.close();
+  deny(s);
+  await s.close();
+  assert.equal(hold(s).held?.state, 'sent');
+  allow(s);
+  s.now += 2000;
+  await s.request('r2');
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state], [['%3'], 'r2', 'waiting'], 'not before its delay');
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().request, s.saved().state], [['%3', '%3'], 'r2', 'sent']);
+});
+
+test('that Rails cannot save why it waits is not swallowed', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  deny(s);
+  chmodSync(attemptDir(s.ref), 0o500);
+  s.now += 1000;
+  try {
+    await assert.rejects(s.close(), { code: 'EACCES' });
+  } finally {
+    chmodSync(attemptDir(s.ref), 0o700);
+  }
+  assert.deepEqual(s.typed, []);
 });

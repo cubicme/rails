@@ -2,7 +2,7 @@
 // Typing twice is harmless to the agent that was meant, and typing once into another one is not: so a doubt is tried again, but only
 // in the very pane that the attempt started in, while its server can be reached.
 
-import type { CloseAction, CloseDelivery, CloseRequest } from '../../shared/close';
+import type { CloseAction, CloseDelivery, CloseRequest, CloseState, CloseUnreadable } from '../../shared/close';
 
 const FIRST_TRY_MS = 2_000, LAST_TRY_MS = 60_000;
 /** How long keys that were typed, or may have been, get to end the agent. */
@@ -19,13 +19,33 @@ export type ExitAnswer = { kind: 'sent' } | { kind: 'not-sent' | 'unknown'; why:
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** The delivery of this request: the one that is under way, or a new one when the agent has ended another turn since. */
-export function deliveryOf(request: CloseRequest, before: CloseDelivery | undefined): CloseDelivery {
-  if (before && before.attempt === request.attempt && before.request === request.id) return before;
+const backOff = (tries: number) => Math.min(FIRST_TRY_MS * 2 ** (tries - 1), LAST_TRY_MS);
+
+/**
+ * The delivery of this request: the one that is under way, or a new one when the agent has ended another turn since. After the
+ * request could not be read, the one that was under way goes on as it was, with a new revision.
+ */
+export function deliveryOf(request: CloseRequest, before: CloseState | undefined): CloseDelivery {
+  const last = before?.state === 'unreadable' ? before.held : before;
+  if (last && last.attempt === request.attempt && last.request === request.id) return last === before ? last : { ...last, revision: before!.revision + 1 };
   return { attempt: request.attempt, request: request.id, revision: (before?.revision ?? 0) + 1, state: 'waiting', since: request.at, tries: 0, nextTryAt: request.notBefore };
 }
 
-export const isCloseDue = ({ nextTryAt }: CloseDelivery, now: number): boolean => nextTryAt !== undefined && Date.parse(nextTryAt) <= now;
+export const isCloseDue = ({ nextTryAt }: CloseState, now: number): boolean => nextTryAt !== undefined && Date.parse(nextTryAt) <= now;
+
+/**
+ * The request cannot be read (`why`, with the file in it). `saved`: what is saved now. `held`: the delivery to go on with once it
+ * can be read again; by default the one that is saved.
+ */
+export function requestUnreadable({ attempt, saved, held = saved?.state === 'unreadable' ? saved.held : saved }: { attempt: string; saved: CloseState | undefined; held?: CloseDelivery }, why: string, now: number): CloseUnreadable {
+  const again = saved?.state === 'unreadable' ? saved : undefined;
+  const tries = (again?.tries ?? 0) + 1;
+  return {
+    attempt, state: 'unreadable', revision: (saved?.revision ?? 0) + 1, since: again?.since ?? iso(now), tries, nextTryAt: iso(now + backOff(tries)),
+    reason: `The agent's Stop hook asked to close it, but Rails cannot read that request, so it types nothing: ${why}. Rails goes on by itself once the file can be read`,
+    action: 'exit-by-hand', ...(held ? { held } : {}),
+  };
+}
 
 function change(delivery: CloseDelivery, state: CloseDelivery['state'], next: { at?: number; reason?: string; action?: CloseAction; tries?: number }): CloseDelivery {
   const { attempt, request, since } = delivery;
@@ -37,7 +57,7 @@ function change(delivery: CloseDelivery, state: CloseDelivery['state'], next: { 
 
 function tryLater(delivery: CloseDelivery, now: number, reason: string, action?: CloseAction): CloseDelivery {
   const tries = delivery.tries + 1;
-  return change(delivery, 'waiting', { tries, at: now + Math.min(FIRST_TRY_MS * 2 ** (tries - 1), LAST_TRY_MS), reason, action });
+  return change(delivery, 'waiting', { tries, at: now + backOff(tries), reason, action });
 }
 
 /** For a due delivery. `type`: save the delivery, ask whether the step may still be closed, then type. */
@@ -55,8 +75,8 @@ export function decideClose(delivery: CloseDelivery, access: CloseAccess, now: n
 }
 
 /** Takes in what became of the keys. Nothing when the answer is for an earlier state: the agent ended another turn, or Rails tried again. */
-export function exitAnswered(delivery: CloseDelivery, { request, revision, answer }: { request: string; revision: number; answer: ExitAnswer }, now: number): CloseDelivery | undefined {
-  if (delivery.request !== request || delivery.revision !== revision || delivery.state !== 'sending') return undefined;
+export function exitAnswered(delivery: CloseState, { request, revision, answer }: { request: string; revision: number; answer: ExitAnswer }, now: number): CloseDelivery | undefined {
+  if (delivery.state !== 'sending' || delivery.request !== request || delivery.revision !== revision) return undefined;
   if (answer.kind === 'sent') return change(delivery, 'sent', { tries: delivery.tries + 1, at: now + SETTLE_MS });
   return tryLater(delivery, now, answer.kind === 'unknown'
     ? `Rails typed /exit in this step's terminal, but cannot tell whether it arrived: ${answer.why}`

@@ -1,6 +1,6 @@
 // How an interactive agent whose turn is over is ended: its program waits at a prompt until `/exit` is typed there. The agent's Stop
 // hook asks for that (CloseRequest), and Rails types it and keeps how that goes (CloseDelivery). Both are in the attempt's own
-// directory. Neither says that the step has ended: only its real exit does.
+// directory. Neither says that the step has ended: only its real exit does. What Rails keeps is a CloseState.
 
 /** Written by bin/claude-stop-hook.mjs. A later turn of the same agent replaces it, with another `id`. */
 export interface CloseRequest { attempt: string; id: string; at: string; /** So that the agent can finish its hook first. */ notBefore: string }
@@ -34,3 +34,26 @@ export interface CloseDelivery {
   reason?: string;
   action?: CloseAction;
 }
+
+/**
+ * The hook's request is there, but Rails cannot read it now (it is not missing: then there is no request). Nothing is typed while
+ * this lasts, also not for the request that was read before: the agent may have ended another turn since. Rails looks again at
+ * `nextTryAt`, later each time.
+ */
+export interface CloseUnreadable {
+  attempt: string;
+  state: 'unreadable';
+  /** Goes on from the delivery before it, so that an answer for that one does not count. */
+  revision: number;
+  /** When Rails first could not read it. */
+  since: string;
+  tries: number;
+  nextTryAt: string;
+  reason: string;
+  action: CloseAction;
+  /** The delivery that was under way, as it was. It goes on if the request that can be read again is the same. */
+  held?: CloseDelivery;
+}
+
+/** What Rails keeps about ending the agent of one attempt. */
+export type CloseState = CloseDelivery | CloseUnreadable;

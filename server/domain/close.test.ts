@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CloseDelivery, CloseRequest } from '../../shared/close';
-import { decideClose, deliveryOf, exitAnswered, isCloseDue } from './close';
+import { decideClose, deliveryOf, exitAnswered, isCloseDue, requestUnreadable } from './close';
 
 const T0 = Date.parse('2026-12-16T09:00:00.000Z');
 const iso = (ms: number) => new Date(T0 + ms).toISOString();
@@ -60,4 +60,28 @@ test('an answer for an earlier state or an earlier turn changes nothing', () => 
   const turn2 = deliveryOf({ ...request, id: 'r2', at: iso(9000), notBefore: iso(10_000) }, sending);
   assert.deepEqual([turn2.state, turn2.revision, turn2.nextTryAt], ['waiting', sending.revision + 1, iso(10_000)]);
   assert.equal(exitAnswered(turn2, answerTo(sending, { kind: 'sent' }), T0 + 12_000), undefined);
+});
+
+// Unit 5 check 10 (close-request-read-error).
+test('a request that cannot be read holds what was under way, backs off, and never stands for a request', () => {
+  const sent = exitAnswered(sending, answerTo(sending, { kind: 'sent' }), T0 + 1100)!;
+  const first = requestUnreadable({ attempt: 'a1', saved: sent }, 'close.json: EACCES', T0 + 2000);
+  assert.deepEqual([first.state, first.revision, first.held, first.since, first.tries, first.action], ['unreadable', sent.revision + 1, sent, iso(2000), 1, 'exit-by-hand']);
+  let hold = first, now = T0 + 2000;
+  const waits: number[] = [];
+  for (let n = 0; n < 7; n++) {
+    waits.push((Date.parse(hold.nextTryAt) - now) / 1000);
+    now = Date.parse(hold.nextTryAt);
+    hold = requestUnreadable({ attempt: 'a1', saved: hold }, 'close.json: EACCES', now);
+  }
+  assert.deepEqual([waits, hold.held, hold.since], [[2, 4, 8, 16, 32, 60, 60], sent, iso(2000)]);
+  assert.match(hold.reason, /cannot read .*EACCES/);
+  const back = deliveryOf(request, hold);
+  assert.deepEqual(back, { ...sent, revision: hold.revision + 1 }, 'the same request goes on as it was, with a newer revision');
+  assert.equal(exitAnswered(hold, answerTo(sending, { kind: 'sent' }), now), undefined, 'no answer counts for it');
+  assert.equal(exitAnswered(back, answerTo(sending, { kind: 'sent' }), now), undefined, 'nor for what it held');
+  const other = deliveryOf({ ...request, id: 'r2', at: iso(9000), notBefore: iso(10_000) }, hold);
+  assert.deepEqual([other.request, other.state, other.revision, other.tries, other.nextTryAt], ['r2', 'waiting', hold.revision + 1, 0, iso(10_000)]);
+  const none = requestUnreadable({ attempt: 'a1', saved: undefined }, 'close.json: EACCES', T0);
+  assert.deepEqual([none.revision, 'held' in none, deliveryOf(request, none).state, deliveryOf(request, none).revision], [1, false, 'waiting', 2]);
 });

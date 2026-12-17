@@ -14,7 +14,7 @@
 
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
-import type { CloseDelivery } from '../shared/close';
+import type { CloseState } from '../shared/close';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
   AgentFailure,
@@ -187,8 +187,8 @@ export interface WorkloadPort {
    * Rails still wants this very attempt to run. That the attempt ended is for observe() to say.
    */
   closeTurn(ref: AttemptRef, mayClose: () => Promise<boolean>): Promise<void>;
-  /** How far that got. Undefined while no turn has ended. */
-  closeOf(ref: AttemptRef): Promise<CloseDelivery | undefined>;
+  /** How far that got, or that the request of the hook cannot be read now. Undefined while no turn has ended. */
+  closeOf(ref: AttemptRef): Promise<CloseState | undefined>;
 }
 
 // ---------------------------------------------------------------------------
