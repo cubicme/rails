@@ -399,7 +399,7 @@ export class FakeWorkload implements WorkloadPort {
     if (it.claimedAt !== undefined || it.withdrawn !== undefined) return { kind: 'sent' };
     if (this.terminal === 'broken') return { kind: 'refused', why: 'the fake terminal cannot be run' };
     it.launches.push(structuredClone(plan));
-    it.terminal ??= plan.last.kind === 'known' ? plan.last.terminal : { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
+    it.terminal ??= { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
     const start = () => {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
       it.claimedAt = this.iso();

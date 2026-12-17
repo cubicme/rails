@@ -1,15 +1,16 @@
 // What Rails knows about a run's terminal, and what follows from what it sees there. Pure. Nothing here says whether work runs, and
 // nothing here changes a run: a terminal that cannot be reached, was replaced or ended leaves the steps as they are.
 //
-// - The binding is the session on the server that the run's steps were started on (TerminalSession). It changes only when a launch
-//   bound a later attempt elsewhere, or once, for a run from before bindings, when its session is found by name.
+// - The binding is the session that the run's latest launch goes to (TerminalSession). Each launch saves it here before it opens
+//   anything there, so neither the order of the steps nor an answer of the terminal has to tell which session is the current one.
+//   For a run from before bindings it is found once, by name. What was seen of one binding says nothing about the next.
 // - Replacement is final for that binding. Keep the fact across restarts and binding changes so the terminal view, launch and
 //   interactive close agree even if the original server returns.
 // - The name the owner asks for is saved first, with a revision. An answer counts only for the revision it was asked with.
 
 import { MAX_RUN_NAME, type TerminalAction, type TerminalState, type TerminalView, type WaitingClose } from '../../shared/api';
 import type { CloseAction, CloseState } from '../../shared/close';
-import type { LaunchPlace, RenameAnswer, TerminalAccess, TerminalLookup, TerminalServer, TerminalSession } from '../interfaces';
+import type { LaunchPlace, RenameAnswer, TerminalAccess, TerminalServer, TerminalSession } from '../interfaces';
 
 const CONNECTED_CHECK_MS = 10_000, FIRST_CHECK_MS = 2_000, LAST_CHECK_MS = 60_000;
 
@@ -92,10 +93,7 @@ export function nameAnswered(record: TerminalRecord, revision: number, answer: R
   }
 }
 
-/**
- * The session that the latest launch was bound to, or for an old run the one found by its name. A new one replaces the binding and
- * what was seen of the one before. It is checked before anything is shown or sent there.
- */
+/** A new session replaces the binding and what was seen of the one before. It is checked before anything is shown or sent there. */
 export function bindingFound(record: TerminalRecord, binding: TerminalSession, now: number): TerminalRecord {
   if (record.binding && sameBinding(record.binding, binding)) return record;
   const { search: _done, access: _other, ...rest } = record;
@@ -115,23 +113,32 @@ export const replacementOf = (record: TerminalRecord, binding: TerminalSession):
   record.replaced?.find((r) => sameBinding(r.binding, binding));
 
 /**
- * Where a launch goes: to the attempt's own session, else to that of the run's latest other attempt, else to the one in this record.
+ * Where a launch goes: to the attempt's own session, else to the one that the run's latest launch went to.
  *
  * The server on the run's socket can also be brought back without any of them, as the one that Rails used last there. So the refusal
- * is asked by server. Of a session that is known there it is exact. Without one, any replacement that this run saw there counts, and so
- * does doubt: an attempt that cannot be read may have been in a session that must not come back.
+ * is asked by server. Of a session that is known there it is exact. Without one, any replacement that this run saw there counts.
  */
-export function launchPlace(record: TerminalRecord, own: TerminalSession | undefined, last: TerminalLookup): LaunchPlace {
-  const binding = own ?? (last.kind === 'known' ? last.terminal : record.binding);
+export function launchPlace(record: TerminalRecord, own: TerminalSession | undefined): LaunchPlace {
+  const binding = own ?? record.binding;
   return {
     ...(binding ? { binding } : {}),
+    ...(record.binding ? { current: record.binding } : {}),
     repairRefusal(server) {
       const known = [binding, record.binding].find((b) => b && sameServer(b.server, server));
       const fact = known ? replacementOf(record, known) : record.replaced?.find((r) => sameServer(r.binding.server, server));
-      if (fact) return `the original terminal is unreachable, and Rails does not bring it back for this run: ${fact.why}`;
-      return !known && last.kind === 'unknown' ? `the terminal is unreachable, and Rails cannot tell whether it may bring it back: ${last.why}` : undefined;
+      return fact && `the original terminal is unreachable, and Rails does not bring it back for this run: ${fact.why}`;
     },
   };
+}
+
+/**
+ * The launch that was given `place` goes to `terminal`, and the run with it. Undefined if another launch has taken the run elsewhere
+ * since: this one may have found a server that ended meanwhile, and would hide the session that works.
+ */
+export function launchBound(record: TerminalRecord, terminal: TerminalSession, { current }: Pick<LaunchPlace, 'current'>, now: number): TerminalRecord | undefined {
+  const { binding } = record;
+  const moved = binding && !sameBinding(binding, terminal) && !(current && sameBinding(binding, current));
+  return moved ? undefined : bindingFound(record, terminal, now);
 }
 
 const replacedAccess = (why: string, since: string, now: number): AccessSeen => ({

@@ -479,6 +479,95 @@ for (const replaced of [false, true]) journey(`a step that had no session yet wh
   await until(() => s.writers('left') + s.writers('right') === 0, 'both to end');
 }, terminals);
 
+// Unit 7 check 16 (successor-terminal-skipped). The run's terminal is the one of its latest launch, whatever that step's index is, and
+// whether or not anyone heard of the launch. One that ended hides no other.
+
+/** From here on only time, sync and a restart: nothing that the owner does. Then the terminal of the run is the one that `name` works in. */
+async function assertSuccessor(s: Stage, call: Call, id: string, { name, index, label, old }: { name: string; index: number; label: string; old: { server: { pid: number } } }) {
+  const live = s.tmux.serverPid(), before = bytes(s, id);
+  const { server, session } = JSON.parse(readFileSync(await s.attemptFile(id, index, 'terminal.json'), 'utf8'));
+  assert.equal(server.pid, live, 'control: the step was started there');
+  assert.notEqual(live, old.server.pid);
+  const view = await seen(s, call, id, (v) => v.state === 'connected' && !!v.name?.applied, 'the new terminal and its name');
+  assert.ok(view.attachCommand!.includes(`/${live}/`) && view.attachCommand!.includes(`attach-session -t '\\${session}'`), view.attachCommand);
+  assert.deepEqual([saved(s, id).binding, sessionName(s, id)], [{ server, session }, label]);
+  // Nothing about the old one is true of this one, also after another restart and when it is said late.
+  s.engine = s.boot();
+  s.skip(70_000);
+  await s.access.sync();
+  const back = await call('POST', `/runs/${id}/terminal/reconnect`);
+  assert.deepEqual([back.status, back.body.state, saved(s, id).binding, s.tmux.serverPid()], [200, 'connected', { server, session }, live]);
+  assert.deepEqual([s.pids(name).length, s.writers(name), bytes(s, id).equals(before)], [1, 1, true]);
+}
+
+for (const early of ['left', 'right']) for (const told of [true, false]) journey(`the ${early} one of two parallel steps is launched again on a new server after its sibling and their server ended${told ? '' : ', and nobody hears of it'}`, async (s) => {
+  const late = early === 'left' ? 'right' : 'left', index = early === 'left' ? 1 : 2;
+  const ahead = s.file('ahead');
+  mkdirSync(ahead);
+  const id = await s.start([split, ...['left', 'right'].map((n) => (n === early ? { ...script(n), cwd: ahead } : script(n)))], [['split', 'left'], ['split', 'right']]);
+  const call = await api(s.t, s);
+  const { tmux } = s, { another } = tmux;
+  tmux.tmux('new-session', '-d', '-s', 'fixture', 'sleep 90');
+  // As above, only the order is arranged: the server is frozen for the one, and answers the other after that.
+  let goOn!: () => void, asked = false;
+  const first = new Promise<void>((resolve) => { goOn = resolve; });
+  tmux.another = (changed) => {
+    const host = another(changed);
+    return { ...host, async ensureSession(run) {
+      if (run.cwd !== ahead) { await first; return host.ensureSession(run); }
+      if (asked) return { kind: 'unknown', why: 'not yet' };
+      asked = true;
+      await tmux.freeze();
+      try { return await host.ensureSession(run); } finally { await tmux.thaw(); goOn(); }
+    } };
+  };
+  s.engine = s.boot();
+  await s.reach(id, () => s.writers(late) === 1, 'the sibling');
+  assert.equal(existsSync(await s.attemptFile(id, index, 'terminal.json')), false, 'control: no session yet');
+  await viewed(call, id, (v) => !!v.attachCommand, 'the session of the sibling');
+  const old = saved(s, id).binding;
+  s.go(late);
+  await until(async () => s.writers(late) === 0 && existsSync(await s.attemptFile(id, 3 - index, 'completion.json')), 'the sibling to end');
+  await tmux.end();
+
+  tmux.another = another;
+  s.engine = s.boot();
+  if (!told) s.access.opened = () => {};
+  s.skip(30_000);
+  await seen(s, call, id, (v) => v.state === 'ended', 'the end of the old server');
+  assert.equal((await call('POST', `/runs/${id}/rename`, { name: 'current' })).status, 200);
+  await s.reach(id, (r) => s.writers(early) === 1 && r.history[index].attempt?.lifecycle.kind === 'running', 'the other one');
+  await assertSuccessor(s, call, id, { name: early, index, label: 'current', old });
+  assert.deepEqual([s.pids(late).length, s.writers(late)], [1, 0]);
+  s.go(early);
+  await until(() => s.writers(early) === 0, 'it to end');
+}, terminals);
+
+for (const told of [true, false]) journey(`a later step opens a terminal after the one before was seen to end, ${told ? 'and the owner\'s view is told' : 'and Rails stops before anyone is told'}`, async (s) => {
+  const id = await s.start([script('one'), script('two')], [['one', 'two']]);
+  const call = await api(s.t, s);
+  await s.reach(id, (r) => s.writers('one') === 1 && r.history[0].attempt?.lifecycle.kind === 'running', 'the first step');
+  await viewed(call, id, (v) => !!v.attachCommand, 'the first terminal');
+  const old = saved(s, id).binding;
+  s.go('one');
+  await until(async () => s.writers('one') === 0 && existsSync(await s.attemptFile(id, 0, 'completion.json')), 'it to end');
+  await s.tmux.end();
+  s.skip(30_000);
+  await seen(s, call, id, (v) => v.state === 'ended', 'the end to be seen');
+  assert.equal((await call('POST', `/runs/${id}/rename`, { name: 'incoming' })).status, 200);
+  const { opened } = s.access;
+  let launches = 0;
+  s.access.opened = (runId) => { launches++; if (told) opened(runId); };
+  await s.reach(id, (r) => s.writers('two') === 1 && r.history[1]?.attempt?.lifecycle.kind === 'running', 'the second step');
+  assert.equal(launches, 1);
+  if (told) await viewed(call, id, (v) => v.state === 'connected' && !!v.name?.applied, 'what the notice brought');
+  else s.engine = s.boot();
+  await assertSuccessor(s, call, id, { name: 'two', index: 1, label: 'incoming', old });
+  s.go('two');
+  assert.equal((await s.reach(id, over, 'the run ends')).status, 'done');
+  assert.deepEqual([s.writers('one'), s.writers('two')], [0, 0]);
+}, terminals);
+
 for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked namesake on ${inspect ? 'Reconnect' : 'first launch'}`, async (s) => {
   const call = await api(s.t, s);
   const id = await s.start([agent('retry')]);

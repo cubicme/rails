@@ -1,10 +1,11 @@
 // The run's terminal as the owner sees it: whether it can be reached, how to attach, its name, and why an interactive agent still
 // waits to be closed. An application service with a record and a lock of its own (`<runDir>/terminal.json`). It reads runs and
-// attempts and never writes them: nothing that happens to a terminal changes a step, a run or its updatedAt.
+// never writes them, or an attempt: nothing that happens to a terminal changes a step, a run or its updatedAt.
 //
 // Per run: lock, read the record, decide (domain/terminal.ts), save, unlock. Then ask the terminal, outside the lock, and take the answer
-// in the same way. The checks of one run follow each other; one that is asked for while another is under way joins the next one. So a
-// frozen terminal server holds up only the checks of its own runs, and never the engine, which does not wait for any of them.
+// in the same way. Which session is the run's is in the record too: each launch saves it there before it opens anything.
+// The checks of one run follow each other; one that is asked for while another is under way joins the next one. So a frozen terminal
+// server holds up only the checks of its own runs, and never the engine, which does not wait for any of them.
 
 import type { TerminalView, WaitingClose } from '../../shared/api';
 import { usesSupervisedExecution } from '../../shared/recovery';
@@ -33,8 +34,8 @@ export interface TerminalAccessService {
   /** Looks now, and makes the original server listen again if only its socket is gone. 409 when replaced or ended. */
   reconnect(runId: string): Promise<TerminalView>;
   /**
-   * A launch of the run was answered. Where it went is read from the attempt itself, which the launch saved first, so that no caller
-   * can name another place.
+   * A launch of the run was answered: look at its terminal now. Only sooner than sync() would. Where the launch went is in the record
+   * already, also when nobody calls this.
    */
   opened(runId: string): void;
   /** Looks at the runs whose check is due. For a timer of its own. */
@@ -48,7 +49,7 @@ export interface TerminalAccessDeps {
   /** The same instance that the workload's close uses, so that both save under one lock. */
   records: TerminalRecords;
   host: Pick<TerminalHost, 'probe' | 'repair' | 'rename' | 'find' | 'attachCommand'>;
-  workload: Pick<WorkloadPort, 'terminalOf' | 'closeOf' | 'wakeClose'>;
+  workload: Pick<WorkloadPort, 'closeOf' | 'wakeClose'>;
   /** The socket of runs that do not name their own (Run.sessionNamespace). */
   terminalSocket: string;
   now?: () => number;
@@ -61,7 +62,6 @@ const why = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 export function createTerminalAccess({ store, records, host, workload, terminalSocket, now = Date.now }: TerminalAccessDeps): TerminalAccessService {
   const { load, decide } = records;
-  const supervised = (run: Run) => run.history.filter((r) => r.attempt?.host === 'supervised');
   const refOf = (run: Run, rec: StepRecord): AttemptRef => ({ stepDir: store.stepDir(run.id, rec.index), attemptId: rec.attempt!.id });
 
   async function runOf(runId: string): Promise<Run> {
@@ -99,32 +99,26 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
     return done;
   }
 
-  /** The session that the run's latest launch was bound to. For a run from before that, its session found by name, once. */
-  async function bindingOf(run: Run, record: TerminalRecord): Promise<TerminalRecord> {
-    for (const rec of supervised(run).reverse()) {
-      const found = await workload.terminalOf(refOf(run, rec));
-      if (found.kind === 'known') return record.binding && sameBinding(record.binding, found.terminal) ? record : decide(run.id, (r) => bindingFound(r, found.terminal, now()));
-      if (found.kind === 'unknown') return record.binding ? record : decide(run.id, (r) => searched(r, `Rails cannot read where step ${rec.index} was started: ${found.why}`, now()));
-    }
+  /** The record with the run's session: the one that its launches saved or, for a run from before that, the one found by name, once. */
+  async function withBinding(run: Run, record: TerminalRecord): Promise<TerminalRecord> {
     // A split or a runner refusal can leave history before the first launch. Only old runs
     // can have sessions to discover without a supervised binding.
-    if (record.binding || !run.history.length || usesSupervisedExecution(run) || supervised(run).length) return record;
+    if (record.binding || !run.history.length || usesSupervisedExecution(run) || run.history.some((r) => r.attempt?.host === 'supervised')) return record;
     // Steps that were started before launches were bound: the session that has the run's name on its socket, as Rails named it then.
     const found = await host.find({ socket: run.sessionNamespace ?? terminalSocket, runId: run.id });
-    if (found.kind === 'found') return decide(run.id, (r) => bindingFound(r, found.terminal, now()));
+    // A launch can have bound the run meanwhile.
+    if (found.kind === 'found') return decide(run.id, (r) => (r.binding ? r : bindingFound(r, found.terminal, now())));
     const reason = found.kind === 'missing' ? `The terminal server has no session of this run` : `Rails cannot look for the session of this run: ${found.why}`;
-    return decide(run.id, (r) => searched(r, reason, now()));
+    return decide(run.id, (r) => (r.binding ? r : searched(r, reason, now())));
   }
 
   async function perform(runId: string, wanted: Check): Promise<void> {
     const run = await store.runs.get(runId);
     if (!run) return;
-    const before = await bindingOf(run, await load(runId));
+    const before = await withBinding(run, await load(runId));
     const { binding } = before;
-    if (!binding) return;
-    // Close can record replacement while the attempt files are being read.
-    let record = wanted.repair ? await load(runId) : before;
-    if (!sameAs(record, binding) || isFinal(record)) return;
+    if (!binding || isFinal(before)) return;
+    let record = before;
     // A rename alone goes to a server that answered last time: it checks itself that it is that one.
     if (wanted.probe || record.access?.state !== 'connected') {
       const seen = wanted.repair ? await host.repair(binding.server) : await host.probe(binding.server);
@@ -185,7 +179,6 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
       if (!record) return;
       // A run that is over keeps what was seen last, unless it still has a name to show.
       if (TERMINAL.has(run.status) && !nameDue(record)) return;
-      // Without a binding only the attempts' own files are read, which asks no terminal.
       if (checkDue(record, at)) await check(run.id, { probe: true, repair: false });
       else if (nameDue(record) && record.access?.state === 'connected') await check(run.id, { probe: false, repair: false });
     }));

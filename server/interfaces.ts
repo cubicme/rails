@@ -15,8 +15,9 @@
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 // TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
 // name, the session its launches were bound to and what was seen there. It never writes a run, and the engine never waits for it.
-// TerminalReplacements is the part of that record that launch and interactive close share (terminal/records.ts): that
-// another server took the place of a binding. Whoever sees it first saves it, and neither types into nor repairs that binding again.
+// TerminalReplacements is the part of that record that launch and interactive close share (terminal/records.ts): the session that
+// the run's latest launch goes to, which the launch itself saves, and that another server took the place of a binding. Whoever
+// sees that first saves it, and neither types into nor repairs that binding again.
 
 import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
@@ -132,11 +133,6 @@ export interface TerminalPlan {
   runId: string;
   label: string;
   cwd: string;
-  /**
-   * Where the run's latest other attempt was launched, earlier or parallel. The attempt's own saved session takes precedence on retry.
-   * `unknown` is no permission to bring back whichever server the socket had last.
-   */
-  last: TerminalLookup;
 }
 
 /** Where an attempt was launched. `none`: it was not launched yet, or its file is gone. */
@@ -148,8 +144,8 @@ export interface WorkloadPort {
   /**
    * Has the attempt's supervisor started in a terminal. May be repeated: the work runs at most once, and not at all
    * after a withdrawal. An attempt that was already claimed or withdrawn is `sent` without another window.
-   * The session is saved with the attempt before anything is sent to it (terminalOf). From then on the attempt is launched
-   * on that server only, until that server has ended.
+   * The session is saved for the run (TerminalReplacements.bindLaunch) and with the attempt (terminalOf) before anything is sent
+   * to it. From then on the attempt is launched on that server only, until that server has ended.
    */
   launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer>;
   /** The session that the attempt was last launched in, also when that launch was never answered. */
@@ -211,10 +207,15 @@ export interface TerminalWindow extends TerminalSession { window: string; pane: 
  */
 export interface TerminalReplacements {
   /**
-   * Where a launch of this run goes, and what it may bring back for that (domain/terminal.ts, launchPlace). Throws if the record
-   * cannot be read: then nothing may be started.
+   * Where a launch of this run goes, and what it may bring back for that (domain/terminal.ts, launchPlace). `own`: where this very
+   * attempt was launched before. Throws if the record cannot be read: then nothing may be started.
    */
-  launchPlace(runId: string, own: TerminalSession | undefined, last: TerminalLookup): Promise<LaunchPlace>;
+  launchPlace(runId: string, own: TerminalSession | undefined): Promise<LaunchPlace>;
+  /**
+   * Makes `terminal` the run's current session. To be called before anything is opened there, with the place that the launch was
+   * given. False if another launch has moved the run since: then nothing changed, and nothing may be opened. Throws if it cannot be saved.
+   */
+  bindLaunch(runId: string, terminal: TerminalSession, place: LaunchPlace): Promise<boolean>;
   /** Returns the recorded reason. Throws if the record cannot be read. */
   replacementReason(runId: string, binding: TerminalSession): Promise<string | undefined>;
   /** Records the first observation. Duplicate observations preserve the original reason. */
@@ -224,6 +225,8 @@ export interface TerminalReplacements {
 export interface LaunchPlace {
   /** The session that the launch belongs to. Undefined: no launch of the run is known to have had one. */
   binding?: TerminalSession;
+  /** The run's session at that time. */
+  current?: TerminalSession;
   /** Why a server must not be made to listen again for this launch. Undefined: it may. */
   repairRefusal(server: TerminalServer): string | undefined;
 }

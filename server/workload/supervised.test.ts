@@ -7,14 +7,16 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Observation } from '../../shared/attempt';
-import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
+import type { AttemptRef, TerminalHost, TerminalSession, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
 import { until, workloadContract, type WorkloadStage } from '../testing/contracts';
 import { createTerminalRecords } from '../terminal/records';
 import { linesOf, privateTmux, type PrivateTmux } from '../testing/privateTmux';
-import { attemptDir } from './attemptFiles';
+import { attemptDir, createAttemptFiles } from './attemptFiles';
 import { createSupervisedWorkload } from './supervised';
 
 const recordsFor = ({ dir }: PrivateTmux) => createTerminalRecords({ store: { runDir: (id) => path.join(dir, 'runs', id) } });
+/** As an earlier launch of this run left it. */
+const boundTo = async (tmux: PrivateTmux, runId: string, terminal: TerminalSession) => { const records = recordsFor(tmux); assert.ok(await records.bindLaunch(runId, terminal, await records.launchPlace(runId, undefined))); };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 /** The rest of the host, also after a freeze changed which one answers. */
@@ -60,7 +62,7 @@ async function realStage(): Promise<RealStage> {
       chmodSync(dir, 0o700);
       if (existsSync(away)) renameSync(away, path.join(dir, 'tree.lock'));
     },
-    plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir, last: { kind: 'none' } },
+    plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
     async make(command, env) {
       const ref = fresh();
       await workload.prepare(ref, { cwd: ref.stepDir, command, env: { WF_STEP_DIR: ref.stepDir, ...env } });
@@ -243,7 +245,8 @@ for (const made of ['alias', 'moved'] as const) {
     await s.tmux.replace('wf-next', made);
     const look = () => s.tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
     const before = look();
-    for (const to of [plan, { ...shown, last: bound }, { ...s.plan, last: bound }]) {
+    await boundTo(s.tmux, shown.runId, bound.terminal);
+    for (const to of [plan, shown, s.plan]) {
       assert.equal((await s.restarted().launch(ref, to)).kind, 'unknown');
       assert.deepEqual(await s.restarted().terminalOf(ref), { kind: 'none' });
     }
@@ -330,6 +333,55 @@ inTerminal('once the server of an unanswered launch has ended, the next one is u
   assert.deepEqual([s.starts(ref), s.writers(ref)], [1, 1]);
 });
 
+inTerminal('a launch that found a server which ended meanwhile opens nothing, and leaves the run in the terminal of the launch that overtook it', async (s) => {
+  const { tmux, plan } = s, records = recordsFor(tmux);
+  await tmux.show('old', '0-x');
+  const slow = await s.attempt(), quick = await s.attempt();
+  let opened = 0;
+  const overtaken = createSupervisedWorkload({ replacements: records, host: {
+    ...tmux.host,
+    async ensureSession(run) {
+      const found = await tmux.host.ensureSession(run);
+      assert.equal(found.kind, 'ready');
+      await tmux.end();
+      assert.equal((await s.workload.launch(quick, plan)).kind, 'sent');
+      return found;
+    },
+    open: (window) => { opened++; return tmux.host.open(window); },
+  } });
+  const answer = await overtaken.launch(slow, plan);
+  assert.ok(answer.kind === 'unknown' && /newer terminal/.test(answer.why), JSON.stringify(answer));
+  await until(() => s.writers(quick) === 1, 'the quick one');
+  const where = await s.workload.terminalOf(quick);
+  assert.ok(where.kind === 'known' && where.terminal.server.pid === tmux.serverPid());
+  assert.deepEqual([(await records.load(plan.runId)).binding, opened, await s.workload.terminalOf(slow)], [where.terminal, 0, { kind: 'none' }]);
+  assert.equal((await s.restarted().launch(slow, plan)).kind, 'sent', 'the next try goes where the run is now');
+  await until(() => s.writers(slow) === 1, 'the slow one');
+  assert.deepEqual([await s.workload.terminalOf(slow), s.starts(slow), s.starts(quick)], [where, 1, 1]);
+});
+
+for (const lost of ['for the run', 'with the attempt'] as const) {
+  inTerminal(`a launch whose session cannot be saved ${lost} opens nothing, and the next one does`, async (s) => {
+    const { tmux, plan } = s, ref = await s.attempt(), records = recordsFor(tmux);
+    const runDir = path.join(tmux.dir, 'runs', plan.runId);
+    mkdirSync(runDir, { recursive: true });
+    const broken = createSupervisedWorkload({
+      replacements: records, host: { ...tmux.host, open: async () => assert.fail('opened') },
+      files: { ...createAttemptFiles(), ...(lost === 'with the attempt' ? { bindTerminal: async () => { throw new Error('ENOSPC'); } } : {}) },
+    });
+    if (lost === 'for the run') chmodSync(runDir, 0o500);
+    assert.equal((await broken.launch(ref, plan)).kind, 'unknown');
+    chmodSync(runDir, 0o700);
+    assert.deepEqual(await s.workload.terminalOf(ref), { kind: 'none' });
+    assert.equal((await records.load(plan.runId)).binding !== undefined, lost === 'with the attempt');
+    assert.equal((await s.restarted().launch(ref, plan)).kind, 'sent');
+    await until(() => s.writers(ref) === 1, 'the work');
+    const where = await s.workload.terminalOf(ref);
+    assert.ok(where.kind === 'known');
+    assert.deepEqual([(await records.load(plan.runId)).binding, s.starts(ref)], [where.terminal, 1]);
+  });
+}
+
 inTerminal('a launch waits while it cannot be told where the attempt was launched before', async (s) => {
   const ref = await s.attempt();
   writeFileSync(path.join(attemptDir(ref), 'terminal.json'), '{"half');
@@ -386,6 +438,7 @@ inTerminal('replacement at window open blocks repair for the saved attempt, even
   const { server, session } = await tmux.show('other', 'independent');
   const prior = { server, session };
   const records = recordsFor(tmux);
+  for (const runId of [plan.runId, 'other']) await boundTo(tmux, runId, prior);
   const swapped = createSupervisedWorkload({ replacements: records, host: {
     ...tmux.host,
     async open(window) {
@@ -401,12 +454,12 @@ inTerminal('replacement at window open blocks repair for the saved attempt, even
   assert.equal(await records.replacementReason(plan.runId, prior), undefined);
   assert.deepEqual(await tmux.names(), ['foreign']);
   renameSync(tmux.socketPath, `${tmux.socketPath}.foreign`);
-  const retry = await s.restarted().launch(ref, { ...plan, last: { kind: 'known', terminal: prior } });
+  const retry = await s.restarted().launch(ref, plan);
   assert.ok(retry.kind === 'unknown' && retry.why);
   assert.deepEqual([existsSync(tmux.socketPath), s.starts(ref)], [false, 0]);
 
   const other = await s.attempt();
-  assert.equal((await s.restarted().launch(other, { ...plan, runId: 'other', last: { kind: 'known', terminal: prior } })).kind, 'sent');
+  assert.equal((await s.restarted().launch(other, { ...plan, runId: 'other' })).kind, 'sent');
   await until(() => s.writers(other) === 1, 'the independent session can still repair');
   assert.deepEqual([tmux.serverPid(), s.starts(ref), s.starts(other)], [server.pid, 0, 1]);
 });

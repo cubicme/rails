@@ -37,14 +37,15 @@ export function createSupervisedWorkload({ host, replacements, files = createAtt
       await files.prepare(ref, commandScript(spec));
     },
 
-    async launch(ref, { label, last, ...run }) {
+    async launch(ref, { label, ...run }) {
       const found = await files.observe(ref);
       if (found.kind === 'unknown') return { kind: 'unknown', why: found.reason };
       // Another window would only show that it has nothing to do.
       if (found.kind !== 'unclaimed') return { kind: 'sent' };
       try {
         const before = await files.terminalOf(ref);
-        const { binding, repairRefusal } = await replacements.launchPlace(run.runId, before, last);
+        const place = await replacements.launchPlace(run.runId, before);
+        const { binding, repairRefusal } = place;
         const session = await host.ensureSession({ ...run, bound: binding?.server, repairRefusal });
         if (session.kind === 'replaced') {
           if (binding) await replacements.recordReplacement(run.runId, binding, session.why);
@@ -52,7 +53,11 @@ export function createSupervisedWorkload({ host, replacements, files = createAtt
         }
         if (session.kind !== 'ready') return session;
         const { terminal } = session;
-        // First, so that a lost answer does not lose where the launch went.
+        // Both before anything is opened there, so that neither a lost answer nor a restart loses where the launch went. The run first:
+        // a launch that another one has overtaken changes nothing, and is tried again from where the run is now.
+        if (!(await replacements.bindLaunch(run.runId, terminal, place))) {
+          return { kind: 'unknown', why: 'another step of this run was started in a newer terminal meanwhile' };
+        }
         if (!isDeepStrictEqual(before, terminal)) await files.bindTerminal(ref, terminal);
         const opened = await host.open({ terminal, label, cwd: run.cwd, argv: [process.execPath, SUPERVISOR, attemptDir(ref), ref.attemptId] });
         if (opened.kind === 'replaced') {
