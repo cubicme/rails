@@ -60,7 +60,7 @@ import {
 } from './continuation';
 import { adoptLegacy, attestEnded, authorizeAttempt, checkConfirmedEnd, dueEffects, launchAnswered, mayReplay, observeAttempt, uncertainLegacy, type Refused, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
-import { adoptLegacyWork, awaitingSource, checkingLegacy, hasSavedReplay, legacyConfirmations, legacyId } from './domain/legacy';
+import { adoptLegacyWork, alreadyRetried, awaitingSource, checkingLegacy, hasSavedReplay, legacyConfirmations, legacyId } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
@@ -538,9 +538,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const over = ended.find((e) => e.rec === rec)?.over ?? (rec.attempt && overOf(rec.attempt));
       return over ? [{ rec, over }] : [];
     });
-    if (ending.kind === 'failure' && run.resumePoint && known.length > 0) {
+    // Earlier retries already took their transitions and closed their assignments.
+    for (const result of known) if (alreadyRetried(run, result.rec)) recordLegacyEnd(result);
+    const current = known.filter(({ rec }) => rec.status === 'running');
+    if (ending.kind === 'failure' && run.resumePoint && current.length > 0) {
       try {
-        await finishLate(run, run.resumePoint, known);
+        await finishLate(run, run.resumePoint, current);
       } catch (err) {
         fatal.delete(run);
         spoilResume(run, errorText(err));
@@ -1974,7 +1977,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Correct the old failure in place. Its successful output, if any, is applied only for work
    * Resume would repeat. Unrelated history must never run its transition again. */
   function recordLegacyEnd({ rec, over }: Finished): void {
-    rec.status = 'failed';
+    rec.status = over.kind === 'exited' && over.code === 0 ? 'succeeded' : 'failed';
     if (over.kind === 'exited') {
       rec.exitCode = over.code;
       rec.finishedAt = over.at;

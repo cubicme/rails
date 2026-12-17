@@ -379,8 +379,9 @@ export interface RunService {
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
    * questions remain; nothing dispatches before the next tick. A newly established legacy provider refusal
    * follows the same capacity series or quota policy as a running exit. Done and cancelled runs: 409.
-   * A retry saved by older Rails waits for proof its source ended, including before reusing a broker
-   * reservation. A late success replaces that retry. Cancel also waits for the adopted source.
+   * A retry saved by older Rails waits for proof that every linked predecessor ended, including
+   * before reusing a broker reservation. Cancel also waits for them. Only the immediate source's
+   * late result can replace the retry. Older results correct history without repeating transitions.
    * A waiting step receives a failed result for a tool the run released. A resumed child keeps the
    * original failure for its caller and directs further questions to the user.
    * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.

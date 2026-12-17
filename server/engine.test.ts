@@ -7512,3 +7512,54 @@ test('an already saved legacy Resume waits across restart and backoff, even with
     }
   }
 });
+
+test('a reserved legacy retry waits for every predecessor without repeating older transitions or reports', async () => {
+  let time = Date.now();
+  const h = await harness({ now: () => time });
+  const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
+  await h.engine.tick();
+  const run = await inferredLoss(h, id, true);
+  const original = run.history[0];
+  // Two ambiguous failures, then a real exit 1. Only the last attempt is being retried.
+  for (const index of [1, 2]) {
+    run.history.push({ ...original, index, exitCode: index === 1 ? 137 : 1, retry: { kind: 'fresh', of: index - 1, resumed: false } });
+    await mkdir(h.store.stepDir(id, index), { recursive: true });
+  }
+  const request = { ...h.broker.requests[0], key: id + '/3' };
+  const runner = h.answer(request.key, request);
+  run.pending = [{ ...restartEntry(run.history[2], 'fresh'), selection: { kind: 'asking', request, assignmentId: runner.assignmentId } }];
+  await h.store.runs.put(run);
+
+  const checks: number[] = [];
+  const observe = h.legacy.observe;
+  h.legacy.observe = async (step) => {
+    checks.push(step.index);
+    if (step.index === 0 && time < ready) throw new Error('listing failed');
+    return observe(step);
+  };
+  const ready = time + 2000;
+  await h.engine.tick();
+  const held = await h.getRun(id);
+  assert.deepEqual(checks, [0, 1]);
+  assert.equal(held.history[0].attempt?.knowledge.kind, 'unknown');
+  assert.equal(held.history[1].attempt?.lifecycle.kind, 'ended');
+  assert.deepEqual(held.pending, run.pending);
+  assert.deepEqual(held.history[2], run.history[2]);
+  const restarted = createEngine(h.deps);
+  time = ready - 1;
+  await restarted.tick();
+  assert.deepEqual([checks, h.broker.requests.length, h.workload.steps.length], [[0, 1], 1, 1]);
+  assert.deepEqual((await h.getRun(id)).pending, run.pending);
+
+  await writeFile(path.join(h.store.stepDir(id, 0), 'exit'), '0');
+  time++;
+  await restarted.tick();
+  await restarted.tick();
+  const resumed = await h.getRun(id);
+  assert.deepEqual(checks, [0, 1, 0]);
+  assert.deepEqual([resumed.history[0].status, resumed.history[0].exitCode], ['succeeded', 0]);
+  assert.equal(resumed.history[0].report, undefined);
+  assert.deepEqual(resumed.history[2], run.history[2]);
+  assert.deepEqual([resumed.history.length, resumed.history[3].retry?.of, resumed.history[3].runner?.assignmentId], [4, 2, runner.assignmentId]);
+  assert.deepEqual([resumed.pending, h.broker.reports, h.workload.steps.length], [[], [], 2]);
+});

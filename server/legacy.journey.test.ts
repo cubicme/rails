@@ -322,3 +322,29 @@ for (const repair of ['never', 'before confirmation', 'before Resume']) {
     assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, 1);
   });
 }
+
+test('Cancel before the first tick waits for a marker-only writer behind a failed legacy retry', smoke, async (t) => {
+  const h = await fixture(t);
+  await h.orphan();
+  const original = h.old.history[0];
+  Object.assign(original, { status: 'failed', exitCode: 137, finishedAt: h.old.updatedAt });
+  const retry = { ...original, index: 1, exitCode: 1, retry: { kind: 'fresh' as const, of: 0, resumed: false } };
+  h.old.history.push(retry);
+  h.old.pending = [{ stepId: 'write', retry: { kind: 'fresh', stepIndex: 1 } }];
+  await h.store.runs.put(h.old);
+  const seen: unknown[] = [];
+  const stop = h.legacy.stop;
+  h.legacy.stop = async (...args) => {
+    const saved = await h.get();
+    seen.push([saved.ending?.kind, saved.history[0].attempt?.intent.kind, saved.pending[0]?.retry?.stepIndex]);
+    return stop(...args);
+  };
+  const held = await h.upgraded.cancel(h.id);
+  assert.deepEqual([held.status, h.writers(), seen[0]], ['running', [h.pid], ['cancel', 'stop', 1]]);
+  assert.deepEqual(held.history[1], retry);
+  process.kill(h.pid, 'SIGKILL');
+  await until(() => !alive(h.pid), 'old writer death');
+  const done = await h.tick();
+  assert.deepEqual([done.status, done.history.length, done.pending, done.history[1]], ['cancelled', 2, [], retry]);
+  assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, 1);
+});
