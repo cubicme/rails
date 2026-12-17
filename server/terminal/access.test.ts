@@ -7,11 +7,12 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { CloseState } from '../../shared/close';
 import type { Run, StepRecord } from '../../shared/types';
-import { accessSeen, bindingFound, emptyRecord, nameAnswered, nameDue, nameRequested, validName } from '../domain/terminal';
+import { accessSeen, bindingFound, emptyRecord, isFinal, nameAnswered, nameDue, nameRequested, replacementOf, replacementSeen, validName } from '../domain/terminal';
 import type { AttemptRef, RenameAnswer, TerminalAccess, TerminalHost, TerminalServer, TerminalSession, WorkloadPort } from '../interfaces';
 import { createStore } from '../store';
 import { until } from '../testing/contracts';
 import { createTerminalAccess } from './access';
+import { createTerminalRecords } from './records';
 
 const T0 = Date.parse('2026-12-17T10:00:00.000Z');
 const server = (pid: number): TerminalServer => ({ path: '/tmp/t/s', boot: 'b', pid, startedAt: 100 });
@@ -63,8 +64,9 @@ function setup(t: TestContext) {
     wakeClose: (ref: AttemptRef) => void woken.push(ref.attemptId),
   };
   let now = T0;
-  const make = () => createTerminalAccess({ store, host: fake.host, workload, terminalSocket: 'rails-test', now: () => now });
-  return { store, fake, terminals, closes, woken, make, access: make(), tick: (ms: number) => { now += ms; }, file: (id: string) => path.join(store.runDir(id), 'terminal.json') };
+  const records = createTerminalRecords({ store, now: () => now });
+  const make = (shared = createTerminalRecords({ store, now: () => now })) => createTerminalAccess({ store, records: shared, host: fake.host, workload, terminalSocket: 'rails-test', now: () => now });
+  return { store, fake, terminals, closes, woken, workload, records, make, access: make(records), tick: (ms: number) => { now += ms; }, file: (id: string) => path.join(store.runDir(id), 'terminal.json') };
 }
 
 function record(index: number, over: Partial<StepRecord> = {}): StepRecord {
@@ -108,14 +110,83 @@ test('a name answer counts for its own revision only, and a late one for an olde
 });
 
 test('replaced is final for its binding: only ended follows; a new binding starts over and gets the name again', () => {
-  let r = bindingFound(emptyRecord(), session(1));
+  let r = bindingFound(emptyRecord(), session(1), T0);
   r = accessSeen(r, { kind: 'replaced', why: 'another one listens' }, T0);
   for (const seen of [{ kind: 'connected' }, { kind: 'disconnected', why: 'x', repairable: true }] as TerminalAccess[]) assert.equal(accessSeen(r, seen, T0 + 1).access?.state, 'replaced');
   r = accessSeen(r, { kind: 'ended', why: 'gone' }, T0 + 2);
   assert.equal(accessSeen(r, { kind: 'connected' }, T0 + 3).access?.state, 'ended');
   r = { ...nameAnswered(nameRequested(r, 'n', T0), 1, { kind: 'applied' }) };
-  const moved = bindingFound(r, session(2));
+  const moved = bindingFound(r, session(2), T0);
   assert.deepEqual([moved.access, moved.applied, nameDue(moved)?.text], [undefined, 0, 'n']);
+});
+
+test('a replacement is kept for its own binding, whoever saw it: another binding, also on the same server, stands on what is seen of it', () => {
+  const first = session(1, '$0'), sibling = session(1, '$1'), next = session(2, '$0');
+  let r = replacementSeen(bindingFound(emptyRecord(), first, T0), first, 'another one listens', T0);
+  assert.deepEqual([r.access?.state, isFinal(r), replacementOf(r, first)?.why, replacementOf(r, sibling), replacementOf(r, next)], ['replaced', true, 'another one listens', undefined, undefined]);
+  assert.equal(replacementSeen(r, first, 'seen again', T0 + 1), r, 'saved once, with the first reason');
+  // The run's next launch went elsewhere: that binding starts over, and a late word about the old one leaves it as it is.
+  const moved = accessSeen(bindingFound(r, next, T0 + 2), { kind: 'connected' }, T0 + 2);
+  assert.deepEqual([moved.access?.state, isFinal(moved), replacementOf(moved, first)?.why], ['connected', false, 'another one listens']);
+  const late = replacementSeen(moved, first, 'late', T0 + 3);
+  assert.deepEqual([late.access, late.replaced], [moved.access, moved.replaced]);
+  // A replacement of the binding that comes back is still known, and shown at once.
+  const again = bindingFound(late, first, T0 + 4);
+  assert.deepEqual([again.access?.state, isFinal(again), again.access?.reason?.startsWith('another one listens.')], ['replaced', true, true]);
+  // Neither a late success nor an absence undoes it.
+  for (const seen of [{ kind: 'connected' }, { kind: 'disconnected', why: 'x', repairable: true }] as TerminalAccess[]) assert.equal(isFinal(accessSeen(again, seen, T0 + 5)), true);
+});
+
+test('a late replacement for an older session cannot retire the current session or apply its name', () => {
+  const old = session(1), current = session(2);
+  const record = nameRequested(accessSeen(bindingFound(emptyRecord(), current, T0), { kind: 'connected' }, T0), 'new', T0);
+  const late = accessSeen(record, { kind: 'replaced', why: 'different server' }, T0 + 1, old);
+  assert.equal(replacementOf(late, old)?.why, 'different server');
+  assert.equal(replacementOf(late, current), undefined);
+  assert.deepEqual([late.access, late.binding, nameDue(late)], [record.access, current, { text: 'new', revision: 1 }]);
+});
+
+test('a replacement that the close of an interactive agent saved is the view\'s too: no probe, no repair, 409, also after a restart', async (t) => {
+  const s = setup(t);
+  await s.store.runs.put(run('r1', [record(0, { runner: { driver: 'interactive' } as never })]));
+  s.terminals.set('att-0', session());
+  await s.access.sync();
+  assert.equal((await s.access.view('r1')).state, 'connected');
+  // The close saw another server, which then went aside: the socket is gone, and the original would answer a repair.
+  await s.records.recordReplacement('r1', session(), 'another one listens');
+  s.fake.access = { kind: 'disconnected', why: 'socket gone', repairable: true };
+  const restarted = s.make();
+  s.tick(60_000);
+  await restarted.sync();
+  const probes = s.fake.probes.length;
+  const view = await restarted.view('r1');
+  assert.deepEqual([view.state, view.actions, view.attachCommand], ['replaced', [], undefined]);
+  await assert.rejects(restarted.reconnect('r1'), (err: { status?: number }) => err.status === 409);
+  await settle();
+  assert.deepEqual([s.fake.probes.length, s.fake.repairs.length], [probes, 0]);
+});
+
+test('a refusal recorded before access discovers the binding blocks a direct reconnect after restart', async (t) => {
+  const s = setup(t);
+  await s.store.runs.put(run('r1'));
+  s.terminals.set('att-0', session());
+  await s.records.recordReplacement('r1', session(), 'other server');
+  const restarted = s.make();
+  await assert.rejects(restarted.reconnect('r1'), (err: { status?: number }) => err.status === 409);
+  assert.deepEqual([(await restarted.view('r1')).state, s.fake.repairs, s.fake.probes], ['replaced', [], []]);
+});
+
+test('replacement saved during the binding lookup stops Reconnect before repair', async (t) => {
+  const s = setup(t);
+  await s.store.runs.put(run('r1'));
+  s.terminals.set('att-0', session());
+  await s.access.sync();
+  s.workload.terminalOf = async () => {
+    await s.records.recordReplacement('r1', session(), 'new server');
+    return { kind: 'known', terminal: session() };
+  };
+  const result = await s.access.reconnect('r1');
+  assert.deepEqual([result.state, s.fake.repairs], ['replaced', []]);
 });
 
 test('rename is saved first: an answer that arrives after later names leaves the latest shown, and only the latest is sent next', async (t) => {

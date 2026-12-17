@@ -6,7 +6,8 @@
 //   api ──> RunService (engine) ──> Store, BrokerClient, HarnessAdapters,
 //                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
-//   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort
+//   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort, TerminalRecords
+//   WorkloadPort (close of interactive agents) ──> TerminalReplacements (the same TerminalRecords instance)
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
 // Store, BrokerClient, HarnessAdapters, ScriptRunner, WorkloadPort and Fsm
@@ -14,6 +15,8 @@
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 // TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
 // name, the session its launches were bound to and what was seen there. It never writes a run, and the engine never waits for it.
+// TerminalReplacements is the part of that record that the close of an interactive agent shares (terminal/records.ts): that
+// another server took the place of a binding. Whoever sees it first saves it, and neither types into nor repairs that binding again.
 
 import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
@@ -157,9 +160,10 @@ export interface WorkloadPort {
   /**
    * For an interactive agent: types /exit for it once its turn is over, if its own terminal can be reached, and saves how that goes
    * (closeOf). To be called often. It does nothing until there is something to do. `mayClose` is asked just before typing: whether
-   * Rails still wants this very attempt to run. That the attempt ended is for observe() to say.
+   * Rails still wants this very attempt to run. That the attempt ended is for observe() to say. `runId`: the run whose terminal record
+   * says whether the attempt's binding was replaced (TerminalReplacements). Then nothing is typed, and the close is refused for good.
    */
-  closeTurn(ref: AttemptRef, mayClose: () => Promise<boolean>): Promise<void>;
+  closeTurn(ref: AttemptRef, turn: { runId: string; mayClose: () => Promise<boolean> }): Promise<void>;
   /** How far that got, or that the request of the hook cannot be read now. Undefined while no turn has ended. */
   closeOf(ref: AttemptRef): Promise<CloseState | undefined>;
   /**
@@ -192,6 +196,17 @@ export interface TerminalServer {
 export interface TerminalSession { server: TerminalServer; session: string }
 /** `panePid`: the process that the pane was opened for. */
 export interface TerminalWindow extends TerminalSession { window: string; pane: string; panePid: number }
+
+/**
+ * Both terminal access and interactive close honor a replacement for the lifetime of the binding.
+ * The same socket or session ID on a different server does not inherit that decision.
+ */
+export interface TerminalReplacements {
+  /** Returns the recorded reason. Throws if the record cannot be read. */
+  replacementReason(runId: string, binding: TerminalSession): Promise<string | undefined>;
+  /** Records the first observation. Duplicate observations preserve the original reason. */
+  recordReplacement(runId: string, binding: TerminalSession, why: string): Promise<void>;
+}
 
 export type TerminalAccess =
   | { kind: 'connected' }

@@ -3,7 +3,8 @@
 //
 // - The binding is the session on the server that the run's steps were started on (TerminalSession). It changes only when a launch
 //   bound a later attempt elsewhere, or once, for a run from before bindings, when its session is found by name.
-// - `replaced` is final for its binding: the other server is never repaired, renamed or typed into. Only `ended` follows it.
+// - Replacement is final for that binding. Keep the fact across restarts and binding changes so the terminal view and
+//   interactive close agree even if the original server returns.
 // - The name the owner asks for is saved first, with a revision. An answer counts only for the revision it was asked with.
 
 import { MAX_RUN_NAME, type TerminalAction, type TerminalState, type TerminalView, type WaitingClose } from '../../shared/api';
@@ -37,7 +38,11 @@ export interface TerminalRecord {
   access?: AccessSeen;
   /** Why no binding could be found yet, and when Rails looks again. */
   search?: { reason: string; checkedAt: string; nextCheckAt: string; tries: number };
+  /** Bindings for which Rails has seen another server at the original path. */
+  replaced?: ReplacedBinding[];
 }
+
+interface ReplacedBinding { binding: TerminalSession; why: string; since: string }
 
 export const emptyRecord = (): TerminalRecord => ({ applied: 0 });
 
@@ -91,11 +96,13 @@ export function nameAnswered(record: TerminalRecord, revision: number, answer: R
  * The session that the latest launch was bound to, or for an old run the one found by its name. A new one replaces the binding and
  * what was seen of the one before. It is checked before anything is shown or sent there.
  */
-export function bindingFound(record: TerminalRecord, binding: TerminalSession): TerminalRecord {
+export function bindingFound(record: TerminalRecord, binding: TerminalSession, now: number): TerminalRecord {
   if (record.binding && sameBinding(record.binding, binding)) return record;
   const { search: _done, access: _other, ...rest } = record;
-  // Nothing was seen of it yet, and the name goes to the new session again.
-  return { ...rest, ...(record.binding ? { applied: 0 } : {}), binding };
+  // The close path may already have seen a replacement before the first view.
+  const found: TerminalRecord = { ...rest, ...(record.binding ? { applied: 0 } : {}), binding };
+  const known = replacementOf(record, binding);
+  return known ? replacementSeen(found, binding, known.why, now) : found;
 }
 
 /** No binding was found. `reason` says why, for the owner. */
@@ -104,10 +111,29 @@ export function searched(record: TerminalRecord, reason: string, now: number): T
   return { ...record, search: { reason, checkedAt: iso(now), nextCheckAt: iso(now + backOff(tries)), tries } };
 }
 
-/** What a probe or repair of the binding's server found. `replaced` stays until `ended`, whatever answers later. */
-export function accessSeen(record: TerminalRecord, seen: TerminalAccess, now: number): TerminalRecord {
+export const replacementOf = (record: TerminalRecord, binding: TerminalSession): ReplacedBinding | undefined =>
+  record.replaced?.find((r) => sameBinding(r.binding, binding));
+
+const replacedAccess = (why: string, since: string, now: number): AccessSeen => ({
+  state: 'replaced', since, checkedAt: iso(now), nextCheckAt: iso(now + LAST_CHECK_MS), tries: 0,
+  reason: `${why}. That other server is not repaired, renamed or typed into. The steps go on, but nobody can attach to them, and an interactive agent cannot be closed by Rails`,
+});
+
+/** Keep the first observation, even if the run has since moved to another binding. */
+export function replacementSeen(record: TerminalRecord, binding: TerminalSession, why: string, now: number): TerminalRecord {
+  const known = replacementOf(record, binding);
+  const fact = known ?? { binding, why, since: iso(now) };
+  const saved = known ? record : { ...record, replaced: [...(record.replaced ?? []), fact] };
+  if (!record.binding || !sameBinding(record.binding, binding) || isFinal(record)) return saved;
+  return { ...saved, access: replacedAccess(fact.why, fact.since, now) };
+}
+
+/** What a probe or repair found. Only a replacement matters beyond the current binding. */
+export function accessSeen(record: TerminalRecord, seen: TerminalAccess, now: number, binding = record.binding): TerminalRecord {
   const before = record.access;
-  if (!record.binding) return record;
+  if (!binding) return record;
+  if (seen.kind === 'replaced') return replacementSeen(record, binding, seen.why, now);
+  if (!record.binding || !sameBinding(record.binding, binding)) return record;
   if (before?.state === 'ended') return record;
   if (before?.state === 'replaced' && seen.kind !== 'ended') return { ...record, access: { ...before, checkedAt: iso(now), nextCheckAt: iso(now + LAST_CHECK_MS) } };
   const at = iso(now);
@@ -121,10 +147,6 @@ export function accessSeen(record: TerminalRecord, seen: TerminalAccess, now: nu
         reason: `The terminal cannot be reached, so attach and rename wait. The steps go on: ${seen.why}${seen.repairable ? '. Reconnect makes this very server listen again' : ''}`,
       } };
     }
-    case 'replaced': return { ...record, access: {
-      state: 'replaced', since, checkedAt: at, nextCheckAt: iso(now + LAST_CHECK_MS), tries: 0,
-      reason: `${seen.why}. That other server is not repaired, renamed or typed into. The steps go on, but nobody can attach to them, and an interactive agent cannot be closed by Rails`,
-    } };
     case 'ended': return { ...record, access: { state: 'ended', since, checkedAt: at, tries: 0, reason: `${seen.why}. Its windows are gone. A step that is started again gets a new terminal` } };
   }
 }
@@ -144,7 +166,8 @@ export function checkDue(record: TerminalRecord, now: number): boolean {
 }
 
 /** `replaced` and `ended` are final for the binding: nothing is asked of its server any more. */
-export const isFinal = (record: TerminalRecord): boolean => record.access?.state === 'replaced' || record.access?.state === 'ended';
+export const isFinal = (record: TerminalRecord): boolean =>
+  record.access?.state === 'replaced' || record.access?.state === 'ended';
 
 /** What the owner sees of the record, apart from the attach command and the closes, which need the terminal and the attempts. */
 export function accessView(record: TerminalRecord): Pick<TerminalView, 'state' | 'reason' | 'since' | 'checkedAt' | 'nextCheckAt' | 'actions'> {

@@ -1,11 +1,13 @@
 // Ends an interactive agent whose turn is over (shared/close.ts): reads what its Stop hook asked for, and types /exit in the pane that
 // the attempt's claim names, on the server that its launch was bound to. Never in what is found under that name or path now.
+// Once Rails saw another server in the place of that binding, here or in the owner's view of the terminal, nothing is typed there
+// again: the run's terminal record keeps that (TerminalReplacements), also when the original server listens there again later.
 // The rules are in server/domain/close.ts. How far it got is saved before and after each step, so a restart of Rails goes on from there.
 
 import path from 'node:path';
 import type { CloseRequest, CloseState } from '../../shared/close';
 import { decideClose, deliveryOf, exitAnswered, isCloseDue, isDeliveryDue, requestUnreadable, type CloseAccess, type ExitAnswer } from '../domain/close';
-import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort } from '../interfaces';
+import type { AttemptRef, TerminalHost, TerminalReplacements, TerminalSession, TerminalWindow, WorkloadPort } from '../interfaces';
 import { readJson, writeJsonAtomic } from '../store';
 import { attemptDir } from './attemptFiles';
 import { messageOf } from './attemptProtocol.mjs';
@@ -24,8 +26,8 @@ export interface TurnCloser {
   wakeClose: WorkloadPort['wakeClose'];
 }
 
-export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: {
-  host: Pick<TerminalHost, 'probe' | 'locate' | 'sendExit'>; now?: () => number;
+export function createTurnCloser({ host, observe, terminalOf, replacements, now = Date.now }: {
+  host: Pick<TerminalHost, 'probe' | 'locate' | 'sendExit'>; replacements: TerminalReplacements; now?: () => number;
 } & Pick<WorkloadPort, 'observe' | 'terminalOf'>): TurnCloser {
   const deliveryFile = (ref: AttemptRef) => path.join(attemptDir(ref), DELIVERY);
   /** Attempts whose terminal was found again: a delivery that waits for it is due at the next pass. */
@@ -44,8 +46,17 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
   }
   const unreachable = (why: string, repairable = false): Found => ({ access: { kind: 'unreachable', why, repairable } });
 
+  async function closeBlockedByReplacement(runId: string, binding: TerminalSession): Promise<CloseAccess | undefined> {
+    try {
+      const why = await replacements.replacementReason(runId, binding);
+      if (why !== undefined) return { kind: 'replaced', why };
+    } catch (err) {
+      return { kind: 'unreachable', repairable: false, why: `Rails cannot check whether this terminal server was replaced: ${messageOf(err)}` };
+    }
+  }
+
   /** Where the winning supervisor was started. Undefined when there is nothing to close any more. */
-  async function find(ref: AttemptRef): Promise<Found | undefined> {
+  async function find(runId: string, ref: AttemptRef): Promise<Found | undefined> {
     const seen = await observe(ref);
     if (seen.kind === 'unknown') return unreachable(seen.reason);
     if (seen.kind !== 'alive' || seen.ended) return undefined;
@@ -53,17 +64,24 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
     const bound = await terminalOf(ref);
     if (bound.kind !== 'known') return unreachable(bound.kind === 'unknown' ? bound.why : 'it is not recorded where the step was started');
     const { server } = bound.terminal;
+    const blocked = await closeBlockedByReplacement(runId, bound.terminal);
+    if (blocked) return { access: blocked };
     const access = await host.probe(server);
-    if (access.kind === 'replaced') return { access };
+    // Saved before the refusal, so that the owner's view never offers to repair what is refused here. A failure to save types nothing.
+    if (access.kind === 'replaced') {
+      await replacements.recordReplacement(runId, bound.terminal, access.why);
+      return { access };
+    }
     if (access.kind === 'disconnected') return unreachable(access.why, access.repairable);
     if (access.kind === 'ended') return unreachable(access.why);
     const located = await host.locate(server, seen.pane);
     if (located.kind !== 'found') return unreachable(located.kind === 'unknown' ? located.why : 'its pane is closed');
+    if (located.window.session !== bound.terminal.session) return unreachable('the step’s pane is no longer in its original session');
     return { access: { kind: 'ready' }, window: located.window };
   }
 
   return {
-    async closeTurn(ref, mayClose) {
+    async closeTurn(ref, { runId, mayClose }) {
       const file = deliveryFile(ref);
       const save = (state: CloseState) => writeJsonAtomic(file, state);
       const woke = woken.delete(ref.attemptId);
@@ -91,13 +109,16 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
         if (latest.kind === 'unreadable') await save(requestUnreadable({ attempt: ref.attemptId, saved, held: delivery }, latest.why, now()));
         return false;
       };
-      const found = await find(ref);
+      const found = await find(runId, ref);
       if (!found || !(await stillAsked(delivery))) return;
       const next = decideClose(delivery, found.access, now());
       await save(next.delivery);
       if (!next.type) return;
       // Nothing is typed for a step that is to stop, or was repeated, or for a turn that the agent ended again, since this pass began.
       if (!(await mayClose()) || !(await stillAsked(next.delivery))) return;
+      // Access may have saved a replacement during the pane lookup or run authorization.
+      const blocked = await closeBlockedByReplacement(runId, found.window!);
+      if (blocked) return save(decideClose(next.delivery, blocked, now()).delivery);
       const answer: ExitAnswer = await host.sendExit(found.window!).catch((err: unknown) => ({ kind: 'unknown', why: messageOf(err) }));
       const saved = await readJson<CloseState>(file);
       if (!saved) return;

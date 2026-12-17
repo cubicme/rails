@@ -15,6 +15,7 @@ import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createStore } from './store';
+import { createTerminalRecords } from './terminal/records';
 import { until } from './testing/contracts';
 import { FakeBrokerClient, FakeWorkload } from './testing/fakes';
 import { linesOf, privateTmux } from './testing/privateTmux';
@@ -66,9 +67,9 @@ async function fixture(t: TestContext, moved = false, code = 137) {
     renameSync(path.join(root, 'before'), path.join(root, 'data'));
     store = createStore(path.join(root, 'data'));
   }
-  const upgraded = createEngine({ ...deps, store, terminalSocket: 'another-port', workload: createSupervisedWorkload({ host: stage.host }) });
+  const upgraded = createEngine({ ...deps, store, terminalSocket: 'another-port', workload: createSupervisedWorkload({ host: stage.host, replacements: createTerminalRecords({ store }) }) });
   const tick = async () => { skew += 65_000; await upgraded.tick(); return get(); };
-  return { old, id, store, restart: () => createEngine({ ...deps, store, workload: createSupervisedWorkload({ host: stage.host }) }), legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
+  return { old, id, store, restart: () => createEngine({ ...deps, store, workload: createSupervisedWorkload({ host: stage.host, replacements: createTerminalRecords({ store }) }) }), legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
     finish: async () => { writeFileSync(path.join(root, 'end'), ''); await until(() => existsSync(exit), 'legacy exit'); },
     orphan: async () => {
       // The root, pipeline shells and tee die. Only WF_STEP_DIR still links the task to this step.

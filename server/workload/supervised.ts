@@ -4,7 +4,7 @@
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { LaunchAnswer, Observation } from '../../shared/attempt';
-import type { AttemptRef, TerminalHost, WorkloadPort } from '../interfaces';
+import type { AttemptRef, TerminalHost, TerminalReplacements, WorkloadPort } from '../interfaces';
 import { attemptDir, createAttemptFiles, type AttemptFiles } from './attemptFiles';
 import { messageOf } from './attemptProtocol.mjs';
 import { createTurnCloser } from './close';
@@ -12,7 +12,10 @@ import { commandScript } from './script';
 
 const SUPERVISOR = fileURLToPath(new URL('../../bin/attempt-supervisor.mjs', import.meta.url));
 
-export function createSupervisedWorkload({ host, files = createAttemptFiles(), now }: { host: Pick<TerminalHost, 'ensureSession' | 'open' | 'probe' | 'locate' | 'sendExit'>; files?: AttemptFiles; now?: () => number }): WorkloadPort {
+/** `replacements`: the runs' terminal records (terminal/records.ts), the same instance as the owner's view of the terminals uses. */
+export function createSupervisedWorkload({ host, replacements, files = createAttemptFiles(), now }: {
+  host: Pick<TerminalHost, 'ensureSession' | 'open' | 'probe' | 'locate' | 'sendExit'>; replacements: TerminalReplacements; files?: AttemptFiles; now?: () => number;
+}): WorkloadPort {
   async function stop(ref: AttemptRef): Promise<Observation> {
     let problem: string | undefined;
     try { await files.requestStop(ref); } catch (err) { problem = `Rails could not ask this step to stop: ${messageOf(err)}`; }
@@ -56,6 +59,6 @@ export function createSupervisedWorkload({ host, files = createAttemptFiles(), n
     revoke: (ref, why) => files.revoke(ref, why),
     stop,
     forceStop: (ref) => files.forceStop(ref),
-    ...createTurnCloser({ host, observe, terminalOf, now }),
+    ...createTurnCloser({ host, observe, terminalOf, replacements, now }),
   };
 }

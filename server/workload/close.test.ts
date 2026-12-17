@@ -10,6 +10,7 @@ import type { Observation } from '../../shared/attempt';
 import type { CloseDelivery, CloseUnreadable } from '../../shared/close';
 import type { TerminalAccess, TerminalHost } from '../interfaces';
 import { attemptDir } from './attemptFiles';
+import { createTerminalRecords } from '../terminal/records';
 import { createTurnCloser } from './close';
 
 const T0 = Date.parse('2026-12-16T09:00:00.000Z');
@@ -22,24 +23,26 @@ async function stage(t: TestContext) {
   const ref = { stepDir: path.join(root, '0'), attemptId: 'a1' };
   await mkdir(attemptDir(ref), { recursive: true });
   const typed: string[] = [];
+  const records = createTerminalRecords({ store: { runDir: (id) => path.join(root, 'runs', id) }, now: () => s.now });
   const s = {
+    root, records, locatedSession: '$1',
     ref, typed, now: T0, seen: ALIVE as Observation, access: { kind: 'connected' } as TerminalAccess, located: async () => {},
     sendExit: (async (window) => { typed.push(window.pane); return { kind: 'sent' }; }) as TerminalHost['sendExit'],
     request: (id: string, attempt = 'a1', file = path.join(attemptDir(ref), 'close.json')) =>
       writeFile(file, JSON.stringify({ attempt, id, at: new Date(s.now).toISOString(), notBefore: new Date(s.now + 1000).toISOString() })),
     saved: (): CloseDelivery => JSON.parse(readFileSync(path.join(attemptDir(ref), 'close-delivery.json'), 'utf8')),
     closer: () => createTurnCloser({
-      now: () => s.now, observe: async () => s.seen, terminalOf: async () => ({ kind: 'known', terminal: { server: SERVER, session: '$1' } }),
+      now: () => s.now, observe: async () => s.seen, terminalOf: async () => ({ kind: 'known', terminal: { server: SERVER, session: '$1' } }), replacements: records,
       host: {
         probe: async (server) => { assert.deepEqual(server, SERVER); return s.access; },
         locate: async (server, { id, pid }) => {
           await s.located();
-          return { kind: 'found', window: { server, session: '$1', window: '@1', pane: id, panePid: pid } };
+          return { kind: 'found', window: { server, session: s.locatedSession, window: '@1', pane: id, panePid: pid } };
         },
         sendExit: (window) => s.sendExit(window),
       },
     }),
-    close: (mayClose = true) => s.closer().closeTurn(ref, async () => mayClose),
+    close: (mayClose = true) => s.closer().closeTurn(ref, { runId: 'r1', mayClose: async () => mayClose }),
   };
   return s;
 }
@@ -121,7 +124,7 @@ for (const when of ['while the pane is looked up', 'while Rails asks whether the
     const { sendExit } = s;
     if (when === 'while the keys are typed') s.sendExit = async (window) => { s.sendExit = sendExit; await again(); return sendExit(window); };
     let asked = 0;
-    await s.closer().closeTurn(s.ref, async () => { asked++; if (when === 'while Rails asks whether the step may be closed') await again(); return true; });
+    await s.closer().closeTurn(s.ref, { runId: 'r1', mayClose: async () => { asked++; if (when === 'while Rails asks whether the step may be closed') await again(); return true; } });
     const early = when === 'while the keys are typed' ? ['%3'] : [];
     assert.deepEqual(s.typed, early, 'nothing is typed for a request that was replaced before the keys');
     assert.equal(asked, when === 'while the pane is looked up' ? 0 : 1, 'a request replaced during the lookup is not authorized');
@@ -149,6 +152,83 @@ test('a terminal in the way is saved with the reason, and a replaced one is neve
   s.now += 60_000;
   await s.close();
   assert.deepEqual([s.typed, s.saved().state, s.saved().action], [[], 'refused', 'cancel']);
+});
+
+test('a matching pane found outside its bound session receives no input', async (t) => {
+  const s = await stage(t);
+  s.locatedSession = '$9';
+  await s.request('r1');
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().state], [[], 'waiting']);
+  assert.match(s.saved().reason!, /original session/);
+});
+
+test('a terminal record from before shared replacement decisions still prevents automatic input', async (t) => {
+  const s = await stage(t);
+  const file = path.join(s.root, 'runs', 'r1', 'terminal.json');
+  await mkdir(path.dirname(file), { recursive: true });
+  const at = new Date(T0).toISOString();
+  await writeFile(file, JSON.stringify({
+    binding: { server: SERVER, session: '$1' }, applied: 0,
+    access: { state: 'replaced', since: at, checkedAt: at, tries: 0 },
+  }));
+  await s.request('r1');
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().state], [[], 'refused']);
+});
+
+test('replacement saved while the engine authorizes close prevents the pending send', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  s.now += 1000;
+  const mayClose = async () => {
+    assert.equal(s.saved().state, 'sending');
+    await s.records.recordReplacement('r1', { server: SERVER, session: '$1' }, 'new server');
+    return true;
+  };
+  await s.closer().closeTurn(s.ref, { runId: 'r1', mayClose });
+  assert.deepEqual([s.typed, s.saved().state, s.saved().tries], [[], 'refused', 0]);
+});
+
+// Unit 7 check 10 (replacement-decision-split): one durable fact per binding, in the run's terminal record, whoever saw it first.
+test('a replacement that the owner\'s view saved refuses the close, also when the original answers again; another binding is not affected', async (t) => {
+  const s = await stage(t);
+  await s.records.recordReplacement('r1', { server: SERVER, session: '$9' }, 'another session of that server');
+  await s.records.recordReplacement('r2', { server: SERVER, session: '$1' }, 'the same binding in another run');
+  await s.request('r1');
+  s.now += 1000;
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().state], [['%3'], 'sent'], 'what is known of other bindings changes nothing');
+
+  const t2 = await stage(t);
+  await t2.records.recordReplacement('r1', { server: SERVER, session: '$1' }, 'another server listens at /s');
+  await t2.request('r1');
+  t2.now += 1000;
+  await t2.close();
+  assert.deepEqual([t2.typed, t2.saved().state, t2.saved().action], [[], 'refused', 'cancel']);
+  assert.match(t2.saved().reason!, /Rails cannot close it: another server listens at \/s\. Its message is saved/);
+});
+
+test('a replacement seen here is saved for the owner\'s view before the refusal; a record that cannot be read types nothing', async (t) => {
+  const s = await stage(t);
+  await s.request('r1');
+  s.now += 1000;
+  s.access = { kind: 'replaced', why: 'another server listens' };
+  await s.close();
+  assert.deepEqual([s.typed, s.saved().state, await s.records.replacementReason('r1', { server: SERVER, session: '$1' })], [[], 'refused', 'another server listens']);
+  assert.equal((await s.records.load('r1')).access, undefined, 'the view had no binding yet: it shows it once it finds that one');
+
+  const u = await stage(t);
+  await u.request('r1');
+  u.now += 1000;
+  const file = path.join(u.root, 'runs', 'r1', 'terminal.json');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, '{ broken');
+  await u.close();
+  assert.deepEqual([u.typed, u.saved().state], [[], 'waiting']);
+  assert.match(u.saved().reason!, /cannot check whether this terminal server was replaced/);
 });
 
 // Unit 5 check 10 (close-request-read-error): the hook's request is there, but cannot be read now. That is not the same as no request.
@@ -188,7 +268,7 @@ for (const when of ['after the lookup', 'after Rails was allowed to close the st
     await s.request('r1');
     s.now += 1000;
     if (when === 'after the lookup') s.located = async () => { s.located = async () => {}; deny(s); };
-    await s.closer().closeTurn(s.ref, async () => { if (when !== 'after the lookup') deny(s); return true; });
+    await s.closer().closeTurn(s.ref, { runId: 'r1', mayClose: async () => { if (when !== 'after the lookup') deny(s); return true; } });
     assert.deepEqual([s.typed, hold(s).state, hold(s).held?.request, hold(s).held?.state], [[], 'unreadable', 'r1', 'waiting']);
     allow(s);
     s.now += 2000;
@@ -259,7 +339,7 @@ test('that Rails cannot save why it waits is not swallowed', async (t) => {
 test('a wake after its terminal was found again tries a waiting close at once, but never before the hook\'s own delay', async (t) => {
   const s = await stage(t);
   const closer = s.closer();
-  const close = () => closer.closeTurn(s.ref, async () => true);
+  const close = () => closer.closeTurn(s.ref, { runId: 'r1', mayClose: async () => true });
   await s.request('r1');
   closer.wakeClose(s.ref);
   await close();

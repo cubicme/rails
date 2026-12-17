@@ -15,6 +15,7 @@ import { createReviewInbox } from './plannotator';
 import { createStore } from './store';
 import { createTerminalAccess } from './terminal/access';
 import { createTerminalHost } from './terminal/host';
+import { createTerminalRecords } from './terminal/records';
 import { createSupervisedWorkload } from './workload/supervised';
 
 /** How often the terminals of runs are looked at. Each one is checked only when its own time has come (domain/terminal.ts). */
@@ -36,13 +37,15 @@ const port = Number(process.env.PORT) || config.port;
 // a server of its own. Runs retain this name if the API restarts on another port.
 const terminalSocket = config.tmuxSocket ?? `rails-${port}`;
 const terminals = createTerminalHost({ file: path.join(dataDir, 'terminal-servers.json') });
-const workload = createSupervisedWorkload({ host: terminals });
+// The runs' terminal records, shared by the owner's view of the terminals and the close of interactive agents.
+const terminalRecords = createTerminalRecords({ store });
+const workload = createSupervisedWorkload({ host: terminals, replacements: terminalRecords });
 // Only for steps that were started before attempts had a supervisor.
 const legacy = createLegacyWorkload();
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
 // The owner's view of the terminals, with a record of its own. It never writes a run, and the engine never waits for it.
-const terminalAccess = createTerminalAccess({ store, host: terminals, workload, terminalSocket });
+const terminalAccess = createTerminalAccess({ store, records: terminalRecords, host: terminals, workload, terminalSocket });
 const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, legacy, fsm, config, terminalOpened: (id) => terminalAccess.opened(id) });
 
 const app = express();

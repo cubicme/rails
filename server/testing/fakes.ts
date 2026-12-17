@@ -447,7 +447,7 @@ export class FakeWorkload implements WorkloadPort {
   };
   /** The attempts that were looked at for a turn that is over, with the question that goes before typing. */
   readonly closing: { ref: AttemptRef; mayClose: () => Promise<boolean> }[] = [];
-  closeTurn: WorkloadPort['closeTurn'] = async (ref, mayClose) => void this.closing.push({ ref, mayClose });
+  closeTurn: WorkloadPort['closeTurn'] = async (ref, { mayClose }) => void this.closing.push({ ref, mayClose });
   closeOf: WorkloadPort['closeOf'] = async () => undefined;
   /** Attempts whose close was woken, in order. */
   readonly woken: string[] = [];

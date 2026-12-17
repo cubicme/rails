@@ -1472,7 +1472,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       return {
         key: `${ref.attemptId}/close`,
         async perform() {
-          await workload.closeTurn(ref, mayClose).catch((err: unknown) => console.warn(`[engine] run ${runId}: cannot close the agent of step ${rec.index}, will retry: ${errorText(err)}`));
+          await workload.closeTurn(ref, { runId, mayClose }).catch((err: unknown) => console.warn(`[engine] run ${runId}: cannot close the agent of step ${rec.index}, will retry: ${errorText(err)}`));
           return async () => [];
         },
       };

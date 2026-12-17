@@ -6,21 +6,18 @@
 // in the same way. The checks of one run follow each other; one that is asked for while another is under way joins the next one. So a
 // frozen terminal server holds up only the checks of its own runs, and never the engine, which does not wait for any of them.
 
-import path from 'node:path';
 import type { TerminalView, WaitingClose } from '../../shared/api';
 import type { Run, StepRecord } from '../../shared/types';
 import { isClosable } from '../domain/close';
 import { running, TERMINAL } from '../domain/ending';
 import {
-  accessSeen, accessView, bindingFound, checkDue, checkSoon, emptyRecord, isFinal, nameAnswered, nameDue, nameRequested, reconnected, sameBinding, searched,
+  accessSeen, accessView, bindingFound, checkDue, checkSoon, isFinal, nameAnswered, nameDue, nameRequested, reconnected, replacementOf, sameBinding, searched,
   validName, waitingClose, type TerminalRecord,
 } from '../domain/terminal';
 import { EngineError } from '../errors';
 import type { AttemptRef, Store, TerminalHost, TerminalSession, WorkloadPort } from '../interfaces';
-import { createLocks } from '../locks';
-import { readJson, writeJsonAtomic } from '../store';
+import type { TerminalRecords } from './records';
 
-const FILE = 'terminal.json';
 /** How long reconnect waits for its check before it answers with what is known. The check goes on. */
 const RECONNECT_WAIT_MS = 5_000;
 
@@ -46,7 +43,9 @@ export interface TerminalAccessService {
 }
 
 export interface TerminalAccessDeps {
-  store: Pick<Store, 'runs' | 'runDir' | 'stepDir'>;
+  store: Pick<Store, 'runs' | 'stepDir'>;
+  /** The same instance that the workload's close uses, so that both save under one lock. */
+  records: TerminalRecords;
   host: Pick<TerminalHost, 'probe' | 'repair' | 'rename' | 'find' | 'attachCommand'>;
   workload: Pick<WorkloadPort, 'terminalOf' | 'closeOf' | 'wakeClose'>;
   /** The socket of runs that do not name their own (Run.sessionNamespace). */
@@ -59,24 +58,10 @@ type Queued = { wanted: Check; done: Promise<void>; resolve: () => void };
 
 const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function createTerminalAccess({ store, host, workload, terminalSocket, now = Date.now }: TerminalAccessDeps): TerminalAccessService {
-  const withLock = createLocks();
-  const fileOf = (runId: string) => path.join(store.runDir(runId), FILE);
+export function createTerminalAccess({ store, records, host, workload, terminalSocket, now = Date.now }: TerminalAccessDeps): TerminalAccessService {
+  const { load, decide } = records;
   const supervised = (run: Run) => run.history.filter((r) => r.attempt?.host === 'supervised');
   const refOf = (run: Run, rec: StepRecord): AttemptRef => ({ stepDir: store.stepDir(run.id, rec.index), attemptId: rec.attempt!.id });
-
-  async function load(runId: string): Promise<TerminalRecord> {
-    return (await readJson<TerminalRecord>(fileOf(runId))) ?? emptyRecord();
-  }
-  /** Decides on the saved record under the lock, and saves what changed. */
-  function decide(runId: string, change: (record: TerminalRecord) => TerminalRecord): Promise<TerminalRecord> {
-    return withLock(runId, async () => {
-      const before = await load(runId);
-      const after = change(before);
-      if (after !== before) await writeJsonAtomic(fileOf(runId), after);
-      return after;
-    });
-  }
 
   async function runOf(runId: string): Promise<Run> {
     const run = await store.runs.get(runId);
@@ -117,14 +102,14 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
   async function bindingOf(run: Run, record: TerminalRecord): Promise<TerminalRecord> {
     for (const rec of supervised(run).reverse()) {
       const found = await workload.terminalOf(refOf(run, rec));
-      if (found.kind === 'known') return record.binding && sameBinding(record.binding, found.terminal) ? record : decide(run.id, (r) => bindingFound(r, found.terminal));
+      if (found.kind === 'known') return record.binding && sameBinding(record.binding, found.terminal) ? record : decide(run.id, (r) => bindingFound(r, found.terminal, now()));
       if (found.kind === 'unknown') return record.binding ? record : decide(run.id, (r) => searched(r, `Rails cannot read where step ${rec.index} was started: ${found.why}`, now()));
     }
     // The first launch has not been answered yet: there is nothing to look for.
     if (record.binding || run.history.length === 0 || supervised(run).length > 0) return record;
     // Steps that were started before launches were bound: the session that has the run's name on its socket, as Rails named it then.
     const found = await host.find({ socket: run.sessionNamespace ?? terminalSocket, runId: run.id });
-    if (found.kind === 'found') return decide(run.id, (r) => bindingFound(r, found.terminal));
+    if (found.kind === 'found') return decide(run.id, (r) => bindingFound(r, found.terminal, now()));
     const reason = found.kind === 'missing' ? `The terminal server has no session of this run` : `Rails cannot look for the session of this run: ${found.why}`;
     return decide(run.id, (r) => searched(r, reason, now()));
   }
@@ -133,14 +118,15 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
     const run = await store.runs.get(runId);
     if (!run) return;
     const before = await bindingOf(run, await load(runId));
-    let record = before;
-    const { binding } = record;
+    const { binding } = before;
     if (!binding) return;
+    // Close can record replacement while the attempt files are being read.
+    let record = wanted.repair ? await load(runId) : before;
+    if (!sameAs(record, binding) || isFinal(record)) return;
     // A rename alone goes to a server that answered last time: it checks itself that it is that one.
     if (wanted.probe || record.access?.state !== 'connected') {
-      if (isFinal(record)) return;
       const seen = wanted.repair ? await host.repair(binding.server) : await host.probe(binding.server);
-      record = await decide(runId, (r) => (sameAs(r, binding) ? accessSeen(r, seen, now()) : r));
+      record = await decide(runId, (r) => accessSeen(r, seen, now(), binding));
     }
     if (record.access?.state !== 'connected' || !sameAs(record, binding)) return;
     if (reconnected(before, record) || wanted.repair) for (const rec of running(run).filter(isClosable)) workload.wakeClose(refOf(run, rec));
@@ -153,7 +139,7 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
     for (let sent = 0; sent < 3; sent++) {
       const record = await load(runId);
       const due = nameDue(record);
-      if (!due || !sameAs(record, binding)) return;
+      if (!due || !sameAs(record, binding) || isFinal(record)) return;
       const answer = await host.rename(binding, due);
       const after = await decide(runId, (r) => (sameAs(r, binding) ? nameAnswered(r, due.revision, answer) : r));
       if (answer.kind !== 'applied') {
@@ -229,7 +215,11 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([done, new Promise<void>((resolve) => { timer = setTimeout(resolve, RECONNECT_WAIT_MS); })]);
       clearTimeout(timer);
-      return viewOf(run, await load(runId));
+      const after = await load(runId);
+      // A first lookup may identify a binding that close had already refused before this request.
+      const prior = after.binding && replacementOf(record, after.binding);
+      if (prior) throw new EngineError(409, `${prior.why}. There is nothing to reconnect to`);
+      return viewOf(run, after);
     },
 
     opened(runId) {

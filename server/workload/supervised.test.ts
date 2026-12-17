@@ -9,10 +9,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Observation } from '../../shared/attempt';
 import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
 import { until, workloadContract, type WorkloadStage } from '../testing/contracts';
+import { createTerminalRecords } from '../terminal/records';
 import { linesOf, privateTmux, type PrivateTmux } from '../testing/privateTmux';
 import { attemptDir } from './attemptFiles';
 import { createSupervisedWorkload } from './supervised';
 
+const recordsFor = ({ dir }: PrivateTmux) => createTerminalRecords({ store: { runDir: (id) => path.join(dir, 'runs', id) } });
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 /** The rest of the host, also after a freeze changed which one answers. */
@@ -27,7 +29,7 @@ async function realStage(): Promise<RealStage> {
   let n = 0;
   const go = path.join(tmux.dir, 'go');
   let held = false;
-  const workload: WorkloadPort = createSupervisedWorkload({ host: {
+  const workload: WorkloadPort = createSupervisedWorkload({ replacements: recordsFor(tmux), host: {
     ...reachOf(tmux),
     ensureSession: (run) => tmux.host.ensureSession(run),
     async open(window) {
@@ -41,7 +43,7 @@ async function realStage(): Promise<RealStage> {
   const pids = (ref: AttemptRef) => linesOf(path.join(ref.stepDir, 'starts')).map(Number);
   const stage: RealStage = {
     tmux, workload, pids,
-    restarted: () => createSupervisedWorkload({ host: tmux.another() }),
+    restarted: () => createSupervisedWorkload({ replacements: recordsFor(tmux), host: tmux.another() }),
     writers: (refs) => [refs].flat().flatMap(pids).filter(alive).length,
     hold: async () => { held = true; },
     release: async () => { held = false; writeFileSync(go, ''); },
@@ -134,7 +136,7 @@ inTerminal('the command gets its directory and environment, and owns the termina
 
 inTerminal('a tmux that cannot be run refuses the launch and leaves the attempt unclaimed', async (s) => {
   const ref = await s.attempt();
-  const broken = createSupervisedWorkload({ host: s.tmux.another({ tmux: { bin: '/no/such/tmux' } }) });
+  const broken = createSupervisedWorkload({ replacements: recordsFor(s.tmux), host: s.tmux.another({ tmux: { bin: '/no/such/tmux' } }) });
   assert.equal((await broken.launch(ref, s.plan)).kind, 'refused');
   assert.deepEqual(await s.workload.observe(ref), { kind: 'unclaimed' });
 });
@@ -215,7 +217,7 @@ inTerminal('after a lost answer and a restart the attempt stays with its server,
       rmSync(s.tmux.file);
       assert.deepEqual(await s.tmux.another().find({ socket: s.tmux.socket, runId: 'another' }), { kind: 'missing' });
     }
-    const fresh = createSupervisedWorkload({ host: s.tmux.another() });
+    const fresh = createSupervisedWorkload({ replacements: recordsFor(s.tmux), host: s.tmux.another() });
     const again = await fresh.launch(ref, s.plan);
     assert.ok(again.kind === 'unknown' && /another terminal server/.test(again.why), JSON.stringify(again));
     assert.deepEqual(await fresh.terminalOf(ref), bound, list);
@@ -282,7 +284,7 @@ fi
 exec tmux "$@"
 `, { mode: 0o755 });
     const ref = await s.attempt(), plan = { ...s.plan, runId: 'next' };
-    const racing = createSupervisedWorkload({ host: s.tmux.another({ tmux: { bin, flags: ['-f', '/dev/null'], env } }) });
+    const racing = createSupervisedWorkload({ replacements: recordsFor(s.tmux), host: s.tmux.another({ tmux: { bin, flags: ['-f', '/dev/null'], env } }) });
     const answer = await racing.launch(ref, plan);
     assert.equal(linesOf(starts).length, 1, 'control: the start itself ran');
     if (made) {
@@ -353,7 +355,7 @@ inTerminal('of two windows for one launch only the one that runs the agent is lo
   const ref = await s.make(AGENT);
   // Both were sent before either could claim the attempt.
   let opened = 0;
-  const unanswered = createSupervisedWorkload({ host: { ...reachOf(s.tmux), ensureSession: s.tmux.host.ensureSession, open: async (plan) => {
+  const unanswered = createSupervisedWorkload({ replacements: recordsFor(s.tmux), host: { ...reachOf(s.tmux), ensureSession: s.tmux.host.ensureSession, open: async (plan) => {
     const argv = ['/bin/bash', '-c', 'while [ ! -e "$0" ]; do sleep .02; done; exec "$@"', path.join(ref.stepDir, 'go'), ...plan.argv];
     const { kind } = await s.tmux.host.open({ ...plan, argv });
     if (kind === 'opened') opened++;

@@ -3,7 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -13,6 +13,7 @@ import type { TerminalView } from '../shared/api';
 import type { Run } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { until } from './testing/contracts';
+import { linesOf, reader } from './testing/privateTmux';
 import { assertFinished, journey, over, script, working, type Stage } from './testing/journey';
 
 const terminals = { terminals: true };
@@ -262,4 +263,65 @@ journey('a run that is over is checked while it is viewed: an old run finds its 
   assert.deepEqual(
     [bytes(s, id).equals(before.id), bytes(s, 'historic').equals(before.historic), sessionNames(s).sort(), s.pids('x').length, (await s.run(id)).updatedAt],
     [true, true, before.names, 1, done.updatedAt], 'nothing is renamed, started again or written to a run');
+}, terminals);
+
+// Unit 7 check 10 (replacement-decision-split). Whoever sees first that another server took the place of the binding decides for both.
+journey('a replacement seen by the terminal view first: once the original listens again after a restart, the finished turn is refused and nothing is typed', async (s) => {
+  const call = await api(s.t, s);
+  const id = await working(s, 'a');
+  await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
+  const original = s.tmux.serverPid();
+  s.move('away');
+  s.tmux.tmux('new-session', '-d', '-s', 'foreign', ...reader(s.file('stray')));
+  const foreign = s.tmux.serverPid();
+  assert.notEqual(foreign, original);
+  const replaced = await call('POST', `/runs/${id}/terminal/reconnect`);
+  assert.deepEqual([replaced.status, replaced.body.state, replaced.body.actions], [200, 'replaced', []]);
+  // The other server goes aside, and the original one is back where it was.
+  renameSync(s.tmux.socketPath, `${s.tmux.socketPath}.foreign`);
+  s.move('back');
+  assert.equal(s.tmux.serverPid(), original);
+
+  s.engine = s.boot();
+  s.skip(70_000);
+  s.go('a');
+  await until(async () => { await s.engine.tick(); return (await s.delivery(id))?.state === 'refused'; }, 'the close to be refused');
+  for (let n = 0; n < 4; n++) { s.skip(70_000); await s.engine.tick(); await s.access.sync(); }
+  const view = (await call('GET', `/runs/${id}/terminal`)).body;
+  assert.deepEqual([view.state, view.actions, view.attachCommand, view.closes.map((c) => [c.state, c.actions])], ['replaced', [], undefined, [['refused', ['cancel']]]]);
+  assert.deepEqual([linesOf(s.file('typed.a')), (await s.run(id)).status, s.writers('a'), s.pids('a').length], [[], 'running', 1, 1], 'one agent, still at its prompt');
+  assert.equal((await s.delivery(id)).tries, 0, 'never typed');
+  assert.equal(saved(s, id).replaced.length, 1);
+  assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).status, 409);
+  assert.equal(s.tmux.serverPid(), original, 'the original is not touched either');
+  s.move('away');
+  renameSync(`${s.tmux.socketPath}.foreign`, s.tmux.socketPath);
+  assert.deepEqual([s.tmux.serverPid(), sessionNames(s), await s.tmux.strayKeys()], [foreign, ['foreign'], []], 'the other server is as it was');
+}, terminals);
+
+journey('a replacement seen by the close first: once the other server moved aside, after a restart the view says replaced and Reconnect repairs nothing', async (s) => {
+  const call = await api(s.t, s);
+  const id = await working(s, 'a');
+  await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
+  const original = s.tmux.serverPid();
+  await s.tmux.replace('foreign');
+  const foreign = s.tmux.serverPid();
+  assert.notEqual(foreign, original);
+  s.go('a');
+  await until(async () => { await s.engine.tick(); return (await s.delivery(id))?.state === 'refused'; }, 'the close to be refused');
+  renameSync(s.tmux.socketPath, `${s.tmux.socketPath}.foreign`);
+
+  s.engine = s.boot();
+  s.skip(70_000);
+  await s.access.sync();
+  const view = (await call('GET', `/runs/${id}/terminal`)).body;
+  assert.deepEqual([view.state, view.actions, view.attachCommand, view.closes.map((c) => [c.state, c.actions])], ['replaced', [], undefined, [['refused', ['cancel']]]]);
+  const refused = await call<{ error: string }>('POST', `/runs/${id}/terminal/reconnect`);
+  assert.equal(refused.status, 409);
+  for (let n = 0; n < 3; n++) { s.skip(70_000); await s.engine.tick(); await s.access.sync(); await call('GET', `/runs/${id}/terminal`); }
+  assert.equal(existsSync(s.tmux.socketPath), false, 'nothing made the original listen again');
+  assert.deepEqual([linesOf(s.file('typed.a')), s.writers('a'), s.pids('a').length, saved(s, id).replaced.length], [[], 1, 1, 1]);
+  assert.ok([original, foreign].every((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } }), 'both servers still run');
+  renameSync(`${s.tmux.socketPath}.foreign`, s.tmux.socketPath);
+  assert.deepEqual([s.tmux.serverPid(), sessionNames(s), await s.tmux.strayKeys()], [foreign, ['foreign'], []], 'the other server is as it was');
 }, terminals);

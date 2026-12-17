@@ -15,6 +15,7 @@ import { createFsm } from '../fsm';
 import { createHarnessAdapters, createScriptRunner } from '../harness/index';
 import { createStore } from '../store';
 import { createTerminalAccess, type TerminalAccessService } from '../terminal/access';
+import { createTerminalRecords } from '../terminal/records';
 import { attemptDir } from '../workload/attemptFiles';
 import { createLegacyWorkload } from '../workload/legacy';
 import { createSupervisedWorkload } from '../workload/supervised';
@@ -67,8 +68,9 @@ async function stage(t: TestContext, { terminals = false } = {}) {
   const boot = () => {
     const now = () => Date.now() + skew;
     const host = tmux.another({ timeoutMs: 1500 });
-    const workload = createSupervisedWorkload({ host, now });
-    const shown = access = terminals ? createTerminalAccess({ store, host, workload, terminalSocket: tmux.socket, now }) : undefined;
+    const records = createTerminalRecords({ store, now });
+    const workload = createSupervisedWorkload({ host, replacements: records, now });
+    const shown = access = terminals ? createTerminalAccess({ store, records, host, workload, terminalSocket: tmux.socket, now }) : undefined;
     return createEngine({
       store, broker, fsm: createFsm(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(), config, now,
       workload, terminalSocket: tmux.socket, legacy: createLegacyWorkload(), terminalOpened: shown && ((id) => shown.opened(id)),
