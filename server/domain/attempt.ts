@@ -59,7 +59,7 @@ function lookNow(knowledge: Knowledge, now: number): Knowledge {
   const wait = waitOf(knowledge);
   if (!wait) return knowledge;
   const soon: Wait = { reason: wait.reason, since: wait.since, checks: 0, nextCheckAt: iso(now) };
-  return knowledge.kind === 'unknown' ? { kind: 'unknown', ...soon } : { kind: 'known', blocked: soon };
+  return knowledge.kind === 'unknown' ? { ...knowledge, ...soon } : { kind: 'known', blocked: soon };
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +122,10 @@ export function attestEnded(attempt: Attempt, { attemptId, revision }: Correlati
   }
   if (knowledge.kind !== 'unknown') return { refused: knowledge.blocked ? `this attempt still runs: ${knowledge.blocked.reason}` : 'this attempt has not ended, as far as Rails can see' };
   if (seen.kind === 'alive') return { refused: seen.reason ?? 'this attempt still runs' };
+  // Nothing runs, but whether Rails stopped it can no longer be read. The owner can end it with that left open.
+  if (seen.kind === 'dead' && lifecycle.ended && !isSettled(lifecycle.ended)) {
+    return end(attempt, lifecycle.ended.at, lifecycle.claimedAt, { kind: 'exited', confirmedBy: 'operator', ...resultOf(lifecycle.ended) });
+  }
   if (seen.kind !== 'unknown') {
     const observed = observeAttempt(attempt, { attemptId, revision, by: 'observe', seen }, now);
     return observed.changed === 'ended' ? observed : { refused: 'Rails could not verify the work of this attempt' };
@@ -163,7 +167,7 @@ export function observeAttempt(attempt: Attempt, { attemptId, revision, by, seen
       if (!ended) return end(attempt, iso(now), seen.claimedAt, { kind: 'lost', evidence: seen.evidence });
       // Its result was read before and cannot be any more. It is still how the command ended.
       if (isSettled(ended)) return end(attempt, ended.at, seen.claimedAt, { kind: 'exited', ...resultOf(ended) });
-      return doubt(attempt, current, 'nothing of this attempt runs any more, but its records no longer say whether Rails stopped it', now);
+      return doubt(attempt, current, 'nothing of this attempt runs any more, but its records no longer say whether Rails stopped it', now, attempt.lifecycle, true);
     }
     case 'never-started':
       if (known?.ended) return doubt(attempt, current, `this attempt ended with exit ${known.ended.code}, but its records now say that it never started: ${seen.why}`, now);
@@ -175,7 +179,7 @@ export function observeAttempt(attempt: Attempt, { attemptId, revision, by, seen
     case 'unknown':
       if (!current) return unchanged(attempt);
       return doubt(attempt, true, seen.reason, now, seen.claimedAt === undefined ? lifecycle
-        : running(known, { current, claimedAt: seen.claimedAt, ended: seen.ended, asked: by === 'stop' && attempt.intent.kind === 'stop', now }));
+        : running(known, { current, claimedAt: seen.claimedAt, ended: seen.ended, asked: by === 'stop' && attempt.intent.kind === 'stop', now }), seen.noSurvivorsSeen === true);
     case 'alive':
       return alive(attempt, current, by, seen, now);
   }
@@ -217,12 +221,23 @@ function keptResult(before: EndingSoFar | undefined, seen: EndingSoFar | undefin
   return before.stopped === seen.stopped || before.stopped === true || !(current || seen.stopped === true) ? before : { ...before, stopped: seen.stopped };
 }
 
-/** Keeps everything that is known and looks again later. Says nothing when it was asked for another revision. */
-function doubt(attempt: Attempt, current: boolean, reason: string, now: number, lifecycle = attempt.lifecycle): Change {
+/**
+ * Keeps everything that is known and looks again later. Says nothing when it was asked for another revision. `clear`: the look found
+ * no surviving work, so the owner may confirm the end of claimed work.
+ */
+function doubt(attempt: Attempt, current: boolean, reason: string, now: number, lifecycle = attempt.lifecycle, clear = false): Change {
   if (!current) return unchanged(attempt);
   const started = attempt.lifecycle.kind === 'launching' && lifecycle.kind === 'running';
-  return change(attempt, started ? 'started' : 'knowledge', { lifecycle, knowledge: { kind: 'unknown', ...waitLonger(attempt.knowledge, reason, now) } });
+  const confirmable = clear && lifecycle.kind === 'running';
+  return change(attempt, started ? 'started' : 'knowledge', { lifecycle, knowledge: { kind: 'unknown', ...waitLonger(attempt.knowledge, reason, now), ...(confirmable ? { confirmable } : {}) } });
 }
+
+/**
+ * Whether the owner is offered to confirm that the attempt ended: claimed work of which Rails cannot tell, whose last look found no
+ * survivor. attestEnded still looks again first, and a survivor or the real result found then wins.
+ */
+export const mayAttest = ({ lifecycle, knowledge }: Attempt): boolean =>
+  lifecycle.kind === 'running' && knowledge.kind === 'unknown' && knowledge.confirmable === true;
 
 const isSettled = (ended: EndingSoFar): ended is EndingSoFar & { stopped: boolean } => ended.stopped !== 'unresolved';
 function resultOf<S>({ code, signal, stopped }: { code: number; signal?: string; stopped: S }) {

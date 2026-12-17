@@ -81,8 +81,11 @@ export type Lifecycle =
 /** Something is in the way. Rails looks again at `nextCheckAt`, later each time. `since`: the first of these looks. */
 export interface Wait { reason: string; since: string; checks: number; nextCheckAt: string }
 
-/** `blocked`: Rails knows that the attempt goes on, and why it cannot end yet. */
-export type Knowledge = { kind: 'known'; blocked?: Wait } | ({ kind: 'unknown' } & Wait);
+/**
+ * `blocked`: Rails knows that the attempt goes on, and why it cannot end yet. `confirmable`: the last look found no surviving work of
+ * claimed work, but cannot prove the end, so the owner may confirm it after checking (server/domain/attempt.ts attestEnded).
+ */
+export type Knowledge = { kind: 'known'; blocked?: Wait } | ({ kind: 'unknown'; confirmable?: true } & Wait);
 
 /**
  * One attempt at a step. Intent is what Rails wants, the lifecycle what has happened, and knowledge how sure that

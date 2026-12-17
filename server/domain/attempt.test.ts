@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Attempt, EndingSoFar, LaunchAnswer, Observation } from '../../shared/attempt';
-import { attestEnded, authorizeAttempt, dueEffects, giveUpLaunch, launchAnswered, MAX_SENDS, mayReplay, observeAttempt, requestStop, waitOf, type Change, type Effect } from './attempt';
+import { attestEnded, authorizeAttempt, dueEffects, giveUpLaunch, launchAnswered, MAX_SENDS, mayAttest, mayReplay, observeAttempt, requestStop, waitOf, type Change, type Effect } from './attempt';
 
 const T0 = Date.parse('2026-01-02T03:04:05.000Z');
 const at = (s: number) => new Date(T0 + s * 1000).toISOString();
@@ -377,6 +377,30 @@ test('the owner can confirm an end only where Rails cannot tell, for the state t
   assert.deepEqual(done(unsure), { kind: 'ended', at: at(60), claimedAt: CLAIMED, end: { kind: 'lost', evidence: 'operator' } });
   // A real result stays a result, with what is not known about it.
   assert.deepEqual(done(STATES['command over, stop open']()), { kind: 'ended', at: ENDED_AT, claimedAt: CLAIMED, end: { kind: 'exited', confirmedBy: 'operator', code: 7, stopped: 'unresolved' } });
+});
+
+test('the owner is offered to confirm an end only where the last look found no survivor of claimed work, and the offer survives a stop', () => {
+  const clear = { kind: 'unknown', claimedAt: CLAIMED, noSurvivorsSeen: true, reason: 'missing lock' } as const;
+  const offered = (a: Attempt) => mayAttest(a);
+  for (const state of Object.keys(STATES)) assert.equal(offered(STATES[state]()), false, state);
+  const blind = look(STATES.running(), { kind: 'unknown', claimedAt: CLAIMED, reason: 'ps failed' }, 3).attempt;
+  assert.equal(offered(blind), false, 'a check that failed found nothing either way');
+  const quiet = look(STATES.running(), clear, 3).attempt;
+  assert.equal(offered(quiet), true);
+  assert.equal(offered(requestStop(quiet, 'cancelled', time(4)).attempt), true, 'Cancel looks again at once, and keeps the offer');
+  assert.equal(offered(look(quiet, seen.unknown, 5).attempt), false, 'a later failed check takes it back');
+  assert.equal(offered(look(quiet, seen.alive, 5).attempt), false);
+  assert.equal(offered(look(sent(), { ...clear }, 3, { by: 'revoke' }).attempt), true, 'a claim found while withdrawing is claimed work too');
+  assert.equal(offered(look(sent(), seen.unknown, 3).attempt), false, 'a launch that may still arrive is never offered');
+
+  // Nothing runs, but whether Rails stopped it can no longer be read: offered, and confirmed with that left open.
+  const open = look(STATES['command over, stop open'](), seen.dead, 4).attempt;
+  assert.deepEqual([open.lifecycle.kind, open.knowledge.kind, offered(open)], ['running', 'unknown', true]);
+  const done = attestEnded(open, { attemptId: open.id, revision: open.revision }, time(60), seen.dead);
+  assert.ok(!('refused' in done), JSON.stringify(done));
+  assert.deepEqual(done.attempt.lifecycle, { kind: 'ended', at: ENDED_AT, claimedAt: CLAIMED, end: { kind: 'exited', confirmedBy: 'operator', code: 7, stopped: 'unresolved' } });
+  // A settled result needs nobody: dead ends it by itself.
+  assert.equal(look(STATES['command over'](), seen.dead, 4).changed, 'ended');
 });
 
 test('while a launch may still arrive, the owner cannot confirm an end: not after a cancel, a failure, a refusal or the last try either', () => {

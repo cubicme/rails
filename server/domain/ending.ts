@@ -4,6 +4,7 @@
 // has ended while a step of it may still work. Pure: the caller saves the run.
 
 import type { RunEnding } from '../../shared/attempt';
+import { activeCaller, openCalls } from '../../shared/calls';
 import { endingOf } from '../../shared/recovery';
 import type { ResumePoint, Run, StepRecord } from '../../shared/types';
 import { releaseCalls } from '../calls';
@@ -16,6 +17,13 @@ export const TERMINAL: ReadonlySet<Run['status']> = new Set(['done', 'failed', '
 
 /** Nothing new may start, be asked or be answered in this run. */
 export const isOver = (run: Run): boolean => TERMINAL.has(run.status) || endingOf(run) !== undefined;
+
+/** Whether the engine still takes the run further: its steps are looked at, and their ends can be confirmed. */
+export function goesOn(run: Run): boolean {
+  if (endingOf(run)) return true;
+  if (run.status === 'running' || run.status === 'paused') return true;
+  return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
+}
 
 /** The records still running, in history order. */
 export const running = (run: Run): StepRecord[] => run.history.filter((rec) => rec.status === 'running');

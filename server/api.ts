@@ -21,6 +21,7 @@ import type {
   RequestStatusFilter,
   ResumeInput,
   RunSummary,
+  RunView,
   StartRunInput,
   StepLog,
   TerminalView,
@@ -48,6 +49,8 @@ import type {
 } from '../shared/types';
 import { toolProblems, validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
+import { goesOn } from './domain/ending';
+import { phaseOf, standingsOf } from './domain/standing';
 import type { ReviewInbox } from './plannotator';
 import type { TerminalAccessService } from './terminal/access';
 import { needsCatalog, NO_CATALOG } from './engine';
@@ -601,14 +604,23 @@ function byName(a: { name: string }, b: { name: string }): number {
 }
 
 /**
- * The running steps in history order, then the pending ones, then `in tool: <name>` per working call;
- * an unknown pending step id shows as the id.
+ * The running steps in history order, each with its phase unless it simply runs, then the pending ones, then `in tool: <name>` per
+ * working call; an unknown pending step id shows as the id.
  */
 function currentStepNames(run: Run): string[] {
-  const running = run.history.filter((r) => r.status === 'running').map((r) => r.stepName);
+  const running = run.history.flatMap((r) => {
+    const phase = phaseOf(r);
+    return phase === undefined ? [] : [phase === 'running' ? r.stepName : `${r.stepName} (${phase})`];
+  });
   const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
   const tools = workingCalls(run).map((c) => `in tool: ${c.tool}`);
   return [...running, ...pending, ...tools];
+}
+
+/** The run with what the owner must know of its steps (shared/api.ts RunView). */
+export function toRunView(run: Run): RunView {
+  const standing = standingsOf(run, goesOn(run));
+  return standing.length ? { ...run, standing } : run;
 }
 
 export function toRunSummary(run: Run): RunSummary {
@@ -781,7 +793,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.get('/runs/:id', wrap(async (req, res) => {
     const run = await mustGet(store.runs, req.params.id, 'Run');
-    res.json(run);
+    res.json(toRunView(run));
   }));
 
   router.post('/runs', wrap(async (req, res) => {
@@ -794,18 +806,18 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
       throw new HttpError(409, `Workflow "${workflow.name}" has no initial step`);
     }
     const run = await runs.start(input);
-    res.status(201).json(run);
+    res.status(201).json(toRunView(run));
   }));
 
   router.post('/runs/:id/pause', wrap(async (req, res) => {
     await mustGet(store.runs, req.params.id, 'Run');
-    res.json(await runs.pause(req.params.id));
+    res.json(toRunView(await runs.pause(req.params.id)));
   }));
 
   router.post('/runs/:id/resume', wrap(async (req, res) => {
     const input = parseResumeInput(req.body);
     await mustGet(store.runs, req.params.id, 'Run');
-    res.json(await runs.resume(req.params.id, input));
+    res.json(toRunView(await runs.resume(req.params.id, input)));
   }));
 
   router.post('/runs/:id/steps/:index/confirm-ended', wrap(async (req, res) => {
@@ -813,12 +825,12 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     const { attemptId, expectedUpdatedAt } = requireObjectBody(req.body);
     if (typeof attemptId !== 'string' || !attemptId.trim()) throw new HttpError(400, 'attemptId must be a non-empty string');
     if (typeof expectedUpdatedAt !== 'string' || !expectedUpdatedAt.trim()) throw new HttpError(400, 'expectedUpdatedAt must be a non-empty string');
-    res.json(await runs.confirmEnded(req.params.id, index, { attemptId, expectedUpdatedAt }));
+    res.json(toRunView(await runs.confirmEnded(req.params.id, index, { attemptId, expectedUpdatedAt })));
   }));
 
   router.post('/runs/:id/cancel', wrap(async (req, res) => {
     await mustGet(store.runs, req.params.id, 'Run');
-    res.json(await runs.cancel(req.params.id));
+    res.json(toRunView(await runs.cancel(req.params.id)));
   }));
 
   router.get('/runs/:id/steps/:index/log', wrap(async (req, res) => {
@@ -891,11 +903,11 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.post('/requests/:id/answer', wrap(async (req, res) => {
     const input = parseAnswerInput(req.body);
-    res.json(await runs.answer(req.params.id, input));
+    res.json(toRunView(await runs.answer(req.params.id, input)));
   }));
 
   router.post('/requests/:id/decline', wrap(async (req, res) => {
-    res.json(await runs.decline(req.params.id));
+    res.json(toRunView(await runs.decline(req.params.id)));
   }));
 
   // Fallthrough -------------------------------------------------------------

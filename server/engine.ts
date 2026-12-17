@@ -59,7 +59,7 @@ import {
   type Continuation,
 } from './continuation';
 import { attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
-import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
+import { adoptEnding, closeLate, completeEnding, decideEnding, goesOn, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { isClosable } from './domain/close';
 import { adoptLegacyWork, alreadyRetried, awaitingSource, hasSavedReplay } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
@@ -1660,11 +1660,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
-  function ticks(run: Run): boolean {
-    if (endingOf(run)) return true;
-    if (run.status === 'running' || run.status === 'paused') return true;
-    return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
-  }
+  const ticks = goesOn;
 
   /**
    * One decision on a run that goes on, under its lock: loads it, applies `act`, takes an ending further and saves. Returns what `act`

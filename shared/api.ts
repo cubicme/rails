@@ -19,7 +19,7 @@
 //
 // Runs
 //   GET    /runs                          -> RunSummary[]
-//   GET    /runs/:id                      -> Run
+//   GET    /runs/:id                      -> RunView                (so do all routes below that answer a run)
 //   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid, or when the
 //                                                                context is personal and no personal account can run
 //                                                                an agent step; 400 with problems when a variable value
@@ -31,7 +31,8 @@
 //                                                                the reason when not, when expectedUpdatedAt is
 //                                                                not the run's updatedAt, or when a failed run is
 //                                                                sent no expectedUpdatedAt; 400 on a malformed body)
-//   POST   /runs/:id/steps/:index/confirm-ended  ConfirmEndedInput -> Run (409 stale or still running)
+//   POST   /runs/:id/steps/:index/confirm-ended  ConfirmEndedInput -> Run (409 stale or still running; offered by
+//                                                                StepStanding.actions)
 //   POST   /runs/:id/cancel               -> Run
 //   GET    /runs/:id/steps/:index/log?tail=<bytes>      -> StepLog
 //   GET    /runs/:id/steps/:index/prompt                -> PromptText   (rendered prompt as sent)
@@ -83,7 +84,8 @@ export interface RunSummary {
   status: RunStatus;
   /**
    * The running steps in history order, then the pending ones in arrival order, then `in tool: <name>`
-   * for each call whose child works. Empty when the run has ended.
+   * for each call whose child works. Empty when the run has ended. A step that is not claimed yet is
+   * `<name> (launching)`, and one that Rails wants to end `<name> (stopping)`; stopping comes first.
    */
   currentStepNames: string[];
   stepsCompleted: number;
@@ -112,6 +114,51 @@ export interface RequestSummary {
   /** Set when the request comes from a child run: the run a person started, at the top of the call chain. */
   topRun?: { id: string; workflowName: string };
 }
+
+/**
+ * - `launching`: sent to a terminal, and not claimed yet.
+ * - `stopping`: Rails wants it to end (Cancel, or the run failed), and it has not yet. This goes before launching.
+ * - `lost`: it ended without a result. `evidence` says how Rails knows that its main command ended.
+ * - `never-started`: its command did not run, and never will.
+ */
+export type StepPhase = 'launching' | 'running' | 'stopping' | 'lost' | 'never-started';
+
+/**
+ * Why a step cannot go on or end as it should. Rails looks again at `nextCheckAt`, by itself.
+ * - `unknown`: Rails cannot tell whether its work runs.
+ * - `blocked`: it runs, and cannot end yet.
+ * - `launch`: no terminal has started it yet.
+ */
+export interface StepWait { kind: 'unknown' | 'blocked' | 'launch'; reason: string; since?: string; nextCheckAt?: string }
+
+/** `confirm-ended`: POST /runs/:id/steps/:index/confirm-ended with `attemptId` and the run's updatedAt as shown. */
+export type StepAction = 'confirm-ended';
+
+/**
+ * What the owner must know of a step's attempt beyond its status, as the domain reports it (server/domain/standing.ts). Only for steps
+ * that run, and for those that ended without a result.
+ */
+export interface StepStanding {
+  index: number;
+  attemptId: string;
+  phase: StepPhase;
+  /** Its supervisor is gone, so no further result is recorded. Something of it still runs. */
+  orphaned?: true;
+  /**
+   * A `lost` step: `released` and `no-process` show that its main command ended, but not that everything it started did: a detached
+   * tool that hides its environment is invisible. `reboot`: the Mac restarted since. `operator`: the owner confirmed it.
+   */
+  evidence?: 'reboot' | 'released' | 'no-process' | 'operator';
+  /** Started before attempts had a supervisor. */
+  legacy?: true;
+  /** Nothing has claimed it yet, so a launch may still arrive: its end cannot be confirmed, only its withdrawal waited for. */
+  unclaimed?: true;
+  wait?: StepWait;
+  actions: StepAction[];
+}
+
+/** A run with what the owner must know of its steps. `standing` is absent when no step needs it. */
+export type RunView = Run & { standing?: StepStanding[] };
 
 /** The operator has checked for detached work and confirms this exact attempt has ended. */
 export interface ConfirmEndedInput { attemptId: string; expectedUpdatedAt: string }
