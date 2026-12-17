@@ -10,6 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Run, Step } from '../../shared/types';
 import { TERMINAL } from '../domain/ending';
+import type { Store, WorkloadPort } from '../interfaces';
 import { createEngine } from '../engine';
 import { createFsm } from '../fsm';
 import { createHarnessAdapters, createScriptRunner } from '../harness/index';
@@ -29,6 +30,17 @@ const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } ca
 
 /** Works until `go.<step>` exists, ends its turn as the real one does, then waits at its prompt for /exit. Ends by itself after a minute. */
 const CLAUDE = String.raw`#!/bin/bash
+if [ "$1" = -p ]; then
+  # Batch: the prompt comes on stdin, and the result goes to stdout as stream-json.
+  name=$(sed -n 's/^do //p' | head -1)
+  echo $$ >> "$STAGE/starts.$name"
+  [ -t 0 ] && echo tty > "$STAGE/stdin.$name"
+  printf '%s\0' "$@" > "$STAGE/argv.$name"
+  for ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.$name" ] && break; sleep .05; done
+  echo '{"type":"system","subtype":"init","session_id":"b-1"}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"DONE","session_id":"b-1"}'
+  exit 0
+fi
 name=$(sed -n 's/^do //p' <<< "${'$'}{@: -1}" | head -1)
 echo $$ >> "$STAGE/starts.$name"
 [ -t 0 ] && echo tty > "$STAGE/stdin.$name"
@@ -43,8 +55,17 @@ while read -r -t 60 line; do echo "$line" >> "$STAGE/typed.$name"; [ "$line" = /
 exit 9
 `;
 
-/** `terminals`: also the owner's view of the terminal (terminal/access.ts), on the same workload, told of each launch as in index.ts. */
-async function stage(t: TestContext, { terminals = false } = {}) {
+/** What a test puts between one Rails and its runs or its work, so that this Rails dies or waits at a point of the test's choice. */
+export interface Between {
+  runs?: (runs: Store['runs']) => Store['runs'];
+  workload?: (workload: WorkloadPort) => WorkloadPort;
+}
+
+/**
+ * `terminals`: also the owner's view of the terminal (terminal/access.ts), on the same workload, told of each launch as in index.ts.
+ * `driver`: how agent steps run `claude`.
+ */
+async function stage(t: TestContext, { terminals = false, driver = 'interactive' as 'interactive' | 'batch' } = {}) {
   const tmux = await privateTmux();
   t.after(() => tmux.close());
   const file = (name: string) => path.join(tmux.dir, name);
@@ -58,21 +79,21 @@ async function stage(t: TestContext, { terminals = false } = {}) {
   const requestRunner = broker.requestRunner.bind(broker);
   broker.requestRunner = async (request) => {
     const answer = await requestRunner(request);
-    if (answer.kind === 'runner') Object.assign(answer.runner, { driver: 'interactive', modelArgs: "--model 'haiku'", env: {}, command: { run: claude.drivers.interactive.command, resume: claude.drivers.interactive.resume } });
+    if (answer.kind === 'runner') Object.assign(answer.runner, { driver, modelArgs: "--model 'haiku'", env: {}, command: { run: claude.drivers[driver].command, resume: claude.drivers[driver].resume } });
     return answer;
   };
   const config = { port: 0, tickMs: 1000, broker: { url: 'unused' }, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 };
   let skew = 0;
   let access: TerminalAccessService | undefined;
   /** As after a restart: what was not saved is gone. */
-  const boot = () => {
+  const boot = (between: Between = {}) => {
     const now = () => Date.now() + skew;
     const host = tmux.another({ timeoutMs: 1500 });
     const records = createTerminalRecords({ store, now });
-    const workload = createSupervisedWorkload({ host, replacements: records, now });
+    const workload = (between.workload ?? ((w) => w))(createSupervisedWorkload({ host, replacements: records, now }));
     const shown = access = terminals ? createTerminalAccess({ store, records, host, workload, terminalSocket: tmux.socket, now }) : undefined;
     return createEngine({
-      store, broker, fsm: createFsm(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(), config, now,
+      store: between.runs ? { ...store, runs: between.runs(store.runs) } : store, broker, fsm: createFsm(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(), config, now,
       workload, terminalSocket: tmux.socket, legacy: createLegacyWorkload(), terminalOpened: shown && ((id) => shown.opened(id)),
     });
   };
@@ -120,7 +141,7 @@ export const agent = (id: string): Step => ({ id, name: id, kind: 'agent', model
 export const script = (id: string, code = 0): Step => ({ id, name: id, kind: 'script', model: '', dispatch: '', position,
   script: `echo $$ >> "$STAGE/starts.${id}"\nfor ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.${id}" ] && exit ${code}; sleep .05; done\nexit 98` });
 export const split: Step = { id: 'split', name: 'split', kind: 'split', model: '', dispatch: '', script: '', position };
-export const journey = (what: string, run: (s: Stage) => Promise<void>, with_: { terminals?: boolean } = {}) => void test(what, options, async (t) => run(await stage(t, with_)));
+export const journey = (what: string, run: (s: Stage) => Promise<void>, with_: { terminals?: boolean; driver?: 'interactive' | 'batch' } = {}) => void test(what, options, async (t) => run(await stage(t, with_)));
 export const over = (run: Run) => TERMINAL.has(run.status);
 
 export async function working(s: Stage, name: string): Promise<string> {
