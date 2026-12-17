@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import type { Assignment, RunnerRequest } from '../shared/broker';
 import type { Context, Edge, Run, Step, Workflow } from '../shared/types';
 import { createEngine } from './engine';
-import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeExecutor, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 const agent = (id: string, extra: Partial<Step> = {}): Step => ({ id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 }, ...extra });
 const script = (id: string): Step => ({ id, name: id, kind: 'script', model: '', dispatch: '', script: 'true', position: { x: 0, y: 0 } });
@@ -35,9 +35,9 @@ async function setup(t: TestContext) {
   const store = new MemoryStore();
   t.after(() => store.dispose());
   const broker = new FakeBrokerClient();
-  const executor = new FakeExecutor();
+  const workload = new FakeWorkload();
   const deps = {
-    store, broker, executor, fsm: new FakeFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
+    store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: new FakeFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
     config: { port: 0, broker: { url: 'http://127.0.0.1:3002/broker' }, tickMs: 1000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 },
   };
   const engine = createEngine(deps);
@@ -60,7 +60,7 @@ async function setup(t: TestContext) {
     assert.equal(rec?.status, 'running', `step ${index} runs`);
     const dir = store.stepDir(id, index);
     await writeFile(path.join(dir, rec.kind === 'script' ? 'log.txt' : 'last.md'), output);
-    await executor.finish(dir, code);
+    workload.finishStep(dir, code);
   }
   /** Holds the broker's answers to the requests of run `id`. */
   function holdLookups(id: string) {
@@ -73,8 +73,8 @@ async function setup(t: TestContext) {
     broker.catalog = hold.through;
     return hold;
   }
-  const launched = (id: string) => executor.steps.filter((s) => s.runId === id).map((s) => s.stepIndex);
-  return { store, broker, executor, deps, engine, start, run, finish, holdLookups, holdCatalog, launched };
+  const launched = (id: string) => workload.steps.filter((s) => s.runId === id).map((s) => s.stepIndex);
+  return { store, broker, workload, deps, engine, start, run, finish, holdLookups, holdCatalog, launched };
 }
 
 /** Fails instead of waiting for ever. */
@@ -169,8 +169,8 @@ test('a terminal that does not answer for one run holds up no other run, and the
   const b = await h.start([script('b')]);
   await h.engine.tick();
   let probes = 0;
-  const hold = holdCalls(h.executor.isSessionAlive.bind(h.executor), (id: string) => id === a && ++probes > 0);
-  h.executor.isSessionAlive = hold.through;
+  const hold = holdCalls(h.workload.observe, ({ stepDir }) => stepDir === h.store.stepDir(a, 0) && ++probes > 0);
+  h.workload.observe = hold.through;
   const held = h.engine.tick();
   await soon('the probe', hold.held);
   await h.finish(b, 0);
@@ -343,9 +343,10 @@ test('two branches that the broker refuses until a time that has passed each ask
 });
 
 /** A runner that was assigned while the run was paused: its branch waits for Resume, next to a script that runs. */
-async function pausedWithRunner(t: TestContext) {
+/** `beside`: the scripts that run while the agent step waits for its runner. */
+async function pausedWithRunner(t: TestContext, beside = ['one']) {
   const h = await setup(t);
-  const a = await h.start([split, script('one'), agent('two')], [edge('split', 'one'), edge('split', 'two')]);
+  const a = await h.start([split, ...beside.map(script), agent('two')], [...beside, 'two'].map((id) => edge('split', id)));
   const hold = h.holdLookups(a);
   const held = h.engine.tick();
   await soon('the lookup', hold.held);
@@ -353,7 +354,7 @@ async function pausedWithRunner(t: TestContext) {
   hold.release();
   await held;
   await h.engine.tick();
-  assert.deepEqual([h.launched(a), h.broker.reports], [[1], []], 'nothing starts and nothing is handed back while the run is paused');
+  assert.deepEqual([h.launched(a), h.broker.reports], [beside.map((_, i) => i + 1), []], 'nothing starts and nothing is handed back while the run is paused');
   const statuses = () => h.broker.reports.map((r) => [r.assignmentId, r.report.status]);
   return { ...h, a, statuses };
 }
@@ -396,18 +397,18 @@ test('Cancel right after Resume of a failed run does not hand the same runner ba
 });
 
 test('a failure saved just before a crash still hands back the runner that came while the run was paused', async (t) => {
-  const h = await pausedWithRunner(t);
-  const kill = h.executor.killSession.bind(h.executor);
+  const h = await pausedWithRunner(t, ['one', 'other']);
+  const { stop } = h.workload;
   const put = h.store.runs.put.bind(h.store.runs);
   let dead = false;
-  h.executor.killSession = async () => { dead = true; throw new Error('Rails died here'); };
+  h.workload.stop = async (ref) => { dead = true; return stop(ref); };
   h.store.runs.put = async (run) => { if (dead) throw new Error('Rails is dead'); await put(run); };
   await h.finish(h.a, 1, 3);
   await quiet(() => h.engine.tick());
   const decided = await h.run(h.a);
   assert.deepEqual([decided.status, decided.error, h.statuses()], ['running', 'step exited 3', []], 'the failure is saved, its end is not, and nothing is reported before that');
   dead = false;
-  h.executor.killSession = kill;
+  h.workload.stop = stop;
   h.store.runs.put = put;
   await quiet(() => createEngine(h.deps).tick());
   assert.deepEqual([(await h.run(h.a)).status, h.statuses()], ['failed', [['asg-1', 'cancelled']]]);

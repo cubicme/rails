@@ -11,7 +11,7 @@ import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import { createStore } from './store';
 import type { AppConfig } from './interfaces';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeExecutor, FakeWorkload, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
 
 async function capture<T>(fn: () => Promise<T>): Promise<{ logged: string[]; value: T }> {
   const logged: string[] = [];
@@ -49,14 +49,14 @@ async function harness(tools: Tool[] = []) {
   const projectDir = path.join(root, 'project');
   await mkdir(projectDir);
   const store = new MemoryStore(path.join(root, 'data'));
-  const executor = new FakeExecutor();
+  const workload = new FakeWorkload();
   const broker = new FakeBrokerClient();
   const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000, onRequest: 'notify' };
   const hookTitles: string[] = [];
   const notify = (_command: string, env: Record<string, string>) => void hookTitles.push(env.WF_REQUEST_TITLE);
   const harnesses = new FakeHarnessAdapters();
   let skew = 0;
-  const make = () => createEngine({ store, broker, harnesses, now: () => Date.now() + skew, scripts: new FakeScriptRunner(), executor, fsm: createFsm(), config, notify });
+  const make = () => createEngine({ store, broker, harnesses, now: () => Date.now() + skew, scripts: new FakeScriptRunner(), workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), config, notify });
   let engine = make();
   const context: Context = { id: 'ctx', name: 'tools test', cwd: projectDir, text: '', tools, createdAt: T0, updatedAt: T0 };
   await store.contexts.put(context);
@@ -101,7 +101,7 @@ async function harness(tools: Tool[] = []) {
   const running = (index: number) => (run: Run) => run.history[index]?.status === 'running';
 
   function env(runId: string, index: number): Record<string, string> {
-    const launch = executor.launched(runId, index);
+    const launch = workload.launched(runId, index);
     assert.ok(launch, `step ${index} of run ${runId} was launched`);
     return launch.env ?? {};
   }
@@ -109,7 +109,7 @@ async function harness(tools: Tool[] = []) {
   async function finish(runId: string, index: number, output: string, code = 0): Promise<void> {
     const dir = store.stepDir(runId, index);
     await writeFile(path.join(dir, 'log.txt'), output);
-    await executor.finish(dir, code);
+    workload.finishStep(dir, code);
   }
 
   function start(wf: Workflow, variables?: Record<string, string>) {
@@ -124,7 +124,7 @@ async function harness(tools: Tool[] = []) {
 
   return {
     store,
-    executor,
+    workload,
     broker,
     harnesses,
     hookTitles,
@@ -224,7 +224,7 @@ test('a quota retry after a tool returns keeps its result and avoids both logins
   const claude = h.harnesses.get('claude');
   async function hitLimit(index: number) {
     claude.failure = { kind: 'usage_limit', message: 'out of usage', resetAt: new Date(Date.now() + 3_600_000).toISOString() };
-    await h.executor.finish(h.store.stepDir(id, index), 1);
+    h.workload.finishStep(h.store.stepDir(id, index), 1);
     const retried = await h.until(id, h.running(index + 1), 'the step retries on another login');
     claude.failure = undefined;
     return retried.history[index + 1];
@@ -233,7 +233,7 @@ test('a quota retry after a tool returns keeps its result and avoids both logins
   await h.until(id, h.running(0), 'the caller runs');
   assert.equal((await hitLimit(0)).runner?.account, 'claude-personal');
   await writeFile(path.join(h.store.stepDir(id, 1), 'last.md'), 'CALL: {"tool":"echo","input":{"word":"hi"}}');
-  await h.executor.finish(h.store.stepDir(id, 1), 0);
+  h.workload.finishStep(h.store.stepDir(id, 1), 0);
   const call = h.callOf(await h.until(id, (r) => !!r.calls?.[0]?.childRunId, 'the child starts'));
   await h.until(call.childRunId!, h.running(0), 'the child runs');
   await h.finish(call.childRunId!, 0, 'echoed hi\nVARS: {"reply":"hi back"}');
@@ -338,9 +338,9 @@ test('R25-F5: a caller that failed before recovery points existed resumes with t
 test('R25-F3 P1: a caller never gets a question from a tool run that fails in the same tick, also when Rails dies before that run ended', async () => {
   const pairTool: Tool = { name: 'pair', workflowId: 'tool-pair', fixed: {} };
   const h = await harness([pairTool]);
-  await h.workflow('tool-pair', 3, {
-    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('A'), script('B')],
-    edges: ['A', 'B'].map((to) => ({ id: to, from: 's1', to, rule: { kind: 'always' } })),
+  await h.workflow('tool-pair', 4, {
+    steps: [{ ...script('s1'), kind: 'split', script: '' }, script('A'), script('B'), script('C')],
+    edges: ['A', 'B', 'C'].map((to) => ({ id: to, from: 's1', to, rule: { kind: 'always' } })),
     outputs: [{ name: 'url' }],
   });
   const caller = await h.start(await h.workflow('caller', 2));
@@ -348,7 +348,7 @@ test('R25-F3 P1: a caller never gets a question from a tool run that fails in th
   await h.finish(caller.id, 0, 'CALL: {"tool": "pair", "input": {}}');
   const working = await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts');
   const childId = h.callOf(working).childRunId!;
-  await h.until(childId, h.running(2), 'both branches of the child run');
+  await h.until(childId, h.running(3), 'all branches of the child run');
   await h.finish(childId, 1, HOLD);
   await h.finish(childId, 2, 'B failed', 1);
   const put = h.store.runs.put.bind(h.store.runs);
@@ -406,13 +406,13 @@ test('an automatic quota retry stays inside the child and its caller sees only t
   await h.until(child, h.running(0), 'the child runs');
   const claude = h.harnesses.get('claude');
   claude.failure = { kind: 'usage_limit', message: 'out of usage' };
-  await h.executor.finish(h.store.stepDir(child, 0), 1);
+  h.workload.finishStep(h.store.stepDir(child, 0), 1);
   const retried = await h.until(child, h.running(1), 'the child retries');
   claude.failure = undefined;
   assert.deepEqual(retried.history.map((r) => r.runner?.account), ['claude-work', 'claude-personal']);
   assert.equal(h.callOf(await h.getRun(id)).status, 'working');
   await writeFile(path.join(h.store.stepDir(child, 1), 'last.md'), 'ok\nVARS: {"reply":"ready"}');
-  await h.executor.finish(h.store.stepDir(child, 1), 0);
+  h.workload.finishStep(h.store.stepDir(child, 1), 0);
   const resumed = await h.until(id, h.running(1), 'the caller gets the result');
   assert.equal(h.callOf(resumed).status, 'done');
   assert.equal(h.env(id, 1).WF_CALL_OUT_REPLY, 'ready');
@@ -610,6 +610,37 @@ test('a parent cancelled while its child holds: the child gets the release answe
   assert.equal((await h.getRun(caller.id)).status, 'cancelled');
 });
 
+test('S5-6: a tool that is held while its caller is still being stopped gets the release answer at once, and only once', async () => {
+  for (const how of ['failed', 'cancelled'] as const) {
+    const h = await harness([holdTool]);
+    await echoAndHold(h);
+    const caller = await h.start(await h.workflow('caller', 3, {
+      steps: [{ ...script('s1'), kind: 'split', script: '' }, script('A'), script('B'), script('C')],
+      edges: ['A', 'B', 'C'].map((to) => ({ id: to, from: 's1', to, rule: { kind: 'always' } })),
+    }));
+    await h.until(caller.id, h.running(3), 'all branches of the caller run');
+    await h.finish(caller.id, 1, 'CALL: {"tool": "hold", "input": {}}');
+    const childId = h.callOf(await h.until(caller.id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
+    await h.until(childId, h.running(0), 'the child runs');
+    await h.finish(childId, 0, 'ASK: {"title": "Server action?", "options": ["stop", "restart"], "to": "caller"}');
+    await h.until(caller.id, h.running(4), 'the caller continues with the hold');
+    const { stop } = h.workload;
+    h.workload.stop = async () => ({ kind: 'unknown', reason: 'ps failed' });
+    if (how === 'failed') await h.finish(caller.id, 2, 'B failed', 1);
+    else await h.engine.cancel(caller.id);
+    const ending = await quiet(() => h.until(caller.id, (r) => r.ending !== undefined, 'the end of the caller is decided'));
+    assert.deepEqual([ending.status, h.callOf(ending).status], ['running', 'released']);
+    await quiet(() => h.until(childId, h.running(1), 'the child goes on, although its caller has not ended'));
+    assert.equal(h.env(childId, 1).WF_ANSWER_OPTION, 'stop');
+    h.workload.stop = stop;
+    h.advance(120_000);
+    await quiet(() => h.until(caller.id, (r) => r.status === how, 'the caller ends'));
+    await quiet(() => h.engine.tick());
+    const after = await h.getRun(childId);
+    assert.deepEqual([after.status, after.history.length, after.requests.length], ['running', 2, 1], 'it is not released or cancelled again');
+  }
+});
+
 test('a caller cancelled before its tick sees the hold: the child that holds still gets the release answer and ends done', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
@@ -728,7 +759,7 @@ test("a paused caller whose child holds and is then cancelled: after Resume the 
   await echoAndHold(h);
   const resumed = await heldThenCancelledWhilePaused(h, await h.workflow('caller'), async (dir) => {
     await writeFile(path.join(dir, 'log.txt'), 'CALL: {"tool": "hold", "input": {}}');
-    await h.executor.finish(dir, 0);
+    h.workload.finishStep(dir, 0);
   });
   const env = h.env(resumed.id, 1);
   assert.equal(env.WF_CALL_STATE, 'failed');
@@ -742,7 +773,7 @@ test("a paused agent caller whose child holds and is then cancelled: after Resum
   await echoAndHold(h);
   const resumed = await heldThenCancelledWhilePaused(h, await h.workflow('caller', 1, { steps: [agent('s1')] }), async (dir) => {
     await writeFile(path.join(dir, 'last.md'), 'CALL: {"tool": "hold"}');
-    await h.executor.finish(dir, 0);
+    h.workload.finishStep(dir, 0);
   });
   const prompt = await readFile(path.join(h.store.stepDir(resumed.id, 1), 'prompt.md'), 'utf8');
   const from = prompt.indexOf('# Call result');
@@ -774,14 +805,14 @@ async function questionWaitsForRetry(
   await h.until(id, h.running(2), 'A and B run');
   assert.deepEqual((await h.getRun(id)).history.map((r) => r.stepId), ['s1', 'A', 'B']);
   await writeFile(path.join(h.store.stepDir(id, 1), 'last.md'), 'CALL: {"tool": "hold"}');
-  await h.executor.finish(h.store.stepDir(id, 1), 0);
+  h.workload.finishStep(h.store.stepDir(id, 1), 0);
   const childId = h.callOf(await h.until(id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
   await holds(childId);
   const call = h.callOf(await h.until(id, h.running(3), 'A continues with the question'));
   await child.whileAsked?.(id, childId);
   const claude = h.harnesses.get('claude');
   claude.failure = { kind: 'capacity', message: 'at capacity' };
-  await h.executor.finish(h.store.stepDir(id, 3), 1);
+  h.workload.finishStep(h.store.stepDir(id, 3), 1);
   const waiting = await h.until(id, (r) => r.pending.some((p) => p.retry !== undefined), 'A waits for its retry');
   claude.failure = undefined;
   assert.equal(waiting.pending.find((p) => p.retry)?.call?.result.state, 'ready');
@@ -861,7 +892,7 @@ test("a paused agent caller whose child holds and then fails in another branch: 
   const { id } = await h.start(await h.workflow('caller', 1, { steps: [agent('s1')] }));
   await h.until(id, h.running(0), 'the caller runs');
   await writeFile(path.join(h.store.stepDir(id, 0), 'last.md'), 'CALL: {"tool": "hold"}');
-  await h.executor.finish(h.store.stepDir(id, 0), 0);
+  h.workload.finishStep(h.store.stepDir(id, 0), 0);
   const childId = h.callOf(await h.until(id, (r) => r.calls?.[0]?.childRunId !== undefined, 'the child starts')).childRunId!;
   await h.engine.pause(id);
   await xHolds(h, childId);
@@ -1138,7 +1169,7 @@ test('a caller that ends while its call works cancels the child', async () => {
   assert.equal(h.callOf(cancelled).status, 'released');
   const child = await h.until(childId, (r) => r.status === 'cancelled', 'the child is cancelled');
   assert.equal(child.history[0].status, 'failed');
-  assert.ok(h.executor.killed.includes(childId), "the child's session is killed");
+  assert.deepEqual([h.workload.stops.length, h.workload.live(childId)], [1, []], 'its step is stopped');
 });
 
 test('an unknown tool, an input the workflow does not take and a fixed input are refused; the caller continues with failed', async () => {
@@ -1257,7 +1288,7 @@ test('agent prompts: every level lists its tools, only a child run has "Your cal
     seen.push(heads(await prompt(current)).filter((l) => ['# Tools', '# Your caller'].includes(l) || l.startsWith('## L')));
     if (next === '') break;
     await writeFile(path.join(h.store.stepDir(current, 0), 'last.md'), `CALL: {"tool": "${next}"}`);
-    await h.executor.finish(h.store.stepDir(current, 0), 0);
+    h.workload.finishStep(h.store.stepDir(current, 0), 0);
     const run = await h.until(current, (r) => r.calls?.[0]?.childRunId !== undefined, `${next} starts`);
     current = h.callOf(run).childRunId!;
   }
@@ -1472,7 +1503,7 @@ test('an upgrade: an open request to "caller" that a run a person started stored
   roots.push(root);
   const store = createStore(root);
   const config: AppConfig = { port: 0, tickMs: 1000, broker: { url: 'http://127.0.0.1:3002/broker' }, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 };
-  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), executor: new FakeExecutor(), fsm: createFsm(), config });
+  const engine = createEngine({ store, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(), workload: new FakeWorkload(), terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), config });
   const step = script('s1');
   const workflow = { id: 'solo', name: 'solo', version: 1, initialStepId: 's1', variables: [], steps: [step], edges: [], createdAt: T0, updatedAt: T0 };
   const context = { id: 'ctx', name: 'old', cwd: root, text: '', createdAt: T0, updatedAt: T0 };

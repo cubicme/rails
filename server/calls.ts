@@ -4,6 +4,7 @@ import { open } from 'node:fs/promises';
 import path from 'node:path';
 import type { AnswerInput } from '../shared/api';
 import { activeCaller, callableTools, findTool, holdQuestion, nestingProblem, toolKey } from '../shared/calls';
+import { endingOf } from '../shared/recovery';
 import type { AnswerLine, Call, CallerRef, CallLine, CallResult, PendingStep, Run, ShownTool, StepRecord, Tool, Vars } from '../shared/types';
 import { EngineError } from './errors';
 import type { Store } from './interfaces';
@@ -242,6 +243,7 @@ function releaseInput(release: string, options: string[]): AnswerInput {
   return option !== undefined ? { option, text: '' } : { text: release };
 }
 
+/** A released call says what the caller came to, also while the caller's own steps are still being stopped. */
 export function callerAction(child: Run, parent: Run | undefined): CallerAction | undefined {
   const ref = activeCaller(child);
   if (!ref) return undefined;
@@ -249,7 +251,9 @@ export function callerAction(child: Run, parent: Run | undefined): CallerAction 
   if (!call) return { kind: 'cancel', reason: 'released: the calling run or its call is gone' };
   const holds = child.requests.filter((r) => r.status === 'open' && r.to === 'caller');
   if (call.status === 'released') {
-    const reason = `released: the calling run is ${parent?.status ?? 'gone'}`;
+    const ending = endingOf(parent!);
+    const end = ending ? (ending.kind === 'failure' ? 'failed' : 'cancelled') : parent!.status;
+    const reason = `released: the calling run is ${end}`;
     if (!holds.length) return child.requests.some((r) => r.to === 'caller') ? undefined : { kind: 'cancel', reason };
     const release = child.workflow.release?.trim();
     if (!release) return { kind: 'cancel', reason: `${reason}, and the tool has no release answer` };

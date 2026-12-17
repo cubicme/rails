@@ -1,3 +1,5 @@
+// Steps that were started before attempts had a supervisor, on real tmux servers: Rails still follows, stops and resumes them.
+
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -6,14 +8,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Step } from '../shared/types';
+import type { Run, Step } from '../shared/types';
 import { createEngine, EngineError } from './engine';
 import { createExecutor } from './executor';
 import { singleQuote as shellSingleQuote } from './harness/shell';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createStore } from './store';
-import { FakeBrokerClient } from './testing/fakes';
+import { FakeBrokerClient, FakeWorkload } from './testing/fakes';
 
 const smoke = { skip: spawnSync('tmux', ['-V']).status === 0 ? false : 'tmux not on PATH', timeout: 20_000 };
 const conflict = (err: unknown) => err instanceof EngineError && err.status === 409;
@@ -23,7 +25,10 @@ async function until(file: string) {
   assert.ok(existsSync(file), `waiting for ${file}`);
 }
 
-/** Exercise the real executor, including timeout handling. Route every tmux command to a private test socket. */
+/**
+ * A run whose steps an older Rails started with the real executor, including timeout handling. Every tmux command goes to a private
+ * test socket. What is started later has a supervisor: `started` says what that is.
+ */
 async function writerRun(t: TestContext, split = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'execution-'));
   const file = (name: string) => path.join(root, name);
@@ -52,10 +57,12 @@ exec tmux -f /dev/null -S "$root/$socket" "$@"
 `, { mode: 0o755 });
 
   const store = createStore(file('data'));
+  const workload = new FakeWorkload();
+  const executorOf = (port: number) => createExecutor({ socketName: `rails-${port}`, tmuxBin: bin, timeoutMs: 1000 });
   function boot(port: number) {
     return createEngine({
-      store, broker: new FakeBrokerClient(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(),
-      executor: createExecutor({ socketName: `rails-${port}`, tmuxBin: bin, timeoutMs: 1000 }), fsm: createFsm(),
+      store, workload, terminalSocket: `rails-${port}`, broker: new FakeBrokerClient(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(),
+      executor: executorOf(port), fsm: createFsm(),
       config: { port, tickMs: 1000, maxParallel: 4, maxStepsPerRun: 10, quotaAskAfterMs: 600_000, broker: { url: 'unused' } },
     });
   }
@@ -72,12 +79,34 @@ exec tmux -f /dev/null -S "$root/$socket" "$@"
     id: 'wf', name: 'test', version: 1, initialStepId: steps[0].id, steps, edges, variables: [], createdAt: at, updatedAt: at,
   });
   const { id } = await engine.start({ workflowId: 'wf', contextId: 'ctx', request: '' });
+  // Rails decides on the attempts and then dies: none of them is launched. What an older Rails did in its place follows.
+  const { launch } = workload;
+  let decided: Run | undefined;
+  workload.launch = async () => {
+    decided ??= structuredClone((await store.runs.get(id))!);
+    return { kind: 'unknown', why: 'Rails died' };
+  };
   await engine.tick();
+  workload.launch = launch;
+  assert.ok(decided);
+  for (const rec of decided.history) {
+    delete rec.attempt;
+    if (rec.kind !== 'script') continue;
+    const stepDir = store.stepDir(id, rec.index);
+    await executorOf(41100).ensureSession(id, root);
+    await executorOf(41100).runStep({
+      runId: id, stepIndex: rec.index, stepName: rec.stepName, cwd: root, stepDir,
+      command: await createScriptRunner().command({ promptFile: path.join(stepDir, 'prompt.md'), logFile: path.join(stepDir, 'log.txt'), lastMessageFile: path.join(stepDir, 'last.md'), cwd: root }, steps.find((s) => s.id === rec.stepId)!.script),
+    });
+  }
+  await store.runs.put(decided);
   await until(file('starts'));
   if (split) await until(path.join(store.stepDir(id, 1), 'exit'));
   const get = async () => (await store.runs.get(id))!;
   return {
     id, engine, store, get, boot,
+    started: () => workload.steps.map((s) => s.stepIndex),
+    starts: () => readFile(file('starts'), 'utf8'),
     trace: () => readFile(file('trace'), 'utf8'),
     fault: (after: number) => writeFile(file('fault'), String(after)),
     restore: () => rm(file('fault')),
@@ -102,7 +131,8 @@ test('a port change keeps monitoring, cleanup and retry on the original server',
   assert.equal(failed.status, 'failed');
   await restarted.resume(h.id, { expectedUpdatedAt: failed.updatedAt });
   await restarted.tick();
-  assert.equal((await h.trace()).match(/new-window/g)?.length, 2);
+  assert.deepEqual([h.started(), (await h.get()).sessionNamespace], [[1], 'rails-41100'], 'the new attempt has a supervisor, on the same server');
+  assert.equal((await h.trace()).match(/new-window/g)?.length, 1);
   assert.doesNotMatch(await h.trace(), /rails-41101/);
 });
 
@@ -142,18 +172,19 @@ test('an older live run pins its server when Rails finds its session', smoke, as
   assert.doesNotMatch(await h.trace(), /rails-41101/);
 });
 
-test('a probe timeout during sibling cleanup leaves no safe retry', smoke, async (t) => {
+test('a probe timeout during sibling cleanup keeps the run going until the sibling is confirmed stopped', smoke, async (t) => {
   const h = await writerRun(t, true);
   await h.fault(1); // Confirm the writer once, then time out while trying to stop it.
   await h.engine.tick();
-  const failed = await h.get();
-  assert.equal(failed.status, 'failed');
-  assert.equal(failed.resumePoint, null);
-  assert.match(failed.error!, /could not kill/);
-  await assert.rejects(h.engine.resume(h.id, { expectedUpdatedAt: failed.updatedAt }), conflict);
+  const ending = await h.get();
+  assert.deepEqual([ending.status, ending.ending?.kind, ending.ending?.reason, ending.history[2].status], ['running', 'failure', 'step exited 1', 'running']);
+  await assert.rejects(h.engine.resume(h.id, { expectedUpdatedAt: ending.updatedAt }), conflict);
   await h.restore();
   await h.engine.tick();
-  assert.equal((await h.trace()).match(/new-window/g)?.length, 2);
+  const failed = await h.get();
+  assert.deepEqual([failed.status, failed.error, failed.history[2].error, failed.resumePoint?.pending.map((p) => p.stepId)],
+    ['failed', 'step exited 1', 'run failed: step exited 1', ['fail', 'writer']]);
+  assert.equal((await h.starts()).trim().split('\n').length, 1, 'the writer ran once');
 });
 
 test('a probe timeout during monitoring or Resume leaves the run unchanged', smoke, async (t) => {

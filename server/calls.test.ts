@@ -256,6 +256,10 @@ describe('callerAction', () => {
     assert.equal(callerAction(child(), run({ calls: [] }))?.kind, 'cancel');
     const released = run({ status: 'cancelled', calls: [holdingCall({ status: 'released' })] });
     assert.deepEqual(callerAction(child({ requests: [] }), released), { kind: 'cancel', reason: 'released: the calling run is cancelled' });
+    for (const [kind, end] of [['failure', 'failed'], ['cancel', 'cancelled']] as const) {
+      const ending = { ...released, status: 'running' as const, ending: { kind, at: new Date(0).toISOString() } };
+      assert.deepEqual(callerAction(child({ requests: [] }), ending), { kind: 'cancel', reason: `released: the calling run is ${end}` }, 'its steps are still being stopped');
+    }
     assert.equal(callerAction(child({ requests: [request({ to: 'user' })] }), released)?.kind, 'cancel', "a person's request is no hold");
   });
 

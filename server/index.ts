@@ -13,6 +13,8 @@ import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createReviewInbox } from './plannotator';
 import { createStore } from './store';
+import { createTerminalHost } from './terminal/host';
+import { createSupervisedWorkload } from './workload/supervised';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const config = loadConfig(path.join(repoRoot, 'config.json'));
@@ -28,10 +30,14 @@ const port = Number(process.env.PORT) || config.port;
 // Runs live on a tmux server of rails' own, never the user's: a step that stops "the" tmux server
 // can then end rails' runs at worst. The default name follows the port, so a second instance gets
 // a server of its own. Runs retain this name if the API restarts on another port.
-const executor = createExecutor({ socketName: config.tmuxSocket ?? `rails-${port}` });
+const terminalSocket = config.tmuxSocket ?? `rails-${port}`;
+const terminals = createTerminalHost({ file: path.join(dataDir, 'terminal-servers.json') });
+const workload = createSupervisedWorkload({ host: terminals });
+// Only for steps that were started before attempts had a supervisor.
+const executor = createExecutor({ socketName: terminalSocket });
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
-const runs = createEngine({ reviews, store, broker, harnesses, scripts, executor, fsm, config });
+const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, executor, fsm, config });
 
 const app = express();
 app.use(cors());

@@ -1,5 +1,5 @@
 // User journeys over HTTP with every real module wired as in index.ts, except tmux and usage:
-// a recording executor stands in for tmux, and the real broker runs in-process on the shipped
+// a workload in memory stands in for tmux, and the real broker runs in-process on the shipped
 // broker.json with usage the test sets (every account has room unless a journey exhausts it).
 // Rails talks to it through the real HTTP client. The test plays each agent by leaving the files
 // its CLI would leave: the stream-json log `claude -p` tees (batch), the last-message and session
@@ -21,7 +21,7 @@ import type { BrokerConfig } from '../broker/config.types';
 import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
-import { CLAUDE_LIMIT_TEXT, claudeLog } from './testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog, FakeExecutor, FakeWorkload, type FakeStep } from './testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, StepRecord, Workflow } from '../shared/types';
@@ -30,7 +30,7 @@ import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
-import type { AppConfig, BrokerClient, Executor, RunStepOptions, Store } from './interfaces';
+import type { AppConfig, BrokerClient, Store } from './interfaces';
 import { createStore } from './store';
 
 const BROKER_JSON = fileURLToPath(new URL('../broker.json', import.meta.url));
@@ -38,38 +38,6 @@ const shippedConfig = JSON.parse(readFileSync(fileURLToPath(new URL('../config.j
 
 /** The shipped config.json, so a journey runs with what production reads. The broker url is the in-process broker's. */
 const journeyConfig: AppConfig = { ...shippedConfig, maxStepsPerRun: 30 };
-
-/** Records launches instead of opening tmux windows; a step finishes when the test writes its exit file. */
-class RecordingExecutor implements Executor {
-  readonly sessions = new Set<string>();
-  readonly launched: RunStepOptions[] = [];
-
-  async ensureSession(runId: string): Promise<void> {
-    this.sessions.add(runId);
-  }
-  async runStep(opts: RunStepOptions): Promise<void> {
-    if (!this.sessions.has(opts.runId)) throw new Error(`no session for run ${opts.runId}`);
-    this.launched.push(structuredClone(opts));
-  }
-  async stepExit(stepDir: string): Promise<number | undefined> {
-    let raw: string;
-    try {
-      raw = await readFile(path.join(stepDir, 'exit'), 'utf8');
-    } catch {
-      return undefined;
-    }
-    return /^\s*-?\d+\s*$/.test(raw) ? Number.parseInt(raw, 10) : undefined;
-  }
-  async isSessionAlive(runId: string): Promise<boolean> {
-    return this.sessions.has(runId);
-  }
-  async killSession(runId: string): Promise<void> {
-    this.sessions.delete(runId);
-  }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
-  }
-}
 
 /** Listens on a free loopback port and closes when the test ends. Returns the base URL. */
 async function serve(t: TestContext, app: express.Express): Promise<string> {
@@ -111,7 +79,7 @@ async function app(
   const config: AppConfig = { ...journeyConfig, broker: { url: broker.url } };
   const client = createBrokerClient(config.broker.url);
   const store = createStore(dataDir);
-  const executor = new RecordingExecutor();
+  const workload = new FakeWorkload(opts.now);
 
   const crash: { after?: (request: RunnerRequest) => boolean; dead: boolean } = { dead: false };
   function engineOver(dir: string) {
@@ -144,7 +112,9 @@ async function app(
       broker: lossy,
       harnesses: createHarnessAdapters(),
       scripts: createScriptRunner(),
-      executor,
+      workload,
+      terminalSocket: 'rails-test',
+      executor: new FakeExecutor(),
       fsm: createFsm(),
       config,
       now: opts.now ?? Date.now,
@@ -200,13 +170,13 @@ async function app(
   }
 
   const dispatched = (index: number) => (run: Run) =>
-    run.history.length > index && executor.launched.some((l) => l.runId === run.id && l.stepIndex === index);
+    run.history.length > index && workload.launched(run.id, index) !== undefined;
   const ended = (run: Run) => run.status !== 'running' && run.status !== 'paused' && run.status !== 'waiting';
   const waiting = (run: Run) => run.status === 'waiting';
 
-  /** What the engine handed the executor for step `index` of a run. */
-  function launch(runId: string, index: number): RunStepOptions {
-    const found = executor.launched.filter((l) => l.runId === runId && l.stepIndex === index).at(-1);
+  /** What the engine had started for step `index` of a run. */
+  function launch(runId: string, index: number): FakeStep {
+    const found = workload.launched(runId, index);
     assert.ok(found, `step ${index} of run ${runId} was launched`);
     return found;
   }
@@ -255,7 +225,7 @@ async function app(
       const events = [...thread, { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     }
-    await writeFile(path.join(stepDir, 'exit'), `${opts.exitCode ?? 0}\n`);
+    workload.finishStep(stepDir, opts.exitCode ?? 0);
   }
 
   async function createProject(extra: Record<string, unknown> = {}): Promise<Context> {
@@ -300,7 +270,7 @@ async function app(
     startRun,
     projectDir,
     dataDir,
-    executor,
+    workload,
   };
 }
 
@@ -334,7 +304,7 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
     { type: 'error', message },
     { type: 'turn.failed', error: { message } },
   ].map((event) => JSON.stringify(event)).join('\n'));
-  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(first.stepDir, 1);
   const scheduled = await h.settle(run.id, (r) => !!r.pending[0]?.retry, 'the retry is scheduled');
   assert.equal(scheduled.status, 'running');
   assert.equal(scheduled.history[0].error, message);
@@ -738,11 +708,11 @@ test('journey: Rails dies after the broker kept the answer to a lookup it saved;
   assert.deepEqual(records.map((x) => x.key).slice(0, 2), [`${run.id}/1`, reserved.key], 'one row per key: the saved lookup was answered from the store');
   assert.equal(records.length, 3);
   assert.match(records[2].key, new RegExp(`^${run.id}/2/[0-9a-f-]{36}$`), 'A asks again under a new key');
-  assert.deepEqual([h.launch(run.id, 1).stepName, h.launch(run.id, 2).stepName], ['b', 'a']);
+  assert.deepEqual([h.launch(run.id, 1).label, h.launch(run.id, 2).label], ['1-b', '2-a']);
 });
 
 /** Whether step `index` of the run was launched, without failing when it was not. */
-function wasLaunched(launch: (runId: string, index: number) => RunStepOptions, runId: string, index: number): boolean {
+function wasLaunched(launch: (runId: string, index: number) => FakeStep, runId: string, index: number): boolean {
   try {
     launch(runId, index);
     return true;
@@ -1330,7 +1300,7 @@ test('journey: cancelling a waiting run cancels its request, and declining one f
 });
 
 test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel -> join -> Solve -> Test', async (t) => {
-  const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const { workload, call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
   const context = await createProject();
   const gateway = (id: string, name: string, kind: 'split' | 'join') => step(id, { name, kind, model: '', dispatch: '' });
   const saved = await saveWorkflow({
@@ -1360,7 +1330,7 @@ test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel ->
   const scriptFinishes = async (runId: string, index: number, log: string) => {
     const { stepDir } = launch(runId, index);
     await writeFile(path.join(stepDir, 'log.txt'), log);
-    await writeFile(path.join(stepDir, 'exit'), '0\n');
+    workload.finishStep(stepDir, 0);
   };
   const prompt = async (runId: string, index: number) => (await call<PromptText>('GET', `/runs/${runId}/steps/${index}/prompt`)).body.text;
 
@@ -1412,7 +1382,7 @@ test('journey (unit 3): Claude runs out on a long Settle design, which asks over
   h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: reset }));
   const first = h.launch(run.id, 0);
   await writeFile(/ \| tee "([^"]+)"/.exec(first.command)![1], claudeLog('settle-design-0001', { limit: { resetsAt: 1797280200 } }));
-  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(first.stepDir, 1);
   let r = await h.settle(run.id, h.waiting, 'the run waits for the owner');
   assert.deepEqual([r.history[0].failure, r.history[0].runner?.model, r.history[0].runner?.account, r.history[0].report], [
     { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: reset }, 'fable', 'claude-work', { vars: {} },
@@ -1446,7 +1416,7 @@ test('journey (unit 3): Claude runs out on a long Settle design, which asks over
   h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: new Date(time + 3_600_000).toISOString() }));
   const launched = h.launch(review.id, 0);
   await writeFile(/ \| tee "([^"]+)"/.exec(launched.command)![1], claudeLog('review-0002', { limit: { resetsAt: Math.floor(time / 1000) + 3_600 } }));
-  await writeFile(path.join(launched.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(launched.stepDir, 1);
   r = await h.settle(review.id, h.dispatched(1), 'the fresh attempt starts');
   assert.deepEqual([r.requests.length, r.history[1].retry, r.history[1].runner?.model, r.history[1].runner?.account], [
     0, { kind: 'fresh', of: 0, resumed: false }, 'opus', 'claude-personal',
@@ -1536,7 +1506,7 @@ test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; 
   assert.deepEqual(r.history[7].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: '2026-12-14T20:30:00.000Z' });
   assert.deepEqual(r.pending, [{ stepId: 'review', from: 6, retry: { kind: 'fresh', stepIndex: 7 } }]);
   assert.deepEqual(r.requests.map((q) => [q.id, q.status]), [[`${review.run.id}-q0`, 'answered']], "Review's earlier answer stays");
-  assert.equal(h.executor.launched.length, 0, 'nothing launches before a tick');
+  assert.equal(h.workload.steps.length, 0, 'nothing launches before a tick');
   r = await h.settle(review.run.id, h.dispatched(8), 'the fresh attempt starts');
   assert.deepEqual([r.history[8].retry, r.history[8].runner?.model, r.history[8].runner?.account], [{ kind: 'fresh', of: 7, resumed: false }, 'opus', 'claude-personal']);
   assert.doesNotMatch(h.launch(review.run.id, 8).command, /--resume/);
@@ -1587,13 +1557,13 @@ test('journey (unit 4): Resume over HTTP checks its body and version, restores o
   h.restart();
   assert.deepEqual(await h.getRun(run.id), failed);
 
-  const launched = h.executor.launched.length;
+  const launched = h.workload.steps.length;
   const clicks = await Promise.all([1, 2].map(() => h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: failed.updatedAt })));
   assert.deepEqual(clicks.map((c) => c.status).sort(), [200, 409]);
   r = await h.getRun(run.id);
   assert.deepEqual([r.status, r.requests.map((q) => q.status), r.pending.map((p) => p.retry)], ['running', ['cancelled', 'open'], [{ kind: 'fresh', stepIndex: 2 }]]);
   assert.equal(r.history[1].asked, r.requests[1].id);
-  assert.equal(h.executor.launched.length, launched);
+  assert.equal(h.workload.steps.length, launched);
   const restored = r;
   assert.equal((await h.call('POST', `/requests/${failed.requests[0].id}/answer`, { text: 'old' })).status, 409);
 

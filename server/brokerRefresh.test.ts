@@ -3,14 +3,14 @@ import { test, type TestContext } from 'node:test';
 import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, MemoryStore } from './testing/fakes';
+import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 // Use the HTTP client's real cache with a broker that can change between Start and dispatch.
 async function start(t: TestContext) {
   const store = new MemoryStore();
   t.after(() => store.dispose());
   const remote = new FakeBrokerClient();
-  const executor = new FakeExecutor();
+  const workload = new FakeWorkload();
   const url = 'http://127.0.0.1:3002/broker';
   const time = new Date('2026-12-14T15:00:00Z');
   const reads = { count: 0, unavailable: false };
@@ -31,7 +31,7 @@ async function start(t: TestContext) {
     },
   });
   const engine = createEngine({
-    store, broker, executor, fsm: createFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
+    store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), fsm: createFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
     config: { port: 0, broker: { url }, tickMs: 1000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 },
   });
   const dates = { createdAt: time.toISOString(), updatedAt: time.toISOString() };
@@ -50,7 +50,7 @@ async function start(t: TestContext) {
     assert.ok(run);
     return run;
   }
-  return { id, engine, remote, executor, reads, reports, time, tick };
+  return { id, engine, remote, workload, reads, reports, time, tick };
 }
 
 for (const age of [10_000, 61_000]) {
@@ -62,7 +62,7 @@ for (const age of [10_000, 61_000]) {
     assert.equal(run.history[0].runner?.account, 'replacement');
     assert.equal(h.reads.count, 2);
     assert.equal(h.remote.requests.length, 1);
-    assert.equal(h.executor.steps.length, 1);
+    assert.equal(h.workload.steps.length, 1);
     assert.deepEqual(h.reports, []);
   });
 }
@@ -76,14 +76,14 @@ test('a failed catalog refresh hands the runner back, keeps the reservation for 
   const saved = failed.resumePoint?.pending[0].selection;
   assert.ok(saved?.kind === 'asking');
   assert.deepEqual(saved.request, h.remote.requests[0]);
-  assert.equal(h.executor.steps.length, 0);
+  assert.equal(h.workload.steps.length, 0);
   assert.deepEqual(h.reports, ['/runners/asg-1/report'], 'the run may never be resumed');
   h.reads.unavailable = false;
   await h.engine.resume(h.id, { expectedUpdatedAt: failed.updatedAt });
   const resumed = await h.tick();
   assert.equal(resumed.history[0].runner?.account, 'replacement');
   assert.deepEqual(h.remote.requests, [saved.request, saved.request]);
-  assert.equal(h.executor.steps.length, 1);
+  assert.equal(h.workload.steps.length, 1);
   assert.equal(h.reports.length, 1);
 });
 
@@ -97,5 +97,5 @@ test('a fresh catalog that still excludes the assigned login closes it once with
   assert.equal(h.reads.count, 2);
   assert.equal(h.remote.requests.length, 1);
   assert.equal(h.reports.length, 1);
-  assert.equal(h.executor.steps.length, 0);
+  assert.equal(h.workload.steps.length, 0);
 });

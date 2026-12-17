@@ -10,14 +10,14 @@
 // assigned) is reported back to it, best effort.
 
 import { randomUUID } from 'node:crypto';
-import { exitTime } from './executor';
-import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { Attempt, LaunchAnswer, Lifecycle, Observation } from '../shared/attempt';
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { attemptCwd, dispatchContext, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
+import { attemptCwd, dispatchContext, endingOf, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -58,18 +58,22 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
+import { authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
+import { adoptEnding, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
+import { createLegacySteps, isLegacy, leavesSession, LOST_SESSION_EXIT_CODE, type LegacyLook } from './legacySteps';
 import { createLocks } from './locks';
 import { createReports } from './reports';
-import { pendingTermination, TERMINAL, terminationRecords } from './termination';
-import { callResultName, messageArtifactName } from './names';
+import { terminationRecords } from './termination';
+import { callResultName, messageArtifactName, stepLabel } from './names';
 import type {
   AgentInvocation,
   AppConfig,
+  AttemptRef,
   BrokerClient,
   Executor,
   Fsm,
@@ -80,9 +84,12 @@ import type {
   ScriptRunner,
   StartRunOptions,
   Store,
+  TerminalPlan,
   Transition,
+  WorkloadPort,
 } from './interfaces';
 import { answerRequest, CALLER, cancelOpenRequests, declineRequest, openRequestOf, quotaAsk, raiseRequest } from './requests';
+import { sessionName } from './terminal/host';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, restartEntry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -90,6 +97,10 @@ export interface EngineDeps {
   broker: BrokerClient;
   harnesses: HarnessAdapters;
   scripts: ScriptRunner;
+  workload: WorkloadPort;
+  /** The name of the terminal server's socket for new runs. A run keeps the one it was started with. */
+  terminalSocket: string;
+  /** Only for steps that were started before attempts had a supervisor. */
   executor: Executor;
   fsm: Fsm;
   config: AppConfig;
@@ -104,8 +115,9 @@ export { EngineError };
 
 export const DEFAULT_LOG_TAIL_BYTES = 20_000;
 export const DEFAULT_ARTIFACT_TAIL_BYTES = 1_000_000;
-/** Exit code recorded when a step's session vanished without writing an exit file. */
-export const LOST_SESSION_EXIT_CODE = 137;
+/** How long Cancel, and an answer that ends a run, wait for its steps to stop before they return the run as it is. */
+export const STOP_WAIT_MS = 2_500;
+const STOP_POLL_MS = 100;
 
 /** What a script step, or a workflow of script steps, is validated against: it names no model, so it never asks the broker. */
 export const NO_CATALOG: Catalog = { models: [], harnesses: [], accounts: [] };
@@ -165,11 +177,6 @@ function earlierSessionTotal(run: Run, rec: StepRecord): TokenUsage | undefined 
   return undefined;
 }
 
-/** The records still running, in history order. */
-function running(run: Run): StepRecord[] {
-  return run.history.filter((rec) => rec.status === 'running');
-}
-
 function withModelOf(step: Step, from: Pick<Step, 'model' | 'effort'>): Step {
   const { effort: _effort, ...rest } = step;
   return { ...rest, model: from.model, ...(from.effort !== undefined ? { effort: from.effort } : {}) };
@@ -187,6 +194,40 @@ interface Decided {
 }
 
 const NOTHING: Decided = { changed: false, due: [] };
+
+/**
+ * One tick, or one wait of a control, for one run. It makes several decisions, each on what the one before asked for. `asked`: what
+ * was asked for an attempt, each thing once. `looked`: the running steps were looked at, so only what follows from that is still due.
+ */
+interface Pass { asked: Set<string>; looked: boolean }
+const newPass = (): Pass => ({ asked: new Set(), looked: false });
+
+/** How a record's work ended. `at` is missing when only the time of the look is known. */
+type Over =
+  | { kind: 'exited'; code: number; at?: string; stopped: boolean | 'unresolved' }
+  | { kind: 'lost'; why: string; /** Only for steps from before attempts. */ code?: number }
+  | { kind: 'never-started'; why: string };
+
+interface Finished { rec: StepRecord; over: Over }
+
+const LOST_TEXT: Record<'reboot' | 'released' | 'no-process' | 'operator', string> = {
+  reboot: 'the Mac was restarted while it ran',
+  released: 'its main command is gone',
+  'no-process': 'no process of it can be found',
+  operator: 'you confirmed that it ended',
+};
+
+function overOf({ lifecycle }: Attempt): Over | undefined {
+  if (lifecycle.kind !== 'ended') return undefined;
+  const { end, at } = lifecycle;
+  if (end.kind === 'exited') return { kind: 'exited', code: end.code, at, stopped: end.stopped };
+  if (end.kind === 'never-started') return end;
+  const unseen = end.evidence === 'reboot' ? '' : '. Something that it started can still run where Rails cannot see it: make sure that this has ended';
+  return { kind: 'lost', why: `lost: this step ended without a result, because ${LOST_TEXT[end.evidence]}${unseen}${unseen ? ', and' : '. Make sure'} that its work may be repeated, before you resume` };
+}
+
+/** Thrown when an ending could not be saved. What to do about that was done already. */
+class EndingNotSaved extends Error {}
 
 /** The catalog as it was read for a decision, or why it could not be. */
 type CatalogRead = { catalog: Catalog } | { error: unknown };
@@ -270,7 +311,7 @@ async function readTail(file: string, bytes: number): Promise<string> {
 }
 
 export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Promise<void> } {
-  const { store, broker, harnesses, scripts, executor: defaultExecutor, fsm, config } = deps;
+  const { store, broker, harnesses, scripts, workload, terminalSocket, fsm, config } = deps;
   const notify = deps.notify ?? runDetached;
   const now = deps.now ?? Date.now;
   const nowIso = (): string => new Date(now()).toISOString();
@@ -282,30 +323,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   const records = terminationRecords(store);
   const reports = createReports(broker);
 
-  function executorFor({ sessionNamespace }: Pick<Run, 'sessionNamespace'>): Executor {
-    const { namespace } = defaultExecutor;
-    if (sessionNamespace === undefined || sessionNamespace === namespace?.name) return defaultExecutor;
-    if (!namespace) throw new Error('cannot reach the original execution server');
-    return namespace.bind(sessionNamespace);
-  }
-
-  /** Without a saved server, an empty session list on this instance proves nothing about earlier work.
-   * Adopt the current server only if it owns the session or the steps can no longer be running. */
-  async function adoptLegacySession(run: Run): Promise<boolean> {
-    const { namespace } = defaultExecutor;
-    if (!namespace || run.sessionNamespace !== undefined) return false;
-    for (const rec of run.history) {
-      if (rec.kind !== 'agent' && rec.kind !== 'script') continue;
-      if (rec.status !== 'running' && rec.exitCode !== undefined && rec.exitCode !== LOST_SESSION_EXIT_CODE) continue;
-      if (await defaultExecutor.stepExit(store.stepDir(run.id, rec.index)) !== undefined) continue;
-      if (!(await defaultExecutor.isSessionAlive(run.id))) {
-        throw new Error(`step ${rec.index} has no exit file and its original execution server is unknown`);
-      }
-      break;
-    }
-    run.sessionNamespace = namespace.name;
-    return true;
-  }
+  const legacy = createLegacySteps(deps.executor, store, nowIso);
 
   async function loadRun(runId: string): Promise<Run> {
     const run = await records.get(runId);
@@ -485,94 +503,83 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     for (const { selection } of run.resumePoint?.pending ?? []) if (selection?.kind === 'asking') delete selection.assignmentId;
   }
 
-  function endRun(run: Run, status: 'done' | 'failed' | 'cancelled', error?: string): void {
-    run.status = status;
-    run.pending = [];
-    run.joins = {};
-    run.pauseRequested = false;
-    if (error !== undefined) run.error = error;
-    releaseCalls(run, nowIso());
-  }
-
+  /** Decides that the run fails, unless its end is decided already. Nothing is stopped before this is saved. */
   async function failRun(run: Run, reason: string, { point, cause }: { point?: ResumePoint; cause?: StepRecord } = {}): Promise<void> {
     fatal.delete(run);
-    run.resumePoint = point ?? null;
-    run.error = reason;
-    run.failedStep = cause?.index ?? null;
-    cancelOpenRequests(run);
-    releaseCalls(run, nowIso());
-    await saveFailureDecision(run);
-    await terminate(run, { kind: 'failure', reason });
+    decideEnding(run, { kind: 'failure', reason, ...(point ? { point } : {}), ...(cause ? { failedStep: cause.index } : {}) }, now());
+    await continueEnding(run, []);
   }
 
-  async function saveFailureDecision(run: Run): Promise<void> {
+  /** The same for a cancel. */
+  async function cancelRun(run: Run, reason?: string): Promise<void> {
+    fatal.delete(run);
+    decideEnding(run, { kind: 'cancel', ...(reason === undefined ? {} : { reason }) }, now());
+    await continueEnding(run, []);
+  }
+
+  /** Takes in what ended since, and ends the run once nothing of it runs. Whether the run changed. */
+  async function continueEnding(run: Run, ended: Finished[], legacyStopped = false): Promise<boolean> {
+    const adopted = adoptEnding(run, now());
+    const ending = endingOf(run);
+    if (!ending) return false;
+    // Also an attempt whose end was read before, but could not be taken into the run.
+    const known = running(run).flatMap((rec) => {
+      const over = ended.find((e) => e.rec === rec)?.over ?? (rec.attempt && overOf(rec.attempt));
+      return over ? [{ rec, over }] : [];
+    });
+    if (ending.kind === 'failure' && run.resumePoint && known.length > 0) {
+      try {
+        await finishLate(run, run.resumePoint, known);
+      } catch (err) {
+        fatal.delete(run);
+        spoilResume(run, errorText(err));
+      }
+    }
+    const stopped = known.filter(({ rec }) => rec.status === 'running');
+    for (const { rec, over } of stopped) {
+      rec.status = 'failed';
+      rec.finishedAt = (over.kind === 'exited' ? over.at : undefined) ?? nowIso();
+      rec.error = stoppedText(ending);
+    }
+    await Promise.all(stopped.map(({ rec }) => reportAttempt(run, rec, 'cancelled')));
+    if (running(run).length > 0 || (leavesSession(run) && !legacyStopped)) return adopted || known.length > 0;
+    releaseAssignments(run);
+    completeEnding(run, now());
+    if (run.status === 'failed') {
+      const marked = run.history.filter((rec) => rec.error === stoppedText(ending)).length;
+      console.error(`[engine] run ${run.id}: run failed: ${run.error}${marked > 0 ? `; marked ${marked} running step(s) failed` : ''}`);
+    }
+    return true;
+  }
+
+  /** Saves a decided or finished ending. One more try, and then, for a failure, the fallback record: nothing is stopped that is not saved. */
+  async function saveEnding(run: Run): Promise<void> {
     try {
       await save(run);
       return;
     } catch {
-      // Retry the same decision once before switching to the fallback.
+      // The same decision again before switching to the fallback.
     }
     try {
       await save(run);
     } catch (err) {
-      if (running(run).length === 0) throw err;
+      if (endingOf(run)?.kind !== 'failure') throw new EndingNotSaved(errorText(err));
       await records.defer(run);
-      throw new Error(`saved a fallback failure record after two rejected writes (${errorText(err)}). Cleanup will retry`);
+      throw new EndingNotSaved(`saved a fallback failure record after two rejected writes (${errorText(err)}). Cleanup will retry`);
     }
   }
 
-  async function terminate(run: Run, intent = pendingTermination(run)): Promise<boolean> {
-    if (!intent) return false;
-    let killError: string | undefined;
-    try {
-      await adoptLegacySession(run);
-      await executorFor(run).killSession(run.id);
-    } catch (err) {
-      killError = `could not kill the run's session: ${errorText(err)}`;
-    }
-    let applyError: string | undefined;
-    if (intent.kind === 'failure' && !killError && run.resumePoint) {
-      try {
-        await finishLate(run, run.resumePoint);
-      } catch (err) {
-        fatal.delete(run);
-        applyError = errorText(err);
-      }
-    }
-    const live = running(run);
-    for (const rec of live) {
-      rec.status = 'failed';
-      rec.finishedAt = nowIso();
-      rec.error = intent.kind === 'failure' ? `run failed: ${intent.reason}` : 'cancelled';
-    }
-    await Promise.all(live.map((rec) => reportAttempt(run, rec, 'cancelled')));
-    cancelOpenRequests(run);
-    releaseAssignments(run);
-    if (intent.kind === 'cancel') {
-      const error = intent.reason && killError ? `${intent.reason} (${killError})` : intent.reason ?? killError;
-      endRun(run, 'cancelled', error);
-    } else {
-      const why = killError ?? applyError;
-      if (why !== undefined) run.resumePoint = null;
-      endRun(run, 'failed', why !== undefined ? `${intent.reason} (${why})` : intent.reason);
-      const marked = live.length > 0 ? `; marked ${live.length} running step(s) failed` : '';
-      const kill = killError ? `; ${killError}, their processes may still run` : '';
-      console.error(`[engine] run ${run.id}: run failed: ${intent.reason}${marked}${kill}`);
-    }
-    await save(run);
-    return true;
-  }
-
-  async function finishLate(run: Run, point: ResumePoint): Promise<void> {
-    const executor = executorFor(run);
+  /**
+   * Applies the steps that did their work before the stop reached them, in place of a fresh attempt of them. An exit 0 counts unless
+   * Rails had sent a stop before it. Another exit alone may be the stop: only a provider's refusal proves that the login is spent.
+   */
+  async function finishLate(run: Run, point: ResumePoint, ended: Finished[]): Promise<void> {
     const late: StepRecord[] = [];
-    for (const rec of running(run)) {
-      const exit = await executor.stepExit(store.stepDir(run.id, rec.index));
-      if (exit === undefined) continue;
-      // A nonzero exit alone may be the kill. Only a provider refusal proves the login is spent.
-      const limit = await unclassifiedLimit(run, rec, exit);
-      if (exit !== 0 && !limit) continue;
-      await finishStep(run, rec, exit, false, limit);
+    for (const { rec, over } of ended) {
+      if (over.kind !== 'exited') continue;
+      const limit = await unclassifiedLimit(run, rec, over.code);
+      if (!(over.code === 0 && over.stopped === false) && !limit) continue;
+      await finishStep(run, rec, over, limit);
       late.push(rec);
     }
     if (late.length === 0) return;
@@ -651,13 +658,15 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- step completion -------------------------------------------------------
 
-  async function finishStep(run: Run, rec: StepRecord, exitCode: number, lostSession: boolean, knownFailure?: StepRecord['failure']): Promise<void> {
+  /** Takes the end of a step's work into its record and the run. Only this and continueEnding end a record whose work ran. */
+  async function finishStep(run: Run, rec: StepRecord, over: Exclude<Over, { kind: 'never-started' }>, knownFailure?: StepRecord['failure']): Promise<void> {
+    const exitCode = over.code;
     // Where the step ran: a relative cwd it reports resolves against it.
     const stepCwd = attemptCwd(rec);
     const inv: AgentInvocation = { ...stepFiles(store.stepDir(run.id, rec.index)), cwd: stepCwd };
 
     const errors: string[] = [];
-    if (lostSession) errors.push('session ended before the step wrote an exit code');
+    if (over.kind === 'lost') errors.push(over.why);
 
     const adapter = adapterOf(rec);
     let output: string | undefined;
@@ -678,7 +687,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     known.add(messageName);
     const produced = await newArtifacts(artifactsDir, known, producedBy);
 
-    if (adapter !== undefined && exitCode !== 0 && !lostSession) {
+    if (adapter !== undefined && exitCode !== 0 && over.kind === 'exited') {
       try {
         const failure = knownFailure ?? await adapter.readFailure?.(inv);
         if (failure) {
@@ -696,11 +705,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const kept = run.current.artifacts.filter((a) => a.name !== messageName);
     run.current = { ...next, artifacts: [...kept, ...(message ? [message] : []), ...produced] };
 
-    const observed = nowIso();
-    rec.finishedAt = lostSession || rec.kind !== 'agent'
-      ? observed
-      : await exitTime(store.stepDir(run.id, rec.index), rec.startedAt, observed);
-    rec.exitCode = exitCode;
+    rec.finishedAt = (over.kind === 'exited' ? over.at : rec.attempt?.lifecycle.kind === 'ended' ? rec.attempt.lifecycle.at : undefined) ?? nowIso();
+    if (exitCode !== undefined) rec.exitCode = exitCode;
     rec.status = exitCode === 0 ? 'succeeded' : 'failed';
     rec.report = report;
     if (message) rec.messageArtifact = messageName;
@@ -742,7 +748,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       return;
     }
     const t = fsm.transition(run.workflow, rec.stepId, { exitCode, report });
-    await follow(run, rec, t, t.kind === 'fail' && rec.failure ? `${t.reason}: ${rec.error}` : undefined);
+    await follow(run, rec, t, t.kind !== 'fail' ? undefined : rec.exitCode === undefined ? rec.error : rec.failure ? `${t.reason}: ${rec.error}` : undefined);
   }
 
   async function raise(run: Run, rec: StepRecord, ask: Ask, purpose?: 'quota'): Promise<void> {
@@ -778,7 +784,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   async function failAtPoint(run: Run): Promise<void> {
     const found = fatal.get(run);
-    if (found === undefined || TERMINAL.has(run.status)) return;
+    if (found === undefined || isOver(run)) return;
     await failRun(run, found.reason, { point: pointOf(run, found.sources), cause: found.sources[0] });
   }
 
@@ -954,7 +960,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     let changed = false;
     let needsCatalog = false;
     for (const call of run.calls ?? []) {
-      if (TERMINAL.has(run.status)) break;
+      if (isOver(run)) break;
       if (call.status === 'ready' && call.childRunId !== undefined) {
         const outcome = childOutcome(await records.get(call.childRunId), call, nowIso());
         if (outcome && outcome.result.state !== 'ready') {
@@ -999,11 +1005,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   async function syncCaller(run: Run): Promise<boolean> {
     const caller = activeCaller(run);
-    if (!caller || TERMINAL.has(run.status)) return false;
+    if (!caller || isOver(run)) return false;
     const action = callerAction(run, await records.get(caller.runId));
     if (!action) return false;
     if (action.kind === 'cancel') {
-      await terminate(run, { kind: 'cancel', reason: action.reason });
+      await cancelRun(run, action.reason);
       return true;
     }
     for (const { requestId, input } of action.answers) answerRequest(run, requestId, input, nowIso(), CALLER);
@@ -1062,7 +1068,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * Starts the dispatch of `entry`: a gateway fires and a script is launched at once. An agent step first needs the catalog, then a
    * runner; the effect that gets the one it needs is returned, and the entry stays. `read` is the catalog, once it was read for this decision.
    */
-  async function dispatch(run: Run, entry: PendingStep, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Effect | undefined> {
+  async function dispatch(run: Run, entry: PendingStep, read: CatalogRead | undefined, refused: ReadonlySet<string>, pass: Pass): Promise<Effect | undefined> {
     if (run.history.length >= config.maxStepsPerRun) {
       await failRun(run, 'step limit reached');
       return undefined;
@@ -1076,7 +1082,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       await launch(run, entry, await prepareDispatch(run, entry, NO_CATALOG), undefined);
       return undefined;
     }
-    if (!read) return readCatalog(run.id, refused);
+    if (!read) return readCatalog(run.id, refused, pass);
     const catalog = catalogOf(read);
     const { plan, step, index, context } = await prepareDispatch(run, entry, catalog);
     const sent = entry.selection?.kind === 'asking' ? entry.selection : undefined;
@@ -1086,7 +1092,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         plan.chain && blocksFor(plan.chain, now(), entry.selection?.kind === 'waiting'));
     entry.selection = { ...sent, kind: 'asking', request, context: structuredClone(context) };
     await save(run);
-    return askForRunner(run.id, { index, stepName: step.name, request, catalog, assignmentId: sent?.assignmentId }, refused);
+    return askForRunner(run.id, { index, stepName: step.name, request, catalog, assignmentId: sent?.assignmentId }, refused, pass);
   }
 
   async function prepareDispatch(run: Run, entry: PendingStep, catalog: Catalog): Promise<Dispatch> {
@@ -1097,8 +1103,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const index = run.history.length;
     const stepDir = store.stepDir(run.id, index);
     await mkdir(stepDir, { recursive: true });
-    // A leftover exit file would make the new step look finished immediately.
-    await rm(path.join(stepDir, 'exit'), { force: true });
     // A step with a directory of its own runs there; it never changes the run's cwd.
     const runCwd = runCwdOf(context);
     const ownCwd = ownCwdOf(step, runCwd, plan.ranIn);
@@ -1119,12 +1123,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- the broker, asked without the lock ----------------------------------------
 
-  function readCatalog(runId: string, refused: ReadonlySet<string>): Effect {
+  function readCatalog(runId: string, refused: ReadonlySet<string>, pass: Pass): Effect {
     return {
       key: `${runId}/catalog`,
       async perform() {
         const read: CatalogRead = await broker.catalog().then((catalog) => ({ catalog }), (error: unknown) => ({ error }));
-        return () => decideOn(runId, (run) => callsAndDispatch(run, read, refused));
+        return () => decideOn(runId, pass, (run) => callsAndDispatch(run, read, refused, pass));
       },
     };
   }
@@ -1140,12 +1144,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /** Sends a saved request. The broker's key is the effect's: the broker gives the same answer to it every time. */
-  function askForRunner(runId: string, lookup: Lookup, refused: ReadonlySet<string>): Effect {
+  function askForRunner(runId: string, lookup: Lookup, refused: ReadonlySet<string>, pass: Pass): Effect {
     return {
       key: lookup.request.key,
       async perform() {
         const answer = await lookUp(lookup);
-        return () => takeAnswer(runId, lookup, answer, refused);
+        return () => takeAnswer(runId, lookup, answer, refused, pass);
       },
     };
   }
@@ -1167,9 +1171,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * and which runner it got, and Resume sends it again for the same answer. When no entry holds it any more (Cancel, a failure), a
    * runner is handed back.
    */
-  async function takeAnswer(runId: string, lookup: Lookup, answer: LookupAnswer, refused: ReadonlySet<string>): Promise<Effect[]> {
+  async function takeAnswer(runId: string, lookup: Lookup, answer: LookupAnswer, refused: ReadonlySet<string>, pass: Pass): Promise<Effect[]> {
     let held = false;
-    const due = await decideOn(runId, async (run) => {
+    const due = await decideOn(runId, pass, async (run) => {
+      if (isOver(run)) return NOTHING;
       const entry = run.pending.find(({ selection }) => selection?.kind === 'asking' && selection.request.key === lookup.request.key);
       held = entry !== undefined;
       if (!entry) return NOTHING;
@@ -1179,7 +1184,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         await settleLookup(run, entry, lookup, answer);
         if (entry.selection?.kind === 'waiting') stillRefused.add(JSON.stringify(entry));
       });
-      return { changed: true, due: (await dispatchAndSettle(run, undefined, stillRefused)).due };
+      return { changed: true, due: (await dispatchAndSettle(run, undefined, stillRefused, pass)).due };
     });
     const assignmentId = answer.runner?.assignmentId;
     if (held || assignmentId === undefined || assignmentId === lookup.assignmentId) return due;
@@ -1221,6 +1226,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await noRunner(run, { index, stepId: step.id, stepName: step.name, kind: step.kind, ...linksOf(entry, prepared, false), context, protocol }, answer.reason);
   }
 
+  /** Records a new attempt of the step, with everything it needs on disk. The saved record is what has it started (dueFor). */
   async function launch(run: Run, entry: PendingStep, prepared: Dispatch, runner: Runner | undefined): Promise<void> {
     const { plan, step, index, context, stepDir, cwd } = prepared;
     const { continuation, source } = plan;
@@ -1239,11 +1245,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       WF_CALLS_JSON: JSON.stringify(calls),
       ...(continuation ? continuationEnv(continuation) : {}),
     };
-    const executor = executorFor(run);
     let prompt: Prompt | undefined;
     let resumed = false;
     let command: string;
     let sessionTools = shown;
+    let attempt: Attempt;
     try {
       if (runner === undefined) {
         command = await scripts.command(inv, step.script);
@@ -1273,7 +1279,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         });
         await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       }
-      await executor.ensureSession(run.id, cwd);
+      attempt = authorize(run, plan);
+      await workload.prepare({ stepDir, attemptId: attempt.id }, { cwd, command, env });
     } catch (err) {
       if (runner === undefined) throw err;
       takePending(run, entry);
@@ -1295,23 +1302,19 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       ...(prompt ? { prompt } : {}),
       startedAt: nowIso(),
       status: 'running',
+      attempt,
       artifactsOut: [],
     };
     run.history.push(rec);
     takePending(run, entry);
-    // Persist before launching: after a crash a recorded-but-unstarted step is recoverable
-    // (cancel), whereas an unrecorded-but-started one would be dispatched twice.
-    await save(run);
+  }
 
-    try {
-      await executor.runStep({ runId: run.id, stepIndex: index, stepName: step.name, cwd, command, env, stepDir });
-    } catch (err) {
-      rec.status = 'failed';
-      rec.finishedAt = nowIso();
-      rec.error = `could not start step: ${errorText(err)}`;
-      await reportAttempt(run, rec, 'failed');
-      await failAt(run, rec, rec.error);
-    }
+  /** The attempts whose work a new one repeats or goes on with must all have ended. */
+  function authorize(run: Run, { source, continuation, chain }: AttemptPlan): Attempt {
+    const before = new Set([source, continuation?.asking, ...(chain ?? [])]);
+    const attempt = authorizeAttempt({ id: randomUUID(), replaces: [...before].flatMap((rec) => rec?.attempt ?? []) }, now());
+    if ('refused' in attempt) throw new Error(attempt.refused);
+    return attempt;
   }
 
   function waitsForRunner(run: Run, step: Step, entry: PendingStep, plan: AttemptPlan): boolean {
@@ -1348,11 +1351,29 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- tick ------------------------------------------------------------------
 
-  async function advance(run: Run): Promise<Decided> {
-    const finished = await finishRunning(run);
-    for (const rec of finished) {
-      if (TERMINAL.has(run.status)) break;
-      await afterStep(run, rec);
+  /** The first decision of a pass. Steps that run are looked at before anything else is decided: what comes next can depend on them. */
+  async function advance(run: Run, pass: Pass): Promise<Decided> {
+    if (isOver(run)) return NOTHING;
+    const looks = looksDue(run, pass);
+    return looks.length > 0 ? { changed: false, due: looks } : goOn(run, [], pass);
+  }
+
+  /** Acts on the steps that ended, in history order, then on everything else that can go on. */
+  async function goOn(run: Run, ended: Finished[], pass: Pass): Promise<Decided> {
+    if (isOver(run)) return NOTHING;
+    for (const { rec, over } of ended) {
+      if (over.kind !== 'never-started') {
+        await finishStep(run, rec, over);
+        continue;
+      }
+      rec.status = 'failed';
+      rec.finishedAt = nowIso();
+      rec.error = `could not start step: ${over.why}`;
+      await reportAttempt(run, rec, 'failed');
+    }
+    for (const { rec, over } of ended) {
+      if (over.kind === 'never-started') await failAt(run, rec, rec.error!);
+      else await afterStep(run, rec);
     }
     // Starting a child saves the caller. Record a sibling's failure first so it survives a crash.
     if (fatal.has(run)) {
@@ -1360,56 +1381,200 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       return { changed: true, due: [] };
     }
     const synced = await syncCaller(run);
-    const rest = await callsAndDispatch(run, undefined, new Set());
-    return { changed: finished.length > 0 || synced || rest.changed, due: rest.due };
+    const rest = await callsAndDispatch(run, undefined, new Set(), pass);
+    return { changed: ended.length > 0 || synced || rest.changed, due: rest.due };
   }
 
-  async function callsAndDispatch(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
+  async function callsAndDispatch(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>, pass: Pass): Promise<Decided> {
+    if (isOver(run)) return NOTHING;
     const calls = await syncCalls(run, read);
-    const rest = await dispatchAndSettle(run, read, refused);
+    const rest = await dispatchAndSettle(run, read, refused, pass);
     return {
       changed: calls.changed || rest.changed,
-      due: calls.needsCatalog ? [readCatalog(run.id, refused), ...rest.due] : rest.due,
+      due: calls.needsCatalog ? [readCatalog(run.id, refused, pass), ...rest.due] : rest.due,
     };
   }
 
-  async function dispatchAndSettle(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
-    const dispatched = await dispatchPending(run, read, refused);
+  async function dispatchAndSettle(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>, pass: Pass): Promise<Decided> {
+    const dispatched = await dispatchPending(run, read, refused, pass);
     await failAtPoint(run);
     const settled = await settle(run);
     return { changed: dispatched.changed || settled, due: dispatched.due };
   }
 
-  /** Finishes every running record that ended. The session is asked at most once, and only when a record has no exit file. */
-  async function finishRunning(run: Run): Promise<StepRecord[]> {
-    const finished: StepRecord[] = [];
-    const executor = executorFor(run);
-    let alive: boolean | 'unknown' | undefined;
-    for (const rec of running(run)) {
-      const stepDir = store.stepDir(run.id, rec.index);
-      let exitCode = await executor.stepExit(stepDir);
-      let lostSession = false;
-      if (exitCode === undefined) {
-        alive ??= await executor.isSessionAlive(run.id).catch((err) => {
-          console.warn(`[engine] run ${run.id}: cannot check session, will retry: ${errorText(err)}`);
-          return 'unknown' as const;
+  // ---- attempts ----------------------------------------------------------------
+
+  /** The looks that are being taken, as `<attempt>/<kind>`. Another pass does not repeat them, but it can ask for something else. */
+  const underWay = new Set<string>();
+  let lookCount = 0;
+  const lookKey = ({ attemptId, kind }: AttemptEffect): string => `${attemptId}/${kind}`;
+
+  const refOf = (run: Run, rec: StepRecord): AttemptRef => ({ stepDir: store.stepDir(run.id, rec.index), attemptId: rec.attempt!.id });
+
+  /** What is due for the attempts of this run, by kind, apart from what this pass asked for already. The saved attempt alone decides it. */
+  function dueFor(run: Run, pass: Pass, wanted: (kind: AttemptEffect['kind']) => boolean, of?: StepRecord): { rec: StepRecord; effect: AttemptEffect }[] {
+    return (of ? [of] : running(run)).flatMap((rec) => (rec.attempt ? dueEffects(rec.attempt, now()).map((effect) => ({ rec, effect })) : [])).filter(({ effect }) => {
+      const key = lookKey(effect);
+      if (!wanted(effect.kind) || pass.asked.has(key) || underWay.has(key)) return false;
+      pass.asked.add(key);
+      return true;
+    });
+  }
+
+  /** The looks with which a pass begins. */
+  function looksDue(run: Run, pass: Pass): Effect[] {
+    if (pass.looked) return [];
+    pass.looked = true;
+    return [...lookAt(run, dueFor(run, pass, (kind) => kind !== 'launch'), pass), ...closeTurns(run), ...lookAtLegacy(run, pass)];
+  }
+
+  /** What a decision that is now saved asks for: to start attempts, and to stop or withdraw them. */
+  function attemptsDue(run: Run, pass: Pass): Effect[] {
+    const launches = dueFor(run, pass, (kind) => kind === 'launch').map(({ rec, effect }) => startAttempt(run, rec, effect, pass));
+    const stops = dueFor(run, pass, (kind) => kind !== 'launch' && kind !== 'observe');
+    return [...launches, ...lookAt(run, stops, pass), ...(endingOf(run) ? lookAtLegacy(run, pass) : [])];
+  }
+
+  /** Interactive agents wait at their prompt after their turn until someone ends them. That they ended is seen like any other end. */
+  function closeTurns(run: Run): Effect[] {
+    const { id: runId } = run;
+    const isOpen = (rec: StepRecord | undefined) => rec?.status === 'running' && rec.attempt?.intent.kind === 'run' && rec.attempt.lifecycle.kind === 'running';
+    return running(run).filter((rec) => rec.runner?.driver === 'interactive' && isOpen(rec)).map((rec) => {
+      const ref = refOf(run, rec);
+      const mayClose = async () => {
+        const live = (await records.get(runId))?.history[rec.index];
+        return live?.attempt?.id === ref.attemptId && isOpen(live);
+      };
+      return {
+        key: `${ref.attemptId}/close`,
+        async perform() {
+          await workload.closeTurn(ref, mayClose).catch((err: unknown) => console.warn(`[engine] run ${runId}: cannot close the agent of step ${rec.index}, will retry: ${errorText(err)}`));
+          return async () => [];
+        },
+      };
+    });
+  }
+
+  function startAttempt(run: Run, rec: StepRecord, effect: AttemptEffect, pass: Pass): Effect {
+    const { id: runId, sessionNamespace } = run;
+    const { index } = rec;
+    const ref = refOf(run, rec);
+    const plan: TerminalPlan = { socket: sessionNamespace ?? terminalSocket, runId, label: stepLabel(index, rec.stepName), cwd: attemptCwd(rec) };
+    const earlier = run.history.slice(0, index).filter((r) => r.attempt).map((r) => refOf(run, r)).reverse();
+    return {
+      key: `${ref.attemptId}/launch`,
+      async perform() {
+        const answer = await launchIn(ref, plan, earlier);
+        return () => decideOn(runId, pass, async (live) => {
+          const own = live.history[index];
+          if (!own?.attempt) return NOTHING;
+          const { attempt, changed } = launchAnswered(own.attempt, { attemptId: effect.attemptId, revision: effect.revision, answer }, now());
+          own.attempt = attempt;
+          // One look at once: it may have been claimed, or even be over, long ago, when the answer to an earlier launch was lost.
+          const look = dueFor(live, pass, (kind) => kind === 'observe', own);
+          return { changed: changed !== 'nothing', due: lookAt(live, look, pass) };
         });
-        if (alive !== false) continue;
-        // The step may have finished between the two checks.
-        exitCode = await executor.stepExit(stepDir);
-        if (exitCode === undefined) {
-          exitCode = LOST_SESSION_EXIT_CODE;
-          lostSession = true;
-        }
+      },
+    };
+  }
+
+  /** All attempts of a run are shown on one terminal server for as long as that runs: the one that the last of them was launched on. */
+  async function launchIn(ref: AttemptRef, plan: TerminalPlan, earlier: AttemptRef[]): Promise<LaunchAnswer> {
+    try {
+      for (const before of earlier) {
+        const found = await workload.terminalOf(before);
+        if (found.kind === 'known') return await workload.launch(ref, { ...plan, bound: found.terminal.server });
       }
-      await finishStep(run, rec, exitCode, lostSession);
-      finished.push(rec);
+      return await workload.launch(ref, plan);
+    } catch (err) {
+      return { kind: 'unknown', why: errorText(err) };
     }
-    return finished;
+  }
+
+  type Look = { index: number; effect: AttemptEffect; seen: Observation };
+
+  /** Observes, stops or withdraws attempts, side by side. What was seen of all of them goes into one decision. */
+  function lookAt(run: Run, due: { rec: StepRecord; effect: AttemptEffect }[], pass: Pass): Effect[] {
+    if (due.length === 0) return [];
+    const { id: runId } = run;
+    const looks = due.map(({ rec, effect }) => ({ index: rec.index, effect, ref: refOf(run, rec) }));
+    return [{
+      key: `${runId}/looks/${++lookCount}`,
+      async perform() {
+        const keys = looks.map(({ effect }) => lookKey(effect));
+        for (const key of keys) underWay.add(key);
+        const seen = await Promise.all(looks.map(async ({ index, effect, ref }): Promise<Look> => ({ index, effect, seen: await carryOut(effect, ref) })));
+        for (const key of keys) underWay.delete(key);
+        return () => decideOn(runId, pass, (live) => takeLooks(live, seen, pass));
+      },
+    }];
+  }
+
+  function carryOut(effect: AttemptEffect, ref: AttemptRef): Promise<Observation> {
+    const act = { launch: () => workload.observe(ref), observe: () => workload.observe(ref), stop: () => workload.stop(ref), forceStop: () => workload.forceStop(ref),
+      revoke: () => workload.revoke(ref, effect.kind === 'revoke' ? effect.why : '') }[effect.kind];
+    return act().catch((err: unknown) => ({ kind: 'unknown', reason: errorText(err) }));
+  }
+
+  async function takeLooks(run: Run, looks: Look[], pass: Pass): Promise<Decided> {
+    let changed = false;
+    const ended: Finished[] = [];
+    for (const { index, effect, seen } of looks) {
+      const rec = run.history[index];
+      if (!rec?.attempt || effect.kind === 'launch') continue;
+      const next = observeAttempt(rec.attempt, { attemptId: effect.attemptId, revision: effect.revision, by: effect.kind, seen }, now());
+      if (next.changed === 'nothing') continue;
+      changed = true;
+      rec.attempt = next.attempt;
+      // Until it was claimed, nothing of it worked: that time is nobody's.
+      const claimedAt = claimOf(next.attempt.lifecycle);
+      if (claimedAt !== undefined) rec.startedAt = claimedAt;
+      const over = overOf(next.attempt);
+      if (over) ended.push({ rec, over });
+    }
+    return afterLooks(run, ended, changed, pass);
+  }
+
+  const claimOf = (lifecycle: Lifecycle): string | undefined => (lifecycle.kind === 'launching' ? undefined : lifecycle.claimedAt);
+
+  async function afterLooks(run: Run, ended: Finished[], changed: boolean, pass: Pass, legacyStopped = false): Promise<Decided> {
+    if (isOver(run)) return { changed: (await continueEnding(run, ended, legacyStopped)) || changed, due: [] };
+    const rest = await goOn(run, ended, pass);
+    return { changed: changed || rest.changed, due: rest.due };
+  }
+
+  /** The steps from before attempts, all at once: they share a session. */
+  function lookAtLegacy(run: Run, pass: Pass): Effect[] {
+    const stop = endingOf(run) !== undefined;
+    const key = `legacy/${stop ? 'stop' : 'look'}`;
+    if (pass.asked.has(key) || !(stop ? leavesSession(run) : running(run).some(isLegacy))) return [];
+    pass.asked.add(key);
+    const { id: runId } = run;
+    return [{
+      key: `${runId}/${key}`,
+      async perform() {
+        const found = await legacy.look(run, stop).catch((err: unknown) => {
+          console.warn(`[engine] run ${runId}: cannot ${stop ? 'stop' : 'check'} its steps, will retry: ${errorText(err)}`);
+          return undefined;
+        });
+        return () => decideOn(runId, pass, (live) => takeLegacyLook(live, found, pass, stop));
+      },
+    }];
+  }
+
+  async function takeLegacyLook(run: Run, found: LegacyLook | undefined, pass: Pass, stopped: boolean): Promise<Decided> {
+    const ended = (found?.over ?? []).flatMap(({ index, exit }): Finished[] => {
+      const rec = run.history[index];
+      if (rec?.status !== 'running' || !isLegacy(rec)) return [];
+      return [{ rec, over: exit ? { kind: 'exited', ...exit, stopped: false } : { kind: 'lost', code: LOST_SESSION_EXIT_CODE, why: 'session ended before the step wrote an exit code' } }];
+    });
+    const pins = found?.socket !== undefined && run.sessionNamespace === undefined;
+    if (pins) run.sessionNamespace = found.socket;
+    return afterLooks(run, ended, pins, pass, stopped && found !== undefined);
   }
 
   function mayDispatch(run: Run): boolean {
-    return !TERMINAL.has(run.status) && !fatal.has(run) && !run.pauseRequested && running(run).length < config.maxParallel;
+    return !isOver(run) && !fatal.has(run) && !run.pauseRequested && running(run).length < config.maxParallel;
   }
 
   /**
@@ -1420,7 +1585,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * refused for now stays where it is and asks again on a later tick. Entries queued meanwhile (a
    * split's branches) are dispatched in the same pass.
    */
-  async function dispatchPending(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>): Promise<Decided> {
+  async function dispatchPending(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>, pass: Pass): Promise<Decided> {
     const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
     if (reserved?.selection?.kind === 'asking' && effects.underWay(reserved.selection.request.key)) return NOTHING;
     let changed = false;
@@ -1430,7 +1595,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         return (notBefore === undefined || now() >= notBefore) && !refused.has(JSON.stringify(e));
       });
       if (!entry) break;
-      const due = await orFail(run, () => dispatch(run, entry, read, refused));
+      const due = await orFail(run, () => dispatch(run, entry, read, refused, pass));
       if (due) return { changed, due: [due] };
       changed = true;
     }
@@ -1442,22 +1607,28 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     try {
       return await part();
     } catch (err) {
-      if (TERMINAL.has(run.status) || pendingTermination(run)) throw err;
+      if (isOver(run)) throw err;
       await failRun(run, errorText(err), { point: pointOf(run, []) });
       return undefined;
     }
   }
 
   async function settle(run: Run): Promise<boolean> {
-    if (TERMINAL.has(run.status)) return false;
+    if (isOver(run)) return false;
     const before = run.status;
     const working = workingCalls(run);
     if (running(run).length > 0 || working.some((c) => c.childRunId !== undefined)) run.status = 'running';
     else if (run.pending.length > 0 || working.length > 0) run.status = run.pauseRequested ? 'paused' : 'running';
     else if (openRequestOf(run)) run.status = 'waiting';
-    else if (Object.keys(run.joins).length === 0) endRun(run, 'done');
+    else if (Object.keys(run.joins).length === 0) finishRun(run);
     else await failRun(run, stuckReason(run));
     return run.status !== before;
+  }
+
+  function finishRun(run: Run): void {
+    run.status = 'done';
+    run.pauseRequested = false;
+    releaseCalls(run, nowIso());
   }
 
   /** `stuck: join "<name>" waits for "<step>", ...`, one clause per waiting join in workflow order. */
@@ -1476,36 +1647,36 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   async function failFromError(run: Run, err: unknown): Promise<void> {
     const message = errorText(err);
-    if (pendingTermination(run)) {
-      console.error(`[engine] run ${run.id}: could not record failure in run.json, processes may still run: ${message}`);
-      return;
-    }
     try {
-      if (TERMINAL.has(run.status)) await save(run);
-      else await failRun(run, message);
+      if (err instanceof EndingNotSaved) throw err;
+      if (!TERMINAL.has(run.status)) await failRun(run, message);
+      await saveEnding(run);
     } catch (saveErr) {
-      console.error(`[engine] run ${run.id}: could not record failure (${message}), processes may still run:`, saveErr);
+      const left = running(run).length > 0 ? ', so its steps may still run' : '';
+      console.error(`[engine] run ${run.id}: could not record failure (${message})${left}. Rails tries again${saveErr === err ? '' : `: ${errorText(saveErr)}`}`);
     }
   }
 
   function ticks(run: Run): boolean {
-    if (pendingTermination(run)) return true;
+    if (endingOf(run)) return true;
     if (run.status === 'running' || run.status === 'paused') return true;
     return run.status === 'waiting' && (activeCaller(run) !== undefined || openCalls(run).length > 0);
   }
 
-  /** One decision on a run that goes on, under its lock: loads it, ends it if that was decided before, else applies `act` and saves. */
-  async function decideOn(runId: string, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
+  /**
+   * One decision on a run that goes on, under its lock: loads it, applies `act`, takes an ending further and saves. Returns what `act`
+   * asks for and what the saved run does. Nothing is asked for that is not saved.
+   */
+  async function decideOn(runId: string, pass: Pass, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
     const run = await records.get(runId);
     if (!run || !ticks(run)) return [];
-    // Leave an unverified legacy run untouched. The next tick can retry if its server returns.
-    const adopted = await adoptLegacySession(run);
     announcedUpTo.set(run, run.requests.length);
     try {
-      if (await terminate(run)) return [];
       const { changed, due } = await act(run);
-      if ((changed || adopted) && run.status !== 'failed' && run.status !== 'cancelled') await save(run);
-      return due;
+      if (isOver(run) && run.status !== 'done') {
+        if ((await continueEnding(run, [])) || changed) await saveEnding(run);
+      } else if (changed) await save(run);
+      return [...due, ...(TERMINAL.has(run.status) ? [] : attemptsDue(run, pass))];
     } catch (err) {
       await failFromError(run, err);
       return [];
@@ -1541,7 +1712,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
     await Promise.all(runs.filter(ticks).map(async ({ id }) => {
       try {
-        await effects.advance(id, () => decideOn(id, advance));
+        const pass = newPass();
+        await effects.advance(id, () => decideOn(id, pass, (run) => advance(run, pass)));
       } catch (err) {
         console.error(`[engine] tick: run ${id}:`, err);
       }
@@ -1593,7 +1765,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const at = nowIso();
     const run: Run = {
       id: init.id,
-      ...(defaultExecutor.namespace ? { sessionNamespace: defaultExecutor.namespace.name } : {}),
+      sessionNamespace: terminalSocket,
       workflowId: workflow.id,
       workflow: structuredClone(workflow),
       contextId: context.id,
@@ -1650,10 +1822,35 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }, async () => catalogOf(read!));
   }
 
+  function refuseWhileEnding(run: Run, what: string): void {
+    const ending = endingOf(run);
+    if (ending) throw new EngineError(409, `cannot ${what} this run: it ${ending.kind === 'cancel' ? 'was cancelled' : `failed (${ending.reason})`}, and Rails is still stopping its steps`);
+  }
+
+  /**
+   * Waits until the steps of a run whose end was just decided have stopped, and the run has ended, but not for long. Rails goes on
+   * stopping them all the same.
+   */
+  async function waitForEnd(runId: string): Promise<Run> {
+    const deadline = Date.now() + STOP_WAIT_MS;
+    for (;;) {
+      const run = await loadRun(runId);
+      const left = deadline - Date.now();
+      if (!endingOf(run) || left <= 0) return run;
+      const pass = newPass();
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, left); });
+      const stopping = effects.advance(runId, () => decideOn(runId, pass, (live) => advance(live, pass)))
+        .then(() => new Promise<void>((resolve) => { setTimeout(resolve, STOP_POLL_MS); }), (err) => { console.error(`[engine] run ${runId}:`, err); });
+      await Promise.race([stopping, late]);
+      clearTimeout(timer);
+    }
+  }
+
   function pause(runId: string): Promise<Run> {
     return withLock(runId, async () => {
       const run = await loadRun(runId);
-      await terminate(run);
+      refuseWhileEnding(run, 'pause');
       if (run.status === 'waiting') throw new EngineError(409, 'cannot pause a waiting run: answer the open request');
       if (run.status !== 'running') throw new EngineError(409, `cannot pause a ${run.status} run`);
       if (!run.pauseRequested) {
@@ -1664,17 +1861,21 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  function resume(runId: string, opts: { expectedUpdatedAt?: string } = {}): Promise<Run> {
+  async function resume(runId: string, opts: { expectedUpdatedAt?: string } = {}): Promise<Run> {
+    // Asked before the lock is taken, and only believed for the version it was asked for.
+    const before = await loadRun(runId);
+    const steps = before.status === 'failed' && before.updatedAt === opts.expectedUpdatedAt && resumePlan(before).ok
+      ? await legacy.confirmEnded(before).then((found) => found, (err: unknown) => ({ open: errorText(err) })) : undefined;
     return withLock(runId, async () => {
       const run = await loadRun(runId);
-      await terminate(run);
+      refuseWhileEnding(run, 'resume');
       if (opts.expectedUpdatedAt !== undefined && opts.expectedUpdatedAt !== run.updatedAt) {
         throw new EngineError(409, `run ${runId} changed since the version you saw (${opts.expectedUpdatedAt}, now ${run.updatedAt}): look at it again`);
       }
       if (run.status === 'failed' && opts.expectedUpdatedAt === undefined) {
         throw new EngineError(409, `run ${runId} has failed: look at it again and send the version you saw (expectedUpdatedAt) to resume it`);
       }
-      if (run.status === 'failed') return recover(run);
+      if (run.status === 'failed') return recover(run, steps);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
       if (run.status === 'running' && !run.pauseRequested) return run;
@@ -1685,19 +1886,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  async function recover(run: Run): Promise<Run> {
+  async function recover(run: Run, steps: { socket?: string } | { open: string } | undefined): Promise<Run> {
     const refuse = (why: string) => new EngineError(409, `cannot resume this failed run: ${why}`);
     const plan = resumePlan(run);
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
-    let alive: boolean;
-    try {
-      await adoptLegacySession(run);
-      alive = await executorFor(run).isSessionAlive(run.id);
-    } catch (err) {
-      throw refuse(`cannot verify that its session ended: ${errorText(err)}`);
-    }
-    if (alive) throw refuse('its session is still alive, so a step may still run');
+    const replay = mayReplay(run.history.flatMap((rec) => rec.attempt ?? []));
+    if (!replay.ok) throw refuse(replay.reason);
+    if (!steps) throw refuse('it changed while Rails checked its steps: try again');
+    if ('open' in steps) throw refuse(`cannot verify that its steps ended: ${steps.open}`);
+    if (steps.socket !== undefined) run.sessionNamespace ??= steps.socket;
     // Freeze the call's result before reissuing questions or clearing the failure. The caller
     // can read it on either side of this save, and the resumed run answers to the user.
     if (run.parent) run.parent.returned ??= await freezeFailedOutcome(store, run);
@@ -1730,7 +1928,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   async function unclassifiedLimit(run: Run, rec: StepRecord, exit = rec.exitCode): Promise<StepRecord['failure']> {
-    if (rec.failure !== undefined || exit === undefined || exit === 0 || exit === LOST_SESSION_EXIT_CODE) return undefined;
+    if (rec.failure !== undefined || exit === undefined || exit === 0 || (isLegacy(rec) && exit === LOST_SESSION_EXIT_CODE)) return undefined;
     try {
       const failure = await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
       return failure?.kind === 'usage_limit' ? failure : undefined;
@@ -1745,23 +1943,22 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await raise(run, run.history[stepIndex], ask, purpose);
   }
 
-  function cancel(runId: string): Promise<Run> {
-    return withLock(runId, async () => {
+  async function cancel(runId: string): Promise<Run> {
+    await withLock(runId, async () => {
       const run = await loadRun(runId);
-      await terminate(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot cancel a ${run.status} run`);
-      await terminate(run, { kind: 'cancel' });
-      return run;
+      if (endingOf(run)?.kind === 'cancel') return;
+      if (endingOf(run)) refuseWhileEnding(run, 'cancel');
+      await cancelRun(run);
+      await save(run);
     });
+    return waitForEnd(runId);
   }
 
   async function decide(run: Run, requestId: string, input: AnswerInput): Promise<void> {
+    refuseWhileEnding(run, 'answer a question of');
     const request = answerRequest(run, requestId, input, nowIso());
-    if (!isQuotaStop(request)) return;
-    run.status = 'running';
-    run.pauseRequested = true;
-    await save(run);
-    await terminate(run);
+    if (isQuotaStop(request)) await cancelRun(run);
   }
 
   // ---- requests ----------------------------------------------------------------
@@ -1770,13 +1967,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function withRequestRun(requestId: string, fn: (run: Run) => void | Promise<void>): Promise<Run> {
     const holder = (await records.list()).find((r) => r.requests.some((q) => q.id === requestId));
     if (!holder) throw new EngineError(404, `request ${requestId} not found`);
-    return withLock(holder.id, async () => {
+    await withLock(holder.id, async () => {
       const run = await loadRun(holder.id);
-      if (pendingTermination(run)?.kind === 'cancel') await terminate(run);
       await fn(run);
-      if (!TERMINAL.has(run.status)) await save(run);
-      return run;
+      await (run.status === 'failed' || endingOf(run)?.kind === 'failure' ? saveEnding(run) : save(run));
     });
+    return waitForEnd(holder.id);
   }
 
   async function syncRunReviews(run: Run, inbox: ReviewInbox): Promise<void> {
@@ -1792,19 +1988,20 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         (request.review ??= {}).error = errorText(err);
       }
       if (!input && before === JSON.stringify(request.review)) continue;
+      let answered = false;
       // The CLI runs outside the lock. A direct Rails answer or cancellation can win meanwhile.
       await withLock(run.id, async () => {
         const live = await loadRun(run.id);
-        if (pendingTermination(live)?.kind === 'cancel') await terminate(live);
         const target = live.requests.find((r) => r.id === request.id)!;
         target.review = request.review;
         if (input && target.status === 'open') {
           target.review!.settled = true;
           await decide(live, target.id, input);
-          if (TERMINAL.has(live.status)) return;
+          answered = true;
         }
         await save(live);
       });
+      if (answered) await waitForEnd(run.id);
     }
   }
 
@@ -1831,6 +2028,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   function decline(requestId: string): Promise<Run> {
     return withRequestRun(requestId, async (run) => {
+      refuseWhileEnding(run, 'decline a question of');
       const request = declineRequest(run, requestId);
       await failRun(run, `request declined: ${request.title}`);
     });
@@ -1911,7 +2109,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function attachCommand(runId: string, sessionNamespace?: string): string {
-    return executorFor({ sessionNamespace }).attachCommand(runId);
+    return `tmux -L ${sessionNamespace ?? terminalSocket} attach -t ${sessionName(runId)}`;
   }
 
   return { start, pause, resume, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };

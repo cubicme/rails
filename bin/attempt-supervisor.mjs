@@ -145,7 +145,7 @@ async function runCommand() {
   // believes a withdrawal while these locks are held, so this last look decides.
   if (!isStillOurs()) return neverRan('its claim was moved or replaced before its command started');
   return new Promise((resolve) => {
-    child = spawn('/bin/bash', [at(FILES.script)], { stdio: ['inherit', 'inherit', 'inherit', tree], env: { ...process.env, [MARK]: secret } });
+    child = spawn('/bin/bash', [at(FILES.script)], { stdio: ['inherit', 'inherit', 'inherit', tree], env: { ...process.env, [MARK]: secret, WF_ATTEMPT_DIR: dir } });
     child.once('error', (err) => { if (!child?.pid) resolve(cannotStart(err)); });
     child.once('exit', (code, name) => {
       child = undefined;

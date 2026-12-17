@@ -7,13 +7,18 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Observation } from '../../shared/attempt';
-import type { AttemptRef, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
+import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort, WorkloadSpec } from '../interfaces';
 import { until, workloadContract, type WorkloadStage } from '../testing/contracts';
 import { linesOf, privateTmux, type PrivateTmux } from '../testing/privateTmux';
 import { attemptDir } from './attemptFiles';
 import { createSupervisedWorkload } from './supervised';
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** The rest of the host, also after a freeze changed which one answers. */
+const reachOf = (tmux: PrivateTmux): Pick<TerminalHost, 'probe' | 'locate' | 'sendExit'> => ({
+  probe: (server) => tmux.host.probe(server), locate: (server, pane) => tmux.host.locate(server, pane), sendExit: (window) => tmux.host.sendExit(window),
+});
 
 interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(refs: AttemptRef | AttemptRef[]): number; make(command: string, env?: WorkloadSpec['env']): Promise<AttemptRef> }
 
@@ -23,6 +28,7 @@ async function realStage(): Promise<RealStage> {
   const go = path.join(tmux.dir, 'go');
   let held = false;
   const workload: WorkloadPort = createSupervisedWorkload({ host: {
+    ...reachOf(tmux),
     ensureSession: (run) => tmux.host.ensureSession(run),
     async open(window) {
       if (!held) return tmux.host.open(window);
@@ -347,7 +353,7 @@ inTerminal('of two windows for one launch only the one that runs the agent is lo
   const ref = await s.make(AGENT);
   // Both were sent before either could claim the attempt.
   let opened = 0;
-  const unanswered = createSupervisedWorkload({ host: { ensureSession: s.tmux.host.ensureSession, open: async (plan) => {
+  const unanswered = createSupervisedWorkload({ host: { ...reachOf(s.tmux), ensureSession: s.tmux.host.ensureSession, open: async (plan) => {
     const argv = ['/bin/bash', '-c', 'while [ ! -e "$0" ]; do sleep .02; done; exec "$@"', path.join(ref.stepDir, 'go'), ...plan.argv];
     const { kind } = await s.tmux.host.open({ ...plan, argv });
     if (kind === 'opened') opened++;

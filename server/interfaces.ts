@@ -14,6 +14,7 @@
 
 import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
+import type { CloseDelivery } from '../shared/close';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
   AgentFailure,
@@ -88,7 +89,7 @@ export interface ScriptRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Executor: runs step commands inside tmux and reports completion.
+// Executor: the steps that were started before attempts had a supervisor. It starts no new ones.
 // One tmux session per run, one window per step. Windows stay open after exit
 // (remain-on-exit) so the user can inspect scrollback. The executor owns
 // session naming; the domain never sees tmux.
@@ -129,7 +130,7 @@ export interface Executor {
 // ---------------------------------------------------------------------------
 // WorkloadPort: runs the work of an attempt, looks at it and stops it. It returns facts, and
 // server/domain/attempt.ts decides what they mean. It knows that work is started in a terminal, but never
-// asks the terminal whether the work runs. Nothing uses it yet: Executor still runs every step.
+// asks the terminal whether the work runs.
 // ---------------------------------------------------------------------------
 
 export interface AttemptRef {
@@ -180,6 +181,14 @@ export interface WorkloadPort {
   stop(ref: AttemptRef): Promise<Observation>;
   /** Kills what provably belongs to the attempt, for when its supervisor is gone or does not act. Takes some seconds at most. */
   forceStop(ref: AttemptRef): Promise<Observation>;
+  /**
+   * For an interactive agent: types /exit for it once its turn is over, if its own terminal can be reached, and saves how that goes
+   * (closeOf). To be called often. It does nothing until there is something to do. `mayClose` is asked just before typing: whether
+   * Rails still wants this very attempt to run. That the attempt ended is for observe() to say.
+   */
+  closeTurn(ref: AttemptRef, mayClose: () => Promise<boolean>): Promise<void>;
+  /** How far that got. Undefined while no turn has ended. */
+  closeOf(ref: AttemptRef): Promise<CloseDelivery | undefined>;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,9 +417,13 @@ export interface RunService {
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**
-   * Kills the session, marks every running record failed ('cancelled'), cancels every open request,
-   * clears pending and joins, status cancelled. 409 if finished. It does not wait for the broker: a
-   * runner that arrives afterwards is reported as cancelled and never launched.
+   * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is
+   * cancelled and every call released in that save. Only then are the attempts stopped, outside the lock. The run
+   * stays running, with `ending`, until each attempt has ended by a fact; then its running records are marked
+   * failed ('cancelled'), pending and joins are cleared and the status is cancelled, in one save. Waits at most
+   * STOP_WAIT_MS for that and returns the run as it is. A repeated Cancel returns the run. 409 if finished, or
+   * when the run is failing. It does not wait for the broker: a runner that arrives afterwards is reported as
+   * cancelled and never launched. Pause, Resume, answer and decline answer 409 while a run is ending.
    */
   cancel(runId: string): Promise<Run>;
   /**
@@ -454,9 +467,13 @@ export interface RunService {
    *
    * Per run, in four stages:
    *
-   *  1. Finish every running record whose exit file exists, or whose session is confirmed absent
-   *     on its original server (exit 137), in history order. An inconclusive probe leaves the
-   *     record running until the next tick. Finishing:
+   *  1. Look at every running attempt (WorkloadPort, side by side, outside the lock) and apply what
+   *     was seen through domain/attempt.ts observeAttempt. A record finishes only when its attempt
+   *     ended by a fact: an exit, a confirmed loss (no exit code; the error edge if there is one, else
+   *     the run fails) or never started (the run fails, no error edge). Unknown leaves it running
+   *     and backs off. startedAt is the claim's time. Records from before attempts (legacySteps.ts)
+   *     keep their exit file, or exit 137 when their session is confirmed absent on its original
+   *     server. Interactive agents whose turn is over are closed by closeTurn. Finishing:
    *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
@@ -592,7 +609,9 @@ export interface RunService {
    *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command(inv, runner);
    *      script step: scriptRunner.command; no runner;
    *      push StepRecord(running, context = current snapshot, protocol, prompt, tools = the tools
-   *        shown with their workflow versions) BEFORE executor.runStep.
+   *        shown with their workflow versions, and a new attempt after WorkloadPort.prepare). The
+   *        launch is an effect of that save: the saved attempt is its outbox, sent again until claimed
+   *        or withdrawn.
    *
    *  - continuation (entry.answer or entry.call set) and a capacity or wait retry (entry.retry set) are pinned to the
    *      earlier attempt (the asking record, or the source): the request takes model and effort from its
@@ -627,33 +646,31 @@ export interface RunService {
    *     still waits for an incoming edge that never arrived.
    *
    *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
-   *     a decline, a stuck join, an error thrown in the tick), in this order:
-   *     1. Decide and save. error <reason>; failedStep = the index of the record whose end failed the
-   *        run (a transition's fail, a step that could not start), null otherwise; resumePoint = what
-   *        Resume may restore, or null; cancel every open request; release every open call
-   *        (calls.ts releaseCalls), so a child that holds reads the release and never an answer of
-   *        this pass; save with the status unchanged. A run
-   *        that holds a saved failure (not ended, resumePoint set) keeps it: a second failure in the
-   *        same pass does not replace the first. If two writes fail while a sibling is running,
-   *        .pending-failure.json keeps the decision for that exact run revision. The next tick
-   *        or control finishes it. If neither location is writable, warn and retry with the
-   *        session still live. A kill without a saved decision could trigger an error edge.
-   *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its
-   *        work: it is applied as stage 1 applies it, and the saved point queues what follows it in
-   *        place of a fresh attempt of it. With a recovery point, a late nonzero exit confirmed
-   *        as a usage limit follows the normal quota policy. Other nonzero exits stay stopped.
-   *        When that apply throws, resumePoint is null and the error
-   *        is '<reason> (<apply error>)'; steps 3 and 4 still run, so the run still ends.
-   *     3. Mark every record that still runs failed with 'run failed: <reason>' (never exit 137) and
-   *        report it to the broker as cancelled; cancel every open request.
-   *     4. End: clear pending and joins, status failed. When the session could not be killed,
-   *        resumePoint is null and the error is '<reason> (<kill error>)'. Log one line '[engine] run
-   *        <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their
-   *        processes may still run]'.
-   *     Steps 2 to 4 read only the stored run, so a restart after step 1 ends the same way. A run with
-   *     a saved failure is finished before any tick, pause, resume or cancel acts on it; pause and
-   *     cancel then answer 409 for the failed run, and resume answers 409 because the run changed since
-   *     the version it was given. Its questions are closed, so answer and decline answer 409.
+   *     a decline, a stuck join, an error thrown in the tick), and cancel share one ending
+   *     (domain/ending.ts), in this order:
+   *     1. Decide and save. run.ending; error <reason>; failedStep = the index of the record whose end
+   *        failed the run (a transition's fail, a step that could not start), null otherwise;
+   *        resumePoint = what Resume may restore, or null; stop intent on every attempt; cancel every
+   *        open request; release every open call (calls.ts releaseCalls; callerAction reads
+   *        endingOf(parent)), so a child that holds reads the release and never an answer of this
+   *        pass; status unchanged. The first decision stands. If two writes fail while a sibling is
+   *        running, .pending-failure.json keeps the decision for that exact run revision. If neither
+   *        location is writable, warn and retry: nothing is stopped that is not saved.
+   *     2. Stop the attempts as effects of that save (stop, then forceStop of verified work), and
+   *        look again with backoff. A sibling that cannot be confirmed stopped keeps the run running
+   *        with the reason. A record whose attempt exited 0 with stopped false did its work: it is
+   *        applied as stage 1 applies it, and the saved point queues what follows it in place of a
+   *        fresh attempt of it. With a recovery point, a late nonzero exit confirmed as a usage limit
+   *        follows the normal quota policy. Other ends stay stopped. When that apply throws,
+   *        resumePoint is null and the error is '<reason> (<apply error>)'; the run still ends.
+   *     3. Once no record runs (and the session of records from before attempts is gone), in one
+   *        save: mark every record that was stopped failed with 'run failed: <reason>' (never an
+   *        exit code it did not have) and report it to the broker as cancelled; clear pending and
+   *        joins, status failed. Log one line '[engine] run <id>: run failed: <reason>[; marked <n>
+   *        running step(s) failed]'.
+   *     Steps 2 and 3 read only the stored run, so a restart after step 1 ends the same way. While a
+   *     run is ending, pause, resume, answer and decline answer 409; cancel answers 409 while it fails
+   *     and returns the run while it is cancelled.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text. A run the pass already

@@ -1,3 +1,4 @@
+import type { RunEnding } from './attempt';
 import { RESERVED_VARS } from './types';
 import type { PendingStep, Request, ResumePoint, Run, RunContext, RunnerSelection, StepRecord } from './types';
 
@@ -59,6 +60,19 @@ export type ResumePlan =
 
 export function isQuotaStop(request: Request): boolean {
   return request.purpose === 'quota' && request.status === 'answered' && request.answer?.option === 'Stop';
+}
+
+/**
+ * The end of a run that is decided, while its steps are still being stopped. Undefined before that and once the run has ended.
+ * Only this reads how runs say so that were saved before they had `ending`: a recovery point on a run that has not
+ * ended, or an answered Stop.
+ */
+export function endingOf(run: Run): RunEnding | undefined {
+  if (run.status === 'done' || run.status === 'failed' || run.status === 'cancelled') return undefined;
+  if (run.ending) return run.ending;
+  if (run.resumePoint !== undefined) return { kind: 'failure', reason: run.error ?? 'no reason was saved', at: run.updatedAt };
+  if (run.requests.some(isQuotaStop)) return { kind: 'cancel', at: run.updatedAt };
+  return undefined;
 }
 
 export function againOf(rec: StepRecord): PendingStep {

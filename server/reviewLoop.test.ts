@@ -9,7 +9,7 @@ import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createScriptRunner } from './harness';
 import { createStore } from './store';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
+import { FakeBrokerClient, FakeExecutor, FakeWorkload, FakeHarnessAdapters } from './testing/fakes';
 
 const modulePath = '../workflows/review-loop/build.mjs';
 
@@ -27,7 +27,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
     git(repo, 'commit', '-qm', 'source', '--allow-empty');
     const source = git(repo, 'rev-parse', 'HEAD');
     const store = createStore(join(root, 'data'));
-    const executor = new FakeExecutor();
+    const workload = new FakeWorkload();
     const broker = new FakeBrokerClient();
     const dates = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     const workflow = { ...build(), ...dates, id: 'review-loop', version: 1 };
@@ -35,7 +35,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
     await store.workflows.put(workflow);
     await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
     const engine = createEngine({
-      store, broker, executor, harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
+      store, broker, workload, terminalSocket: 'rails-test', executor: new FakeExecutor(), harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 120, maxParallel: 2, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
     const { id } = await engine.start({ workflowId: workflow.id, contextId: 'project', request: 'Test', variables: {mode} });
@@ -59,8 +59,8 @@ for (const mode of ['feature', 'fixes', 'review']) {
         await engine.answer(run.requests[0].id, { text:'The fixture is available again.' });
         continue;
       }
-      while (consumed < executor.steps.length) {
-        const step = executor.steps[consumed++];
+      while (consumed < workload.steps.length) {
+        const step = workload.steps[consumed++];
         const record = run.history[step.stepIndex];
         const key = record.stepId;
         const vars = record.context.vars;
@@ -148,7 +148,7 @@ for (const mode of ['feature', 'fixes', 'review']) {
           }
           await writeFile(join(step.stepDir, 'last.md'), message);
         }
-        await executor.finish(step.stepDir, 0);
+        workload.finishStep(step.stepDir, 0);
       }
     }
     const saved = (await store.runs.get(id))!;

@@ -1,5 +1,5 @@
 // The scripts in bin/ that run a claude step interactively: the Stop hook and the
-// claude-step wrapper. tmux and claude are stubs on PATH, so nothing real is started.
+// claude-step wrapper. claude is a stub on PATH, and so is tmux, which neither of them may call.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { CloseRequest } from '../../shared/close';
 import { withClaudeStepEnvironment } from './claude';
 
 const BIN = fileURLToPath(new URL('../../bin/', import.meta.url));
@@ -17,13 +18,12 @@ const WRAPPER = path.join(BIN, 'claude-step');
 
 let tmp: string;
 let stubs: string;
-let senderScheduled: boolean;
 
 beforeEach(async () => {
-  senderScheduled = false;
   tmp = await mkdtemp(path.join(os.tmpdir(), "rails-claude-step 'q' "));
   stubs = path.join(tmp, 'stubs');
   await mkdir(stubs);
+  await mkdir(path.dirname(closeFile()));
   // Stub tmux: one line per call, arguments separated by tabs.
   await writeFile(
     path.join(stubs, 'tmux'),
@@ -34,7 +34,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   try {
-    if (senderScheduled) assert.equal((await exitTyped()).length, 1, 'the detached sender finishes before its stub is removed');
+    assert.deepEqual(await tmuxCalls(), [], 'only Rails types, and only where the attempt runs');
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -59,18 +59,11 @@ async function tmuxCalls(): Promise<string[]> {
   }
 }
 
-/** Polls until the detached /exit sender has called tmux, or two seconds pass. */
-async function exitTyped(): Promise<string[]> {
-  for (let i = 0; i < 40; i++) {
-    const calls = await tmuxCalls();
-    if (calls.length > 0) return calls;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return tmuxCalls();
-}
+const ATTEMPT = 'a1';
+const closeFile = () => path.join(tmp, `attempt-${ATTEMPT}`, 'close.json');
+const closeRequest = async (): Promise<CloseRequest> => JSON.parse(await readFile(closeFile(), 'utf8'));
 
-function runHook(stdin: string, pane = '%7') {
-  senderScheduled = true;
+function runHook(stdin: string, close = ['--close-request-file', closeFile()]) {
   return spawnSync(
     process.execPath,
     [
@@ -78,15 +71,15 @@ function runHook(stdin: string, pane = '%7') {
       '--last-message-file', path.join(tmp, 'last.md'),
       '--transcript-path-file', path.join(tmp, 'transcript-path'),
       '--session-file', path.join(tmp, 'session'),
-      '--pane', pane,
-      '--exit-delay-ms', '0',
+      ...close,
+      '--exit-delay-ms', '1500',
     ],
     { input: stdin, env: env(), encoding: 'utf8' },
   );
 }
 
 describe('claude Stop hook', () => {
-  it('saves the final message, the transcript path and the session id atomically, then types /exit into the pane', async () => {
+  it('saves the final message, the transcript path and the session id atomically, then asks Rails to close the session after the delay', async () => {
     const res = runHook(
       JSON.stringify({ hook_event_name: 'Stop', last_assistant_message: 'FOUND\nOUTCOME: ok', transcript_path: '/t/s.jsonl', session_id: 'sess-42' }),
     );
@@ -95,7 +88,11 @@ describe('claude Stop hook', () => {
     assert.equal(await readFile(path.join(tmp, 'transcript-path'), 'utf8'), '/t/s.jsonl');
     assert.equal(await readFile(path.join(tmp, 'session'), 'utf8'), 'sess-42');
     assert.deepEqual((await readdir(tmp)).filter((f) => f.includes('.tmp')), []);
-    assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
+    const { attempt, id, at, notBefore } = await closeRequest();
+    assert.deepEqual([attempt, Date.parse(notBefore) - Date.parse(at)], [ATTEMPT, 1500]);
+    assert.deepEqual((await readdir(path.dirname(closeFile()))), ['close.json']);
+    runHook(JSON.stringify({ last_assistant_message: 'More' }));
+    assert.notEqual((await closeRequest()).id, id, 'another turn is another request');
   });
 
   it('writes no last message when the final message is empty, and still ends the session', async () => {
@@ -103,7 +100,7 @@ describe('claude Stop hook', () => {
     assert.equal(res.status, 0, res.stderr);
     assert.equal(existsSync(path.join(tmp, 'last.md')), false);
     assert.equal(existsSync(path.join(tmp, 'session')), false, 'no session_id, no session file');
-    assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
+    assert.equal((await closeRequest()).attempt, ATTEMPT);
   });
 
   it('answers AskUserQuestion with a deny that points the model at the ASK line', () => {
@@ -145,44 +142,16 @@ describe('claude Stop hook', () => {
     assert.equal(res.status, 1);
     assert.match(res.stderr, /claude-stop-hook/);
     assert.equal(existsSync(path.join(tmp, 'last.md')), false);
-    assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%7\t/exit\tEnter']);
+    assert.equal((await closeRequest()).attempt, ATTEMPT);
   });
 
-  it('does not fall through to another tmux when the captured executable disappears before sending', async () => {
-    const fallback = path.join(tmp, 'fallback');
-    await mkdir(fallback);
-    await writeFile(path.join(fallback, 'tmux'), '#!/bin/bash\nprintf "fallback\\n" >> "$STUB_TMUX_CALLS"\n', { mode: 0o755 });
-    // Observe the real detached process ending, so a slow start cannot make this test pass.
-    const observer = path.join(tmp, 'observe-sender.cjs');
-    const finished = path.join(tmp, 'sender-exit');
-    await writeFile(observer, `
-      if (process.argv.includes('--send-exit')) {
-        process.on('exit', code => require('node:fs').writeFileSync(${JSON.stringify(finished)}, String(code)));
-      }
-    `);
-    const res = spawnSync(process.execPath, [
-      HOOK, '--last-message-file', path.join(tmp, 'last.md'),
-      '--transcript-path-file', path.join(tmp, 'transcript-path'), '--pane', '%9', '--exit-delay-ms', '300',
-    ], {
-      input: JSON.stringify({ last_assistant_message: 'done' }),
-      env: env({ PATH: `${stubs}:${fallback}`, NODE_OPTIONS: `--require ${JSON.stringify(observer)}` }),
-      encoding: 'utf8',
-    });
-    assert.equal(res.status, 0, res.stderr);
-    await rm(path.join(stubs, 'tmux'));
-    const deadline = Date.now() + 5_000;
-    while (!existsSync(finished) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-    assert.equal(await readFile(finished, 'utf8'), '1', 'missing captured executable fails closed');
-    assert.deepEqual(await tmuxCalls(), [], 'no fallback executable receives keystrokes');
-  });
-
-  it('rejects a detached sender without an absolute captured executable', async () => {
-    for (const extra of [[], ['--tmux-bin', 'tmux']]) {
-      const res = spawnSync(process.execPath, [HOOK, '--send-exit', '--pane', '%9', ...extra], { env: env(), encoding: 'utf8' });
-      assert.equal(res.status, 1);
-      assert.match(res.stderr, /--tmux-bin/);
-    }
-    assert.deepEqual(await tmuxCalls(), []);
+  it('for a session that an older Rails started, saves the message, types nothing and says what to do, in the log as well', async () => {
+    const res = runHook(JSON.stringify({ last_assistant_message: 'done', session_id: 's' }), ['--pane', '%7']);
+    assert.equal(res.status, 1, 'claude shows the text of a hook that fails, and stops all the same');
+    assert.match(res.stderr, /type \/exit there\. If that terminal was replaced by another one, do not type anything/);
+    assert.equal(await readFile(path.join(tmp, 'last.md'), 'utf8'), 'done');
+    assert.match(await readFile(path.join(tmp, 'log.txt'), 'utf8'), /started by an older version of Rails/);
+    assert.equal(existsSync(closeFile()), false);
   });
 
   it('writes a settings file whose Stop hook and AskUserQuestion hook call this hook with their arguments quoted', async () => {
@@ -195,7 +164,7 @@ describe('claude Stop hook', () => {
         '--last-message-file', last,
         '--transcript-path-file', path.join(tmp, 'tp'),
         '--session-file', path.join(tmp, 'session'),
-        '--pane', '%3',
+        '--close-request-file', '/a/attempt-1/close.json',
         '--exit-delay-ms', '250',
       ],
       { env: env(), encoding: 'utf8' },
@@ -215,7 +184,7 @@ describe('claude Stop hook', () => {
       '--last-message-file', last,
       '--transcript-path-file', path.join(tmp, 'tp'),
       '--session-file', path.join(tmp, 'session'),
-      '--pane', '%3',
+      '--close-request-file', '/a/attempt-1/close.json',
       '--exit-delay-ms', '250',
     ]);
     assert.ok(hook.command.startsWith(`'${process.execPath}' `), hook.command);
@@ -240,7 +209,7 @@ describe('claude Stop hook', () => {
           '--last-message-file', path.join(tmp, 'last.md'),
           '--transcript-path-file', path.join(tmp, 'tp'),
           '--session-file', path.join(tmp, 'session'),
-          '--pane', '%3',
+          '--close-request-file', '/a/attempt-1/close.json',
           ...ask,
         ],
         { env: env(), encoding: 'utf8' },
@@ -257,7 +226,7 @@ describe('claude Stop hook', () => {
   it('refuses to write settings without a session file', () => {
     const res = spawnSync(
       process.execPath,
-      [HOOK, '--write-settings', path.join(tmp, 's.json'), '--last-message-file', 'l', '--transcript-path-file', 't', '--pane', '%3'],
+      [HOOK, '--write-settings', path.join(tmp, 's.json'), '--last-message-file', 'l', '--transcript-path-file', 't', '--close-request-file', '/a/attempt-1/close.json'],
       { env: env(), encoding: 'utf8' },
     );
     assert.equal(res.status, 1);
@@ -318,6 +287,7 @@ describe('claude-step wrapper', () => {
     const res = spawnSync(command ? 'bash' : WRAPPER, command ? ['-c', command] : args, {
       env: env({
         TMUX_PANE: '%9',
+        WF_ATTEMPT_DIR: path.dirname(closeFile()),
         CLAUDE_STEP_NODE: process.execPath,
         CLAUDE_STEP_EXIT_DELAY_MS: '0',
         STUB_CLAUDE_ARGS: path.join(tmp, 'claude-args'),
@@ -327,7 +297,6 @@ describe('claude-step wrapper', () => {
       }),
       encoding: 'utf8',
     });
-    senderScheduled = existsSync(path.join(tmp, 'claude-args')) && extraEnv.STUB_CLAUDE_STOP !== '0';
     return res;
   }
 
@@ -353,7 +322,8 @@ describe('claude-step wrapper', () => {
     const [header, ...rest] = log.split('\n');
     assert.match(header, /^claude-step: .*%9/);
     assert.equal(rest.join('\n'), TRANSCRIPT);
-    assert.deepEqual(await exitTyped(), ['send-keys\t-t\t%9\t/exit\tEnter']);
+    assert.equal((await closeRequest()).attempt, ATTEMPT);
+    assert.doesNotMatch(await readFile(path.join(tmp, 'claude-args.env'), 'utf8'), /WF_ATTEMPT_DIR/, 'that is between the wrapper and Rails');
   });
 
   it('starts claude as a fresh top-level session, not as a child of a Claude Code session it was launched from', async () => {
@@ -390,6 +360,7 @@ describe('claude-step wrapper', () => {
     const reasonFor = async (extraEnv: Record<string, string>) => {
       const base = env({
         TMUX_PANE: '%9',
+        WF_ATTEMPT_DIR: path.dirname(closeFile()),
         CLAUDE_STEP_NODE: process.execPath,
         CLAUDE_STEP_EXIT_DELAY_MS: '0',
         STUB_CLAUDE_ARGS: path.join(tmp, 'claude-args'),
@@ -399,10 +370,7 @@ describe('claude-step wrapper', () => {
       });
       if (!('WF_ASK' in extraEnv)) delete base.WF_ASK;
       const res = spawnSync('/bin/bash', [WRAPPER, files.prompt, files.last, files.log], { env: base, encoding: 'utf8' });
-      senderScheduled = true;
       assert.equal(res.status, 0, res.stderr);
-      assert.equal(await exitTyped().then((c) => c.length), 1);
-      await rm(path.join(tmp, 'tmux-calls'), { force: true });
       const args = await claudeArgs();
       const deny = JSON.parse(await readFile(args[args.indexOf('--settings') + 1], 'utf8')).hooks.PreToolUse[0].hooks[0];
       const out = spawnSync('sh', ['-c', deny.command], { input: '{}', encoding: 'utf8' }).stdout;
@@ -412,7 +380,6 @@ describe('claude-step wrapper', () => {
     assert.match(noAsk, /this step cannot ask the user/);
     assert.doesNotMatch(noAsk, /ASK:/);
     assert.match(await reasonFor({}), /end your turn with an ASK: line/);
-    senderScheduled = false;
   });
 
   it('forwards no model args when the step uses the defaults', async () => {
@@ -440,11 +407,13 @@ describe('claude-step wrapper', () => {
     assert.equal(await readFile(files.last, 'utf8'), 'FOUND');
   });
 
-  it('refuses to run outside a tmux pane, since nobody could end the session', () => {
-    const res = runWrapper({ TMUX_PANE: '' });
-    assert.equal(res.status, 2);
-    assert.match(res.stderr, /TMUX_PANE/);
-    assert.equal(existsSync(path.join(tmp, 'claude-args')), false);
+  it('refuses to run without the directory of an attempt, since nobody could end the session', () => {
+    for (const dir of ['', path.join(tmp, 'gone')]) {
+      const res = runWrapper({ WF_ATTEMPT_DIR: dir });
+      assert.equal(res.status, 2);
+      assert.match(res.stderr, /WF_ATTEMPT_DIR/);
+      assert.equal(existsSync(path.join(tmp, 'claude-args')), false);
+    }
   });
 
   it('prints its usage when the step files are missing', () => {

@@ -367,6 +367,7 @@ export class FakeTerminalHost implements TerminalHost {
   };
 }
 
+export interface FakeStep extends AttemptRef, WorkloadSpec { runId: string; stepIndex: number; label: string }
 interface FakeAttempt { spec: WorkloadSpec; launches: TerminalPlan[]; starts: number; claimedAt?: string; ended?: EndingSoFar; withdrawn?: string; terminal?: TerminalSession; stopAsked: boolean; lost?: boolean; orphaned: boolean; pid: number }
 
 /**
@@ -383,6 +384,10 @@ export class FakeWorkload implements WorkloadPort {
   unclear?: string;
   /** Whether the work ends when it is asked to. */
   obeys = true;
+  /** The attempts whose work began, in that order. */
+  readonly steps: FakeStep[] = [];
+  /** The attempts that were asked to stop. */
+  readonly stops: AttemptRef[] = [];
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -399,6 +404,27 @@ export class FakeWorkload implements WorkloadPort {
     const it = this.made(ref);
     if (it.claimedAt === undefined) throw new Error('the attempt was not started');
     it.ended ??= { at: this.iso(), code, ...(signal === undefined ? {} : { signal }), stopped: it.stopAsked };
+  }
+  /** The newest attempt of the step in this directory. */
+  latest(stepDir: string): AttemptRef {
+    const step = [...this.steps].reverse().find((s) => s.stepDir === stepDir);
+    if (!step) throw new Error(`nothing was started in ${stepDir}`);
+    return step;
+  }
+  finishStep(stepDir: string, code: number): void { this.finish(this.latest(stepDir), code); }
+  /** The newest attempt at this step of the run. */
+  launched(runId: string, index: number): FakeStep | undefined { return [...this.steps].reverse().find((s) => s.runId === runId && s.stepIndex === index); }
+  isLive(ref: AttemptRef): boolean { return this.look(ref).kind === 'alive'; }
+  /** The run's steps that still work. */
+  live(runId: string): FakeStep[] { return this.steps.filter((s) => s.runId === runId && this.isLive(s)); }
+  /** What works for the run dies without a result, as when the machine restarts. */
+  loseRun(runId: string): void { for (const step of this.live(runId)) this.lose(step); }
+  /** Takes back what stops did to the run's steps, for a test that goes back to before them. */
+  revive(runId: string): void {
+    for (const step of this.steps.filter((s) => s.runId === runId)) {
+      const it = this.made(step);
+      if (it.stopAsked) Object.assign(it, { stopAsked: false, ended: undefined });
+    }
   }
   /** It dies without a result. */
   lose(ref: AttemptRef): void { this.made(ref).lost = true; }
@@ -423,6 +449,7 @@ export class FakeWorkload implements WorkloadPort {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
       it.claimedAt = this.iso();
       it.starts++;
+      this.steps.push({ ...ref, ...structuredClone(it.spec), runId: plan.runId, stepIndex: Number.parseInt(plan.label, 10), label: plan.label });
     };
     if (this.terminal === 'frozen') {
       this.frozen.push(start);
@@ -459,6 +486,7 @@ export class FakeWorkload implements WorkloadPort {
   };
   stop: WorkloadPort['stop'] = async (ref) => {
     const it = this.attempts.get(this.key(ref));
+    this.stops.push(ref);
     if (it?.claimedAt !== undefined && !it.ended && !it.orphaned && this.obeys) this.kill(it, 143, 'SIGTERM');
     return this.look(ref);
   };
@@ -470,6 +498,10 @@ export class FakeWorkload implements WorkloadPort {
     }
     return this.look(ref);
   };
+  /** The attempts that were looked at for a turn that is over, with the question that goes before typing. */
+  readonly closing: { ref: AttemptRef; mayClose: () => Promise<boolean> }[] = [];
+  closeTurn: WorkloadPort['closeTurn'] = async (ref, mayClose) => void this.closing.push({ ref, mayClose });
+  closeOf: WorkloadPort['closeOf'] = async () => undefined;
   private kill(it: FakeAttempt, code: number, signal: string): void {
     it.stopAsked = true;
     it.ended = { at: this.iso(), code, signal, stopped: true };

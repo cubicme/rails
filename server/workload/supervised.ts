@@ -7,11 +7,12 @@ import type { LaunchAnswer, Observation } from '../../shared/attempt';
 import type { AttemptRef, TerminalHost, WorkloadPort } from '../interfaces';
 import { attemptDir, createAttemptFiles, type AttemptFiles } from './attemptFiles';
 import { messageOf } from './attemptProtocol.mjs';
+import { createTurnCloser } from './close';
 import { commandScript } from './script';
 
 const SUPERVISOR = fileURLToPath(new URL('../../bin/attempt-supervisor.mjs', import.meta.url));
 
-export function createSupervisedWorkload({ host, files = createAttemptFiles() }: { host: Pick<TerminalHost, 'ensureSession' | 'open'>; files?: AttemptFiles }): WorkloadPort {
+export function createSupervisedWorkload({ host, files = createAttemptFiles(), now }: { host: Pick<TerminalHost, 'ensureSession' | 'open' | 'probe' | 'locate' | 'sendExit'>; files?: AttemptFiles; now?: () => number }): WorkloadPort {
   async function stop(ref: AttemptRef): Promise<Observation> {
     let problem: string | undefined;
     try { await files.requestStop(ref); } catch (err) { problem = `Rails could not ask this step to stop: ${messageOf(err)}`; }
@@ -19,6 +20,14 @@ export function createSupervisedWorkload({ host, files = createAttemptFiles() }:
     if (problem === undefined || (found.kind !== 'alive' && found.kind !== 'unknown')) return found;
     return { ...found, reason: found.reason === undefined ? problem : `${problem}. ${found.reason}` };
   }
+
+  const observe: WorkloadPort['observe'] = (ref) => files.observe(ref);
+  const terminalOf: WorkloadPort['terminalOf'] = async (ref) => {
+    try {
+      const terminal = await files.terminalOf(ref);
+      return terminal ? { kind: 'known', terminal } : { kind: 'none' };
+    } catch (err) { return { kind: 'unknown', why: messageOf(err) }; }
+  };
 
   return {
     async prepare(ref, spec) {
@@ -42,16 +51,11 @@ export function createSupervisedWorkload({ host, files = createAttemptFiles() }:
       } catch (err) { return { kind: 'unknown', why: messageOf(err) } satisfies LaunchAnswer; }
     },
 
-    async terminalOf(ref) {
-      try {
-        const terminal = await files.terminalOf(ref);
-        return terminal ? { kind: 'known', terminal } : { kind: 'none' };
-      } catch (err) { return { kind: 'unknown', why: messageOf(err) }; }
-    },
-
-    observe: (ref) => files.observe(ref),
+    terminalOf,
+    observe,
     revoke: (ref, why) => files.revoke(ref, why),
     stop,
     forceStop: (ref) => files.forceStop(ref),
+    ...createTurnCloser({ host, observe, terminalOf, now }),
   };
 }
