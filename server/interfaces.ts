@@ -208,12 +208,15 @@ export interface TerminalReplacements {
   recordReplacement(runId: string, binding: TerminalSession, why: string): Promise<void>;
 }
 
+/** A different server answered at the original server's socket. */
+export interface TerminalReplacement { kind: 'replaced'; why: string }
+
 export type TerminalAccess =
   | { kind: 'connected' }
   /** The server runs, or may run, but cannot be reached. `repairable`: repair() may help. */
   | { kind: 'disconnected'; why: string; repairable: boolean }
   /** It runs, but another server listens at its path. That one must not be touched, and the old one cannot come back. Only `ended` can follow. */
-  | { kind: 'replaced'; why: string }
+  | TerminalReplacement
   /** Its process is gone. Final. */
   | { kind: 'ended'; why: string };
 
@@ -251,7 +254,7 @@ export interface TerminalHost {
   /** Makes a server whose socket file is gone listen again. Does nothing unless probe() says `repairable`. Returns the access after that. */
   repair(server: TerminalServer): Promise<TerminalAccess>;
   /** `revision` grows with every new name of this run. An older one that arrives late changes nothing. */
-  rename(terminal: TerminalSession, name: { text: string; revision: number }): Promise<RenameAnswer>;
+  rename(terminal: TerminalSession, name: { text: string; revision: number }): Promise<RenameAnswer | TerminalReplacement>;
   /** For the user's shell. However late it is used, it attaches to this session of this server or to nothing. */
   attachCommand(terminal: TerminalSession): string;
   /**

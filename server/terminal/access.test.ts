@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import type { CloseState } from '../../shared/close';
 import type { Run, StepRecord } from '../../shared/types';
 import { accessSeen, bindingFound, emptyRecord, isFinal, nameAnswered, nameDue, nameRequested, replacementOf, replacementSeen, validName } from '../domain/terminal';
-import type { AttemptRef, RenameAnswer, TerminalAccess, TerminalHost, TerminalServer, TerminalSession, WorkloadPort } from '../interfaces';
+import type { AttemptRef, TerminalAccess, TerminalHost, TerminalServer, TerminalSession, WorkloadPort } from '../interfaces';
 import { createStore } from '../store';
 import { until } from '../testing/contracts';
 import { createTerminalAccess } from './access';
@@ -26,7 +26,8 @@ function held<T>() {
 
 /** A host whose answers the test gives, one per call, or at once by default. */
 function fakeHost() {
-  const renames: { terminal: TerminalSession; text: string; revision: number; answer: ReturnType<typeof held<RenameAnswer>> }[] = [];
+  type RenameResult = Awaited<ReturnType<TerminalHost['rename']>>;
+  const renames: { terminal: TerminalSession; text: string; revision: number; answer: ReturnType<typeof held<RenameResult>> }[] = [];
   const probes: TerminalServer[] = [], repairs: TerminalServer[] = [];
   const finds: unknown[] = [];
   let access: TerminalAccess = { kind: 'connected' };
@@ -35,7 +36,7 @@ function fakeHost() {
     probe: async (s) => { probes.push(s); return access; },
     repair: async (s) => { repairs.push(s); return access; },
     rename: (terminal, { text, revision }) => {
-      const answer = held<RenameAnswer>();
+      const answer = held<RenameResult>();
       renames.push({ terminal, text, revision, answer });
       if (!hold) answer.resolve(access.kind === 'connected' ? { kind: 'applied' } : { kind: 'failed', why: 'no answer' });
       return answer.promise;
@@ -209,6 +210,23 @@ test('rename is saved first: an answer that arrives after later names leaves the
   assert.deepEqual(s.fake.renames.map((r) => [r.text, r.revision]), [['one', 1], ['three', 3]], 'the second is never sent');
   const view = await s.access.view('r1');
   assert.deepEqual(view.name, { text: 'three', revision: 3, applied: true });
+});
+
+test('a late rename can prove replacement even after the desired name changed', async (t) => {
+  const s = setup(t);
+  await s.store.runs.put(run('r1'));
+  s.terminals.set('att-0', session());
+  await s.access.sync();
+  s.fake.hold = true;
+  await s.access.rename('r1', 'one');
+  await until(() => s.fake.renames.length === 1, 'the first rename');
+  await s.access.rename('r1', 'two');
+  s.fake.renames[0].answer.resolve({ kind: 'replaced', why: 'different listener' });
+  await until(async () => (await s.access.view('r1')).state === 'replaced' || s.fake.renames.length > 1, 'the answer');
+  const restarted = await s.make().view('r1');
+  assert.deepEqual([restarted.state, restarted.attachCommand, s.fake.renames.length], ['replaced', undefined, 1]);
+  assert.deepEqual(restarted.name, { text: 'two', revision: 2, applied: false });
+  assert.equal(await s.records.replacementReason('r1', session()), 'different listener');
 });
 
 test('a name given before any terminal is sent once, as the latest, when the first launch is told; a restart keeps it', async (t) => {

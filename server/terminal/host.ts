@@ -75,13 +75,13 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
    * Carries out `commands` on this server and no other. `on`: the target whose formats `and` checks as well.
    * `mismatch` means that nothing was carried out.
    */
-  async function onServer(budget: Budget, server: TerminalServer, commands: string[][], { on, and }: { on?: string; and?: string } = {}): Promise<Answer | { kind: 'mismatch' }> {
+  async function onServer(budget: Budget, server: TerminalServer, commands: string[][], { on, and }: { on?: string; and?: string } = {}): Promise<Answer | { kind: 'mismatch'; source: 'boot' | 'guard' }> {
     // A PID and start time of another boot can come again.
-    if (server.boot !== (await currentBoot())) return { kind: 'mismatch' };
+    if (server.boot !== (await currentBoot())) return { kind: 'mismatch', source: 'boot' };
     const it = `#{==:#{pid}/#{start_time},${server.pid}/${server.startedAt}}`;
     const answer = await ask(budget, { path: server.path }, 'if-shell', '-F', ...(on === undefined ? [] : ['-t', on]), and === undefined ? it : `#{&&:${it},${and}}`,
       queue(...commands), queue(['display-message', '-p', MISMATCH]));
-    return answer.kind === 'ok' && answer.out === MISMATCH ? { kind: 'mismatch' } : answer;
+    return answer.kind === 'ok' && answer.out === MISMATCH ? { kind: 'mismatch', source: 'guard' } : answer;
   }
 
   /** The server that answers at this address. */
@@ -352,9 +352,12 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
         if (answer.kind === 'failed' && /^duplicate session/.test(answer.why)) answer = await apply(`${text} ${session}`);
         if (answer.kind === 'ok') return { kind: 'applied' };
         if (answer.kind !== 'mismatch') return { kind: 'failed', why: said(answer) };
+        if (answer.source === 'boot') return { kind: 'failed', why: 'the terminal belongs to an earlier boot' };
+        // The combined guard can also reject the session or revision. Only this second guard tests identity alone.
         const list = await onServer(budget, server, [['list-sessions', '-F', '#{session_id}']]);
         if (list.kind === 'ok') return { kind: list.out.split('\n').includes(session) ? 'superseded' : 'gone' };
-        return { kind: 'failed', why: list.kind === 'mismatch' ? 'another terminal server listens at the path of the original one' : said(list) };
+        if (list.kind === 'mismatch' && list.source === 'guard') return { kind: 'replaced', why: 'another terminal server listens at the path of the original one' };
+        return { kind: 'failed', why: said(list) };
       } catch (err) { return { kind: 'failed', why: why(err) }; }
     },
 

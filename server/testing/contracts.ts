@@ -124,7 +124,9 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     const before = await s.names();
     assert.equal((await s.host.probe(a.server)).kind, 'replaced');
     assert.equal((await s.host.repair(a.server)).kind, 'replaced');
-    assert.equal((await s.host.rename(a, { text: 'stolen', revision: 1 })).kind, 'failed');
+    assert.equal((await s.host.rename(a, { text: 'stolen', revision: 1 })).kind, 'replaced');
+    const previousBoot = { ...a, server: { ...a.server, boot: 'previous' } };
+    assert.equal((await s.host.rename(previousBoot, { text: 'stolen', revision: 1 })).kind, 'failed', 'a local boot check says nothing about the listener');
     assert.equal((await s.host.sendExit(a)).kind, 'not-sent');
     assert.equal((await s.host.locate(a.server, { id: a.pane, pid: a.panePid })).kind, 'unknown', 'it exists, but cannot be reached');
     assert.equal((await s.host.find({ socket: s.socket, runId: 'a' })).kind, 'unknown');

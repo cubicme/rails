@@ -266,7 +266,7 @@ journey('a run that is over is checked while it is viewed: an old run finds its 
 }, terminals);
 
 // Unit 7 check 10 (replacement-decision-split). Whoever sees first that another server took the place of the binding decides for both.
-journey('a replacement seen by the terminal view first: once the original listens again after a restart, the finished turn is refused and nothing is typed', async (s) => {
+for (const first of ['reconnect', 'rename']) journey(`a replacement seen by ${first} first: once the original listens again after a restart, the finished turn is refused and nothing is typed`, async (s) => {
   const call = await api(s.t, s);
   const id = await working(s, 'a');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
@@ -275,8 +275,16 @@ journey('a replacement seen by the terminal view first: once the original listen
   s.tmux.tmux('new-session', '-d', '-s', 'foreign', ...reader(s.file('stray')));
   const foreign = s.tmux.serverPid();
   assert.notEqual(foreign, original);
-  const replaced = await call('POST', `/runs/${id}/terminal/reconnect`);
-  assert.deepEqual([replaced.status, replaced.body.state, replaced.body.actions], [200, 'replaced', []]);
+  const before = bytes(s, id);
+  if (first === 'rename') {
+    assert.equal((await call('POST', `/runs/${id}/rename`, { name: 'pending' })).status, 200);
+    // No sync or reconnect to rediscover what the rename guard saw.
+    const result = await viewed(call, id, (v) => !!v.name?.problem || v.state === 'replaced', 'the rename answer');
+    assert.deepEqual([result.state, result.attachCommand], ['replaced', undefined]);
+  } else {
+    const replaced = await call('POST', `/runs/${id}/terminal/reconnect`);
+    assert.deepEqual([replaced.status, replaced.body.state, replaced.body.actions], [200, 'replaced', []]);
+  }
   // The other server goes aside, and the original one is back where it was.
   renameSync(s.tmux.socketPath, `${s.tmux.socketPath}.foreign`);
   s.move('back');
@@ -284,6 +292,13 @@ journey('a replacement seen by the terminal view first: once the original listen
 
   s.engine = s.boot();
   s.skip(70_000);
+  await s.access.sync();
+  assert.ok(bytes(s, id).equals(before));
+  if (first === 'rename') {
+    const view = (await call('GET', `/runs/${id}/terminal`)).body;
+    assert.deepEqual(view.name, { text: 'pending', revision: 1, applied: false });
+    assert.equal(sessionName(s, id), `wf-${id}`);
+  }
   s.go('a');
   await until(async () => { await s.engine.tick(); return (await s.delivery(id))?.state === 'refused'; }, 'the close to be refused');
   for (let n = 0; n < 4; n++) { s.skip(70_000); await s.engine.tick(); await s.access.sync(); }

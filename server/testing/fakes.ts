@@ -292,6 +292,7 @@ export class FakeTerminalHost implements TerminalHost {
       answer = revision < it.revision ? 'superseded' : 'applied';
       if (answer === 'applied') Object.assign(it, { name: this.free(at, text, session), revision });
     });
+    if (access.kind === 'replaced') return access;
     return access.kind === 'connected' ? { kind: answer } : { kind: 'failed', why: access.why };
   };
 

@@ -141,6 +141,8 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
       const due = nameDue(record);
       if (!due || !sameAs(record, binding) || isFinal(record)) return;
       const answer = await host.rename(binding, due);
+      // A listener observation belongs to this binding even if a newer name or session has arrived.
+      if (answer.kind === 'replaced') return records.recordReplacement(runId, binding, answer.why);
       const after = await decide(runId, (r) => (sameAs(r, binding) ? nameAnswered(r, due.revision, answer) : r));
       if (answer.kind !== 'applied') {
         if (answer.kind === 'failed') await decide(runId, (r) => (sameAs(r, binding) ? checkSoon(r, now()) : r));
