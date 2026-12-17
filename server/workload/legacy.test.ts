@@ -66,3 +66,14 @@ test('a result published during the listings wins over absence and keeps its tim
     assert.equal((await createLegacyWorkload(async () => []).observe(ref)).kind, 'unknown');
   }
 });
+
+test('a failed scan still collects a late exit and never certifies the absence of survivors', async (t) => {
+  const ref = await step(t);
+  const observer = createLegacyWorkload(async () => {
+    await writeFile(path.join(ref.stepDir, 'exit'), '137\n');
+    throw new Error('listing failed');
+  });
+  const seen = await observer.observe(ref);
+  assert.ok(seen.kind === 'unknown' && !seen.noSurvivorsSeen);
+  assert.equal(seen.ended?.code, 137);
+});

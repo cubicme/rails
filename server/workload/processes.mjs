@@ -67,7 +67,8 @@ export function asListed(text) {
 async function listing(flags) {
   // ps escapes a newline in an argument or variable, so one line is one process.
   const { code, stdout, stderr } = await run('/bin/ps', [flags, '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command=']);
-  if (code !== 0 || stderr) throw new Error('the process list could not be read completely');
+  if (code !== 0) throw new Error(`the process list could not be read: ${stderr.trim() || `ps exited ${code}`}`);
+  if (stderr) throw new Error('the process list could not be read completely');
   return parseListing(stdout);
 }
 

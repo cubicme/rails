@@ -50,7 +50,7 @@ export function createLegacyWorkload(list = listProcesses): LegacyWorkload {
   async function look(step: LegacyStep, force?: boolean): Promise<Observation> {
     const claimedAt = step.startedAt;
     const first = await readExit(step.stepDir).catch(() => undefined);
-    let all: Process[];
+    let all: Process[] | undefined;
     try {
       pending ??= list().finally(() => { pending = undefined; });
       all = await pending;
@@ -59,11 +59,16 @@ export function createLegacyWorkload(list = listProcesses): LegacyWorkload {
         all = await list();
       }
     } catch {
-      return { kind: 'unknown', reason: 'Cannot check legacy processes. Restore access to both ps listings and check for detached work before resuming.' };
+      // An unsuccessful recheck after a stop invalidates the first listing too.
+      all = undefined;
     }
     let ended = first;
     let unreadable = false;
     try { ended ??= await readExit(step.stepDir); } catch { unreadable = true; }
+    if (!all) return {
+      kind: 'unknown', claimedAt, ...(ended ? { ended } : {}),
+      reason: 'Cannot check legacy processes. Restore access to both ps listings and check for detached work before resuming.',
+    };
     const found = matches(step, all);
     if (found.length) return {
       kind: 'alive', claimedAt, orphaned: false, ...(ended ? { ended } : {}),
