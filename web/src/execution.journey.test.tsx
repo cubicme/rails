@@ -112,7 +112,7 @@ test('2: an attempt Rails cannot tell about shows the reason, since when and the
     'POST /api/runs/r1/steps/0/confirm-ended': () => (run = runOf({ status: 'failed', updatedAt: next, error: 'lost: confirmed', history: [rec(0, 'a', { status: 'failed' })], standing: [{ index: 0, attemptId: 'a0', phase: 'lost', evidence: 'operator', actions: [] }] })),
   });
   app = await mountApp('/runs/r1');
-  const [shown] = await waitFor(() => standings().length && standings(), 'the notice');
+  const [shown] = await waitFor(() => (standings().length ? standings() : undefined), 'the notice');
   assert.match(shown, /#0 Compile \(running\): Rails cannot tell whether it still runs\./);
   assert.match(shown, /the lock file of this step was removed/);
   assert.match(shown, /Rails looks again by itself at/);
@@ -207,7 +207,7 @@ test('7: a launch with a problem says why and what is safe, and offers no confir
     ],
   }));
   app = await mountApp('/runs/r1');
-  const [launch, withdrawal] = await waitFor(() => standings().length === 2 && standings(), 'both notices');
+  const [launch, withdrawal] = await waitFor(() => (standings().length === 2 ? standings() : undefined), 'both notices');
   assert.match(launch, /#0 Compile \(launching\): No terminal has started it yet\./);
   assert.match(launch, /does not bring it back for this run/);
   assert.match(launch, /A launch may still arrive.*cannot be confirmed by hand.*Cancel withdraws it\./);
