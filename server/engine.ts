@@ -1,5 +1,5 @@
 // Engine (RunService): owns run lifecycle. tick() advances every active run one boundary
-// at a time; start/pause/resume/cancel and answer/decline are the only other mutations. All
+// at a time; start/pause/resume/cancel/confirmEnded and answer/decline are the only other mutations. All
 // mutations of one run are serialized through a per-run lock so a tick never overwrites an API change.
 // Different runs advance side by side. The broker is asked without the lock (effects.ts): the question is saved first, and
 // the answer finds the run as it is by then.
@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Attempt, LaunchAnswer, Lifecycle, Observation } from '../shared/attempt';
-import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
@@ -58,7 +58,7 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
-import { adoptLegacy, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
+import { adoptLegacy, attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
@@ -1669,6 +1669,10 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function decideOn(runId: string, pass: Pass, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
     const run = await records.get(runId);
     if (!run || !ticks(run)) return [];
+    return decideLoaded(run, pass, act);
+  }
+
+  async function decideLoaded(run: Run, pass: Pass, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
     announcedUpTo.set(run, run.requests.length);
     try {
       const adopted = adoptRunning(run);
@@ -1986,6 +1990,33 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await raise(run, run.history[stepIndex], ask, purpose);
   }
 
+  async function confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run> {
+    function current(run: Run) {
+      const rec = run.history[index];
+      if (!rec) throw new EngineError(404, `step ${index} of run ${runId} not found`);
+      if (!ticks(run) || rec.status !== 'running' || run.updatedAt !== input.expectedUpdatedAt || rec.attempt?.id !== input.attemptId) {
+        throw new EngineError(409, 'This attempt is no longer current. Check the run again.');
+      }
+      return rec;
+    }
+    const before = await loadRun(runId);
+    const rec = current(before);
+    const effect = { kind: 'observe', attemptId: input.attemptId, revision: rec.attempt!.revision } as const;
+    const seen = await observation(before, rec, effect)();
+    await effects.execute(runId, async () => {
+      const run = await loadRun(runId);
+      const live = current(run);
+      const next = attestEnded(live.attempt!, effect, now(), seen);
+      if ('refused' in next) throw new EngineError(409, next.refused);
+      const pass = newPass();
+      return decideLoaded(run, pass, async () => {
+        live.attempt = next.attempt;
+        return afterLooks(run, [{ rec: live, over: overOf(next.attempt)! }], true, pass);
+      });
+    });
+    return loadRun(runId);
+  }
+
   async function cancel(runId: string): Promise<Run> {
     await withLock(runId, async () => {
       const run = await loadRun(runId);
@@ -2155,5 +2186,5 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return `tmux -L ${sessionNamespace ?? terminalSocket} attach -t ${sessionName(runId)}`;
   }
 
-  return { start, pause, resume, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };
+  return { start, pause, resume, confirmEnded, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };
 }

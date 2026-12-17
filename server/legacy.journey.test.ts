@@ -1,5 +1,8 @@
 // An upgrade with the work already running. Use the old wrapper and the production script runner.
 // Count the writer by the PID it writes, independently of Rails' process listings.
+import express from 'express';
+import { once } from 'node:events';
+import { apiErrorHandler, createApi } from './api';
 import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -64,7 +67,7 @@ async function fixture(t: TestContext, moved = false, code = 137) {
   }
   const upgraded = createEngine({ ...deps, store, terminalSocket: 'another-port', workload: createSupervisedWorkload({ host: stage.host }) });
   const tick = async () => { skew += 65_000; await upgraded.tick(); return get(); };
-  return { old, id, store, exit, pid, writers, get, tick, upgraded, stage,
+  return { old, id, store, legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
     finish: async () => { writeFileSync(path.join(root, 'end'), ''); await until(() => existsSync(exit), 'legacy exit'); },
     orphan: async () => {
       // The root, pipeline shells and tee die. Only WF_STEP_DIR still links the task to this step.
@@ -94,12 +97,13 @@ test('a missing socket and a new port cannot end a legacy writer, and real 137 r
   assert.deepEqual([failed.status, failed.history[0].exitCode, failed.history[0].finishedAt], ['failed', 137, statSync(h.exit).mtime.toISOString()]);
 });
 
-test('a marker-only writer under a moved root blocks Resume and Cancel until it ends', smoke, async (t) => {
+test('a marker-only writer under a moved root blocks Resume, confirmation and Cancel until it ends', smoke, async (t) => {
   const h = await fixture(t, true);
   await h.orphan();
   const live = await h.tick();
   assert.equal(live.status, 'running');
   await assert.rejects(h.upgraded.resume(h.id), (err) => conflict(err) && String(err).includes(String(h.pid)));
+  await assert.rejects(h.upgraded.confirmEnded(h.id, 0, { attemptId: live.history[0].attempt!.id, expectedUpdatedAt: live.updatedAt }), conflict);
   const stopping = await h.upgraded.cancel(h.id);
   assert.deepEqual([stopping.status, stopping.ending?.kind, h.writers()], ['running', 'cancel', [h.pid]]);
   process.kill(h.pid, 'SIGKILL');
@@ -164,4 +168,46 @@ test('a late success after inferred 137 advances the saved work without replayin
   await h.upgraded.resume(h.id, { expectedUpdatedAt: failed.updatedAt });
   const run = await h.tick();
   assert.deepEqual([run.status, run.history.length, run.history[0].status, run.history[0].exitCode], ['done', 1, 'succeeded', 0]);
+});
+
+test('confirm-ended checks the displayed version, current identity and fresh evidence through HTTP', smoke, async (t) => {
+  const h = await fixture(t);
+  const app = express().use(express.json()).use(createApi({ store: h.store, broker: new FakeBrokerClient(), runs: h.upgraded })).use(apiErrorHandler);
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const post = (input: object) => fetch(`http://127.0.0.1:${address.port}/runs/${h.id}/steps/0/confirm-ended`, {
+    method: 'POST', body: JSON.stringify(input), headers: { 'content-type': 'application/json' },
+  });
+  await h.orphan();
+  const observe = h.legacy.observe;
+  h.legacy.observe = async () => ({ kind: 'unknown', reason: 'ps failed' });
+  const run = await h.tick();
+  assert.equal(run.history[0].attempt?.knowledge.kind, 'unknown');
+  const input = { attemptId: run.history[0].attempt!.id, expectedUpdatedAt: run.updatedAt };
+  assert.equal((await post({})).status, 400);
+  assert.equal((await post({ ...input, attemptId: 'other' })).status, 409);
+  assert.equal((await post({ ...input, expectedUpdatedAt: 'older' })).status, 409);
+  assert.equal((await post(input)).status, 409, 'a failed fresh listing is no clearance');
+  h.legacy.observe = observe;
+  const live = await post(input);
+  assert.equal(live.status, 409);
+  assert.match(await live.text(), new RegExp(String(h.pid)));
+  assert.deepEqual(h.writers(), [h.pid]);
+  process.kill(h.pid, 'SIGKILL');
+  await until(() => !alive(h.pid), 'writer death');
+  writeFileSync(h.exit, 'incomplete');
+  const current = await h.tick();
+  const confirm = { ...input, expectedUpdatedAt: current.updatedAt };
+  const reply = await post(confirm);
+  assert.equal(reply.status, 200);
+  const result = await reply.json() as Run;
+  assert.deepEqual(result, await h.get());
+  const lifecycle = result.history[0].attempt!.lifecycle;
+  assert.ok(lifecycle.kind === 'ended');
+  assert.deepEqual(lifecycle.end, { kind: 'lost', evidence: 'operator' });
+  assert.equal(result.status, 'failed');
+  assert.equal((await post(confirm)).status, 409);
 });

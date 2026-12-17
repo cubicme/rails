@@ -12,7 +12,7 @@
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 
-import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
 import type { CloseState } from '../shared/close';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
@@ -386,6 +386,9 @@ export interface RunService {
    * pause never restarts a run that failed meanwhile. A paused run needs none.
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
+  /** Checks a claimed, uncertain attempt again outside the lock. Rejects stale confirmation or
+   * surviving work with 409. A real exit takes precedence over the operator's confirmation. */
+  confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
   /**
    * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is
    * cancelled and every call released in that save. Only then are the attempts stopped, outside the lock. The run

@@ -31,6 +31,7 @@
 //                                                                the reason when not, when expectedUpdatedAt is
 //                                                                not the run's updatedAt, or when a failed run is
 //                                                                sent no expectedUpdatedAt; 400 on a malformed body)
+//   POST   /runs/:id/steps/:index/confirm-ended  ConfirmEndedInput -> Run (409 stale or still running)
 //   POST   /runs/:id/cancel               -> Run
 //   GET    /runs/:id/steps/:index/log?tail=<bytes>      -> StepLog
 //   GET    /runs/:id/steps/:index/prompt                -> PromptText   (rendered prompt as sent)
@@ -102,6 +103,9 @@ export interface RequestSummary {
   /** Set when the request comes from a child run: the run a person started, at the top of the call chain. */
   topRun?: { id: string; workflowName: string };
 }
+
+/** The operator has checked for detached work and confirms this exact attempt has ended. */
+export interface ConfirmEndedInput { attemptId: string; expectedUpdatedAt: string }
 
 /** Body of POST /runs/:id/resume, optional for a paused run. `expectedUpdatedAt`: the run's updatedAt as the client showed it; a newer run is not touched. A failed run is resumed only when it is given. */
 export interface ResumeInput {

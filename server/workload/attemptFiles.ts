@@ -55,8 +55,8 @@ const FORCE_STOP_MS = 5000;
 /** How often the outcome of a signal is written again when that fails: only the sender knows it. */
 const OUTCOME_TRIES = 5;
 
-const unknown = (reason: string, claim?: StartedClaim, ended?: EndingSoFar): Observation =>
-  (claim ? { kind: 'unknown', reason, claimedAt: claim.at, ...(ended ? { ended } : {}) } : { kind: 'unknown', reason });
+const unknown = (reason: string, claim?: StartedClaim, ended?: EndingSoFar, clear = false): Observation =>
+  (claim ? { kind: 'unknown', reason, claimedAt: claim.at, ...(clear ? { noSurvivorsSeen: true } : {}), ...(ended ? { ended } : {}) } : { kind: 'unknown', reason });
 
 export function attemptDir({ stepDir, attemptId }: AttemptRef): string {
   if (!ATTEMPT_ID.test(attemptId)) throw new Error(`invalid attempt id: ${JSON.stringify(attemptId)}`);
@@ -212,7 +212,7 @@ const isSettled = (ended: EndingSoFar): ended is Ending => ended.stopped !== 'un
 type Signs =
   | { kind: 'over'; evidence: 'reboot' | 'released'; /** Why that is no proof of an end when there is no result either. */ doubts: string[] }
   | { kind: 'alive'; orphaned: boolean; reason?: string }
-  | { kind: 'unsure'; reason: string };
+  | { kind: 'unsure'; reason: string; noSurvivorsSeen?: boolean };
 
 export function createAttemptFiles(lookups: ProcessLookups = macProcesses): AttemptFiles {
   let boot: Promise<string> | undefined;
@@ -247,7 +247,7 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
       // The supervisor's own lock file was moved or deleted.
       if (supervisor) return { kind: 'alive', orphaned: false };
       if (drain.kind === 'remains') return { kind: 'alive', orphaned: true, reason: drain.why };
-      if (drain.kind !== 'over') return { kind: 'unsure', reason: drain.why };
+      if (drain.kind !== 'over') return { kind: 'unsure', reason: drain.why, noSurvivorsSeen: drain.kind === 'unprovable' };
     } catch (err) {
       return { kind: 'unsure', reason: [...doubts, messageOf(err)].join('. ') };
     }
@@ -296,10 +296,10 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
           kind: 'alive', claimedAt: claim.at, orphaned, ...(claim.pane === undefined ? {} : { pane: { id: claim.pane, pid: claim.pid } }), ...(ended ? { ended } : {}), ...(reason ? { reason } : {}),
         };
       }
-      if (signs.kind === 'unsure') return unknown(signs.reason, claim, ended);
-      if (ended) return isSettled(ended) ? { kind: 'completed', claimedAt: claim.at, ...ended } : unknown(why ?? 'how this step ended is not settled', claim, ended);
+      if (signs.kind === 'unsure') return unknown(signs.reason, claim, ended, signs.noSurvivorsSeen);
+      if (ended) return isSettled(ended) ? { kind: 'completed', claimedAt: claim.at, ...ended } : unknown(why ?? 'how this step ended is not settled', claim, ended, true);
       const doubts = [start.doubt, ...signs.doubts, damage].filter((v) => v !== undefined);
-      return doubts.length ? unknown(doubts.join('. '), claim) : { kind: 'dead', claimedAt: claim.at, evidence: signs.evidence };
+      return doubts.length ? unknown(doubts.join('. '), claim, undefined, true) : { kind: 'dead', claimedAt: claim.at, evidence: signs.evidence };
     } catch (err) {
       return unknown(messageOf(err));
     }

@@ -371,7 +371,7 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
         for (const part of [/tries again by itself/, /access in place/, /keep every original file/, /launch may still arrive, even if nothing of this step runs now/, /lost, keep this run blocked until/]) assert.match(reason, part);
         assert.doesNotMatch(reason, /empty|create|replace|delete|remove|make sure that nothing/);
         assert.equal(s.writers(refs), 0, 'what the owner sees: nothing runs');
-        const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, now), replayed = replay();
+        const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, now, await s.workload.observe(ref)), replayed = replay();
         assert.ok('refused' in confirmed && confirmed.refused.includes(reason), JSON.stringify(confirmed));
         assert.ok('refused' in replayed && replayed.refused.includes(reason), JSON.stringify(replayed));
       }

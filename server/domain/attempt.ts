@@ -108,9 +108,9 @@ export function giveUpLaunch(attempt: Attempt, { attemptId, revision, why }: Cor
 
 /**
  * The owner confirms that nothing of the attempt runs, after checking it themselves. Accepted only for claimed work of which
- * Rails cannot tell, and for exactly the state that the owner was shown. The caller looks once more before it asks for this.
+ * Rails cannot tell, and for exactly the state that the owner was shown. The fresh observation may reveal a survivor or the real result.
  */
-export function attestEnded(attempt: Attempt, { attemptId, revision }: Correlation, now: number): Change | Refused {
+export function attestEnded(attempt: Attempt, { attemptId, revision }: Correlation, now: number, seen: Observation): Change | Refused {
   const { lifecycle, knowledge } = attempt;
   if (attempt.id !== attemptId || attempt.revision !== revision) return { refused: 'this attempt changed since you looked at it' };
   if (lifecycle.kind === 'ended') return { refused: 'this attempt has already ended' };
@@ -121,7 +121,14 @@ export function attestEnded(attempt: Attempt, { attemptId, revision }: Correlati
     return { refused: `${open}. Rails goes on trying to withdraw it${knowledge.kind === 'unknown' ? `: ${knowledge.reason}` : ''}` };
   }
   if (knowledge.kind !== 'unknown') return { refused: knowledge.blocked ? `this attempt still runs: ${knowledge.blocked.reason}` : 'this attempt has not ended, as far as Rails can see' };
-  const { ended, claimedAt } = lifecycle;
+  if (seen.kind === 'alive') return { refused: seen.reason ?? 'this attempt still runs' };
+  if (seen.kind !== 'unknown') {
+    const observed = observeAttempt(attempt, { attemptId, revision, by: 'observe', seen }, now);
+    return observed.changed === 'ended' ? observed : { refused: 'Rails could not verify the work of this attempt' };
+  }
+  if (!seen.noSurvivorsSeen) return { refused: seen.reason };
+  const { claimedAt } = lifecycle;
+  const ended = keptResult(lifecycle.ended, seen.ended, true);
   if (!ended) return end(attempt, iso(now), claimedAt, { kind: 'lost', evidence: 'operator' });
   return end(attempt, ended.at, claimedAt, { kind: 'exited', confirmedBy: 'operator', ...resultOf(ended) });
 }

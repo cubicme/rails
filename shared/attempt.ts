@@ -39,7 +39,8 @@ export type Observation =
   | { kind: 'dead'; claimedAt: string; evidence: 'reboot' | 'released' | 'no-process' }
   /** Its command did not run and never will. */
   | { kind: 'never-started'; why: string }
-  | ({ kind: 'unknown'; reason: string } & ({ claimedAt: string; ended?: EndingSoFar } | { claimedAt?: undefined; ended?: undefined }));
+  /** noSurvivorsSeen: a complete check found no surviving work, but cannot prove the end. */
+  | ({ kind: 'unknown'; reason: string } & ({ claimedAt: string; ended?: EndingSoFar; noSurvivorsSeen?: true } | { claimedAt?: undefined; ended?: undefined; noSurvivorsSeen?: never }));
 
 /** What became of one try to have the attempt's supervisor started in a terminal. */
 export type LaunchAnswer =

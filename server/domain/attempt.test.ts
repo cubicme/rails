@@ -354,15 +354,26 @@ test('a stop is acted on at once, however long the next look was put off', () =>
 // ---------------------------------------------------------------------------
 
 test('the owner can confirm an end only where Rails cannot tell, for the state they were shown', () => {
+  const clear = { kind: 'unknown', claimedAt: CLAIMED, noSurvivorsSeen: true, reason: 'missing lock' } as const;
   const name = (a: Attempt) => ({ attemptId: a.id, revision: a.revision });
-  const refused = (a: Attempt, what = name(a)) => { const r = attestEnded(a, what, time(60)); return 'refused' in r ? r.refused : assert.fail(JSON.stringify(r)); };
+  const refused = (a: Attempt, what = name(a)) => { const r = attestEnded(a, what, time(60), clear); return 'refused' in r ? r.refused : assert.fail(JSON.stringify(r)); };
   for (const state of ['not sent', 'sent', 'running', 'orphaned', 'command over', 'exited', 'lost', 'never started']) assert.ok(refused(STATES[state]()), state);
   assert.match(refused(STATES.orphaned()), /process 12 still runs/);
 
   const unsure = STATES['running, unsure']();
   assert.ok(refused(unsure, { attemptId: 'another', revision: unsure.revision }));
   assert.ok(refused(unsure, { attemptId: 'a', revision: unsure.revision - 1 }));
-  const done = (a: Attempt) => { const r = attestEnded(a, name(a), time(60)); assert.ok(!('refused' in r), JSON.stringify(r)); assert.equal(r.changed, 'ended'); return r.attempt.lifecycle; };
+  for (const fresh of [seen.alive, seen.worker, seen.unknown, seen.unclaimed, seen.unsure]) {
+    assert.ok('refused' in attestEnded(unsure, name(unsure), time(60), fresh));
+  }
+  for (const fresh of [seen.exit137, { ...clear, ended: OPEN_7 }]) {
+    const result = attestEnded(unsure, name(unsure), time(60), fresh);
+    assert.ok(!('refused' in result));
+    const life = result.attempt.lifecycle;
+    assert.ok(life.kind === 'ended' && life.end.kind === 'exited');
+    assert.deepEqual([life.at, life.end.code, life.end.stopped], [ENDED_AT, fresh.kind === 'completed' ? 137 : 7, fresh.kind === 'completed' ? false : 'unresolved']);
+  }
+  const done = (a: Attempt) => { const r = attestEnded(a, name(a), time(60), clear); assert.ok(!('refused' in r), JSON.stringify(r)); assert.equal(r.changed, 'ended'); return r.attempt.lifecycle; };
   assert.deepEqual(done(unsure), { kind: 'ended', at: at(60), claimedAt: CLAIMED, end: { kind: 'lost', evidence: 'operator' } });
   // A real result stays a result, with what is not known about it.
   assert.deepEqual(done(STATES['command over, stop open']()), { kind: 'ended', at: ENDED_AT, claimedAt: CLAIMED, end: { kind: 'exited', confirmedBy: 'operator', code: 7, stopped: 'unresolved' } });
@@ -382,7 +393,7 @@ test('while a launch may still arrive, the owner cannot confirm an end: not afte
     let a = before, s = 1000;
     for (let n = 0; n < 8; n++) {
       ({ attempt: a } = look(a, { kind: 'unknown', reason: 'EACCES: make /steps/0 readable again' }, s, { by: 'revoke' }));
-      const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, time(s));
+      const confirmed = attestEnded(a, { attemptId: a.id, revision: a.revision }, time(s), seen.unknown);
       assert.ok('refused' in confirmed && confirmed.refused.includes('EACCES: make /steps/0 readable again'), `${name}: ${JSON.stringify(confirmed)}`);
       assert.equal(mayReplay([a]).ok, false, name);
       assert.ok('refused' in authorizeAttempt({ id: 'b', replaces: [a] }, time(s)), name);
@@ -395,7 +406,7 @@ test('while a launch may still arrive, the owner cannot confirm an end: not afte
     assert.deepEqual(raced.intent, a.intent);
     assert.deepEqual(kinds(raced, s), [a.intent.kind === 'stop' ? 'stop' : 'observe'], `${name}: the launch was faster`);
   }
-  const unsure = attestEnded(STATES['sent, unsure'](), { attemptId: 'a', revision: STATES['sent, unsure']().revision }, time(60));
+  const unsure = attestEnded(STATES['sent, unsure'](), { attemptId: 'a', revision: STATES['sent, unsure']().revision }, time(60), seen.unknown);
   assert.ok('refused' in unsure && /[Cc]ancel the run/.test(unsure.refused), JSON.stringify(unsure));
 });
 

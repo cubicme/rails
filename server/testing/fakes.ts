@@ -420,7 +420,7 @@ export class FakeWorkload implements WorkloadPort {
     if (it.withdrawn !== undefined) return { kind: 'never-started', why: it.withdrawn };
     const { claimedAt, ended } = it;
     if (claimedAt === undefined) return { kind: 'unclaimed' };
-    if (ended) return ended.stopped === 'unresolved' ? { kind: 'unknown', reason: 'it is open whether it was stopped', claimedAt, ended } : { kind: 'completed', claimedAt, ...ended, stopped: ended.stopped };
+    if (ended) return ended.stopped === 'unresolved' ? { kind: 'unknown', reason: 'it is open whether it was stopped', claimedAt, ended, noSurvivorsSeen: true } : { kind: 'completed', claimedAt, ...ended, stopped: ended.stopped };
     if (it.lost) return { kind: 'dead', claimedAt, evidence: 'released' };
     return { kind: 'alive', claimedAt, orphaned: it.orphaned, pane: { id: `%${it.pid}`, pid: it.pid }, ...(it.orphaned ? { reason: `process ${it.pid + 1} that this step started still runs` } : {}) };
   }

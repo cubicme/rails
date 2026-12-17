@@ -7318,3 +7318,56 @@ describe('a supervised step and a crash of Rails (unit 5)', () => {
     }
   });
 });
+
+test('confirm-ended observes outside the lock and cannot commit over a changed run', async () => {
+  const h = await harness();
+  const run = await h.start(await h.addWorkflow([agentStep('a')], []));
+  await h.engine.tick();
+  h.workload.unclear = 'cannot check the lock';
+  await h.engine.tick();
+  const old = await h.getRun(run.id);
+  const attempt = old.history[0].attempt!;
+  assert.equal(attempt.knowledge.kind, 'unknown');
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  h.workload.observe = async () => {
+    enter();
+    await gate;
+    return { kind: 'unknown', claimedAt: old.history[0].startedAt, noSurvivorsSeen: true, reason: 'missing lock' };
+  };
+  const confirming = h.engine.confirmEnded(run.id, 0, { attemptId: attempt.id, expectedUpdatedAt: old.updatedAt });
+  await entered;
+  const paused = await h.engine.pause(run.id);
+  release();
+  await rejectsWithStatus(confirming, 409);
+  assert.deepEqual(await h.getRun(run.id), paused);
+});
+
+test('both historical endings adopt a running legacy sibling and persist its stop before acting', async () => {
+  for (const kind of ['failure', 'cancel']) {
+    const h = await harness();
+    const run = await h.start(await h.addWorkflow([scriptStep('a', 'true')], []));
+    await h.engine.tick();
+    await asLegacy(h, run.id);
+    const old = await h.getRun(run.id);
+    if (kind === 'failure') {
+      old.resumePoint = { pending: [{ stepId: 'a', retry: { kind: 'fresh', stepIndex: 0 } }], joins: {}, reopen: [] };
+      old.error = 'another step failed';
+    } else {
+      old.requests.push({ id: 'q', runId: run.id, stepIndex: 0, stepName: 'a', status: 'answered', createdAt: old.createdAt,
+        title: 'Quota', options: ['Stop'], to: 'user', purpose: 'quota', answer: { option: 'Stop', text: '', by: 'user', at: old.updatedAt } });
+    }
+    await h.store.runs.put(old);
+    const seen: unknown[] = [];
+    h.legacy.stop = async ({ startedAt }) => {
+      const saved = await h.getRun(run.id);
+      const attempt = saved.history[0].attempt;
+      seen.push([saved.ending?.kind, attempt?.host, attempt?.intent.kind]);
+      return { kind: 'dead', evidence: 'no-process', claimedAt: startedAt };
+    };
+    await quiet(() => createEngine(h.deps).tick());
+    assert.deepEqual(seen, [[kind, 'legacy', 'stop']]);
+    assert.equal((await h.getRun(run.id)).status, kind === 'failure' ? 'failed' : 'cancelled');
+  }
+});

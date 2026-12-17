@@ -70,7 +70,7 @@ export function createLegacyWorkload(list = listProcesses): LegacyWorkload {
       reason: `${describe(found)} refers to this legacy step. Check it and wait for it to finish or end it yourself.`,
     };
     if (ended) return { kind: 'completed', claimedAt, ...ended };
-    if (unreadable) return { kind: 'unknown', claimedAt, reason: 'Cannot read the legacy exit file. Check for detached work before confirming the end.' };
+    if (unreadable) return { kind: 'unknown', claimedAt, noSurvivorsSeen: true, reason: 'Cannot read the legacy exit file. Check for detached work before confirming the end.' };
     return { kind: 'dead', claimedAt, evidence: 'no-process' };
   }
   return { observe: (step) => look(step), stop: (step, force) => look(step, force) };

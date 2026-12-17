@@ -798,6 +798,14 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     res.json(await runs.resume(req.params.id, input));
   }));
 
+  router.post('/runs/:id/steps/:index/confirm-ended', wrap(async (req, res) => {
+    const index = parseNonNegativeInt(req.params.index, 'index');
+    const { attemptId, expectedUpdatedAt } = requireObjectBody(req.body);
+    if (typeof attemptId !== 'string' || !attemptId.trim()) throw new HttpError(400, 'attemptId must be a non-empty string');
+    if (typeof expectedUpdatedAt !== 'string' || !expectedUpdatedAt.trim()) throw new HttpError(400, 'expectedUpdatedAt must be a non-empty string');
+    res.json(await runs.confirmEnded(req.params.id, index, { attemptId, expectedUpdatedAt }));
+  }));
+
   router.post('/runs/:id/cancel', wrap(async (req, res) => {
     await mustGet(store.runs, req.params.id, 'Run');
     res.json(await runs.cancel(req.params.id));

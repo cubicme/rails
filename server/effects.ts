@@ -22,6 +22,8 @@ export interface Effects {
    * up behind a lock that is held for long. What that decision did not see any more, the next call does.
    */
   advance(runId: string, decide: Decision): Promise<void>;
+  /** A user command waits for the lock even when a tick is deciding. */
+  execute(runId: string, decide: Decision): Promise<void>;
   underWay(key: string): boolean;
 }
 
@@ -57,6 +59,7 @@ export function createEffects(withLock: Lock): Effects {
       deciding.add(runId);
       await decide(runId, decision, () => void deciding.delete(runId));
     },
+    execute: (runId, decision) => decide(runId, decision, () => {}),
     underWay: (key) => keys.has(key),
   };
 }

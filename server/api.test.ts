@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import express from 'express';
-import type { AnswerInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, StepLog } from '../shared/api';
+import type { AnswerInput, ConfirmEndedInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, StepLog } from '../shared/api';
 import type { Artifact, Context, Request, Run, RunContext, StepRecord, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import type { Collection, RunService, StartRunOptions, Store } from './interfaces';
@@ -97,6 +97,10 @@ class FakeRuns implements RunService {
     const run = await this.act('resume', runId, { pauseRequested: false, status: 'running' });
     this.calls.at(-1)!.args.push(opts);
     return run;
+  }
+  async confirmEnded(runId: string, index: number, input: ConfirmEndedInput) {
+    this.calls.push({ method: 'confirmEnded', args: [runId, index, input] });
+    return (await this.store.runs.get(runId))!;
   }
   cancel(runId: string) {
     return this.act('cancel', runId, { status: 'cancelled' });
