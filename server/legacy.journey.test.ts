@@ -210,6 +210,23 @@ test('confirm-ended checks the displayed version, current identity and fresh evi
   assert.deepEqual(lifecycle.end, { kind: 'lost', evidence: 'operator' });
   assert.equal(result.status, 'failed');
   assert.equal((await post(confirm)).status, 409);
+
+  const restarted = h.restart();
+  const resume = () => restarted.resume(h.id, { expectedUpdatedAt: result.updatedAt });
+  await assert.rejects(restarted.resume(h.id, { expectedUpdatedAt: current.updatedAt }), conflict);
+  h.legacy.observe = async () => ({ kind: 'unknown', reason: 'ps failed' });
+  await assert.rejects(resume(), /ps failed/);
+  h.legacy.observe = async () => ({ kind: 'alive', claimedAt: result.history[0].startedAt, orphaned: false, reason: 'survivor' });
+  await assert.rejects(resume(), /survivor/);
+  assert.deepEqual(await h.get(), result);
+
+  h.legacy.observe = observe;
+  writeFileSync(h.exit, '0');
+  const repaired = await resume();
+  assert.deepEqual([repaired.pending, repaired.history[0].exitCode, repaired.history[0].finishedAt], [[], 0, statSync(h.exit).mtime.toISOString()]);
+  await restarted.tick();
+  assert.equal((await h.get()).status, 'done');
+  assert.deepEqual(linesOf(path.join(h.stage.dir, 'starts')), [String(h.pid)]);
 });
 
 for (const end of ['loss', 'success', 'cancel']) {

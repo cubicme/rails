@@ -7563,3 +7563,47 @@ test('a reserved legacy retry waits for every predecessor without repeating olde
   assert.deepEqual([resumed.history.length, resumed.history[3].retry?.of, resumed.history[3].runner?.assignmentId], [4, 2, runner.assignmentId]);
   assert.deepEqual([resumed.pending, h.broker.reports, h.workload.steps.length], [[], [], 2]);
 });
+
+test('Resume checks the confirmed legacy source once, including when confirmation caused the failure', async () => {
+  for (const repaired of [true, false]) {
+    const h = await harness();
+    const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
+    await h.engine.tick();
+    await asLegacy(h, id);
+    const dir = h.store.stepDir(id, 0);
+    await writeFile(path.join(dir, 'exit'), 'torn');
+    await h.engine.tick();
+    const old = await h.getRun(id);
+    const failed = await h.engine.confirmEnded(id, 0, { attemptId: old.history[0].attempt!.id, expectedUpdatedAt: old.updatedAt });
+    assert.equal(failed.status, 'failed');
+    const reports = h.broker.reports.length;
+    const observe = h.legacy.observe;
+    const checks: number[] = [];
+    h.legacy.observe = async (step) => {
+      checks.push(step.index);
+      return observe(step);
+    };
+    if (repaired) {
+      h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+      await writeFile(path.join(dir, 'log.txt'), capacityLog);
+      await writeFile(path.join(dir, 'exit'), '137');
+    }
+    const restarted = createEngine(h.deps);
+    const resumed = await restarted.resume(id, { expectedUpdatedAt: failed.updatedAt });
+    assert.deepEqual(checks, [0]);
+    assert.equal(h.broker.reports.length, reports);
+    if (repaired) {
+      assert.deepEqual([resumed.history[0].exitCode, resumed.history[0].failure?.kind, capacity(resumed.pending[0])?.attempt], [137, 'capacity', 1]);
+    } else {
+      assert.deepEqual(resumed.pending, [restartEntry(resumed.history[0], 'fresh')]);
+      await restarted.tick();
+      await h.finishCurrent(id, 1);
+      await restarted.tick();
+      const next = await h.getRun(id);
+      assert.equal(next.status, 'failed');
+      const again = await restarted.resume(id, { expectedUpdatedAt: next.updatedAt });
+      assert.equal(again.pending[0].retry?.stepIndex, 1);
+      assert.deepEqual(checks, [0], 'the older confirmation is no longer the recovery source');
+    }
+  }
+});

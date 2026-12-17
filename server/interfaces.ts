@@ -392,7 +392,8 @@ export interface RunService {
   /** Checks a claimed, uncertain attempt again outside the lock. Rejects stale confirmation or
    * surviving work with 409. A real exit takes precedence over the operator's confirmation.
    * For an ambiguous failed legacy step, GET exposes a stable ID. Confirmation keeps the run
-   * failed. Resume with the new version checks for a repaired result before replay. */
+   * failed. Whether confirmation came before or after failure, Resume with the new version
+   * checks for surviving work and a repaired result before retrying an operator-confirmed loss. */
   confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
   /**
    * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is

@@ -58,5 +58,15 @@ export function legacyConfirmations(run: Run) {
 }
 
 export function checkingLegacy(run: Run): StepRecord[] {
-  return run.history.filter((rec) => needsEvidence(rec) || run.resumePoint?.confirmedLegacy?.includes(rec.index));
+  const point = run.resumePoint;
+  return run.history.filter((rec) => {
+    if (needsEvidence(rec) || point?.confirmedLegacy?.includes(rec.index)) return true;
+    // Confirmation while active can itself fail the run. Only recheck that loss when
+    // Resume would repeat it, never on a later failure of its replacement.
+    const attempt = rec.attempt;
+    if (attempt?.host !== 'legacy' || attempt.lifecycle.kind !== 'ended') return false;
+    const { end } = attempt.lifecycle;
+    return end.kind === 'lost' && end.evidence === 'operator' &&
+      point?.pending.some((entry) => entry.retry?.stepIndex === rec.index);
+  });
 }
