@@ -50,7 +50,6 @@ import { toolProblems, validateContextInput, validateWorkflow } from '../shared/
 import { gatewayStep, isGateway } from '../shared/variables';
 import type { ReviewInbox } from './plannotator';
 import type { TerminalAccessService } from './terminal/access';
-import { legacyConfirmations } from './domain/legacy';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 import { createLocks } from './locks';
@@ -782,8 +781,7 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.get('/runs/:id', wrap(async (req, res) => {
     const run = await mustGet(store.runs, req.params.id, 'Run');
-    const confirmations = legacyConfirmations(run);
-    res.json(confirmations.length ? { ...run, confirmations } : run);
+    res.json(run);
   }));
 
   router.post('/runs', wrap(async (req, res) => {

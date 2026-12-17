@@ -19,7 +19,7 @@
 //
 // Runs
 //   GET    /runs                          -> RunSummary[]
-//   GET    /runs/:id                      -> RunDetails
+//   GET    /runs/:id                      -> Run
 //   POST   /runs            StartRunInput -> Run                (409 when the workflow is invalid, or when the
 //                                                                context is personal and no personal account can run
 //                                                                an agent step; 400 with problems when a variable value
@@ -111,11 +111,6 @@ export interface RequestSummary {
   messageArtifact?: string;
   /** Set when the request comes from a child run: the run a person started, at the top of the call chain. */
   topRun?: { id: string; workflowName: string };
-}
-
-export interface RunDetails extends Run {
-  /** Failed legacy steps eligible for a fresh check with confirm-ended, using this run's updatedAt. */
-  confirmations?: { index: number; attemptId: string }[];
 }
 
 /** The operator has checked for detached work and confirms this exact attempt has ended. */

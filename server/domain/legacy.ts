@@ -1,9 +1,9 @@
 // Upgrade old work before deciding whether anything can start or the run can end.
-import { needsEvidence, resumePlan } from '../../shared/recovery';
+import { needsEvidence } from '../../shared/recovery';
 import type { PendingStep, Run, StepRecord } from '../../shared/types';
 import { adoptLegacy } from './attempt';
 
-export const legacyId = (run: Run, rec: StepRecord) => `legacy:${run.id}:${rec.index}`;
+const legacyId = (run: Run, rec: StepRecord) => `legacy:${run.id}:${rec.index}`;
 
 /** Follow retry links only. A continuation is different work, even in the same session. */
 function retrySources(run: Run, entry: PendingStep): StepRecord[] {
@@ -51,23 +51,4 @@ export function alreadyRetried(run: Run, rec: StepRecord): boolean {
 
 export function hasSavedReplay(run: Run, rec: StepRecord): boolean {
   return alreadyRetried(run, rec) || (rec.attempt?.host === 'legacy' && run.pending.some((entry) => entry.retry?.stepIndex === rec.index));
-}
-
-export function legacyConfirmations(run: Run) {
-  if (run.status !== 'failed' || !resumePlan(run).ok) return [];
-  return run.history.filter(needsEvidence).map((rec) => ({ index: rec.index, attemptId: legacyId(run, rec) }));
-}
-
-export function checkingLegacy(run: Run): StepRecord[] {
-  const point = run.resumePoint;
-  return run.history.filter((rec) => {
-    if (needsEvidence(rec) || point?.confirmedLegacy?.includes(rec.index)) return true;
-    // Confirmation while active can itself fail the run. Only recheck that loss when
-    // Resume would repeat it, never on a later failure of its replacement.
-    const attempt = rec.attempt;
-    if (attempt?.host !== 'legacy' || attempt.lifecycle.kind !== 'ended') return false;
-    const { end } = attempt.lifecycle;
-    return end.kind === 'lost' && end.evidence === 'operator' &&
-      point?.pending.some((entry) => entry.retry?.stepIndex === rec.index);
-  });
 }

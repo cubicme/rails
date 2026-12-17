@@ -493,8 +493,6 @@ export interface StepRecord {
  * `reopen` holds the IDs of the questions the failure closed. Resume restores the point (shared/recovery.ts).
  */
 export interface ResumePoint {
-  /** Legacy ends confirmed while failed. Resume checks for repaired results before consuming these once. */
-  confirmedLegacy?: number[];
   pending: PendingStep[];
   joins: Run['joins'];
   reopen: string[];
@@ -502,6 +500,8 @@ export interface ResumePoint {
 
 export interface Run {
   id: string;
+  /** Set only at creation, including for child runs. Older runs may have a recovery point but no supervised attempts. */
+  execution?: 'supervised';
   /** Terminal namespace pinned at start. Older runs may predate it. */
   sessionNamespace?: string;
   workflowId: string;
@@ -536,7 +536,7 @@ export interface Run {
    * Set on a run that has not ended: the failure is decided and saved, with `error` and `failedStep`,
    * and its cleanup (kill the session, stop what still runs, end the run) is not finished. The next
    * tick, pause, resume or cancel finishes it.
-   * Absent on a run that failed before points were saved: Resume then checks its last step alone.
+   * Absent on a run that failed before points were saved. Such a failure cannot be resumed.
    * Resume consumes it.
    */
   resumePoint?: ResumePoint | null;

@@ -195,16 +195,6 @@ function RunDetail({ id }: { id: string }) {
           <strong>Run error:</strong> {run.error}
         </div>
       )}
-      {run.confirmations?.map(({ index, attemptId }) => (
-        <section key={attemptId} className="waiting-banner card">
-          <strong>Step #{index} {run.history[index].stepName} may still be running.</strong>
-          <p>Try Resume to check for a result. If the result is unreadable, check for detached work before confirming that the step ended. Resume separately to continue.</p>
-          <button type="button" disabled={busy} onClick={() => act(
-            (runId) => api.confirmEnded(runId, index, { attemptId, expectedUpdatedAt: run.updatedAt }),
-            `Have you verified that step #${index} and all work it started have ended?`,
-          )}>Confirm step #{index} ended</button>
-        </section>
-      ))}
       {plan && !plan.ok && (
         <p className="resume-refused help" role="status">
           Resume is not possible: {plan.reason}. Re-run starts the workflow again with the same inputs.

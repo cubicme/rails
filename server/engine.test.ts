@@ -256,6 +256,7 @@ async function asLegacy(h: { store: MemoryStore }, runId: string) {
   const run = structuredClone(h.store.runs.items.get(runId)!);
   for (const rec of run.history) delete rec.attempt;
   delete run.sessionNamespace;
+  delete run.execution;
   h.store.runs.items.set(runId, run);
 }
 
@@ -3625,7 +3626,7 @@ describe('engine parallel steps (round 10)', () => {
     assert.deepEqual(h.broker.reports.filter((x) => x.assignmentId === b).map((x) => x.report.status), ['cancelled']);
   });
 
-  test('a run from before attempts had a supervisor ends as soon as nothing runs, so Resume can go on', async () => {
+  test('a run from before attempts had a supervisor ends as soon as nothing runs and stays closed', async () => {
     for (const how of ['failure', 'cancel'] as const) {
       const h = await harness();
       const run = await h.start(await h.addWorkflow([agentStep('a')], []));
@@ -3638,7 +3639,7 @@ describe('engine parallel steps (round 10)', () => {
       if (how === 'cancel') await h.engine.cancel(run.id);
       const ended = await h.getRun(run.id);
       assert.equal(ended.status, how === 'failure' ? 'failed' : 'cancelled');
-      if (how === 'failure') assert.equal((await h.engine.resume(run.id, { expectedUpdatedAt: ended.updatedAt })).status, 'running');
+      await rejectsWithStatus(h.engine.resume(run.id, { expectedUpdatedAt: ended.updatedAt }), 409);
     }
   });
 
@@ -5657,6 +5658,29 @@ describe('engine resume after a failure (unit 4)', () => {
     await resumed(h, run.id);
   });
 
+  test('a failure before the first launch resumes only for a run created under supervision', async () => {
+    const h = await clocked();
+    const { id } = await h.start(await h.addWorkflow([agentStep('a')], []));
+    h.broker.answers.set(id + '/0', { kind: 'none', reason: 'no room' });
+    await quiet(() => h.engine.tick());
+    const failed = await h.getRun(id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.history[0].attempt, undefined);
+    assert.deepEqual(failed.resumePoint?.pending, [{ stepId: 'a', retry: freshOf(0) }]);
+    const old = structuredClone(failed);
+    delete old.execution;
+    await h.store.runs.put(old);
+    const shown = { expectedUpdatedAt: failed.updatedAt };
+    await assert.rejects(createEngine(h.deps).resume(id, shown), /supervised/);
+    assert.deepEqual(await h.getRun(id), old);
+    await h.store.runs.put(failed);
+    const restarted = createEngine(h.deps);
+    await restarted.resume(id, shown);
+    await restarted.tick();
+    assert.equal((await h.getRun(id)).history[1].attempt?.host, 'supervised');
+    assert.equal(h.workload.steps.length, 1);
+  });
+
   test('U4.2: a recorded launch failure, a permanent refusal, an unmatched success and a failed continuation each save their source', async () => {
     let h = await clocked();
     let run = await line(h);
@@ -5761,10 +5785,8 @@ describe('engine resume after a failure (unit 4)', () => {
     const old = await h.getRun(run.id);
     old.history[1].exitCode = 137;
     await h.store.runs.put(old);
-    const observe = h.legacy.observe;
-    h.legacy.observe = async () => ({ kind: 'unknown', reason: 'cannot list' });
-    await assert.rejects(h.engine.resume(run.id, shown), /cannot list/);
-    h.legacy.observe = observe;
+    await assert.rejects(h.engine.resume(run.id, shown), /predates supervised execution/);
+    assert.deepEqual(await h.getRun(run.id), old);
     await h.store.runs.put(failed);
     const bad = structuredClone(failed);
     bad.resumePoint!.pending[0].stepId = 'gone';
@@ -6169,62 +6191,16 @@ describe('engine resume after a failure (unit 4)', () => {
     assert.deepEqual(r.pending.map((p) => p.stepId), ['b'], 'no continuation was queued');
   });
 
-  test('F5.L: an older Claude failure is classified from its own log on Resume only, without a new report', async () => {
+  test('a missing recovery point cannot be inferred from the last exit', async () => {
     const h = await clocked();
-    const realClaude = createHarnessAdapters().get('claude');
-    const run = await line(h);
-    h.advance(4 * 60_000);
-    const resetsAt = Math.floor((START + 3_600_000) / 1000);
-    await writeFile(path.join(h.store.stepDir(run.id, 1), 'log.txt'), claudeLog('b-session', { limit: { resetsAt } }));
-    await h.finishAt(run.id, 1, 1);
-    await quiet(() => h.engine.tick());
-    const older = await h.getRun(run.id);
-    delete older.resumePoint;
-    assert.equal(older.history[1].failure, undefined);
-    await h.store.runs.put(older);
-    h.claude.readFailure = realClaude.readFailure!;
-    assert.deepEqual(await h.getRun(run.id), older, 'reading the run classifies nothing');
-    const reports = h.broker.reports.length;
-
-    const r = await resumed(h, run.id);
-    assert.deepEqual(r.history[1].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: new Date(resetsAt * 1000).toISOString() });
-    assert.deepEqual([r.history[1].error, r.history[1].report, r.current.vars.tries], [older.history[1].error, older.history[1].report, '1']);
-    assert.deepEqual(r.pending, [{ stepId: 'b', from: 0, retry: freshOf(1) }]);
-    assert.equal(h.broker.reports.length, reports, 'the old attempt is not reported again');
-    await h.engine.tick();
-    const lookup = h.broker.requests.at(-1)!;
-    assert.deepEqual([lookup.blocked?.map((b) => b.account), (await h.getRun(run.id)).history[2].runner?.account], [['claude-work'], 'claude-personal']);
-  });
-
-  test('U4.1: an older failure with no log gets one ordinary fresh attempt; an older script resumes while the broker is down', async () => {
-    const h = await clocked();
-    h.claude.readFailure = createHarnessAdapters().get('claude').readFailure!;
     const run = await line(h);
     await h.finishAt(run.id, 1, 1);
     await quiet(() => h.engine.tick());
-    const older = await h.getRun(run.id);
-    delete older.resumePoint;
-    await h.store.runs.put(older);
-    let r = await resumed(h, run.id);
-    assert.deepEqual([r.history[1].failure, r.pending], [undefined, [{ stepId: 'b', from: 0, retry: freshOf(1) }]]);
-    await h.engine.tick();
-    assert.deepEqual([h.broker.requests.at(-1)?.blocked, (await h.getRun(run.id)).history[2].runner?.account], [undefined, 'claude-work']);
-
-    const wf = await h.addWorkflow([scriptStep('s1', 'true'), scriptStep('s2', 'exit 1')], [edge('s1', 's2')]);
-    const scripted = await h.start(wf);
-    await h.engine.tick();
-    await h.finishCurrent(scripted.id, 0);
-    await h.engine.tick();
-    await h.finishCurrent(scripted.id, 1);
-    await quiet(() => h.engine.tick());
-    const old = await h.getRun(scripted.id);
-    delete old.resumePoint;
-    await h.store.runs.put(old);
-    h.broker.down = new Error('broker unreachable');
-    r = await resumed(h, scripted.id);
-    await h.engine.tick();
-    r = await h.getRun(scripted.id);
-    assert.deepEqual([r.status, r.history[2].stepId, r.history[2].retry, r.history[2].status], ['running', 's2', { kind: 'fresh', of: 1, resumed: false }, 'running']);
+    const failed = await h.getRun(run.id);
+    delete failed.resumePoint;
+    await h.store.runs.put(failed);
+    await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: failed.updatedAt }), /no saved recovery point/);
+    assert.deepEqual(await h.getRun(run.id), failed);
   });
 
   test('F6.W, F6.S, F6.P: Resume checks the version it was given inside the lock; an older one changes nothing', async () => {
@@ -6236,10 +6212,9 @@ describe('engine resume after a failure (unit 4)', () => {
     const hold = holdKill(h);
     const failing = quiet(() => h.engine.tick());
     await hold.entered;
-    const resume = h.engine.resume(run.id, { expectedUpdatedAt: shownPaused });
+    const refused = rejectsWithStatus(h.engine.resume(run.id, { expectedUpdatedAt: shownPaused }), 409);
     hold.release();
-    await failing;
-    await rejectsWithStatus(resume, 409);
+    await Promise.all([failing, refused]);
     const failed = await h.getRun(run.id);
     assert.equal(failed.status, 'failed');
     await assert.rejects(h.engine.resume(run.id, { expectedUpdatedAt: shownPaused }), /changed since the version you saw/);
@@ -7368,86 +7343,35 @@ test('both historical endings adopt a running legacy sibling and persist its sto
 });
 
 /** The base engine reported 137 on socket loss. Its Resume could already be on disk. */
-async function inferredLoss(h: Harness, id: string, resumed = false) {
+async function savedLegacyRetry(h: Harness, id: string) {
   const run = await h.getRun(id);
   const rec = run.history.at(-1)!;
   delete rec.attempt;
   Object.assign(rec, { status: 'failed', exitCode: 137, finishedAt: run.updatedAt });
-  const pending = [restartEntry(rec, 'fresh')];
-  if (resumed) run.pending = pending;
-  else {
-    run.status = 'failed';
-    run.error = 'step exited 137';
-    run.failedStep = rec.index;
-    run.resumePoint = { pending, joins: {}, reopen: [] };
-  }
+  delete run.execution;
+  run.pending = [restartEntry(rec, 'fresh')];
   await h.store.runs.put(run);
   return run;
 }
 
-test('a legacy refusal recovered after inferred 137 gets the same classification and policy as a running exit', async () => {
+test('an active legacy step retains provider evidence on a real 137', async () => {
   for (const provider of ['codex', 'claude'] as const) {
-    for (const mode of ['running', 'failed', 'lost']) {
-      const time = Date.now();
-      const h = await harness({ now: () => time, quotaAskAfterMs: 0 });
-      const { id } = await h.start(await h.addWorkflow([provider === 'codex' ? codexStep('a') : agentStep('a')], []));
-      await h.engine.tick();
-      await asLegacy(h, id);
-      const dir = h.store.stepDir(id, 0);
-      const adapter = createHarnessAdapters().get(provider);
-      const reads: string[] = [];
-      h[provider].readFailure = async (inv) => {
-        const failure = await adapter.readFailure!(inv);
-        reads.push(failure?.kind ?? 'none');
-        return failure;
-      };
-      await writeFile(path.join(dir, 'log.txt'), provider === 'codex' ? capacityLog : claudeLog('a', { limit: { resetsAt: null } }));
-      if (mode !== 'lost') await writeFile(path.join(dir, 'exit'), '137\n');
-      if (mode === 'running') await h.engine.tick();
-      else {
-        const old = await inferredLoss(h, id);
-        await h.engine.resume(id, { expectedUpdatedAt: old.updatedAt });
-        assert.equal(h.broker.reports.length, 0, 'the original attempt was already reported');
-      }
-      const run = await h.getRun(id);
-      const kind = provider === 'codex' ? 'capacity' : 'usage_limit';
-      assert.deepEqual(reads, mode === 'lost' ? [] : [kind]);
-      if (mode === 'lost') {
-        assert.equal(run.history[0].failure, undefined);
-        assert.deepEqual(run.pending, [restartEntry(run.history[0], 'fresh')]);
-        continue;
-      }
-      assert.deepEqual([run.history[0].exitCode, run.history[0].failure?.kind], [137, kind]);
-      if (provider === 'codex') {
-        assert.deepEqual(run.pending.map(capacity), [{ stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: new Date(time + 30_000).toISOString() }]);
-      } else assert.deepEqual(run.requests.map((q) => q.purpose), ['quota']);
-    }
-  }
-});
-
-test('a recovered capacity refusal ends an exhausted series before an explicit fresh Resume', async () => {
-  let time = Date.now();
-  const h = await harness({ now: () => time });
-  h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
-  const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
-  await h.engine.tick();
-  for (const delay of [30, 60, 120]) {
-    const dir = await h.finishCurrent(id, 1);
-    await writeFile(path.join(dir, 'log.txt'), capacityLog);
+    const time = Date.now();
+    const h = await harness({ now: () => time, quotaAskAfterMs: 0 });
+    const { id } = await h.start(await h.addWorkflow([provider === 'codex' ? codexStep('a') : agentStep('a')], []));
     await h.engine.tick();
-    time += delay * 1000;
+    await asLegacy(h, id);
+    const dir = h.store.stepDir(id, 0);
+    h[provider].readFailure = createHarnessAdapters().get(provider).readFailure!;
+    await writeFile(path.join(dir, 'log.txt'), provider === 'codex' ? capacityLog : claudeLog('a', { limit: { resetsAt: null } }));
+    await writeFile(path.join(dir, 'exit'), '137');
     await h.engine.tick();
+    const run = await h.getRun(id);
+    assert.deepEqual([run.history[0].exitCode, run.history[0].failure?.kind], [137, provider === 'codex' ? 'capacity' : 'usage_limit']);
+    if (provider === 'codex') {
+      assert.deepEqual(run.pending.map(capacity), [{ stepIndex: 0, attempt: 1, maxAttempts: 3, notBefore: new Date(time + 30_000).toISOString() }]);
+    } else assert.deepEqual(run.requests.map((q) => q.purpose), ['quota']);
   }
-  const old = await inferredLoss(h, id);
-  assert.equal(capacityLink(old.history[3].retry)?.attempt, 3);
-  await writeFile(path.join(h.store.stepDir(id, 3), 'log.txt'), capacityLog);
-  await writeFile(path.join(h.store.stepDir(id, 3), 'exit'), '137');
-  const failed = await h.engine.resume(id, { expectedUpdatedAt: old.updatedAt });
-  assert.deepEqual([failed.status, failed.pending, failed.history[3].failure?.kind], ['failed', [], 'capacity']);
-  assert.match(failed.error!, /Retry limit reached/);
-  const resumed = await h.engine.resume(id, { expectedUpdatedAt: failed.updatedAt });
-  assert.deepEqual(resumed.pending, [restartEntry(failed.history[3], 'fresh')]);
-  assert.equal(h.broker.reports.length, 3);
 });
 
 test('an already saved legacy Resume waits across restart and backoff, even with a broker reservation', async () => {
@@ -7456,7 +7380,7 @@ test('an already saved legacy Resume waits across restart and backoff, even with
     const h = await harness({ now: () => time });
     const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
     await h.engine.tick();
-    const old = await inferredLoss(h, id, true);
+    const old = await savedLegacyRetry(h, id);
     const request = { ...h.broker.requests[0], key: id + '/1' };
     const runner = h.answer(request.key, request);
     old.pending[0].selection = { kind: 'asking', request, assignmentId: runner.assignmentId };
@@ -7513,7 +7437,7 @@ test('a reserved legacy retry waits for every predecessor without repeating olde
   const h = await harness({ now: () => time });
   const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
   await h.engine.tick();
-  const run = await inferredLoss(h, id, true);
+  const run = await savedLegacyRetry(h, id);
   const original = run.history[0];
   // Two ambiguous failures, then a real exit 1. Only the last attempt is being retried.
   for (const index of [1, 2]) {
@@ -7557,48 +7481,4 @@ test('a reserved legacy retry waits for every predecessor without repeating olde
   assert.deepEqual(resumed.history[2], run.history[2]);
   assert.deepEqual([resumed.history.length, resumed.history[3].retry?.of, resumed.history[3].runner?.assignmentId], [4, 2, runner.assignmentId]);
   assert.deepEqual([resumed.pending, h.broker.reports, h.workload.steps.length], [[], [], 2]);
-});
-
-test('Resume checks the confirmed legacy source once, including when confirmation caused the failure', async () => {
-  for (const repaired of [true, false]) {
-    const h = await harness();
-    const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
-    await h.engine.tick();
-    await asLegacy(h, id);
-    const dir = h.store.stepDir(id, 0);
-    await writeFile(path.join(dir, 'exit'), 'torn');
-    await h.engine.tick();
-    const old = await h.getRun(id);
-    const failed = await h.engine.confirmEnded(id, 0, { attemptId: old.history[0].attempt!.id, expectedUpdatedAt: old.updatedAt });
-    assert.equal(failed.status, 'failed');
-    const reports = h.broker.reports.length;
-    const observe = h.legacy.observe;
-    const checks: number[] = [];
-    h.legacy.observe = async (step) => {
-      checks.push(step.index);
-      return observe(step);
-    };
-    if (repaired) {
-      h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
-      await writeFile(path.join(dir, 'log.txt'), capacityLog);
-      await writeFile(path.join(dir, 'exit'), '137');
-    }
-    const restarted = createEngine(h.deps);
-    const resumed = await restarted.resume(id, { expectedUpdatedAt: failed.updatedAt });
-    assert.deepEqual(checks, [0]);
-    assert.equal(h.broker.reports.length, reports);
-    if (repaired) {
-      assert.deepEqual([resumed.history[0].exitCode, resumed.history[0].failure?.kind, capacity(resumed.pending[0])?.attempt], [137, 'capacity', 1]);
-    } else {
-      assert.deepEqual(resumed.pending, [restartEntry(resumed.history[0], 'fresh')]);
-      await restarted.tick();
-      await h.finishCurrent(id, 1);
-      await restarted.tick();
-      const next = await h.getRun(id);
-      assert.equal(next.status, 'failed');
-      const again = await restarted.resume(id, { expectedUpdatedAt: next.updatedAt });
-      assert.equal(again.pending[0].retry?.stepIndex, 1);
-      assert.deepEqual(checks, [0], 'the older confirmation is no longer the recovery source');
-    }
-  }
 });

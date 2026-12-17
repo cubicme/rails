@@ -230,10 +230,6 @@ export function releaseCalls(run: Run, at: string): void {
   }
 }
 
-export function upgradeLegacyReleases(run: Run): void {
-  for (const call of run.calls ?? []) if (call.status === 'released' && call.result?.state === 'ready') call.result = releasedResult(run.updatedAt);
-}
-
 export type CallerAction =
   | { kind: 'cancel'; reason: string }
   | { kind: 'answer'; answers: { requestId: string; input: AnswerInput }[] };

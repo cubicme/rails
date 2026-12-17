@@ -62,7 +62,7 @@ function question(id: string, stepIndex: number, status: Request['status'], over
 
 function runOf(over: Partial<Run>): Run {
   return {
-    id: 'r1', workflowId: 'w1', workflow: ship, contextId: 'c1',
+    execution: 'supervised', id: 'r1', workflowId: 'w1', workflow: ship, contextId: 'c1',
     context: { id: 'c1', name: 'rails', cwd: '/work/rails', text: '', createdAt: at, updatedAt: at },
     request: 'Ship it', variables: {}, current: { vars: {}, artifacts: [] }, status: 'running', pending: [], joins: {},
     pauseRequested: false, history: [], requests: [], createdAt: at, updatedAt: at, ...over,
@@ -106,7 +106,8 @@ const refailed = runOf({
   resumePoint: { pending: [{ stepId: 'a', from: 1, retry: { kind: 'fresh', stepIndex: 6 } }], joins: {}, reopen: [] },
   updatedAt: v3,
 });
-const legacy = runOf({
+const other = runOf({
+  resumePoint: { pending: [{ stepId: 'notify', from: 0, retry: { kind: 'fresh', stepIndex: 1 } }], joins: {}, reopen: [] },
   id: 'r2',
   workflow: { ...ship, name: 'deploy' },
   status: 'failed',
@@ -302,7 +303,7 @@ test('U5.1, V1.S: a poll in flight when Resume answered cannot put the failed ru
 
 test('U5.1, V1.S: the answer to Resume on a run you left changes nothing on the run you opened next', async () => {
   const answer = held<unknown>();
-  serve({ r1: () => withPoint, r2: () => legacy }, { 'POST /api/runs/r1/resume': () => answer.promise });
+  serve({ r1: () => withPoint, r2: () => other }, { 'POST /api/runs/r1/resume': () => answer.promise });
   app = await mountApp('/runs/r1');
   await click(button('Resume run', await openResume())!);
   await app.navigate('/runs/r2');
@@ -452,13 +453,15 @@ test('R25-F1: a usage-limit retry whose lookup was sent or refused for now keeps
   assert.doesNotMatch(shown.textContent ?? '', /has no answer to a quota question/);
 });
 
-test('U5.1: a run that failed before points were saved resumes its last step, and says that Resume may ask instead', async () => {
-  serve({ r2: () => legacy });
+test('an old failure with a saved point explains the cutover and offers no retry or confirmation', async () => {
+  const api = serve({ r2: () => ({ ...other, execution: undefined }) });
   app = await mountApp('/runs/r2');
-  const shown = await openResume();
-  assert.deepEqual(items(shown, 'Runs again'), ['#1 Notify (failed): a fresh session']);
-  assert.match(shown.textContent ?? '', /failed before Rails saved recovery points/);
-  assert.match(shown.textContent ?? '', /stopped on a usage limit, Rails may ask you how to go on instead/);
+  const resume = await waitFor(() => button('Resume', header()), 'Resume');
+  assert.equal(resume.disabled, true);
+  assert.match(document.querySelector('.resume-refused')?.textContent ?? '', /predates supervised execution/);
+  assert.equal(button('Re-run', header())?.disabled, false);
+  assert.doesNotMatch(document.body.textContent ?? '', /Confirm step/);
+  assert.deepEqual(writes(api), []);
 });
 
 const form = () => document.querySelector<HTMLFormElement>('.answer-form');
@@ -680,27 +683,4 @@ test('U5.3, V2.S, V2.D: repeated polls never duplicate waits, history or questio
   await waitFor(() => document.querySelectorAll('.history-item').length === 3, 'the attempt that ended the wait', 3000);
   assert.deepEqual(counts(), [1, 3, 1]);
   assert.doesNotMatch(banners().join('\n'), /Waiting for a runner/);
-});
-
-test('failed legacy confirmation warns about detached work and sends only the displayed identity and version', async () => {
-  const failed = structuredClone(withPoint);
-  failed.history[4].exitCode = 137;
-  const route = 'POST /api/runs/r1/steps/4/confirm-ended';
-  const api = serve({ r1: () => ({ ...failed, confirmations: [{ index: 4, attemptId: 'shown-id' }] }) }, {
-    [route]: () => ({ ...failed, updatedAt: v2 }),
-  });
-  app = await mountApp('/runs/r1');
-  const confirm = await waitFor(() => button('Confirm step #4 ended'), 'legacy confirmation');
-  assert.match(document.body.textContent ?? '', /detached work/);
-  const original = window.confirm;
-  try {
-    window.confirm = () => false;
-    await click(confirm);
-    assert.deepEqual(writes(api), []);
-    window.confirm = () => true;
-    await click(confirm);
-    await waitFor(() => !button('Confirm step #4 ended'), 'confirmation saved');
-    assert.deepEqual(writes(api), [{ route, body: { attemptId: 'shown-id', expectedUpdatedAt: at } }]);
-    assert.match((await openResume()).textContent ?? '', /detached work/);
-  } finally { window.confirm = original; }
 });

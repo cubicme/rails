@@ -31,7 +31,7 @@ function request(id: string, stepIndex: number, status: Request['status'], over:
 
 function failedRun(steps: Step[], edges: Edge[], history: StepRecord[], over: Partial<Run> = {}): Run {
   return {
-    id: 'r', workflowId: 'w',
+    execution: 'supervised', id: 'r', workflowId: 'w',
     workflow: { id: 'w', name: 'w', version: 1, initialStepId: steps[0].id, variables: [], steps, edges, createdAt: AT, updatedAt: AT },
     contextId: 'c', context: { id: 'c', name: 'c', cwd: '/p', text: '', createdAt: AT, updatedAt: AT },
     request: '', variables: {}, current: { vars: {}, artifacts: [] }, status: 'failed', pending: [], joins: {},
@@ -71,7 +71,7 @@ describe('resumePlan with a saved point', () => {
     const run = saved();
     const plan = resumePlan(run);
     assert.ok(plan.ok);
-    assert.deepEqual(plan, { ok: true, pending: run.resumePoint!.pending, joins: run.resumePoint!.joins, reopen: ['q-old'], legacy: false });
+    assert.deepEqual(plan, { ok: true, pending: run.resumePoint!.pending, joins: run.resumePoint!.joins, reopen: ['q-old'] });
     plan.pending.push({ stepId: 'after' });
     plan.joins.join['y->join'] = 3;
     assert.equal(run.resumePoint!.pending.length, 2);
@@ -148,96 +148,11 @@ describe('resumePlan with a saved point', () => {
   });
 });
 
-describe('resumePlan of a run that failed before points were saved', () => {
-  test('U4.1: a linear tail queues one fresh attempt with its from; without from (older records) the entry has none', () => {
-    const history = [rec(0, 'a'), rec(1, 'b', { from: 0 }), failed(2, 'c', { from: 1 })];
-    assert.deepEqual(resumePlan(failedRun(line, lineEdges, history)), {
-      ok: true, pending: [{ stepId: 'c', from: 1, retry: { kind: 'fresh', stepIndex: 2 } }], joins: {}, reopen: [], legacy: true,
-    });
-    const older = [rec(0, 'a'), rec(1, 'b'), failed(2, 'c')];
-    const plan = resumePlan(failedRun(line, lineEdges, older, { error: 'agent exited 1' }));
-    assert.ok(plan.ok);
-    assert.deepEqual(plan.pending, [{ stepId: 'c', retry: { kind: 'fresh', stepIndex: 2 } }]);
-  });
-
-  test('U4.1, F2.L: a completed capacity series is one failure; the plan retries its last attempt only', () => {
-    const message = 'Selected model is at capacity. Retry limit reached (3 retries).';
-    const capacity = { kind: 'capacity' as const, message: 'Selected model is at capacity.' };
-    const history = [
-      rec(0, 'a'),
-      failed(1, 'b', { from: 0, failure: capacity }),
-      failed(2, 'b', { from: 0, failure: capacity, retry: { of: 1, attempt: 1, resumed: true } }),
-      failed(3, 'b', { from: 0, failure: capacity, retry: { of: 1, attempt: 2, resumed: true } }),
-      failed(4, 'b', { from: 0, failure: capacity, retry: { of: 1, attempt: 3, resumed: true }, error: message }),
-    ];
-    const plan = resumePlan(failedRun(line, lineEdges, history, { error: `step exited 1: ${message}` }));
-    assert.ok(plan.ok, plan.ok ? '' : plan.reason);
-    assert.deepEqual(plan.pending, [{ stepId: 'b', from: 0, retry: { kind: 'fresh', stepIndex: 4 } }]);
-  });
-
-  test('U4.1: a refusal and a launch failure are the tail\'s cause too; a continuation keeps its answer', () => {
-    for (const error of ['no runner: no room', 'could not start step: tmux is gone']) {
-      const plan = resumePlan(failedRun(line, lineEdges, [rec(0, 'a'), failed(1, 'b', { from: 0, error, ...(error.startsWith('could') ? { exitCode: undefined } : {}) })], { error }));
-      assert.ok(plan.ok, error);
-    }
-    const asked = request('q1', 1, 'answered', { answer: { text: 'yes', by: 'user', at: AT } });
-    const history = [rec(0, 'a'), rec(1, 'b', { from: 0, asked: 'q1' }), failed(2, 'b', { from: 1, continues: { request: 'q1', resumed: true } })];
-    const plan = resumePlan(failedRun(line, lineEdges, history, { requests: [asked] }));
-    assert.ok(plan.ok);
-    assert.deepEqual(plan.pending, [{ stepId: 'b', from: 1, answer: 'q1', retry: { kind: 'fresh', stepIndex: 2 } }]);
-  });
-
-  test('U4.1, F3.L: one closed split before the tail is accepted, a branch with an intermediate step included', () => {
-    const steps = [step('plan'), step('split', 'split'), step('x'), step('x2'), step('y'), step('join', 'join'), step('c')];
-    const edges = [edge('plan', 'split'), edge('split', 'x'), edge('split', 'y'), edge('x', 'x2'), edge('x2', 'join'), edge('y', 'join'), edge('join', 'c')];
-    const history = [
-      rec(0, 'plan'), rec(1, 'split', { kind: 'split', from: 0 }), rec(2, 'y', { from: 1 }), rec(3, 'x', { from: 1 }), rec(4, 'x2', { from: 3 }),
-      rec(5, 'join', { kind: 'join', from: 4, joined: [4, 2] }), failed(6, 'c', { from: 5 }),
-    ];
-    const plan = resumePlan(failedRun(steps, edges, history));
-    assert.ok(plan.ok, plan.ok ? '' : plan.reason);
-    assert.deepEqual(plan.pending, [{ stepId: 'c', from: 5, retry: { kind: 'fresh', stepIndex: 6 } }]);
-
-    const partial = [rec(0, 'plan'), rec(1, 'split', { kind: 'split', from: 0 }), rec(2, 'y', { from: 1 }), failed(3, 'x', { from: 1 })];
-    assert.match(reason(resumePlan(failedRun(steps, edges, partial))), /parallel branches cannot be told apart/);
-    const stoppedBefore = [...partial.slice(0, 2), failed(2, 'y', { from: 1, error: 'run failed: step exited 1' }), failed(3, 'x', { from: 1 })];
-    assert.match(reason(resumePlan(failedRun(steps, edges, stoppedBefore))), /step 2 "Y" did not finish either/);
-    const rescuable = failedRun([...steps, step('rescue')], [...edges, edge('y', 'rescue', { kind: 'error' })], stoppedBefore);
-    assert.match(reason(resumePlan(rescuable)), /step 2 "Y" did not finish either/);
-    const stoppedAfter = [...partial.slice(0, 2), failed(2, 'x', { from: 1 }), failed(3, 'y', { from: 1, error: 'run failed: step exited 1' })];
-    assert.match(reason(resumePlan(failedRun(steps, edges, stoppedAfter))), /does not name the failure of its last step "Y"/);
-    const misjoined = history.map((r) => (r.index === 5 ? { ...r, joined: [2, 4] } : r));
-    assert.match(reason(resumePlan(failedRun(steps, edges, misjoined))), /its join does not name one finished step per incoming edge/);
-    const twice = history.map((r) => (r.index === 2 ? { ...r, stepId: 'x', stepName: 'X' } : r)).map((r) => (r.index === 5 ? { ...r, joined: [4, 2] } : r));
-    assert.match(reason(resumePlan(failedRun(steps, edges, twice))), /join does not name|not the split's branches/);
-    const third = failedRun([...steps, step('z')], [...edges, edge('split', 'z')], history);
-    assert.match(reason(resumePlan(third)), /its joined branches are not the split's branches/);
-    const inBranch = [...history.slice(0, 6), failed(6, 'x', { from: 1 })];
-    assert.match(reason(resumePlan(failedRun(steps, edges, inBranch))), /failed in a branch whose join had not fired/);
-  });
-
-  test('U4.1, F2.L, F4.L: ambiguous tails, handled edges, missing causes, kill errors and closed questions are refused', () => {
-    const base = [rec(0, 'a'), rec(1, 'b', { from: 0 }), failed(2, 'c', { from: 1 })];
-    const cases: [Partial<Run>, StepRecord[], RegExp][] = [
-      [{}, [rec(0, 'a'), failed(1, 'b', { from: 0 }), failed(2, 'c', { from: 1 })], /step 1 "B" did not finish either/],
-      [{ error: undefined }, base, /names no cause/],
-      [{ error: "step exited 1 (could not kill the run's session: tmux is gone)" }, base, /session could not be killed/],
-      [{ error: 'step exited 2' }, base, /does not name the failure of its last step "C"/],
-      [{ error: 'stuck: join "J" waits for "X"' }, base, /does not name the failure/],
-      [{}, [...base.slice(0, 2), rec(2, 'c', { from: 1 })], /last step is not a failed agent or script step/],
-      [{}, [...base.slice(0, 2), failed(2, 'c', { from: 1, kind: 'join' })], /last step is not a failed agent or script step/],
-      [{}, [...base.slice(0, 2), failed(2, 'c', { from: 1, error: 'run failed: step exited 1' })], /does not name the failure/],
-      [{ requests: [request('q1', 0, 'cancelled')] }, base, /closed a question that cannot be asked again/],
-      [{ history: [] }, [], /last step is not a failed agent or script step/],
-      [{}, [rec(0, 'a'), rec(1, 'b', { from: 0 }), failed(2, 'c', { from: 3 })], /names no earlier step/],
-    ];
-    for (const [over, history, pattern] of cases) assert.match(reason(resumePlan(failedRun(line, lineEdges, history, over))), pattern, String(pattern));
-    const handled = failedRun(line, [...lineEdges, edge('c', 'a', { kind: 'error' })], base);
-    assert.match(reason(resumePlan(handled)), /"C" has an error edge/);
-    const rescued = failedRun([...line, step('rescue')], [...lineEdges, edge('a', 'rescue', { kind: 'error' })],
-      [failed(0, 'a'), rec(1, 'rescue', { from: 0 }), failed(2, 'c', { from: 1 })]);
-    assert.ok(resumePlan(rescued).ok);
-    const unanswered = failedRun(line, lineEdges, [rec(0, 'a'), failed(1, 'b', { from: 0, continues: { request: 'gone', resumed: false } })]);
-    assert.match(reason(resumePlan(unanswered)), /continues a question that is not answered/);
-  });
+test('an old failure stays closed with or without a recovery point, even if its last step looks retryable', () => {
+  const history = [rec(0, 'a'), rec(1, 'b'), failed(2, 'c', { from: 1 })];
+  const saved = { pending: [fresh(history[2])], joins: {}, reopen: [] };
+  for (const resumePoint of [undefined, saved]) {
+    const old = failedRun(line, lineEdges, history, { execution: undefined, resumePoint });
+    assert.match(reason(resumePlan(old)), /predates supervised execution/);
+  }
 });

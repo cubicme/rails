@@ -410,8 +410,8 @@ export interface RunService {
    * A failed run is resumed in place when shared/recovery.ts resumePlan finds what to restore, its step limit is
    * not spent and every prior attempt is known to have ended (else 409 with the reason): its saved work, joins and the questions its
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
-   * questions remain; nothing dispatches before the next tick. A newly established legacy provider refusal
-   * follows the same capacity series or quota policy as a running exit. Done and cancelled runs: 409.
+   * questions remain. Nothing dispatches before the next tick. Runs created before supervised
+   * execution cannot resume a failure, even with a saved point. Done and cancelled runs return 409.
    * A retry saved by older Rails waits for proof that every linked predecessor ended, including
    * before reusing a broker reservation. Cancel also waits for them. Only the immediate source's
    * late result can replace the retry. Older results correct history without repeating transitions.
@@ -424,9 +424,7 @@ export interface RunService {
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /** Checks a claimed, uncertain attempt again outside the lock. Rejects stale confirmation or
    * surviving work with 409. A real exit takes precedence over the operator's confirmation.
-   * For an ambiguous failed legacy step, GET exposes a stable ID. Confirmation keeps the run
-   * failed. Whether confirmation came before or after failure, Resume with the new version
-   * checks for surviving work and a repaired result before retrying an operator-confirmed loss. */
+   * A failed run has no current attempt to confirm. */
   confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
   /**
    * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is

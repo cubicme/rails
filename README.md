@@ -313,6 +313,11 @@ shows the login, the model and the broker's reason. The reason of a fallback sta
 
 ### Resume a failed run
 
+**Before upgrading to supervised execution**, finish all runs, including paused and waiting runs
+and their tools. Rails keeps earlier failures available for inspection. Resume on those failures
+returns 409, even if they have a recovery point. Check for surviving processes and review any
+effects already performed before using **Re-run** to start a new run.
+
 When a step fails the run, Rails saves a **recovery point** with the run. It holds what the run had not
 finished:
 
@@ -361,16 +366,10 @@ Resume is disabled, and the page says why, in these cases:
   only misfit is a login the request blocked keeps a recovery point too: a broker older than the server ignores
   the block. Resume then sends the same request again, with its blocks, under a new key.
 - The run still has live work, or the owner chose Stop on a quota question.
-- The run failed before Rails saved recovery points, and its history is not simple enough. For such a run,
-  Resume runs its last step again only when that step is a failed agent or script step, and every other step
-  finished in a line or in one split whose join fired. Rails reads that step's log when you press Resume run.
-  A usage limit found there goes on as in [Usage limits](#usage-limits), so Resume may ask the quota question
-  instead. The list says that it may ask.
+- The run predates supervised execution or has no recovery point.
 
-Rails checks again when you press Resume run. It answers 409 if the run used all its steps or Rails cannot
-confirm that its tmux session ended. For older runs without a saved server name, a missing session on a
-new port cannot prove a step ended. If an exit file is missing for a running step or a reported exit 137,
-restart Rails with its original `PORT` or `tmuxSocket` setting to check the session.
+Rails checks again when you press Resume run. It answers 409 if the run used all its steps or
+Rails cannot establish that every earlier attempt ended. Terminal connectivity is separate.
 
 The page sends the version of the run it showed
 (`POST /api/runs/:id/resume` with `{ "expectedUpdatedAt": "<updatedAt>" }`). When the run changed since, for

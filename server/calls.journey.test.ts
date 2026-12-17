@@ -316,13 +316,14 @@ test('a failed caller resumes with the release of a held tool instead of its sta
 });
 
 function asFailedBeforeRecoveryPoints(run: Run, heldResult: CallResult | undefined): Run {
+  delete run.execution;
   delete run.resumePoint;
   delete run.failedStep;
   run.calls![0].result = heldResult;
   return run;
 }
 
-test('R25-F5: a caller that failed before recovery points existed resumes with the release of its held tool, not the closed question', async () => {
+test('R25-F5: a caller that failed before recovery points existed cannot resume or reopen its held tool', async () => {
   const h = await harness([holdTool]);
   await echoAndHold(h);
   const { caller } = await holdOpen(h);
@@ -330,10 +331,9 @@ test('R25-F5: a caller that failed before recovery points existed resumes with t
   await h.finish(caller.id, 1, 'failed while answering', 1);
   const failed = await quiet(() => h.until(caller.id, (r) => r.status === 'failed', 'the caller fails'));
   await h.store.runs.put(asFailedBeforeRecoveryPoints(failed, held));
-  await h.engine.resume(caller.id, { expectedUpdatedAt: failed.updatedAt });
-  await h.until(caller.id, h.running(2), 'the caller retries');
-  assert.equal(h.env(caller.id, 2).WF_CALL_STATE, 'failed');
-  assert.match(JSON.parse(h.env(caller.id, 2).WF_CALL_JSON).result.error, /released/);
+  const before = await h.getRun(caller.id);
+  await assert.rejects(h.engine.resume(caller.id, { expectedUpdatedAt: failed.updatedAt }), /predates supervised execution/);
+  assert.deepEqual(await h.getRun(caller.id), before);
 });
 
 test('R25-F3 P1: a caller never gets a question from a tool run that fails in the same tick, also when Rails dies before that run ended', async () => {

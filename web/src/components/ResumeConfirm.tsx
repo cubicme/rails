@@ -13,8 +13,7 @@ interface Props {
 export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) {
   const named = (index: number) => `#${index} ${run.history[index]?.stepName ?? '?'}`;
   const stepName = (stepId: string) => run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
-  const recovered = run.resumePoint?.confirmedLegacy?.filter((i) => run.history[i].exitCode === 0) ?? [];
-  const again = plan.pending.filter((entry) => entry.retry && !recovered.includes(entry.retry.stepIndex)).map((entry) => againLine(run, entry));
+  const again = plan.pending.filter((entry) => entry.retry).map((entry) => againLine(run, entry));
   const waiting = plan.pending.filter((entry) => entry.retry === undefined).map((entry) => {
     if (entry.joined) return `${stepName(entry.stepId)}, with ${entry.joined.map(named).join(', ')}`;
     return entry.from === undefined ? stepName(entry.stepId) : `${stepName(entry.stepId)}, after ${named(entry.from)}`;
@@ -36,18 +35,11 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
       {run.calls?.some((call) => call.status === 'released') && (
         <p>Tools released when this run failed stay closed. Steps waiting for them receive a failed result.</p>
       )}
-      <List heading="Recovered results to apply" items={recovered.map(named)} />
       <List heading="Runs again" items={again} />
       <List heading="Not started yet" items={waiting} />
       <List heading="Join inputs kept" items={joins} />
       <List heading="Asked again" items={questions} />
-      {plan.legacy && (
-        <p>
-          This run failed before Rails saved recovery points, so only its last step runs again. If that step stopped on a
-          usage limit, Rails may ask you how to go on instead.
-        </p>
-      )}
-      {!plan.legacy && plan.pending.some((entry) => resumeMayAsk(run, entry)) && (
+      {plan.pending.some((entry) => resumeMayAsk(run, entry)) && (
         <p>
           A step that stopped on a usage limit has no answer to a quota question. If its session worked long, Rails asks
           you how to go on instead of starting it again.

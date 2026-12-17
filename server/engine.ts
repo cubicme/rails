@@ -45,7 +45,7 @@ import type {
 import { validateStep, validateWorkflow } from '../shared/validate';
 import { isGateway, resolveStep, runVariables } from '../shared/variables';
 import { BrokerRequestError } from './brokerClient';
-import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, freezeFailedOutcome, readChildMessage, lastShownTool, makeCall, releaseCalls, type ChildOutcome, upgradeLegacyReleases } from './calls';
+import { answerCall, callerAction, childOutcome, deliver, endHold, failedResult, freezeFailedOutcome, readChildMessage, lastShownTool, makeCall, releaseCalls, type ChildOutcome } from './calls';
 import {
   commandForSession,
   continuationCommand,
@@ -58,10 +58,10 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
-import { adoptLegacy, attestEnded, authorizeAttempt, checkConfirmedEnd, dueEffects, launchAnswered, mayReplay, observeAttempt, uncertainLegacy, type Refused, type Effect as AttemptEffect } from './domain/attempt';
+import { attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { isClosable } from './domain/close';
-import { adoptLegacyWork, alreadyRetried, awaitingSource, checkingLegacy, hasSavedReplay, legacyConfirmations, legacyId } from './domain/legacy';
+import { adoptLegacyWork, alreadyRetried, awaitingSource, hasSavedReplay } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
@@ -204,8 +204,6 @@ const NOTHING: Decided = { changed: false, due: [] };
 interface Pass { asked: Set<string>; looked: boolean }
 const newPass = (): Pass => ({ asked: new Set(), looked: false });
 
-type OldChecks = Map<number, Attempt | Refused>;
-
 /** How a record's work ended. `at` is missing when only the time of the look is known. */
 type Over =
   | { kind: 'exited'; code: number; at?: string; stopped: boolean | 'unresolved' }
@@ -221,13 +219,13 @@ const LOST_TEXT: Record<'reboot' | 'released' | 'no-process' | 'operator', strin
   operator: 'you confirmed that it ended',
 };
 
-function overOf({ lifecycle }: Attempt): Over | undefined {
+function overOf({ lifecycle, host }: Attempt): Over | undefined {
   if (lifecycle.kind !== 'ended') return undefined;
   const { end, at } = lifecycle;
   if (end.kind === 'exited') return { kind: 'exited', code: end.code, at, stopped: end.stopped };
   if (end.kind === 'never-started') return end;
   const unseen = end.evidence === 'reboot' ? '' : '. Something that it started can still run where Rails cannot see it: make sure that this has ended';
-  return { kind: 'lost', why: `lost: this step ended without a result, because ${LOST_TEXT[end.evidence]}${unseen}${unseen ? ', and' : '. Make sure'} that its work may be repeated, before you resume` };
+  return { kind: 'lost', why: `lost: this step ended without a result, because ${LOST_TEXT[end.evidence]}${unseen}${unseen ? ', and' : '. Make sure'} that its work may be repeated before you ${host === 'legacy' ? 'start a new run' : 'resume'}` };
 }
 
 /** Thrown when an ending could not be saved. What to do about that was done already. */
@@ -1791,6 +1789,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       request: init.request,
       variables,
       current: { vars: { [RESERVED_VARS.cwd]: context.cwd, ...variables }, artifacts: [] },
+      execution: 'supervised',
       status: 'running',
       pending: [{ stepId: initial }],
       joins: {},
@@ -1880,10 +1879,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   async function resume(runId: string, opts: { expectedUpdatedAt?: string } = {}): Promise<Run> {
-    // Asked before the lock is taken, and only believed for the version it was asked for.
-    const before = await loadRun(runId);
-    const steps = before.status === 'failed' && before.updatedAt === opts.expectedUpdatedAt && resumePlan(before).ok
-      ? await checkOldFailures(before) : undefined;
     return withLock(runId, async () => {
       const run = await loadRun(runId);
       refuseWhileEnding(run, 'resume');
@@ -1893,7 +1888,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       if (run.status === 'failed' && opts.expectedUpdatedAt === undefined) {
         throw new EngineError(409, `run ${runId} has failed: look at it again and send the version you saw (expectedUpdatedAt) to resume it`);
       }
-      if (run.status === 'failed') return recover(run, steps);
+      if (run.status === 'failed') return recover(run);
       if (TERMINAL.has(run.status)) throw new EngineError(409, `cannot resume a ${run.status} run`);
       if (run.status === 'waiting') throw new EngineError(409, 'cannot resume a waiting run: answer the open request');
       const old = running(run).filter((rec) => !rec.attempt || rec.attempt.host === 'legacy');
@@ -1909,47 +1904,17 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  // Earlier Rails inferred 137 from a missing session. A stopped sibling may have no code at all.
-  // An ordinary recorded exit is already a fact. Gather the missing facts before taking the lock.
-  async function checkOldFailures(run: Run): Promise<OldChecks> {
-    const checks = checkingLegacy(run).map(async (rec) => {
-      const attempt = rec.attempt ?? adoptLegacy(legacyId(run, rec), rec.startedAt);
-      const effect = { kind: 'observe', attemptId: attempt.id, revision: attempt.revision } as const;
-      const seen = await observation(run, { ...rec, attempt }, effect)();
-      const checked = rec.attempt ? checkConfirmedEnd(attempt, seen)
-        : observeAttempt(attempt, { ...effect, by: 'observe', seen }, now()).attempt;
-      return [rec.index, checked] as const;
-    });
-    return new Map(await Promise.all(checks));
-  }
-
-  async function recover(run: Run, steps: OldChecks | undefined): Promise<Run> {
+  async function recover(run: Run): Promise<Run> {
     const refuse = (why: string) => new EngineError(409, `cannot resume this failed run: ${why}`);
     const plan = resumePlan(run);
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
-    const late: Finished[] = [];
-    for (const rec of checkingLegacy(run)) {
-      const attempt = steps?.get(rec.index);
-      if (!attempt) throw refuse('it changed while Rails checked its steps: try again');
-      if ('refused' in attempt) throw refuse(attempt.refused);
-      rec.attempt = attempt;
-      const over = overOf(attempt);
-      if (over) {
-        recordLegacyEnd({ rec, over });
-        if (plan.pending.some((entry) => entry.retry?.stepIndex === rec.index)) late.push({ rec, over });
-      }
-    }
     const replay = mayReplay(run.history.flatMap((rec) => rec.attempt ?? []));
     if (!replay.ok) throw refuse(replay.reason);
     // Freeze the call's result before reissuing questions or clearing the failure. The caller
     // can read it on either side of this save, and the resumed run answers to the user.
     if (run.parent) run.parent.returned ??= await freezeFailedOutcome(store, run);
-    const tail = run.history.at(-1)!;
     const before = run.requests.length;
-    const limit = plan.legacy && !late.some(({ rec }) => rec === tail) ? await unclassifiedLimit(run, tail) : undefined;
-    if (limit) tail.failure = limit;
-    if (plan.legacy) upgradeLegacyReleases(run);
     const questions: [StepRecord, Ask][] = [];
     const pending = plan.pending.filter((entry) => {
       const source = resumeMayAsk(run, entry);
@@ -1968,8 +1933,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     delete run.error;
     delete run.failedStep;
     delete run.resumePoint;
-    for (const result of late) await reconcileReplay(run, result);
-    await failAtPoint(run);
     if (run.status === 'running' && !run.pending.length && openRequestOf(run)) run.status = 'waiting';
     await save(run);
     for (const request of run.requests.slice(before)) announce(run, request);
@@ -2034,8 +1997,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     function current(run: Run) {
       const rec = run.history[index];
       if (!rec) throw new EngineError(404, `step ${index} of run ${runId} not found`);
-      const attempt = ticks(run) && rec.status === 'running' ? rec.attempt
-        : legacyConfirmations(run).some((target) => target.index === index) ? uncertainLegacy(legacyId(run, rec), rec.startedAt, run.updatedAt) : undefined;
+      const attempt = ticks(run) && rec.status === 'running' ? rec.attempt : undefined;
       if (run.updatedAt !== input.expectedUpdatedAt || !attempt || attempt.id !== input.attemptId) {
         throw new EngineError(409, 'This attempt is no longer current. Check the run again.');
       }
@@ -2050,18 +2012,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const live = current(run);
       const next = attestEnded(live.attempt, effect, now(), seen);
       if ('refused' in next) throw new EngineError(409, next.refused);
-      if (run.status === 'failed') {
-        // Save the old plan before correcting 137: the oldest format inferred it from that very code.
-        const plan = resumePlan(run);
-        if (!plan.ok) throw new EngineError(409, plan.reason);
-        if (plan.legacy) upgradeLegacyReleases(run);
-        const point = run.resumePoint ??= { pending: plan.pending, joins: plan.joins, reopen: plan.reopen };
-        (point.confirmedLegacy ??= []).push(index);
-        live.rec.attempt = next.attempt;
-        recordLegacyEnd({ rec: live.rec, over: overOf(next.attempt)! });
-        await save(run);
-        return [];
-      }
       const pass = newPass();
       return decideLoaded(run, pass, async () => {
         live.rec.attempt = next.attempt;
