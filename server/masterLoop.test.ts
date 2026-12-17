@@ -12,7 +12,7 @@ import { createStore } from './store';
 import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
 
 const assignments: Record<string, string[]> = {
-  inspect: ['review'], focused: ['A1'],
+  inspect: ['review'], focused: ['A1'], comments: ['audit'],
   integration: ['A1', 'journey'], suite: ['project'], mutation: ['A1'],
 };
 
@@ -123,7 +123,7 @@ for (const [scenario, name] of [
         const group = groups.at(-1)!;
         if (!group.length) {
           const roles = active.map(s => s.stepId);
-          assert.equal(roles.length, groups.length === 1 ? 2 : 3);
+          assert.equal(roles.length, groups.length === 1 && !handoff ? 2 : 3);
           assert.equal(new Set(roles.map(role => vars['work_' + role])).size, roles.length);
         }
         for (const sibling of group) {
@@ -141,11 +141,12 @@ for (const [scenario, name] of [
           if (key === 'focused' && vars.lap === '2') ids.push('issue:' + issue.id);
           if (handoff && key === 'integration') ids.push('A2');
           const empty = (await readFile(join(step.cwd, 'result.txt'), 'utf8')) === '';
-          await writeFile(join(dir, 'evidence.log'), key);
+          const evidence = key === 'comments' ? 'report.md' : 'evidence.log';
+          await writeFile(join(dir, evidence), key === 'comments' ? 'Remove the license header.' : key);
           await writeFile(join(dir, 'result.json'), JSON.stringify({
-            head, summary: 'done', files: ['evidence.log'],
-            results: ids.map(id => ({ id, status: id === 'A2' ? 'blocked' : empty ? 'fail' : 'pass',
-              actual: id === 'A2' ? 'awaiting upload' : empty ? issue.outcome : 'verified', evidence: 'evidence.log' })),
+            head, summary: 'done', files: [evidence],
+            results: ids.map(id => ({ id, status: id === 'A2' ? 'blocked' : empty || id === 'audit' ? 'fail' : 'pass',
+              actual: id === 'A2' ? 'awaiting upload' : id === 'audit' ? 'one deletion proposed' : empty ? issue.outcome : 'verified', evidence })),
           }));
         }
       } else switch (key) {
@@ -223,8 +224,18 @@ for (const [scenario, name] of [
               issues: [{ ...issue, status: 'fixed', evidence: 'result.txt contains done' }],
               architecture: disposition });
           } else {
-            await put('verdict-1.json', { decision: 'accept', plan_check: 'keep', issues: [], callers: [] });
-            if (handoff) message = 'OUTCOME: DECIDED';
+            const resolutions = [];
+            if (handoff) {
+              const entry = JSON.parse(await readFile(join(artifacts, vars.evidence_file), 'utf8'));
+              assert.deepEqual(entry.jobs.comments, ['audit']);
+              const [audit] = entry.results.comments.observations;
+              assert.equal(audit.status, 'fail');
+              assert.equal(audit.evidence, 'round-1-comments-report.md');
+              await put('exception.md', 'License headers are protected.');
+              resolutions.push({ role: 'comments', id: 'audit', reason: 'License exception', evidence: 'exception.md' });
+              message = 'OUTCOME: DECIDED';
+            }
+            await put('verdict-1.json', { decision: 'accept', plan_check: 'keep', issues: [], callers: [], resolutions });
           }
           break;
         case 'clean':
@@ -278,18 +289,19 @@ for (const [scenario, name] of [
       }
       if (key === 'review' || key === 'verify') {
         const expected = key === 'verify' ? ['integration', 'mutation', 'suite']
+          : handoff ? ['comments', 'focused', 'inspect']
           : vars.lap === '2' ? ['architecture', 'focused', 'inspect'] : ['focused', 'inspect'];
         const group = groups.at(-1)!;
         assert.deepEqual([...group].sort(), expected);
         const joinStep = run.history.filter(s => s.joined).at(-1);
-        assert.equal(joinStep?.joined?.length, secondVersion || handoff ? 3 : expected.length);
+        assert.equal(joinStep?.joined?.length, handoff && key === 'review' ? 4 : secondVersion ? 3 : expected.length);
         assert.deepEqual(run.history.filter(s => s.context.vars.check_key === vars.check_key && expected.includes(s.stepId))
           .map(s => s.stepId), [...group].reverse());
         for (const role of expected) {
           if (role === 'architecture') continue;
-          const name = vars.check_key + '-' + role + '-evidence.log';
+          const name = vars.check_key + '-' + role + (role === 'comments' ? '-report.md' : '-evidence.log');
           assert.ok(record.context.artifacts.some(a => a.name === name), name);
-          assert.equal(await readFile(join(artifacts, name), 'utf8'), role);
+          assert.equal(await readFile(join(artifacts, name), 'utf8'), role === 'comments' ? 'Remove the license header.' : role);
         }
       }
       await writeFile(join(step.stepDir, 'last.md'), message);

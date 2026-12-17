@@ -6,9 +6,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { build } from './build.mjs';
+import { source } from './scripts.mjs';
 
 const workflow = build();
 const step = id => workflow.steps.find(s => s.id === id);
+test('Comment Sicko keeps the original pstack agent and corrects only its own private report', () => {
+  const original = source('pstack/comment-sicko.md');
+  assert.equal(createHash('sha256').update(original).digest('hex'),
+    '0fb37221ab2a9159714d38f1528898e82b9758b5750f244bbe2e575bb593a1de');
+  assert.ok(step('comments').dispatch.startsWith(original));
+  assert.match(step('comments').dispatch,/batch_base\.\.check_head/);
+  assert.deepEqual(step('comments').bindings,{model:'reviewer',cwd:'work_comments'});
+  assert.equal(step('comments').ask,false);
+  assert.equal(step('correct-comments').dispatch, step('comments').dispatch);
+  assert.deepEqual(step('correct-comments').bindings, step('comments').bindings);
+  const edges = workflow.edges.filter(e => e.from === 'correct-comments' || e.to === 'correct-comments');
+  assert.deepEqual(edges.map(e => [e.from,e.to,e.rule.label]), [
+    ['gather','correct-comments','CORRECT_COMMENTS'], ['correct-comments','gather',undefined],
+  ]);
+  for (const id of ['review','final']) assert.match(step(id).dispatch,/results\.comments/);
+});
+
 test('issue writers preserve the same IDs that the controller accepts', () => {
   for (const id of ['implement','review','final','reconcile','clean','verify']) {
     assert.doesNotMatch(step(id).dispatch, /kebab-case/i);

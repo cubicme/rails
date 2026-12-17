@@ -49,8 +49,13 @@ export function compose(step) {
     if (id === 'gather' || id === 'finalGather') return script(id,environment,workers,coverage,base,
       section(checks,'function correct(', 'function assign('),
       section(checks,'function collectResults()', 'function guard()'), 'collectResults();');
-    return script(id,environment,workers,coverage,base,
-      section(checks,'function assignments(', 'function collectResults()'), 'assign();');
+    let assign = section(checks,'function assignments(', 'function collectResults()');
+    if (id === 'assign') {
+      const jobs = "{inspect:['review'],focused:[]}";
+      if (!assign.includes(jobs)) throw Error('Missing round jobs');
+      assign = assign.replace(jobs,"{inspect:['review'],focused:[],comments:['audit']}");
+    }
+    return script(id,environment,workers,coverage,base,assign,'assign();');
   }
   const calls = {
     planSetup:"start('plan',v('source_sha'),'plan')", planCollect:'collect(true)',

@@ -24,6 +24,20 @@ Use the engine's `ASK` for a decision only the owner can make. The asking
 agent receives and interprets the answer, then records its effect in the
 relevant plan or verification result. There is no separate owner-answer ledger.
 
+## Comment Sicko
+
+Each implementation round runs [pstack 0.15.51's original Comment Sicko](pstack/comment-sicko.md)
+in parallel with inspection and focused checks. It uses the reviewer model
+(Astra by default) in a private checkout and reads the cumulative batch diff,
+including rework. The workflow embeds the agent verbatim and appends the scope
+and report instructions. The [upstream license](pstack/LICENSE) accompanies it.
+
+Open `round-<lap>-comments-report.md` in the run artifacts to see proposed
+deletions, refactor targets and skips. The collector checks the checkout is
+clean and publishes the report after Join. The reviewer decides what to keep,
+records counterevidence for dismissed findings and sends accepted changes
+to the builder. Final verification and standalone review skip this step.
+
 ## Final verification
 
 The verifier can take three paths.

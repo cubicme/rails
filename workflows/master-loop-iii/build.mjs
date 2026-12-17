@@ -5,6 +5,7 @@ import { build as previous } from '../master-loop-ii/build.mjs';
 import { adjudication, weigh } from '../master-loop-ii/prompts.mjs';
 import { compose } from './scripts.mjs';
 import { verify, followUps } from './verify-prompt.mjs';
+import { comments, decideComments } from './comments.mjs';
 
 const ask = `Use ASK directly for a decision only the owner can make about scope, requirements or an agreed boundary. Explain the concrete issue, why it matters, the available choices and your recommendation in plain language. After the reply, apply it to this decision and update only the affected cards and brief. Keep the evidence and requirements the owner did not change. Resolve engineering choices yourself.`;
 const guidance = 'Follow owner decisions in the current brief and cards. Where a decision affected the work, cite the asking step. Keep evidence separate from decisions.';
@@ -16,7 +17,7 @@ const consult = `If you need fresh architectural advice before revising a plan a
 export function build() {
   const wf = previous();
   wf.name = 'Master Loop III';
-  const {step, unlink, link} = graph(wf);
+  const {step, unlink, link, agent, chain, correction} = graph(wf);
 
   // A reviewer's ASK continues that same agent. Only an explicit RECHECK
   // after a changed prerequisite sends work back to the final workers.
@@ -59,6 +60,12 @@ Read proposal-<lap>.md, the goal, affected cards, actual source at check_head an
       .replace('including earlier owner answers','and relevant plan decisions')
       .replace(adjudication, 'When architecture_key matches this round, read architecture_file. ' + weigh);
   }
+  agent('comments','Comment Sicko',3,3,'reviewer',true);
+  step('comments').dispatch = comments;
+  chain('roundSplit','comments','roundJoin');
+  correction('gather','comments',1,4);
+  for (const id of ['review','final']) step(id).dispatch += '\n' + decideComments;
+  step('implement').dispatch += '\nApply only reviewer-approved Comment Sicko changes. Record actual removals, fixes and any remaining constraints in the handoff.';
   step('review').dispatch += '\n' + consult;
   return wf;
 }
