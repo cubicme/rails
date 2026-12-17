@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { workingCalls } from '../../../shared/calls';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
@@ -12,10 +12,10 @@ import { RequestBody } from '../components/RequestBody';
 import { ResumeConfirm } from '../components/ResumeConfirm';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
-import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
 import { StatusBadge } from '../components/StatusBadge';
+import { TerminalPanel } from '../components/TerminalPanel';
 import { TokensCost } from '../components/TokensCost';
 import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
@@ -35,30 +35,13 @@ function RunDetail({ id }: { id: string }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [confirmingVersion, setConfirmingVersion] = useState<string>();
-  const [attach, setAttach] = useState<{ runId: string; command: string }>();
-  const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
   const [viewing, setViewing] = useState<{ runId: string; name: string }>();
   // The list prices of the models; until it is read the tokens show without money.
   const { catalog } = useCatalog();
 
   // Ignore data left over from a previously viewed run until the new one loads.
   const run = poll.data?.id === id ? poll.data : undefined;
-  const hasSteps = (run?.history.length ?? 0) > 0;
-  const attachCommand = attach?.runId === id ? attach.command : undefined;
   const viewingName = viewing?.runId === id ? viewing.name : undefined;
-
-  // The executor owns the session name; any step log of the run reports how to attach to it.
-  useEffect(() => {
-    if (!hasSteps || attachCommand) return;
-    let cancelled = false;
-    api.stepLog(id, 0, 1).then(
-      (log) => !cancelled && log.attachCommand && setAttach({ runId: id, command: log.attachCommand }),
-      () => undefined, // informational only; opening a log retries
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [id, hasSteps, attachCommand]);
 
   const viewArtifact = useCallback((name: string) => setViewing({ runId: id, name }), [id]);
 
@@ -202,16 +185,10 @@ function RunDetail({ id }: { id: string }) {
               -
             </dd>
           )}
-          <dt>Attach</dt>
-          <dd>
-            {attachCommand ? (
-              <CopyText text={attachCommand} />
-            ) : (
-              <span className="muted">{hasSteps ? 'Open a step log to see it.' : 'Available once a step has started.'}</span>
-            )}
-          </dd>
         </dl>
       </div>
+
+      <TerminalPanel runId={run.id} />
 
       {run.error && (
         <div className="error-banner run-error" role="alert">
@@ -306,7 +283,6 @@ function RunDetail({ id }: { id: string }) {
                   calls={run.calls ?? []}
                   price={record.runner && priceOf(record.runner.model)}
                   onViewArtifact={viewArtifact}
-                  onAttachCommand={onAttachCommand}
                 />
               ))}
             </ol>

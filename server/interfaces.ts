@@ -6,11 +6,14 @@
 //   api ──> RunService (engine) ──> Store, BrokerClient, HarnessAdapters,
 //                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
+//   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
 // Store, BrokerClient, HarnessAdapters, ScriptRunner, WorkloadPort and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
+// TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
+// name, the session its launches were bound to and what was seen there. It never writes a run, and the engine never waits for it.
 
 import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import type { LaunchAnswer, Observation } from '../shared/attempt';
@@ -159,6 +162,11 @@ export interface WorkloadPort {
   closeTurn(ref: AttemptRef, mayClose: () => Promise<boolean>): Promise<void>;
   /** How far that got, or that the request of the hook cannot be read now. Undefined while no turn has ended. */
   closeOf(ref: AttemptRef): Promise<CloseState | undefined>;
+  /**
+   * The attempt's own terminal server was found again. A close that waits for it is tried at the next closeTurn instead of at its
+   * retry time, with all the checks of closeTurn. Changes nothing else, and nothing that is saved.
+   */
+  wakeClose(ref: AttemptRef): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +669,6 @@ export interface RunService {
   stepPrompt(runId: string, index: number): Promise<string>;
   /** Tail of an artifact file. 404 when the name is not registered on the run. */
   artifact(runId: string, name: string, tailBytes?: number): Promise<string>;
-  attachCommand(runId: string, sessionNamespace?: string): string;
 }
 
 // ---------------------------------------------------------------------------

@@ -255,3 +255,27 @@ test('that Rails cannot save why it waits is not swallowed', async (t) => {
   }
   assert.deepEqual(s.typed, []);
 });
+
+test('a wake after its terminal was found again tries a waiting close at once, but never before the hook\'s own delay', async (t) => {
+  const s = await stage(t);
+  const closer = s.closer();
+  const close = () => closer.closeTurn(s.ref, async () => true);
+  await s.request('r1');
+  closer.wakeClose(s.ref);
+  await close();
+  assert.deepEqual([s.typed, s.saved().tries], [[], 0], 'a new request waits for its delay');
+  s.access = { kind: 'disconnected', why: 'socket gone', repairable: true };
+  for (let n = 0; n < 4; n++) { s.now += 70_000; await close(); }
+  const waiting = s.saved();
+  assert.deepEqual([waiting.state, waiting.tries, waiting.action], ['waiting', 4, 'repair']);
+  s.access = { kind: 'connected' };
+  s.now += 1000;
+  await close();
+  assert.deepEqual(s.typed, [], 'not yet due without a wake');
+  closer.wakeClose(s.ref);
+  await close();
+  assert.deepEqual([s.typed, s.saved().state], [['%3'], 'sent']);
+  closer.wakeClose(s.ref);
+  await close();
+  assert.deepEqual(s.typed, ['%3'], 'a wake types nothing again');
+});

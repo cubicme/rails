@@ -23,12 +23,11 @@ interface Props {
   price?: ModelPrice;
   /** Opens an artifact of the run, like the step's message, in the run's artifact viewer. */
   onViewArtifact: (name: string) => void;
-  onAttachCommand?: (command: string) => void;
 }
 
 type Panel = 'prompt' | 'log';
 
-export function HistoryItem({ runId, record, requests, calls, price, onViewArtifact, onAttachCommand }: Props) {
+export function HistoryItem({ runId, record, requests, calls, price, onViewArtifact }: Props) {
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
@@ -215,7 +214,7 @@ export function HistoryItem({ runId, record, requests, calls, price, onViewArtif
           <PromptView runId={runId} index={record.index} />
         </div>
       )}
-      {open.log && <StepLogView runId={runId} index={record.index} onAttachCommand={onAttachCommand} />}
+      {open.log && <StepLogView runId={runId} index={record.index} />}
     </li>
   );
 }

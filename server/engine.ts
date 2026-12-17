@@ -60,6 +60,7 @@ import {
 } from './continuation';
 import { adoptLegacy, attestEnded, authorizeAttempt, checkConfirmedEnd, dueEffects, launchAnswered, mayReplay, observeAttempt, uncertainLegacy, type Refused, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
+import { isClosable } from './domain/close';
 import { adoptLegacyWork, alreadyRetried, awaitingSource, checkingLegacy, hasSavedReplay, legacyConfirmations, legacyId } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
@@ -89,7 +90,6 @@ import type {
   WorkloadPort,
 } from './interfaces';
 import { answerRequest, CALLER, cancelOpenRequests, declineRequest, openRequestOf, quotaAsk, raiseRequest } from './requests';
-import { sessionName } from './terminal/host';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, restartEntry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -102,6 +102,8 @@ export interface EngineDeps {
   terminalSocket: string;
   /** Only for steps that were started before attempts had a supervisor. */
   legacy: LegacyWorkload;
+  /** Told when a launch of the run was answered, so that its terminal can be looked at (terminal/access.ts). Must not throw or wait. */
+  terminalOpened?: (runId: string) => void;
   fsm: Fsm;
   config: AppConfig;
   /** Fires config.onRequest (fire and forget). Defaults to runDetached; tests pass a fake. */
@@ -1461,12 +1463,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Interactive agents wait at their prompt after their turn until someone ends them. That they ended is seen like any other end. */
   function closeTurns(run: Run): Effect[] {
     const { id: runId } = run;
-    const isOpen = (rec: StepRecord | undefined) => rec?.status === 'running' && rec.attempt?.host === 'supervised' && rec.attempt.intent.kind === 'run' && rec.attempt.lifecycle.kind === 'running';
-    return running(run).filter((rec) => rec.runner?.driver === 'interactive' && isOpen(rec)).map((rec) => {
+    return running(run).filter(isClosable).map((rec) => {
       const ref = refOf(run, rec);
       const mayClose = async () => {
         const live = (await records.get(runId))?.history[rec.index];
-        return live?.attempt?.id === ref.attemptId && isOpen(live);
+        return live?.attempt?.id === ref.attemptId && isClosable(live);
       };
       return {
         key: `${ref.attemptId}/close`,
@@ -1488,6 +1489,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       key: `${ref.attemptId}/launch`,
       async perform() {
         const answer = await launchIn(ref, plan, earlier);
+        if (answer.kind === 'sent') deps.terminalOpened?.(runId);
         return () => decideOn(runId, pass, async (live) => {
           const own = live.history[index];
           if (!own?.attempt) return NOTHING;
@@ -2234,9 +2236,5 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return readTail(path.join(store.artifactsDir(runId), name), tailSize(tailBytes, DEFAULT_ARTIFACT_TAIL_BYTES));
   }
 
-  function attachCommand(runId: string, sessionNamespace?: string): string {
-    return `tmux -L ${sessionNamespace ?? terminalSocket} attach -t ${sessionName(runId)}`;
-  }
-
-  return { start, pause, resume, confirmEnded, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact, attachCommand };
+  return { start, pause, resume, confirmEnded, cancel, answer, decline, requests, tick, syncReviews, stepLog, stepPrompt, artifact };
 }

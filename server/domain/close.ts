@@ -3,6 +3,7 @@
 // in the very pane that the attempt started in, while its server can be reached.
 
 import type { CloseAction, CloseDelivery, CloseRequest, CloseState, CloseUnreadable } from '../../shared/close';
+import type { StepRecord } from '../../shared/types';
 
 const FIRST_TRY_MS = 2_000, LAST_TRY_MS = 60_000;
 /** How long keys that were typed, or may have been, get to end the agent. */
@@ -32,6 +33,17 @@ export function deliveryOf(request: CloseRequest, before: CloseState | undefined
 }
 
 export const isCloseDue = ({ nextTryAt }: CloseState, now: number): boolean => nextTryAt !== undefined && Date.parse(nextTryAt) <= now;
+
+/**
+ * Due now, or `woken`: its own terminal was found again. That brings forward only a delivery that waits after a try: a new one waits
+ * for the hook's own delay, one that was typed waits for the agent, and an unreadable request for its file.
+ */
+export const isDeliveryDue = (delivery: CloseDelivery, now: number, woken: boolean): boolean =>
+  isCloseDue(delivery, now) || (woken && delivery.state === 'waiting' && delivery.tries > 0);
+
+/** The attempts whose agent Rails closes after its turn: interactive, supervised, meant to run and running. */
+export const isClosable = (rec: StepRecord): boolean =>
+  rec.status === 'running' && rec.runner?.driver === 'interactive' && rec.attempt?.host === 'supervised' && rec.attempt.intent.kind === 'run' && rec.attempt.lifecycle.kind === 'running';
 
 /**
  * The request cannot be read (`why`, with the file in it). `saved`: what is saved now. `held`: the delivery to go on with once it

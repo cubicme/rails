@@ -2,130 +2,19 @@
 // supervisor and Claude wrapper with its Stop hook, on private tmux servers. Only `claude` and the broker are stubs. Whether work runs is
 // asked of the work itself, by the PIDs that it wrote.
 
-import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import type { Run, Step } from '../shared/types';
-import { createEngine, EngineError } from './engine';
-import { createFsm } from './fsm';
-import { createHarnessAdapters, createScriptRunner } from './harness/index';
-import { createStore } from './store';
+import type { Run } from '../shared/types';
+import { EngineError } from './engine';
 import { until } from './testing/contracts';
-import { FakeBrokerClient } from './testing/fakes';
-import { linesOf, privateTmux } from './testing/privateTmux';
-import { attemptDir } from './workload/attemptFiles';
-import { createSupervisedWorkload } from './workload/supervised';
+import { agent, assertFinished, journey, over, script, split, working } from './testing/journey';
+import { linesOf } from './testing/privateTmux';
 
-const { claude } = JSON.parse(readFileSync(fileURLToPath(new URL('../broker.json', import.meta.url)), 'utf8')).harnesses;
-const options = { skip: spawnSync('tmux', ['-V']).status === 0 ? false : 'tmux not on PATH', timeout: 90_000 };
-const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const conflict = (err: unknown) => err instanceof EngineError && err.status === 409;
 
-/** Works until `go.<step>` exists, ends its turn as the real one does, then waits at its prompt for /exit. Ends by itself after a minute. */
-const CLAUDE = String.raw`#!/bin/bash
-name=$(sed -n 's/^do //p' <<< "${'$'}{@: -1}" | head -1)
-echo $$ >> "$STAGE/starts.$name"
-[ -t 0 ] && echo tty > "$STAGE/stdin.$name"
-printf '%s\0' "$@" > "$STAGE/argv.$name"
-[ -e "$STAGE/crash.$name" ] && exit 0
-settings=; prev=; for a in "$@"; do [ "$prev" = --settings ] && settings=$a; prev=$a; done
-for ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.$name" ] && break; sleep .05; done
-echo '{"type":"assistant","isSidechain":false,"message":{"content":[{"type":"text","text":"from the transcript"}]}}' > "$STAGE/transcript"
-"$NODE" -e 'const [, f, t] = process.argv; const cmd = JSON.parse(require("fs").readFileSync(f, "utf8")).hooks.Stop[0].hooks[0].command;
-  require("child_process").execSync(cmd, { stdio: ["pipe", "inherit", "inherit"], input: JSON.stringify({ last_assistant_message: "DONE", transcript_path: t, session_id: "s-1" }) })' "$settings" "$STAGE/transcript"
-while read -r -t 60 line; do echo "$line" >> "$STAGE/typed.$name"; [ "$line" = /exit ] && exit 0; done
-exit 9
-`;
-
-async function stage(t: TestContext) {
-  const tmux = await privateTmux();
-  t.after(() => tmux.close());
-  const file = (name: string) => path.join(tmux.dir, name);
-  const stubs = file('stubs');
-  mkdirSync(stubs);
-  mkdirSync(file('repo'));
-  writeFileSync(path.join(stubs, 'claude'), CLAUDE, { mode: 0o755 });
-  Object.assign(tmux.env, { PATH: `${stubs}:${tmux.env.PATH}`, STAGE: tmux.dir, NODE: process.execPath, CLAUDE_STEP_EXIT_DELAY_MS: '100' });
-  const store = createStore(file('data'));
-  const broker = new FakeBrokerClient();
-  const requestRunner = broker.requestRunner.bind(broker);
-  broker.requestRunner = async (request) => {
-    const answer = await requestRunner(request);
-    if (answer.kind === 'runner') Object.assign(answer.runner, { driver: 'interactive', modelArgs: "--model 'haiku'", env: {}, command: { run: claude.drivers.interactive.command, resume: claude.drivers.interactive.resume } });
-    return answer;
-  };
-  const config = { port: 0, tickMs: 1000, broker: { url: 'unused' }, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 };
-  let skew = 0;
-  /** As after a restart: what was not saved is gone. */
-  const boot = () => {
-    const now = () => Date.now() + skew;
-    const host = tmux.another({ timeoutMs: 1500 });
-    return createEngine({
-      store, broker, fsm: createFsm(), harnesses: createHarnessAdapters(), scripts: createScriptRunner(), config, now,
-      workload: createSupervisedWorkload({ host, now }), terminalSocket: tmux.socket, legacy: createLegacyWorkload(),
-    });
-  };
-  const at = new Date().toISOString();
-  await store.contexts.put({ id: 'ctx', name: 'ctx', cwd: file('repo'), text: '', createdAt: at, updatedAt: at });
-  const s = {
-    tmux, store, file, boot, broker, engine: boot(),
-    /** Passes the time that Rails waits before it looks again. */
-    skip: (ms: number) => { skew += ms; },
-    async start(steps: Step[], edges: [string, string][] = []): Promise<string> {
-      const id = `wf-${steps.map((x) => x.id).join('-')}`;
-      await store.workflows.put({ id, name: id, version: 1, initialStepId: steps[0].id, variables: [], steps, createdAt: at, updatedAt: at,
-        edges: edges.map(([from, to]) => ({ id: `${from}-${to}`, from, to, rule: { kind: 'always' } })) });
-      return (await s.engine.start({ workflowId: id, contextId: 'ctx', request: '' })).id;
-    },
-    run: async (id: string): Promise<Run> => (await store.runs.get(id))!,
-    pids: (name: string) => linesOf(file(`starts.${name}`)).map(Number),
-    writers: (name: string) => s.pids(name).filter(isAlive).length,
-    go: (name: string) => writeFileSync(file(`go.${name}`), ''),
-    /** Ticks until it holds. */
-    reach: async (id: string, holds: (run: Run) => boolean, what: string): Promise<Run> => {
-      let run!: Run;
-      await until(async () => { await s.engine.tick(); run = await s.run(id); return holds(run); }, what);
-      return run;
-    },
-    attemptFile: async (id: string, index: number, name: string) => path.join(attemptDir({ stepDir: store.stepDir(id, index), attemptId: (await s.run(id)).history[index].attempt!.id }), name),
-    async delivery(id: string, index = 0) {
-      const saved = await s.attemptFile(id, index, 'close-delivery.json');
-      return existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')) : undefined;
-    },
-    move: (to: 'away' | 'back') => (to === 'away' ? renameSync(tmux.socketPath, `${tmux.socketPath}.away`) : renameSync(`${tmux.socketPath}.away`, tmux.socketPath)),
-  };
-  return s;
-}
-type Stage = Awaited<ReturnType<typeof stage>>;
-
-const position = { x: 0, y: 0 };
-const agent = (id: string): Step => ({ id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position });
-/** Works until `go.<id>` exists and then exits with what that says, or 0. Ends by itself after a minute. */
-const script = (id: string, code = 0): Step => ({ id, name: id, kind: 'script', model: '', dispatch: '', position,
-  script: `echo $$ >> "$STAGE/starts.${id}"\nfor ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.${id}" ] && exit ${code}; sleep .05; done\nexit 98` });
-const split: Step = { id: 'split', name: 'split', kind: 'split', model: '', dispatch: '', script: '', position };
-const journey = (what: string, run: (s: Stage) => Promise<void>) => void test(what, options, async (t) => run(await stage(t)));
-const over = (run: Run) => ['done', 'failed', 'cancelled'].includes(run.status);
-
-async function working(s: Stage, name: string): Promise<string> {
-  const id = await s.start([agent(name)]);
-  await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers(name) === 1, 'the agent works');
-  return id;
-}
-async function assertFinished(s: Stage, id: string, name: string): Promise<void> {
-  const r = await s.reach(id, over, 'the step ends');
-  assert.deepEqual([r.status, r.history[0].exitCode, r.error, r.history.length], ['done', 0, undefined, 1]);
-  assert.equal(await readFile(path.join(s.store.artifactsDir(id), `0-${name}.md`), 'utf8'), 'DONE');
-  assert.match(await readFile(path.join(s.store.stepDir(id, 0), 'log.txt'), 'utf8'), /from the transcript/);
-  assert.equal(await readFile(path.join(s.store.stepDir(id, 0), 'session'), 'utf8'), 's-1');
-  assert.deepEqual([linesOf(s.file(`stdin.${name}`)), s.pids(name).length, linesOf(s.file(`typed.${name}`))], [['tty'], 1, ['/exit']]);
-}
 
 journey('S1-F2: the socket of the server is renamed under a running step: it stays running, nothing starts beside it, and its exit is applied', async (s) => {
   const id = await s.start([script('w', 7)]);

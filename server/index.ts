@@ -13,8 +13,12 @@ import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createReviewInbox } from './plannotator';
 import { createStore } from './store';
+import { createTerminalAccess } from './terminal/access';
 import { createTerminalHost } from './terminal/host';
 import { createSupervisedWorkload } from './workload/supervised';
+
+/** How often the terminals of runs are looked at. Each one is checked only when its own time has come (domain/terminal.ts). */
+const TERMINAL_SYNC_MS = 2_000;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const config = loadConfig(path.join(repoRoot, 'config.json'));
@@ -37,12 +41,14 @@ const workload = createSupervisedWorkload({ host: terminals });
 const legacy = createLegacyWorkload();
 const fsm = createFsm();
 const reviews = config.plannotatorInbox ? createReviewInbox(repoRoot) : undefined;
-const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, legacy, fsm, config });
+// The owner's view of the terminals, with a record of its own. It never writes a run, and the engine never waits for it.
+const terminalAccess = createTerminalAccess({ store, host: terminals, workload, terminalSocket });
+const runs = createEngine({ reviews, store, broker, harnesses, scripts, workload, terminalSocket, legacy, fsm, config, terminalOpened: (id) => terminalAccess.opened(id) });
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
-app.use('/api', createApi({ store, broker, runs, reviews }));
+app.use('/api', createApi({ store, broker, runs, reviews, terminals: terminalAccess }));
 // Catches errors raised before the router, e.g. malformed JSON or an oversized body.
 app.use(apiErrorHandler);
 
@@ -56,6 +62,10 @@ const server = app.listen(port, () => {
   // Only tick once the port is ours, so a second instance cannot drive the same runs.
   tick();
   setInterval(tick, config.tickMs);
+  // Each run's checks wait for each other only, so a terminal that does not answer holds up no other run and no engine pass.
+  const syncTerminals = () => terminalAccess.sync().catch((err) => console.error('[terminal] sync failed:', err));
+  void syncTerminals();
+  setInterval(() => void syncTerminals(), TERMINAL_SYNC_MS);
   if (reviews) {
     const sync = () => runs.syncReviews().catch((err) => console.error('[plannotator] sync failed:', err));
     void sync();

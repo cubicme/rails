@@ -11,6 +11,8 @@ import type {
   RunSummary,
   StartRunInput,
   StepLog,
+  RenameInput,
+  TerminalView,
   WorkflowInput,
 } from '../../shared/api';
 import type { Context, Run, Workflow } from '../../shared/types';
@@ -117,6 +119,10 @@ export const api = {
   cancelRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/cancel`),
   stepLog: (id: string, index: number, tailBytes?: number) =>
     request<StepLog>('GET', `/runs/${enc(id)}/steps/${index}/log${tail(tailBytes)}`),
+  /** The run's terminal: what the server saw last, how to attach, its name and closes that wait. */
+  terminal: (id: string) => request<TerminalView>('GET', `/runs/${enc(id)}/terminal`),
+  renameRun: (id: string, input: RenameInput) => request<TerminalView>('POST', `/runs/${enc(id)}/rename`, input),
+  reconnectTerminal: (id: string) => request<TerminalView>('POST', `/runs/${enc(id)}/terminal/reconnect`),
   stepPrompt: (id: string, index: number) =>
     request<PromptText>('GET', `/runs/${enc(id)}/steps/${index}/prompt`),
   /** Text of an artifact file, or its last `tailBytes` bytes. */

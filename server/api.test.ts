@@ -133,9 +133,6 @@ class FakeRuns implements RunService {
     this.calls.push({ method: 'artifact', args: [runId, name, tailBytes] });
     return `contents of ${name}`;
   }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,7 +1305,7 @@ test('runs: step log returns StepLog and validates params', async (t) => {
 
   const reply = await call<StepLog>('GET', '/runs/run-1/steps/0/log?tail=4096');
   assert.equal(reply.status, 200);
-  assert.deepEqual(reply.body, { runId: 'run-1', index: 0, log: 'log of run-1/0', attachCommand: 'tmux attach -t wf-run-1' });
+  assert.deepEqual(reply.body, { runId: 'run-1', index: 0, log: 'log of run-1/0' }, 'how to attach is the terminal\'s: GET /runs/:id/terminal');
   assert.deepEqual(runs.calls.at(-1), { method: 'stepLog', args: ['run-1', 0, 4096] });
 
   await call('GET', '/runs/run-1/steps/0/log');

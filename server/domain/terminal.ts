@@ -1,0 +1,174 @@
+// What Rails knows about a run's terminal, and what follows from what it sees there. Pure. Nothing here says whether work runs, and
+// nothing here changes a run: a terminal that cannot be reached, was replaced or ended leaves the steps as they are.
+//
+// - The binding is the session on the server that the run's steps were started on (TerminalSession). It changes only when a launch
+//   bound a later attempt elsewhere, or once, for a run from before bindings, when its session is found by name.
+// - `replaced` is final for its binding: the other server is never repaired, renamed or typed into. Only `ended` follows it.
+// - The name the owner asks for is saved first, with a revision. An answer counts only for the revision it was asked with.
+
+import { MAX_RUN_NAME, type TerminalAction, type TerminalState, type TerminalView, type WaitingClose } from '../../shared/api';
+import type { CloseAction, CloseState } from '../../shared/close';
+import type { TerminalAccess, TerminalSession, RenameAnswer } from '../interfaces';
+
+const CONNECTED_CHECK_MS = 10_000, FIRST_CHECK_MS = 2_000, LAST_CHECK_MS = 60_000;
+
+/** What Rails saw last at the binding. */
+export interface AccessSeen {
+  state: Exclude<TerminalState, 'none'>;
+  reason?: string;
+  /** Only for `disconnected`: repair() may help. */
+  repairable?: boolean;
+  since: string;
+  checkedAt: string;
+  /** Absent once nothing can change any more. */
+  nextCheckAt?: string;
+  /** Checks in a row that did not reach the server. */
+  tries: number;
+}
+
+/** `<runDir>/terminal.json`. */
+export interface TerminalRecord {
+  name?: { text: string; revision: number; at: string };
+  /** The highest revision of the name that the terminal took. */
+  applied: number;
+  /** Why the latest name is not shown yet. */
+  nameProblem?: string;
+  binding?: TerminalSession;
+  access?: AccessSeen;
+  /** Why no binding could be found yet, and when Rails looks again. */
+  search?: { reason: string; checkedAt: string; nextCheckAt: string; tries: number };
+}
+
+export const emptyRecord = (): TerminalRecord => ({ applied: 0 });
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const backOff = (tries: number) => Math.min(FIRST_CHECK_MS * 2 ** (tries - 1), LAST_CHECK_MS);
+const sameServer = (a: TerminalSession, b: TerminalSession) => a.server.path === b.server.path && a.server.boot === b.server.boot && a.server.pid === b.server.pid && a.server.startedAt === b.server.startedAt;
+export const sameBinding = (a: TerminalSession, b: TerminalSession) => sameServer(a, b) && a.session === b.session;
+
+/** The name as it is kept: trimmed, at most MAX_RUN_NAME characters, no control characters. */
+export function validName(input: unknown): { ok: true; text: string } | { ok: false; why: string } {
+  if (typeof input !== 'string') return { ok: false, why: 'name must be a string' };
+  const text = input.trim();
+  if (!text) return { ok: false, why: 'name must not be blank' };
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(text)) return { ok: false, why: 'name must not contain control characters or line breaks' };
+  if ([...text].length > MAX_RUN_NAME) return { ok: false, why: `name must be at most ${MAX_RUN_NAME} characters` };
+  return { ok: true, text };
+}
+
+/** The owner asks for a name. It is kept whatever the terminal does, and applied when it can be. */
+export function nameRequested(record: TerminalRecord, text: string, now: number): TerminalRecord {
+  const revision = (record.name?.revision ?? 0) + 1;
+  const { nameProblem: _gone, ...rest } = record;
+  return { ...rest, name: { text, revision, at: iso(now) } };
+}
+
+/** The name that is still to be shown, with its revision. */
+export function nameDue(record: TerminalRecord): { text: string; revision: number } | undefined {
+  const { name } = record;
+  return name && name.revision > record.applied ? { text: name.text, revision: name.revision } : undefined;
+}
+
+/** What the terminal said to the name of `revision`. A late answer for an older one leaves the latest one due. */
+export function nameAnswered(record: TerminalRecord, revision: number, answer: RenameAnswer): TerminalRecord {
+  const latest = record.name?.revision ?? 0;
+  switch (answer.kind) {
+    // A later name is shown already, which only a later answer can tell.
+    case 'superseded': return record;
+    case 'applied': {
+      const applied = Math.max(record.applied, revision);
+      if (applied === record.applied) return record;
+      const { nameProblem: _gone, ...rest } = record;
+      return applied >= latest ? { ...rest, applied } : { ...record, applied };
+    }
+    case 'gone': return revision === latest ? { ...record, nameProblem: 'the session of this run is gone, so its name is kept here only' } : record;
+    case 'failed': return revision === latest ? { ...record, nameProblem: `not shown yet: ${answer.why}. Rails tries again` } : record;
+  }
+}
+
+/**
+ * The session that the latest launch was bound to, or for an old run the one found by its name. A new one replaces the binding and
+ * what was seen of the one before. It is checked before anything is shown or sent there.
+ */
+export function bindingFound(record: TerminalRecord, binding: TerminalSession): TerminalRecord {
+  if (record.binding && sameBinding(record.binding, binding)) return record;
+  const { search: _done, access: _other, ...rest } = record;
+  // Nothing was seen of it yet, and the name goes to the new session again.
+  return { ...rest, ...(record.binding ? { applied: 0 } : {}), binding };
+}
+
+/** No binding was found. `reason` says why, for the owner. */
+export function searched(record: TerminalRecord, reason: string, now: number): TerminalRecord {
+  const tries = (record.search?.tries ?? 0) + 1;
+  return { ...record, search: { reason, checkedAt: iso(now), nextCheckAt: iso(now + backOff(tries)), tries } };
+}
+
+/** What a probe or repair of the binding's server found. `replaced` stays until `ended`, whatever answers later. */
+export function accessSeen(record: TerminalRecord, seen: TerminalAccess, now: number): TerminalRecord {
+  const before = record.access;
+  if (!record.binding) return record;
+  if (before?.state === 'ended') return record;
+  if (before?.state === 'replaced' && seen.kind !== 'ended') return { ...record, access: { ...before, checkedAt: iso(now), nextCheckAt: iso(now + LAST_CHECK_MS) } };
+  const at = iso(now);
+  const since = before?.state === seen.kind ? before.since : at;
+  switch (seen.kind) {
+    case 'connected': return { ...record, access: { state: 'connected', since, checkedAt: at, nextCheckAt: iso(now + CONNECTED_CHECK_MS), tries: 0 } };
+    case 'disconnected': {
+      const tries = (before?.state === 'disconnected' ? before.tries : 0) + 1;
+      return { ...record, access: {
+        state: 'disconnected', since, checkedAt: at, nextCheckAt: iso(now + backOff(tries)), tries, repairable: seen.repairable,
+        reason: `The terminal cannot be reached, so attach and rename wait. The steps go on: ${seen.why}${seen.repairable ? '. Reconnect makes this very server listen again' : ''}`,
+      } };
+    }
+    case 'replaced': return { ...record, access: {
+      state: 'replaced', since, checkedAt: at, nextCheckAt: iso(now + LAST_CHECK_MS), tries: 0,
+      reason: `${seen.why}. That other server is not repaired, renamed or typed into. The steps go on, but nobody can attach to them, and an interactive agent cannot be closed by Rails`,
+    } };
+    case 'ended': return { ...record, access: { state: 'ended', since, checkedAt: at, tries: 0, reason: `${seen.why}. Its windows are gone. A step that is started again gets a new terminal` } };
+  }
+}
+
+/** A server that did not take a name is looked at again at the next sync. */
+export function checkSoon(record: TerminalRecord, now: number): TerminalRecord {
+  const { access } = record;
+  return access?.nextCheckAt === undefined ? record : { ...record, access: { ...access, nextCheckAt: iso(now) } };
+}
+
+/** Whether a check is due. One that was asked for by the owner always is, unless nothing can change. */
+export function checkDue(record: TerminalRecord, now: number): boolean {
+  if (record.binding && !record.access) return true;
+  const next = record.binding ? record.access?.nextCheckAt : record.search?.nextCheckAt;
+  // Without a binding there is always something to look for; with one that ended, nothing.
+  return next === undefined ? !record.binding : Date.parse(next) <= now;
+}
+
+/** `replaced` and `ended` are final for the binding: nothing is asked of its server any more. */
+export const isFinal = (record: TerminalRecord): boolean => record.access?.state === 'replaced' || record.access?.state === 'ended';
+
+/** What the owner sees of the record, apart from the attach command and the closes, which need the terminal and the attempts. */
+export function accessView(record: TerminalRecord): Pick<TerminalView, 'state' | 'reason' | 'since' | 'checkedAt' | 'nextCheckAt' | 'actions'> {
+  const { binding, access, search } = record;
+  if (!binding) return search
+    ? { state: 'none', reason: search.reason, checkedAt: search.checkedAt, nextCheckAt: search.nextCheckAt, actions: [] }
+    : { state: 'none', reason: 'No step of this run has opened a terminal yet', actions: [] };
+  if (!access) return { state: 'disconnected', reason: 'Rails has not looked at this terminal yet', actions: ['reconnect'] };
+  const actions: TerminalAction[] = access.state === 'connected' ? ['attach'] : access.state === 'disconnected' ? ['reconnect'] : [];
+  const { state, reason, since, checkedAt, nextCheckAt } = access;
+  return { state, since, checkedAt, actions, ...(reason === undefined ? {} : { reason }), ...(nextCheckAt === undefined ? {} : { nextCheckAt }) };
+}
+
+/**
+ * A close that waits, as the owner sees it: not one that waits for its own delay, or for the keys that are being typed now. Cancel is
+ * always safe; a repair only while the terminal may come back.
+ */
+export function waitingClose(close: CloseState | undefined, record: TerminalRecord): Omit<WaitingClose, 'index' | 'stepName' | 'attemptId'> | undefined {
+  if (!close || close.reason === undefined || close.state === 'sending') return undefined;
+  const repairable = record.access?.state === 'disconnected' && record.access.repairable === true;
+  const extra: CloseAction[] = close.action && close.action !== 'cancel' && (close.action !== 'repair' || repairable) ? [close.action] : [];
+  return { state: close.state, since: close.since, reason: close.reason, ...(close.nextTryAt === undefined ? {} : { nextTryAt: close.nextTryAt }), actions: [...extra, 'cancel'] };
+}
+
+/** Whether a check found the server again after it could not be reached. */
+export const reconnected = (before: TerminalRecord, after: TerminalRecord): boolean =>
+  after.access?.state === 'connected' && before.access?.state !== 'connected';

@@ -4124,11 +4124,6 @@ describe('engine logs, prompts and attach', () => {
     await rejectsWithStatus(h.engine.stepPrompt(run.id, -1), 404);
   });
 
-  test('attachCommand names the server for the run', async () => {
-    const h = await harness();
-    assert.equal(h.engine.attachCommand('abc'), 'tmux -L rails-test attach -t wf-abc');
-  });
-
   test('message artifact names use a slug of the step name', () => {
     assert.equal(slug('Review Code!'), 'review-code');
     assert.equal(slug('  Plan & Implement v2 '), 'plan-implement-v2');

@@ -449,6 +449,9 @@ export class FakeWorkload implements WorkloadPort {
   readonly closing: { ref: AttemptRef; mayClose: () => Promise<boolean> }[] = [];
   closeTurn: WorkloadPort['closeTurn'] = async (ref, mayClose) => void this.closing.push({ ref, mayClose });
   closeOf: WorkloadPort['closeOf'] = async () => undefined;
+  /** Attempts whose close was woken, in order. */
+  readonly woken: string[] = [];
+  wakeClose: WorkloadPort['wakeClose'] = (ref) => void this.woken.push(ref.attemptId);
   private kill(it: FakeAttempt, code: number, signal: string): void {
     it.stopAsked = true;
     it.ended = { at: this.iso(), code, signal, stopped: true };

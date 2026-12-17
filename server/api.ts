@@ -23,6 +23,7 @@ import type {
   RunSummary,
   StartRunInput,
   StepLog,
+  TerminalView,
   WorkflowInput,
 } from '../shared/api';
 import type { Catalog } from '../shared/broker';
@@ -48,6 +49,7 @@ import type {
 import { toolProblems, validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
 import type { ReviewInbox } from './plannotator';
+import type { TerminalAccessService } from './terminal/access';
 import { legacyConfirmations } from './domain/legacy';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
@@ -634,8 +636,12 @@ export function toRunSummary(run: Run): RunSummary {
 // Router
 // ---------------------------------------------------------------------------
 
-export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService; reviews?: ReviewInbox }): Router {
-  const { store, broker, runs } = deps;
+export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunService; reviews?: ReviewInbox; terminals?: TerminalAccessService }): Router {
+  const { store, broker, runs, terminals } = deps;
+  const terminalsOrFail = (): TerminalAccessService => {
+    if (!terminals) throw new HttpError(503, 'Terminal access is not available in this server');
+    return terminals;
+  };
   const router = express.Router();
   const now = () => new Date().toISOString();
 
@@ -765,9 +771,12 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
 
   router.get('/runs', wrap(async (_req, res) => {
     const all = await store.runs.list();
-    const summaries = all
-      .map(toRunSummary)
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+    const summaries = await Promise.all(all.map(async (run) => {
+      const summary = toRunSummary(run);
+      const name = await terminals?.nameOf(run.id);
+      return name === undefined ? summary : { ...summary, name };
+    }));
+    summaries.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
     res.json(summaries);
   }));
 
@@ -819,13 +828,25 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
     const tail = parseTail(req.query.tail);
     const run = await mustGet(store.runs, req.params.id, 'Run');
     mustGetRecord(run, index);
-    const body: StepLog = {
-      runId: run.id,
-      index,
-      log: await runs.stepLog(run.id, index, tail),
-      attachCommand: runs.attachCommand(run.id, run.sessionNamespace),
-    };
+    const body: StepLog = { runId: run.id, index, log: await runs.stepLog(run.id, index, tail) };
     res.json(body);
+  }));
+
+  // The run's terminal. None of these changes the run.
+  router.get('/runs/:id/terminal', wrap(async (req, res) => {
+    const view: TerminalView = await terminalsOrFail().view(req.params.id);
+    res.json(view);
+  }));
+
+  router.post('/runs/:id/rename', wrap(async (req, res) => {
+    const { name } = requireObjectBody(req.body);
+    const view: TerminalView = await terminalsOrFail().rename(req.params.id, name);
+    res.json(view);
+  }));
+
+  router.post('/runs/:id/terminal/reconnect', wrap(async (req, res) => {
+    const view: TerminalView = await terminalsOrFail().reconnect(req.params.id);
+    res.json(view);
   }));
 
   router.get('/runs/:id/steps/:index/prompt', wrap(async (req, res) => {

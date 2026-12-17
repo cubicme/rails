@@ -4,7 +4,7 @@
 
 import path from 'node:path';
 import type { CloseRequest, CloseState } from '../../shared/close';
-import { decideClose, deliveryOf, exitAnswered, isCloseDue, requestUnreadable, type CloseAccess, type ExitAnswer } from '../domain/close';
+import { decideClose, deliveryOf, exitAnswered, isCloseDue, isDeliveryDue, requestUnreadable, type CloseAccess, type ExitAnswer } from '../domain/close';
 import type { AttemptRef, TerminalHost, TerminalWindow, WorkloadPort } from '../interfaces';
 import { readJson, writeJsonAtomic } from '../store';
 import { attemptDir } from './attemptFiles';
@@ -21,12 +21,15 @@ type Asked = { kind: 'none' } | { kind: 'unreadable'; why: string } | { kind: 'r
 export interface TurnCloser {
   closeTurn: WorkloadPort['closeTurn'];
   closeOf: WorkloadPort['closeOf'];
+  wakeClose: WorkloadPort['wakeClose'];
 }
 
 export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: {
   host: Pick<TerminalHost, 'probe' | 'locate' | 'sendExit'>; now?: () => number;
 } & Pick<WorkloadPort, 'observe' | 'terminalOf'>): TurnCloser {
   const deliveryFile = (ref: AttemptRef) => path.join(attemptDir(ref), DELIVERY);
+  /** Attempts whose terminal was found again: a delivery that waits for it is due at the next pass. */
+  const woken = new Set<string>();
 
   async function requestOf(ref: AttemptRef): Promise<Asked> {
     const file = path.join(attemptDir(ref), REQUEST);
@@ -63,6 +66,7 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
     async closeTurn(ref, mayClose) {
       const file = deliveryFile(ref);
       const save = (state: CloseState) => writeJsonAtomic(file, state);
+      const woke = woken.delete(ref.attemptId);
       const before = await readJson<CloseState>(file);
       // Not looked at again before its retry time.
       if (before?.state === 'unreadable' && !isCloseDue(before, now())) return;
@@ -71,7 +75,7 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
       if (asked.kind === 'none') return;
       const { request } = asked;
       const delivery = deliveryOf(request, before);
-      if (!isCloseDue(delivery, now())) {
+      if (!isDeliveryDue(delivery, now(), woke)) {
         if (delivery !== before) await save(delivery);
         return;
       }
@@ -104,5 +108,6 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
       if (answered) await save(answered);
     },
     closeOf: (ref) => readJson<CloseState>(deliveryFile(ref)),
+    wakeClose(ref) { woken.add(ref.attemptId); },
   };
 }
