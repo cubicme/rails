@@ -93,7 +93,8 @@ Rails runs steps on **macOS only**. The supervisor and the checks use the boot s
 - A step that ends with exit 0 after Rails asked it to stop did not finish its work: Resume runs it again.
   A step that ended by itself before the stop keeps its result.
 - Rails keeps the run's tmux session and its windows after Cancel, a failure or the end of the run, for a
-  look at what happened. Rails never ends a session. Close the windows that you do not need yourself.
+  look at what happened. Rails never ends a session. A kept window holds its output in the server's memory
+  until the server ends. Close the windows that you do not need yourself.
 
 ### Lost steps
 
