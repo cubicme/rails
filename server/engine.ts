@@ -498,8 +498,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * back. The recovery point forgets them too, so that they are handed back once. Resume asks with the same key, and the broker gives the same runner.
    */
   function releaseAssignments(run: Run): void {
-    unused.set(run, run.pending.flatMap(({ selection }) => (selection?.kind === 'asking' && selection.assignmentId !== undefined ? [selection.assignmentId] : [])));
+    for (const entry of run.pending) releaseSelection(run, entry);
     for (const { selection } of run.resumePoint?.pending ?? []) if (selection?.kind === 'asking') delete selection.assignmentId;
+  }
+
+  function releaseSelection(run: Run, { selection }: PendingStep): void {
+    if (selection?.kind === 'asking' && selection.assignmentId !== undefined) {
+      unused.set(run, [...(unused.get(run) ?? []), selection.assignmentId]);
+    }
   }
 
   /** Decides that the run fails, unless its end is decided already. Nothing is stopped before this is saved. */
@@ -1936,18 +1942,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     // can read it on either side of this save, and the resumed run answers to the user.
     if (run.parent) run.parent.returned ??= await freezeFailedOutcome(store, run);
     const tail = run.history.at(-1)!;
-    // A result written after the old engine inferred loss can change what is left to do.
-    // Apply a success exactly as during sibling failure. A real refusal goes through Resume's quota policy.
-    const successes = late.filter(({ over }) => over.kind === 'exited' && over.code === 0);
     const before = run.requests.length;
-    if (successes.length) {
-      run.joins = plan.joins;
-      await finishLate(run, plan, successes);
-    }
-    for (const { rec } of late) {
-      const failure = await unclassifiedLimit(run, rec);
-      if (failure) rec.failure = failure;
-    }
     const limit = plan.legacy && !late.some(({ rec }) => rec === tail) ? await unclassifiedLimit(run, tail) : undefined;
     if (limit) tail.failure = limit;
     if (plan.legacy) upgradeLegacyReleases(run);
@@ -1965,20 +1960,46 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     run.pending = pending;
     run.joins = plan.joins;
     run.pauseRequested = false;
-    run.status = pending.length > 0 || !openRequestOf(run) ? 'running' : 'waiting';
+    run.status = 'running';
     delete run.error;
     delete run.failedStep;
     delete run.resumePoint;
+    for (const result of late) await reconcileReplay(run, result);
+    await failAtPoint(run);
+    if (run.status === 'running' && !run.pending.length && openRequestOf(run)) run.status = 'waiting';
     await save(run);
-    for (const request of run.requests.slice(before)) announce(run, request);
+    for (const request of run.requests.slice(before)) if (request.status === 'open') announce(run, request);
     return run;
   }
 
+  /** A saved Resume already authorizes a replacement for loss or an ordinary failure. Only a newly
+   * established success or provider refusal supersedes that choice. Never report the source twice. */
+  async function reconcileReplay(run: Run, { rec, over }: Finished): Promise<void> {
+    const entry = run.pending.find((e) => e.retry?.stepIndex === rec.index);
+    if (!entry || over.kind !== 'exited') return;
+    if (over.code === 0) {
+      delete rec.failure;
+      await finishStep(run, rec, over);
+    } else {
+      const failure = await unclassifiedFailure(run, rec, over.code);
+      if (!failure) return;
+      rec.failure = failure;
+      rec.error = failure.message;
+    }
+    releaseSelection(run, entry);
+    takePending(run, entry);
+    await afterStep(run, rec);
+  }
+
   async function unclassifiedLimit(run: Run, rec: StepRecord, exit = rec.exitCode): Promise<StepRecord['failure']> {
+    const failure = await unclassifiedFailure(run, rec, exit);
+    return failure?.kind === 'usage_limit' ? failure : undefined;
+  }
+
+  async function unclassifiedFailure(run: Run, rec: StepRecord, exit: number | undefined): Promise<StepRecord['failure']> {
     if (rec.failure !== undefined || exit === undefined || exit === 0) return undefined;
     try {
-      const failure = await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
-      return failure?.kind === 'usage_limit' ? failure : undefined;
+      return await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
     } catch {
       return undefined;
     }
