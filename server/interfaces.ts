@@ -377,8 +377,10 @@ export interface RunService {
    * A failed run is resumed in place when shared/recovery.ts resumePlan finds what to restore, its step limit is
    * not spent and every prior attempt is known to have ended (else 409 with the reason): its saved work, joins and the questions its
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
-   * questions remain; nothing dispatches before the next tick. An older failure of a Claude step is classified
-   * from its log first, so a usage limit asks or switches as a new one would. Done and cancelled runs: 409.
+   * questions remain; nothing dispatches before the next tick. A newly established legacy provider refusal
+   * follows the same capacity series or quota policy as a running exit. Done and cancelled runs: 409.
+   * A retry saved by older Rails waits for proof its source ended, including before reusing a broker
+   * reservation. A late success replaces that retry. Cancel also waits for the adopted source.
    * A waiting step receives a failed result for a tool the run released. A resumed child keeps the
    * original failure for its caller and directs further questions to the user.
    * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.

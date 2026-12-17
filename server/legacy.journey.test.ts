@@ -211,3 +211,39 @@ test('confirm-ended checks the displayed version, current identity and fresh evi
   assert.equal(result.status, 'failed');
   assert.equal((await post(confirm)).status, 409);
 });
+
+for (const end of ['loss', 'success', 'cancel']) {
+  test(`upgrading after the old Resume save reconciles the writer once before ${end}`, smoke, async (t) => {
+    const h = await fixture(t, false, 0);
+    Object.assign(h.old.history[0], { status: 'failed', exitCode: 137, finishedAt: h.old.updatedAt });
+    h.old.pending = [{ stepId: 'write', retry: { kind: 'fresh', stepIndex: 0 } }];
+    await h.store.runs.put(h.old);
+    if (end !== 'success') await h.orphan();
+    const seen: unknown[] = [];
+    const stop = h.legacy.stop;
+    h.legacy.stop = async (...args) => {
+      const saved = await h.get();
+      seen.push([saved.ending?.kind, saved.history[0].attempt?.intent.kind, saved.pending[0]?.retry?.stepIndex]);
+      return stop(...args);
+    };
+    const held = end === 'cancel' ? await h.upgraded.cancel(h.id) : await h.tick();
+    assert.deepEqual([held.status, held.history.length, held.history[0].status, h.writers()], ['running', 1, 'running', [h.pid]]);
+    assert.equal(held.history[0].attempt?.host, 'legacy');
+    if (end === 'cancel') assert.deepEqual(seen[0], ['cancel', 'stop', 0]);
+    if (end === 'success') await h.finish();
+    else process.kill(h.pid, 'SIGKILL');
+    await until(() => !alive(h.pid), 'old writer death');
+    const done = await h.tick();
+    assert.deepEqual(done.pending, []);
+    if (end === 'loss') {
+      assert.equal(done.history[1].attempt?.host, 'supervised');
+      await until(() => h.writers().length === 1, 'one replacement after clearance');
+    } else {
+      assert.equal(done.status, end === 'cancel' ? 'cancelled' : 'done');
+      if (end === 'success') assert.deepEqual([done.history[0].exitCode, done.history[0].finishedAt], [0, statSync(h.exit).mtime.toISOString()]);
+    }
+    const count = end === 'loss' ? 2 : 1;
+    assert.equal((await h.tick()).history.length, count);
+    assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, count);
+  });
+}

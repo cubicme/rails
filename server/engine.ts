@@ -60,6 +60,7 @@ import {
 } from './continuation';
 import { adoptLegacy, attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
+import { adoptLegacyWork, awaitingSource, hasSavedReplay, legacyId } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
@@ -468,6 +469,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    * awaited and nothing here throws. Script records and records without a runner are skipped.
    */
   async function reportAttempt(run: Run, rec: StepRecord, status: AttemptReport['status']): Promise<void> {
+    if (hasSavedReplay(run, rec)) return; // The old engine already closed this assignment.
     const runner = rec.kind === 'agent' ? rec.runner : undefined;
     if (runner === undefined) return;
     try {
@@ -511,7 +513,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Decides that the run fails, unless its end is decided already. Nothing is stopped before this is saved. */
   async function failRun(run: Run, reason: string, { point, cause }: { point?: ResumePoint; cause?: StepRecord } = {}): Promise<void> {
     fatal.delete(run);
-    adoptRunning(run);
+    adoptLegacyWork(run);
     decideEnding(run, { kind: 'failure', reason, ...(point ? { point } : {}), ...(cause ? { failedStep: cause.index } : {}) }, now());
     await continueEnding(run, []);
   }
@@ -519,7 +521,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** The same for a cancel. */
   async function cancelRun(run: Run, reason?: string): Promise<void> {
     fatal.delete(run);
-    adoptRunning(run);
+    adoptLegacyWork(run);
     decideEnding(run, { kind: 'cancel', ...(reason === undefined ? {} : { reason }) }, now());
     await continueEnding(run, []);
   }
@@ -798,7 +800,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   function pointOf(run: Run, sources: StepRecord[]): ResumePoint {
-    const again = [...new Set([...sources, ...running(run)])].sort((a, b) => a.index - b.index);
+    const again = [...new Set([...sources, ...running(run).filter((rec) => !hasSavedReplay(run, rec))])].sort((a, b) => a.index - b.index);
     return structuredClone({
       pending: [...again.map((rec) => restartEntry(rec, 'fresh')), ...run.pending],
       joins: run.joins,
@@ -1061,7 +1063,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   function lookupKey(run: Run, index: number): string {
     const deferred = run.pending.some((e) => e.selection?.kind === 'waiting');
-    return deferred ? freshKey(run, index) : `${run.id}/${index}`;
+    // A corrected legacy result can discard a saved selection without consuming its history index.
+    const upgraded = run.history.some((rec) => rec.attempt?.host === 'legacy');
+    return deferred || upgraded ? freshKey(run, index) : `${run.id}/${index}`;
   }
 
   function freshKey(run: Run, index: number): string {
@@ -1187,7 +1191,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       const entry = run.pending.find(({ selection }) => selection?.kind === 'asking' && selection.request.key === lookup.request.key);
       held = entry !== undefined;
       if (!entry) return NOTHING;
-      if (!mayDispatch(run)) return { changed: keepAssignment(entry, answer), due: [] };
+      if (!mayDispatch(run) || awaitingSource(run, entry)) return { changed: keepAssignment(entry, answer), due: [] };
       const stillRefused = new Set(refused);
       await orFail(run, async () => {
         await settleLookup(run, entry, lookup, answer);
@@ -1370,7 +1374,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   /** Acts on the steps that ended, in history order, then on everything else that can go on. */
   async function goOn(run: Run, ended: Finished[], pass: Pass): Promise<Decided> {
     if (isOver(run)) return NOTHING;
-    for (const { rec, over } of ended) {
+    const ordinary = ended.filter(({ rec }) => !hasSavedReplay(run, rec));
+    for (const { rec, over } of ordinary) {
       if (over.kind !== 'never-started') {
         await finishStep(run, rec, over);
         continue;
@@ -1380,8 +1385,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.error = `could not start step: ${over.why}`;
       await reportAttempt(run, rec, 'failed');
     }
-    for (const { rec, over } of ended) {
-      if (over.kind === 'never-started') await failAt(run, rec, rec.error!);
+    for (const result of ended) {
+      const { rec, over } = result;
+      if (hasSavedReplay(run, rec)) {
+        recordLegacyEnd(result);
+        await reconcileReplay(run, result);
+      } else if (over.kind === 'never-started') await failAt(run, rec, rec.error!);
       else await afterStep(run, rec);
     }
     // Starting a child saves the caller. Record a sibling's failure first so it survives a crash.
@@ -1412,17 +1421,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   // ---- attempts ----------------------------------------------------------------
-
-  /** Older records had no attempt ID. Save one before the first observation or stop. */
-  function adoptRunning(run: Run): boolean {
-    let changed = false;
-    for (const rec of running(run)) {
-      if (rec.attempt) continue;
-      rec.attempt = adoptLegacy(randomUUID(), rec.startedAt);
-      changed = true;
-    }
-    return changed;
-  }
 
   /** The looks that are being taken, as `<attempt>/<kind>`. Another pass does not repeat them, but it can ask for something else. */
   const underWay = new Set<string>();
@@ -1592,10 +1590,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   async function dispatchPending(run: Run, read: CatalogRead | undefined, refused: ReadonlySet<string>, pass: Pass): Promise<Decided> {
     const reserved = run.pending.find((e) => e.selection?.kind === 'asking');
-    if (reserved?.selection?.kind === 'asking' && effects.underWay(reserved.selection.request.key)) return NOTHING;
+    if (reserved?.selection?.kind === 'asking' && (awaitingSource(run, reserved) || effects.underWay(reserved.selection.request.key))) return NOTHING;
     let changed = false;
     while (mayDispatch(run)) {
       const entry = reserved ?? run.pending.find((e) => {
+        if (awaitingSource(run, e)) return false;
         const notBefore = notBeforeOf(e);
         return (notBefore === undefined || now() >= notBefore) && !refused.has(JSON.stringify(e));
       });
@@ -1681,7 +1680,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   async function decideLoaded(run: Run, pass: Pass, act: (run: Run) => Promise<Decided>): Promise<Effect[]> {
     announcedUpTo.set(run, run.requests.length);
     try {
-      const adopted = adoptRunning(run);
+      const adopted = adoptLegacyWork(run);
       const result = await act(run);
       const { due } = result;
       const changed = adopted || result.changed;
@@ -1907,7 +1906,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   // An ordinary recorded exit is already a fact. Gather the missing facts before taking the lock.
   async function checkOldFailures(run: Run): Promise<Map<number, Attempt>> {
     const checks = run.history.filter(needsEvidence).map(async (rec) => {
-      const attempt = adoptLegacy(randomUUID(), rec.startedAt);
+      const attempt = adoptLegacy(legacyId(run, rec), rec.startedAt);
       const effect = { kind: 'observe', attemptId: attempt.id, revision: attempt.revision } as const;
       const seen = await observation(run, { ...rec, attempt }, effect)();
       return [rec.index, observeAttempt(attempt, { ...effect, by: 'observe', seen }, now()).attempt] as const;
@@ -1926,13 +1925,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       if (!attempt) throw refuse('it changed while Rails checked its steps: try again');
       rec.attempt = attempt;
       const over = overOf(attempt);
-      if (over?.kind === 'lost') {
-        delete rec.exitCode;
-        rec.error = over.why;
-      } else if (over?.kind === 'exited') {
-        rec.exitCode = over.code;
-        rec.finishedAt = over.at;
-        delete rec.error;
+      if (over) {
+        recordLegacyEnd({ rec, over });
         if (plan.pending.some((entry) => entry.retry?.stepIndex === rec.index)) late.push({ rec, over });
       }
     }
@@ -1968,8 +1962,23 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     await failAtPoint(run);
     if (run.status === 'running' && !run.pending.length && openRequestOf(run)) run.status = 'waiting';
     await save(run);
-    for (const request of run.requests.slice(before)) if (request.status === 'open') announce(run, request);
+    for (const request of run.requests.slice(before)) announce(run, request);
     return run;
+  }
+
+  /** Correct the old failure in place. Its successful output, if any, is applied only for work
+   * Resume would repeat. Unrelated history must never run its transition again. */
+  function recordLegacyEnd({ rec, over }: Finished): void {
+    rec.status = 'failed';
+    if (over.kind === 'exited') {
+      rec.exitCode = over.code;
+      rec.finishedAt = over.at;
+      delete rec.error;
+    } else {
+      delete rec.exitCode;
+      rec.error = over.why;
+      if (rec.attempt?.lifecycle.kind === 'ended') rec.finishedAt = rec.attempt.lifecycle.at;
+    }
   }
 
   /** A saved Resume already authorizes a replacement for loss or an ordinary failure. Only a newly

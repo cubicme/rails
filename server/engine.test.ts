@@ -7454,3 +7454,61 @@ test('a recovered capacity refusal ends an exhausted series before an explicit f
   assert.deepEqual(resumed.pending, [restartEntry(failed.history[3], 'fresh')]);
   assert.equal(h.broker.reports.length, 3);
 });
+
+test('an already saved legacy Resume waits across restart and backoff, even with a broker reservation', async () => {
+  for (const mode of ['loss', 'success', 'capacity']) {
+    let time = Date.now();
+    const h = await harness({ now: () => time });
+    const { id } = await h.start(await h.addWorkflow([codexStep('a')], []));
+    await h.engine.tick();
+    const old = await inferredLoss(h, id, true);
+    const request = { ...h.broker.requests[0], key: id + '/1' };
+    const runner = h.answer(request.key, request);
+    old.pending[0].selection = { kind: 'asking', request, assignmentId: runner.assignmentId };
+    await h.store.runs.put(old);
+    let checks = 0;
+    const observe = h.legacy.observe;
+    h.legacy.observe = async (step) => {
+      checks++;
+      const saved = await h.getRun(id);
+      assert.equal(saved.history[0].attempt?.host, 'legacy');
+      if (checks === 1) throw new Error('listing failed');
+      return observe(step);
+    };
+    await h.engine.tick();
+    const held = await h.getRun(id);
+    assert.deepEqual([checks, held.history.length, held.history[0].attempt?.knowledge.kind], [1, 1, 'unknown']);
+    assert.deepEqual(held.pending, old.pending);
+    assert.equal(held.history[0].exitCode, undefined);
+    const restarted = createEngine(h.deps);
+    time += 1999;
+    await restarted.tick();
+    assert.deepEqual([checks, h.broker.requests.length, h.workload.steps.length], [1, 1, 1]);
+    if (mode !== 'loss') {
+      const dir = h.store.stepDir(id, 0);
+      await writeFile(path.join(dir, 'exit'), mode === 'success' ? '0' : '137');
+      await writeFile(path.join(dir, 'log.txt'), capacityLog);
+      h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+    }
+    time++;
+    await restarted.tick();
+    const back = await h.getRun(id);
+    assert.equal(checks, 2);
+    assert.equal(back.history[0].attempt?.id, held.history[0].attempt?.id);
+    if (mode === 'loss') {
+      assert.deepEqual([back.history.length, back.history[1].runner?.assignmentId, back.pending], [2, runner.assignmentId, []]);
+      assert.equal(h.broker.reports.length, 0);
+    } else {
+      assert.deepEqual(h.broker.reports.map((r) => [r.assignmentId, r.report.status]), [[runner.assignmentId, 'cancelled']]);
+      assert.equal(back.history.length, 1);
+      if (mode === 'success') assert.deepEqual([back.status, back.pending], ['done', []]);
+      else {
+        assert.equal(capacity(back.pending[0])?.attempt, 1);
+        time += 30_000;
+        await restarted.tick();
+        assert.notEqual(h.broker.requests.at(-1)?.key, request.key);
+        assert.equal((await h.getRun(id)).history.length, 2);
+      }
+    }
+  }
+});
