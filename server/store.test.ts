@@ -323,6 +323,22 @@ describe('store migration of v1 items', () => {
   const workflowFile = (id: string) => path.join(dataDir, 'workflows', `${id}.json`);
   const runFile = (id: string) => path.join(dataDir, 'runs', id, 'run.json');
 
+  it('rejects a different run ID before migration, even when the filesystem resolves the lookup', async () => {
+    const store = createStore(dataDir);
+    // Simulate an alias on any volume. The lookup reaches real v1 data under a different spelling.
+    const file = runFile('case');
+    await writeRaw(file, v1Run('Case'));
+    const before = await readFile(file);
+    assert.equal(await store.runs.get('case'), undefined);
+    assert.deepEqual(await store.runs.list(), []);
+    assert.deepEqual(await readFile(file), before);
+    assert.deepEqual(await readdir(path.dirname(file)), ['run.json']);
+
+    await writeRaw(runFile('MixedCase'), v1Run('MixedCase'));
+    assert.equal((await store.runs.get('MixedCase'))?.id, 'MixedCase');
+    assert.deepEqual((await store.runs.list()).map((run) => run.id), ['MixedCase']);
+  });
+
   it('get() migrates a v1 workflow and writes it back once', async () => {
     const store = createStore(dataDir);
     await writeRaw(workflowFile('w1'), v1Workflow('w1'));

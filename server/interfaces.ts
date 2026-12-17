@@ -54,6 +54,8 @@ export interface Collection<T extends { id: string }> {
 export interface Store {
   contexts: Collection<Context>;
   workflows: Collection<Workflow>;
+  /** get and list require the exact stored ID before migration. A filesystem alias
+   * is a missing run, so engine and terminal decisions share the same run key. */
   runs: Collection<Run>;
   /** Absolute directory holding per-run files. Created on demand. */
   runDir(runId: string): string;

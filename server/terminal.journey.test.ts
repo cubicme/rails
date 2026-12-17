@@ -3,7 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -416,4 +416,81 @@ for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked
   if (inspect) assert.equal(sessionName(s, id), 'Wanted');
   s.go('retry');
   assert.equal((await s.reach(id, over, 'retry ends')).status, 'done');
+}, terminals);
+
+for (const alias of [false, true]) journey(`Pause racing the first tick with ${alias ? 'an alias' : 'the exact run ID'} leaves one writer after Resume`, async (s) => {
+  const call = await api(s.t, s);
+  const id = await s.start([script('one')]);
+  await s.start([script('peer')]);
+  const put = s.store.runs.put.bind(s.store.runs);
+  let release!: () => void, reachedSave!: () => void, held = false;
+  const saving = new Promise<void>((resolve) => { reachedSave = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  s.store.runs.put = async (run) => {
+    if (run.id === id && run.pauseRequested && !held) {
+      held = true;
+      reachedSave();
+      await gate;
+    }
+    await put(run);
+  };
+  try {
+    const pending = call('POST', `/runs/${alias ? id.toUpperCase() : id}/pause`);
+    await Promise.race([pending, saving]);
+    const first = s.engine.tick();
+    // Another run must progress even while this save is blocked.
+    await until(() => s.writers('peer') === 1, 'the peer to start');
+    const launched = (await s.run(id)).history[0]?.attempt?.id;
+    release();
+    await first;
+    const pause = await pending;
+    const after = await s.run(id);
+    assert.equal((await call('POST', `/runs/${id}/resume`)).status, 200);
+    const live = await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers('one') > 0, 'the resumed writer');
+    assert.deepEqual([s.pids('one').length, s.writers('one'), live.history.length], [1, 1, 1]);
+    assert.deepEqual(readdirSync(s.store.stepDir(id, 0)).filter((f) => f.startsWith('attempt-')), [`attempt-${live.history[0].attempt!.id}`]);
+    assert.deepEqual([pause.status, held, after.pauseRequested], alias ? [404, false, false] : [200, true, true]);
+    assert.equal(after.history.length, alias ? 1 : 0);
+    if (launched) assert.equal(after.history[0]?.attempt?.id, launched, 'Pause cannot erase a launch');
+  } finally {
+    release();
+    s.store.runs.put = put;
+    s.go('one');
+    s.go('peer');
+    await until(() => !s.writers('one') && !s.writers('peer'), 'both writers to exit');
+  }
+}, terminals);
+
+journey('one run ID owns concurrent rename revisions, replacement and failed Resume across restart', async (s) => {
+  const call = await api(s.t, s);
+  const id = await s.start([script('failure', 3)]);
+  const alias = id.toUpperCase();
+  const live = await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running', 'the step to start');
+  await seen(s, call, id, (v) => v.state === 'connected', 'the original terminal');
+  const before = bytes(s, id);
+  await assert.rejects(s.engine.cancel(alias), { status: 404 });
+  await assert.rejects(s.engine.confirmEnded(alias, 0, { attemptId: live.history[0].attempt!.id, expectedUpdatedAt: live.updatedAt }), { status: 404 });
+  await assert.rejects(s.access.reconnect(alias), { status: 404 });
+  await assert.rejects(s.access.rename(alias, 'ignored'), { status: 404 });
+  assert.deepEqual(bytes(s, id), before);
+
+  s.go('failure');
+  const failed = await s.reach(id, over, 'the failure');
+  assert.equal(failed.status, 'failed');
+  const version = { expectedUpdatedAt: failed.updatedAt };
+  await s.tmux.replace('foreign');
+  await call('POST', `/runs/${id}/terminal/reconnect`);
+  await seen(s, call, id, (v) => v.state === 'replaced', 'replacement');
+  const keys = [id, alias, id];
+  const names = await Promise.all(keys.map((key, n) => call('POST', `/runs/${key}/rename`, { name: `name ${n}` })));
+  assert.deepEqual(names.map((r) => r.status), [200, 404, 200]);
+  const accepted = names.filter((r) => r.status === 200).map((r) => r.body.name!).sort((a, b) => a.revision - b.revision);
+  assert.deepEqual(accepted.map((n) => n.revision), [1, 2]);
+  s.engine = s.boot();
+  const current = await s.access.view(id);
+  assert.deepEqual([current.name, current.state, sessionNames(s)], [accepted[1], 'replaced', ['foreign']]);
+  const replies = await Promise.all(keys.map((key) => call('POST', `/runs/${key}/resume`, version)));
+  assert.equal(replies[1].status, 404);
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 404, 409]);
+  assert.equal((await s.run(id)).status, 'running');
 }, terminals);
