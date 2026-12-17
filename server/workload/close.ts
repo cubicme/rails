@@ -50,6 +50,19 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
     return { access: { kind: 'ready' }, window: located.window };
   }
 
+  /**
+   * Whether the hook asked again since `request` was read: the agent ended another turn. The new request then goes on from its own
+   * delay, and what this pass found or typed counts for nothing. Also when no other pass has seen the new request yet.
+   * `unreadable`: no request can be read now. Nothing is typed then.
+   */
+  async function supersede(ref: AttemptRef, request: CloseRequest, delivery: CloseDelivery): Promise<'current' | 'replaced' | 'unreadable'> {
+    const latest = await requestOf(ref);
+    if (!latest) return 'unreadable';
+    if (latest.id === request.id) return 'current';
+    await writeJsonAtomic(deliveryFile(ref), deliveryOf(latest, delivery));
+    return 'replaced';
+  }
+
   return {
     async closeTurn(ref, mayClose) {
       const request = await requestOf(ref);
@@ -62,15 +75,17 @@ export function createTurnCloser({ host, observe, terminalOf, now = Date.now }: 
         return;
       }
       const found = await find(ref);
-      if (!found) return;
+      if (!found || (await supersede(ref, request, delivery)) !== 'current') return;
       const next = decideClose(delivery, found.access, now());
       if (!next.type) return writeJsonAtomic(file, next.delivery);
       await writeJsonAtomic(file, next.delivery);
-      // Nothing is typed for a step that is to stop, or was repeated, since this pass began.
-      if (!(await mayClose())) return;
+      // Nothing is typed for a step that is to stop, or was repeated, or for a turn that the agent ended again, since this pass began.
+      if (!(await mayClose()) || (await supersede(ref, request, next.delivery)) !== 'current') return;
       const answer: ExitAnswer = await host.sendExit(found.window!).catch((err: unknown) => ({ kind: 'unknown', why: messageOf(err) }));
       const saved = await readJson<CloseDelivery>(file);
-      const answered = saved && exitAnswered(saved, { request: request.id, revision: next.delivery.revision, answer }, now());
+      // What was typed is kept unless the hook asked again: a request that cannot be read now has not replaced this one.
+      if (!saved || (await supersede(ref, request, saved)) === 'replaced') return;
+      const answered = exitAnswered(saved, { request: request.id, revision: next.delivery.revision, answer }, now());
       if (answered) await writeJsonAtomic(file, answered);
     },
     closeOf: (ref) => readJson<CloseDelivery>(deliveryFile(ref)),
