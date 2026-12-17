@@ -245,7 +245,7 @@ export class FakeTerminalHost implements TerminalHost {
     }
     const it = this.serverFor(socket, bound?.server, true);
     if ('why' in it) return { kind: 'unknown', why: it.why };
-    let session = this.sessionOf(it, runId, !bound);
+    let session = this.sessionOf(it, runId, false);
     if (!session) {
       const id = `$${it.sessions.length}`;
       it.sessions.push(session = { session: id, runId, name: this.free(it, `wf-${runId}`, id), revision: 0, windows: [] });

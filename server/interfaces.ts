@@ -242,15 +242,15 @@ export interface TerminalHost {
   /**
    * The run's session. Starts the server and makes the session if they are missing. Save what it returns before opening
    * anything there: it is the only proof of where that went if the answer is lost.
-   * `bound`: the server that the run was shown on before. Another one is used only once that one has ended. Without it, a
-   * session that an older Rails made is recognised by its name.
+   * `bound`: the server that the run was shown on before. Another one is used only once that one has ended.
+   * Reuse a session only by its run ID. A matching name cannot authorize a launch.
    * Never starts over a live server. Only repair a bound server with explicit permission. Report a different
    * listener on that binding separately from uncertain failures, including when opening a window.
    */
   ensureSession(run: SessionRequest): Promise<{ kind: 'ready'; terminal: TerminalSession } | TerminalReplacement | NotDone>;
   /** Opens a window in exactly this session and runs `argv` in it, without a shell. The window stays after its process ended. */
   open(window: { terminal: TerminalSession; label: string; cwd: string; argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | TerminalReplacement | NotDone>;
-  /** The run's session, also after a rename. `bound` as for ensureSession, but then no other server is looked at. Starts nothing. */
+  /** For inspection only. Without `bound`, also recognizes old unmarked sessions by name. Starts nothing. */
   find(run: { socket: string; runId: string; bound?: TerminalServer }): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
   /**
    * The window on this server whose pane an attempt's supervisor reported, also when the launch was never answered. `pid`

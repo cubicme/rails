@@ -235,7 +235,7 @@ journey('a run that is over is checked while it is viewed: an old run finds its 
   // Runs from before attempts had a supervisor: one that is over and one that runs, each with its session on the saved socket.
   for (const [old, status] of [['historic', 'done'], ['control', 'running']] as const) {
     const { attempt: _none, ...rec } = done.history[0];
-    await s.store.runs.put({ ...done, id: old, status, history: [rec], sessionNamespace: s.tmux.socket });
+    await s.store.runs.put({ ...done, execution: undefined, id: old, status, history: [rec], sessionNamespace: s.tmux.socket });
     s.tmux.tmux('new-session', '-d', '-s', `wf-${old}`, 'sleep 90');
   }
   const before = { id: bytes(s, id), historic: bytes(s, 'historic'), names: sessionNames(s).sort() };
@@ -387,4 +387,33 @@ for (const first of ['none', 'access', 'launch']) journey(`a later launch after 
     renameSync(`${socket}.foreign`, socket);
     assert.deepEqual([snapshot(), await s.tmux.strayKeys()], [foreign, []]);
   }
+}, terminals);
+
+for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked namesake on ${inspect ? 'Reconnect' : 'first launch'}`, async (s) => {
+  const call = await api(s.t, s);
+  const id = await s.start([agent('retry')]);
+  s.broker.answers.set(`${id}/0`, { kind: 'none', reason: 'unavailable' });
+  const failed = await s.reach(id, over, 'runner refusal');
+  assert.equal(failed.error, 'no runner: unavailable');
+  assert.equal(failed.history[0].attempt, undefined);
+  s.tmux.tmux('new-session', '-d', '-s', `wf-${id}`, ...reader(s.file('other')));
+  const original = () => s.tmux.tmux('list-panes', '-t', '$0:', '-F', '#{session_name} #{@rails_run} #{pane_pid}');
+  const before = original();
+  if (inspect) {
+    assert.equal((await call('POST', `/runs/${id}/rename`, { name: 'Wanted' })).status, 200);
+    const view = await call('POST', `/runs/${id}/terminal/reconnect`);
+    assert.equal(view.status, 200);
+    assert.deepEqual([view.body.state, view.body.name?.applied], ['none', false]);
+    assert.equal(original(), before);
+  }
+  s.engine = s.boot();
+  assert.equal((await call('POST', `/runs/${id}/resume`, { expectedUpdatedAt: failed.updatedAt })).status, 200);
+  await s.reach(id, () => s.writers('retry') === 1, 'one supervised writer');
+  await seen(s, call, id, (v) => v.state === 'connected' && (!inspect || !!v.name?.applied), 'the new session');
+  assert.notEqual(saved(s, id).binding.session, '$0');
+  assert.equal(original(), before);
+  assert.equal(s.pids('retry').length, 1);
+  if (inspect) assert.equal(sessionName(s, id), 'Wanted');
+  s.go('retry');
+  assert.equal((await s.reach(id, over, 'retry ends')).status, 'done');
 }, terminals);

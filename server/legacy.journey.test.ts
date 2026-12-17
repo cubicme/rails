@@ -6,7 +6,7 @@ import { apiErrorHandler, createApi } from './api';
 import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
@@ -15,6 +15,7 @@ import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
 import { createStore } from './store';
+import { createTerminalAccess } from './terminal/access';
 import { createTerminalRecords } from './terminal/records';
 import { until } from './testing/contracts';
 import { FakeBrokerClient, FakeWorkload } from './testing/fakes';
@@ -70,7 +71,15 @@ async function fixture(t: TestContext, moved = false, code = 137) {
   }
   const upgraded = createEngine({ ...deps, store, terminalSocket: 'another-port', workload: createSupervisedWorkload({ host: stage.host, replacements: createTerminalRecords({ store }) }) });
   const tick = async () => { skew += 65_000; await upgraded.tick(); return get(); };
-  return { old, id, store, restart: () => createEngine({ ...deps, store, workload: createSupervisedWorkload({ host: stage.host, replacements: createTerminalRecords({ store }) }) }), legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
+  function restart() {
+    const host = stage.another();
+    const records = createTerminalRecords({ store });
+    const workload = createSupervisedWorkload({ host, replacements: records });
+    const terminals = createTerminalAccess({ store, records, workload, host, terminalSocket: stage.socket });
+    const runs = createEngine({ ...deps, store, workload, terminalOpened: terminals.opened });
+    return { runs, terminals };
+  }
+  return { old, id, store, restart, legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
     finish: async () => { writeFileSync(path.join(root, 'end'), ''); await until(() => existsSync(exit), 'legacy exit'); },
     orphan: async () => {
       // The root, pipeline shells and tee die. Only WF_STEP_DIR still links the task to this step.
@@ -214,7 +223,7 @@ test('confirm-ended checks the displayed version, current identity and fresh evi
   assert.equal(result.status, 'failed');
   assert.equal((await post(confirm)).status, 409);
 
-  const restarted = h.restart();
+  const { runs: restarted } = h.restart();
   writeFileSync(h.exit, '0');
   await assert.rejects(restarted.resume(h.id, { expectedUpdatedAt: result.updatedAt }), /predates supervised execution/);
   await restarted.tick();
@@ -258,7 +267,7 @@ for (const end of ['loss', 'success', 'cancel']) {
   });
 }
 
-test('a failed run saved by old Rails is inspectable but offers no confirmation or retry through HTTP', smoke, async (t) => {
+for (const replaced of [false, true]) test(`a pre-upgrade failure stays closed after ${replaced ? 'replacement' : 'socket loss'} and restart`, smoke, async (t) => {
   const h = await fixture(t);
   await h.finish();
   const failed = h.old;
@@ -267,8 +276,22 @@ test('a failed run saved by old Rails is inspectable but offers no confirmation 
   Object.assign(failed.history[0], { status: 'failed', exitCode: 137, finishedAt: statSync(h.exit).mtime.toISOString() });
   failed.resumePoint = { pending: [{ stepId: 'write', retry: { kind: 'fresh', stepIndex: 0 } }], joins: {}, reopen: [] };
   await h.store.runs.put(failed);
-  const runs = h.restart();
-  const app = express().use(express.json()).use(createApi({ store: h.store, broker: new FakeBrokerClient(), runs })).use(apiErrorHandler);
+  const { stage, id, store } = h;
+  const bytes = () => readFileSync(path.join(store.runDir(id), 'run.json'));
+  const before = bytes();
+  const first = h.restart();
+  const original = stage.serverPid();
+  assert.equal((await first.terminals.reconnect(id)).state, 'connected');
+  const snapshot = () => stage.tmux('list-panes', '-a', '-F', '#{pid} #{session_id} #{session_name} #{@rails_run} #{window_id} #{pane_pid}');
+  let other: string | undefined;
+  if (replaced) {
+    await stage.replace('foreign');
+    other = snapshot();
+    assert.equal((await first.terminals.reconnect(id)).state, 'replaced');
+    renameSync(stage.socketPath, stage.socketPath + '.foreign');
+  } else await stage.lose();
+  const { runs, terminals } = h.restart();
+  const app = express().use(express.json()).use(createApi({ store, broker: new FakeBrokerClient(), runs, terminals })).use(apiErrorHandler);
   const server = app.listen(0, '127.0.0.1');
   t.after(() => { server.closeAllConnections(); server.close(); });
   await once(server, 'listening');
@@ -278,6 +301,7 @@ test('a failed run saved by old Rails is inspectable but offers no confirmation 
   const post = (path: string, input: object) => fetch(url + path, {
     method: 'POST', body: JSON.stringify(input), headers: { 'content-type': 'application/json' },
   });
+  if (replaced) assert.equal((await post('/terminal/reconnect', {})).status, 409);
   assert.deepEqual(await (await fetch(url)).json(), failed);
   const shown = { expectedUpdatedAt: failed.updatedAt };
   assert.equal((await post('/steps/0/confirm-ended', { ...shown, attemptId: `legacy:${h.id}:0` })).status, 409);
@@ -285,7 +309,15 @@ test('a failed run saved by old Rails is inspectable but offers no confirmation 
   assert.equal(refused.status, 409);
   assert.match(await refused.text(), /predates supervised execution/);
   await runs.tick();
-  assert.deepEqual(await h.get(), failed);
+  assert.equal(existsSync(stage.socketPath), false);
+  if (replaced) {
+    renameSync(stage.socketPath + '.foreign', stage.socketPath);
+    assert.equal(snapshot(), other);
+  } else {
+    assert.equal((await terminals.reconnect(id)).state, 'connected');
+    assert.equal(stage.serverPid(), original);
+  }
+  assert.deepEqual(bytes(), before);
   assert.deepEqual(linesOf(path.join(h.stage.dir, 'starts')), [String(h.pid)]);
   assert.deepEqual(h.writers(), []);
 });

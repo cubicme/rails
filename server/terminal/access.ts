@@ -7,6 +7,7 @@
 // frozen terminal server holds up only the checks of its own runs, and never the engine, which does not wait for any of them.
 
 import type { TerminalView, WaitingClose } from '../../shared/api';
+import { usesSupervisedExecution } from '../../shared/recovery';
 import type { Run, StepRecord } from '../../shared/types';
 import { isClosable } from '../domain/close';
 import { running, TERMINAL } from '../domain/ending';
@@ -105,8 +106,9 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
       if (found.kind === 'known') return record.binding && sameBinding(record.binding, found.terminal) ? record : decide(run.id, (r) => bindingFound(r, found.terminal, now()));
       if (found.kind === 'unknown') return record.binding ? record : decide(run.id, (r) => searched(r, `Rails cannot read where step ${rec.index} was started: ${found.why}`, now()));
     }
-    // The first launch has not been answered yet: there is nothing to look for.
-    if (record.binding || run.history.length === 0 || supervised(run).length > 0) return record;
+    // A split or a runner refusal can leave history before the first launch. Only old runs
+    // can have sessions to discover without a supervised binding.
+    if (record.binding || !run.history.length || usesSupervisedExecution(run) || supervised(run).length) return record;
     // Steps that were started before launches were bound: the session that has the run's name on its socket, as Rails named it then.
     const found = await host.find({ socket: run.sessionNamespace ?? terminalSocket, runId: run.id });
     if (found.kind === 'found') return decide(run.id, (r) => bindingFound(r, found.terminal, now()));

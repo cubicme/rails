@@ -271,6 +271,18 @@ test('reconnect repairs the binding\'s own server and wakes the run\'s waiting c
   assert.deepEqual([s.fake.repairs.length, s.fake.probes.length, s.fake.renames.length], [1, probes, 0], 'nothing is asked of a replaced binding');
 });
 
+test('a runner refusal before the first launch cannot bind a new run to a session by name', async (t) => {
+  const s = setup(t);
+  const refused = record(0, { attempt: undefined, status: 'failed', exitCode: 1, error: 'no runner: unavailable' });
+  await s.store.runs.put(run('r1', [refused], { execution: 'supervised', status: 'failed' }));
+  await s.access.rename('r1', 'Waiting');
+  await s.access.sync();
+  await settle();
+  assert.deepEqual([s.fake.finds, s.fake.renames], [[], []]);
+  const view = await s.access.view('r1');
+  assert.deepEqual([view.state, view.name?.applied], ['none', false]);
+});
+
 test('an old run without bindings is found by name once; later checks never look by name again', async (t) => {
   const s = setup(t);
   const legacy = record(0, { attempt: undefined });

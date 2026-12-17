@@ -310,7 +310,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       if ('session' in connection) return { kind: 'ready' as const, terminal: connection };
       // After the previous server ended we may be looking at a new one. Its replies cannot retire the old binding.
       const forBound = run.bound && same(run.bound.server, connection);
-      const found = await sessionOf(budget, connection, runId, !run.bound);
+      const found = await sessionOf(budget, connection, runId, false);
       if (found.kind === 'replaced') return forBound ? found : { kind: 'unknown' as const, why: found.why };
       if (found.kind === 'found') return { kind: 'ready' as const, terminal: found.terminal };
       if (found.kind === 'unknown') return found;
