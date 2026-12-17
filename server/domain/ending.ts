@@ -57,6 +57,18 @@ function letGo(run: Run, now: number): void {
   releaseCalls(run, new Date(now).toISOString());
 }
 
+/**
+ * Closes what the steps that finished late asked or called, in the decision that took them in, so that no save shows or announces
+ * it while the run ends. Only they can have opened a question: the decision of the end closed every other. A failure that may be
+ * resumed asks each of them again then, and once: the questions of an earlier late result are closed already and on the point.
+ */
+export function closeLate(run: Run, now: number): void {
+  const asked = run.requests.filter((request) => request.status === 'open').map((request) => request.id);
+  letGo(run, now);
+  const point = run.resumePoint;
+  if (point) point.reopen.push(...asked.filter((id) => !point.reopen.includes(id)));
+}
+
 /** What finished late could not be taken into the run, so its recovery point does not say any more what is left to do. */
 export function spoilResume(run: Run, why: string): void {
   const ending = run.ending!;
@@ -71,7 +83,7 @@ export const stoppedText = ({ kind, reason }: RunEnding): string => (kind === 'f
 export function completeEnding(run: Run, now: number): boolean {
   const ending = endingOf(run);
   if (!ending || running(run).length > 0) return false;
-  letGo(run, now); // a step that finished late can have asked or called
+  letGo(run, now);
   run.status = ending.kind === 'failure' ? 'failed' : 'cancelled';
   if (ending.reason !== undefined) run.error = ending.reason;
   run.pending = [];

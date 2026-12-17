@@ -382,6 +382,8 @@ export class FakeWorkload implements WorkloadPort {
   private readonly frozen: (() => void)[] = [];
   /** Why no attempt can be observed, while set. */
   unclear?: string;
+  /** Why the attempts in these step directories cannot be observed, while set. */
+  readonly hidden = new Map<string, string>();
   /** Whether the work ends when it is asked to. */
   obeys = true;
   /** The attempts whose work began, in that order. */
@@ -468,7 +470,8 @@ export class FakeWorkload implements WorkloadPort {
   observe: WorkloadPort['observe'] = async (ref) => this.look(ref);
   private look(ref: AttemptRef): Observation {
     const it = this.attempts.get(this.key(ref));
-    if (this.unclear !== undefined) return { kind: 'unknown', reason: this.unclear };
+    const unclear = this.unclear ?? this.hidden.get(ref.stepDir);
+    if (unclear !== undefined) return { kind: 'unknown', reason: unclear };
     if (!it) return { kind: 'unknown', reason: 'the attempt\'s directory is missing' };
     if (it.withdrawn !== undefined) return { kind: 'never-started', why: it.withdrawn };
     const { claimedAt, ended } = it;

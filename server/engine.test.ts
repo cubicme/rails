@@ -7118,6 +7118,60 @@ describe('failure cleanup with a live sibling', () => {
     });
   }
 
+  // Unit 5 check 8 (late-question-reopened-twice): each late result is its own decision, and a sibling may stay unknown in between.
+  for (const first of ['the asker', 'the other'] as const) for (const quota of [false, true]) {
+    test(`two siblings end before any stop after the failure was saved, ${first} seen first: their ${quota ? 'quota ' : ''}question is never open while the run ends, and Resume asks it once`, async () => {
+      let now = start;
+      const h = await harness({ now: () => now, onRequest: 'notify' });
+      h.claude.readFailure = createHarnessAdapters().get('claude').readFailure!;
+      const wf = await h.addWorkflow(
+        [gateway('split', 'split'), scriptStep('a', 'exit 1'), agentStep('b'), agentStep('c')],
+        [edge('split', 'a'), edge('split', 'b'), edge('split', 'c')],
+      );
+      const { id } = await h.start(wf);
+      await h.engine.tick();
+      now += 20 * 60_000;
+      await h.finishAt(id, 1, 1, 'A failed.');
+      const asker = 2, other = 3, hidden = h.store.stepDir(id, first === 'the asker' ? other : asker);
+      const put = h.store.runs.put.bind(h.store.runs);
+      const saves: Run[] = [];
+      h.store.runs.put = async (x: Run) => {
+        await put(x);
+        saves.push(structuredClone(x));
+        if (saves.length > 1 || x.ending?.kind !== 'failure') return;
+        // Both end after the failure is saved and before Rails asks them to stop. One of them cannot be read for a while.
+        if (quota) await writeFile(path.join(h.store.stepDir(id, asker), 'log.txt'), claudeLog('b-session', { limit: { resetsAt: start / 1000 + 3600 } }));
+        await h.finishAt(id, asker, quota ? 1 : 0, quota ? 'Out of quota.' : 'ASK: {"title":"Go?","options":["yes","no"]}');
+        await h.finishAt(id, other, 0, 'C.');
+        h.workload.hidden.set(hidden, 'completion.json cannot be read: EACCES');
+      };
+      await quiet(() => h.engine.tick());
+      await quiet(() => h.engine.tick());
+      const mid = await h.getRun(id);
+      assert.deepEqual([mid.status, mid.ending?.kind, mid.history[first === 'the asker' ? other : asker].attempt?.knowledge.kind], ['running', 'failure', 'unknown']);
+      if (first === 'the asker') assert.equal(mid.history[asker].status, quota ? 'failed' : 'succeeded', 'the late result of the asker is in');
+
+      h.workload.hidden.delete(hidden);
+      now += 120_000;
+      const restarted = createEngine(h.deps);
+      await quiet(() => restarted.tick());
+      const failed = await h.getRun(id);
+      assert.deepEqual([failed.status, failed.error, failed.history.map((r) => r.exitCode)], ['failed', 'step exited 1', [0, 1, quota ? 1 : 0, 0]]);
+      for (const saved of saves) assert.deepEqual(saved.requests.filter((q) => q.status === 'open'), [], 'no save shows a question while the run ends, also not to a caller');
+      assert.equal(h.notified.length, 0, 'nothing is announced while the run ends');
+      const asked = failed.requests.filter((q) => q.stepIndex === asker);
+      assert.deepEqual(failed.resumePoint?.reopen, asked.map((q) => q.id), 'the point asks each late question once');
+
+      h.store.runs.put = put;
+      const back = await restarted.resume(id, { expectedUpdatedAt: failed.updatedAt });
+      const open = back.requests.filter((q) => q.status === 'open');
+      assert.deepEqual(open.map((q) => [q.stepIndex, q.purpose]), [[asker, quota ? 'quota' : undefined]], 'Resume asks the question once');
+      assert.deepEqual(h.notified.map((n) => n.env.WF_REQUEST_ID), open.map((q) => q.id), 'only the question asked again is announced');
+      await quiet(() => restarted.tick());
+      assert.deepEqual((await h.getRun(id)).history.slice(failed.history.length).map((r) => r.stepId), ['a'], 'only the failed work runs again');
+    });
+  }
+
   test('a short late quota refusal keeps the spent login blocked', async () => {
     const { h, next } = await lateExit(60_000, true, false);
     assert.deepEqual(h.broker.requests.at(-1)?.blocked, [{ account: 'claude-work', until: new Date(start + 3_600_000).toISOString() }]);

@@ -59,7 +59,7 @@ import {
   type Continuation,
 } from './continuation';
 import { authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
-import { adoptEnding, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
+import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
@@ -534,6 +534,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         fatal.delete(run);
         spoilResume(run, errorText(err));
       }
+      closeLate(run, now());
     }
     const stopped = known.filter(({ rec }) => rec.status === 'running');
     for (const { rec, over } of stopped) {
@@ -590,7 +591,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const done = new Set(late.filter((rec) => !again.includes(rec)).map((rec) => rec.index));
     point.pending = [...point.pending.filter((e) => !(e.retry !== undefined && done.has(e.retry.stepIndex))), ...structuredClone(run.pending.slice(queued))];
     point.joins = structuredClone(run.joins);
-    point.reopen.push(...run.requests.filter((request) => request.status === 'open').map((request) => request.id));
   }
 
   /** The record as the prompt's previous step names it; undefined when it has no message. */
