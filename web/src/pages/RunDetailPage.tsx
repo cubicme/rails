@@ -26,6 +26,7 @@ import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { canRerun, rerunPath } from '../rerun';
+import { reconcileTerminal } from '../terminalView';
 
 export default function RunDetailPage() {
   const { id = '' } = useParams();
@@ -35,8 +36,9 @@ export default function RunDetailPage() {
 function RunDetail({ id }: { id: string }) {
   const navigate = useNavigate();
   const poll = usePoll(() => api.getRun(id), 2000, [id]);
-  // Apart from the run, so that a terminal that cannot be read hides nothing of the run.
-  const terminal = usePoll(() => api.terminal(id), 3000, [id]);
+  // Apart from the run, so that a terminal that cannot be read hides nothing of the run. Rename, Reconnect and the poll all give
+  // it views; each part shown is the newest that arrived (reconcileTerminal), whatever order their replies come in.
+  const terminal = usePoll(() => api.terminal(id), 3000, [id], true, reconcileTerminal);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [confirmingVersion, setConfirmingVersion] = useState<string>();

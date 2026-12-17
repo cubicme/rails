@@ -10,26 +10,38 @@ export interface Poll<T> {
   setData: Dispatch<SetStateAction<T | undefined>>;
 }
 
+/** How a value that arrives (a load, or a response given to setData) is combined with the one shown. Without it, it replaces it. */
+export type Reconcile<T> = (shown: T | undefined, arrived: T) => T;
+
 /**
  * Calls `load` immediately and then `intervalMs` after each completion (requests never overlap).
- * Restarts when `deps` change. Disabled polls keep their last data.
+ * Restarts when `deps` change. Disabled polls keep their last data. With `reconcile`, every value that
+ * arrives, from a load or from setData, passes through it, so responses that arrive out of order cannot
+ * take back what a later one showed.
  */
 export function usePoll<T>(
   load: () => Promise<T>,
   intervalMs: number,
   deps: readonly unknown[],
   enabled = true,
+  reconcile?: Reconcile<T>,
 ): Poll<T> {
   const [data, setState] = useState<T>();
   const [error, setError] = useState<string>();
   const [nonce, setNonce] = useState(0);
   const loadRef = useRef(load);
   loadRef.current = load;
+  const reconcileRef = useRef(reconcile);
+  reconcileRef.current = reconcile;
   const generation = useRef(0);
+  const arrive = useCallback((shown: T | undefined, arrived: T | undefined) => {
+    const combine = reconcileRef.current;
+    return combine && arrived !== undefined ? combine(shown, arrived) : arrived;
+  }, []);
   const setData = useCallback<Dispatch<SetStateAction<T | undefined>>>((value) => {
     generation.current += 1;
-    setState(value);
-  }, []);
+    setState((shown) => arrive(shown, typeof value === 'function' ? (value as (prev: T | undefined) => T | undefined)(shown) : value));
+  }, [arrive]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -41,7 +53,7 @@ export function usePoll<T>(
         const value = await loadRef.current();
         if (cancelled) return;
         if (generation.current === seen) {
-          setState(value);
+          setState((shown) => arrive(shown, value));
           setError(undefined);
         }
       } catch (err) {

@@ -314,3 +314,75 @@ test('4: rename in place: saved while disconnected says so; a poll and an error 
   assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/rename'), [{ name: 'Fix login' }, { name: 'Fix login' }, { name: ' Ship #2 ' }]);
   assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/rename', 'POST /api/runs/r1/rename', 'POST /api/runs/r1/rename'], 'a rename changes nothing else');
 });
+
+for (const order of ['before', 'after'] as const) {
+  test(`4: a Reconnect reply that arrives ${order} a later Rename reply keeps the newer name, and its newer connection, also in the next edit and after a poll`, async () => {
+    const t1 = '2026-12-18T09:00:10.000Z';
+    const t2 = '2026-12-18T09:00:20.000Z';
+    const disconnected: TerminalView = { runId: 'r1', state: 'disconnected', checkedAt: t1, actions: ['reconnect'], closes: [], name: { text: 'First', revision: 1, applied: true } };
+    // What Reconnect found: the terminal is back. It read the record before the rename was saved, so it still has the first name.
+    const reconnected: TerminalView = { runId: 'r1', state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'First', revision: 1, applied: true } };
+    const reply = held<unknown>();
+    let stored = disconnected;
+    const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
+      'GET /api/runs/r1/terminal': () => stored,
+      'POST /api/runs/r1/terminal/reconnect': () => reply.promise,
+      'POST /api/runs/r1/rename': (body) => (stored = { ...disconnected, name: { text: (body as { name: string }).name, revision: 2, applied: false } }),
+    });
+    app = await mountApp('/runs/r1');
+    const title = () => header().querySelector('h1')?.textContent;
+    const draft = () => header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')?.value;
+    await waitFor(() => title() === 'First', 'the first name');
+    await click(await waitFor(() => button('Reconnect'), 'Reconnect'));
+    const delivered = async () => {
+      reply.resolve(reconnected);
+      await waitFor(() => document.querySelector('.terminal-state')?.textContent?.startsWith('Connected'), 'the Reconnect reply');
+    };
+    if (order === 'before') await delivered();
+
+    await click(button('Rename', header())!);
+    await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, 'Latest');
+    await click(button('Save', header())!);
+    await waitFor(() => title() === 'Latest', 'the new name');
+    if (order === 'after') await delivered();
+
+    assert.equal(title(), 'Latest', 'the late reply does not take the name back');
+    assert.match(header().querySelector('.run-name-pending')?.textContent ?? '', /saved; not in the terminal yet/);
+    assert.match(document.querySelector('.terminal-state')!.textContent!, /^Connected/, 'the newer connection stays');
+    assert.ok(document.querySelector('.terminal-panel')!.textContent!.includes('tmux -S /s attach -t $0'));
+    // The next edit starts at once from the name now shown, and a poll does not change what is typed.
+    await click(button('Rename', header())!);
+    assert.equal(draft(), 'Latest');
+    await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, 'Latest 2');
+    await new Promise((r) => setTimeout(r, 3300));
+    assert.equal(draft(), 'Latest 2', 'what is typed stays after a poll');
+    await click(button('Not now', header())!);
+    assert.equal(title(), 'Latest');
+    assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/terminal/reconnect', 'POST /api/runs/r1/rename']);
+  });
+}
+
+test('4: an older or unnamed terminal view that arrives late takes back neither the name nor a newer check', async () => {
+  const t1 = '2026-12-18T09:00:10.000Z';
+  const t2 = '2026-12-18T09:00:20.000Z';
+  const named: TerminalView = { runId: 'r1', state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'Latest', revision: 2, applied: true } };
+  // Checked before the view above, without a name: what a Reconnect started first might answer last.
+  const stale: TerminalView = { runId: 'r1', state: 'disconnected', checkedAt: t1, reason: 'the socket is gone', actions: ['reconnect'], closes: [] };
+  const reply = held<unknown>();
+  let stored: TerminalView = { ...stale, state: 'disconnected' };
+  serve(() => runOf({ history: [rec(0, 'a')] }), {
+    'GET /api/runs/r1/terminal': () => stored,
+    'POST /api/runs/r1/terminal/reconnect': () => reply.promise,
+  });
+  app = await mountApp('/runs/r1');
+  await click(await waitFor(() => button('Reconnect'), 'Reconnect'));
+  stored = named;
+  await waitFor(() => header().querySelector('h1')?.textContent === 'Latest', 'a poll shows the newer view', 5000);
+  assert.equal(button('Reconnect'), undefined, 'the newer view offers no Reconnect');
+  reply.resolve(stale);
+  // The reply is taken once its request settles; give it the moment it needs.
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(header().querySelector('h1')?.textContent, 'Latest');
+  assert.match(document.querySelector('.terminal-state')!.textContent!, /^Connected/);
+  assert.equal(document.querySelector('.terminal-reason'), null, 'no reason of the older check');
+});
