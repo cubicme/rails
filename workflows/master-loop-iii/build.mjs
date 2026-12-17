@@ -8,6 +8,8 @@ import { verify, followUps } from './verify-prompt.mjs';
 
 const ask = `Use ASK directly for a decision only the owner can make about scope, requirements or an agreed boundary. Explain the concrete issue, why it matters, the available choices and your recommendation in plain language. After the reply, apply it to this decision and update only the affected cards and brief. Keep the evidence and requirements the owner did not change. Resolve engineering choices yourself.`;
 const guidance = 'Follow owner decisions in the current brief and cards. Where a decision affected the work, cite the asking step. Keep evidence separate from decisions.';
+const tests = `Keep parallel builds and tests within the available machine capacity. Start with at most two workers per job on a shared machine. Before a focused run, verify each intended test file exists and pass exact paths (Jest --runTestsByPath). Stop on an empty selector, an unexpectedly broad selection or a missing path. Inspect the selected tests and exit status before any retry.`;
+const panel = `Use the pinned evidence and one targeted counterexample. In feature and fixes modes the final suite worker owns broad project checks. Leave full builds, type checks, lint sweeps and suite runs to that worker. In review-only mode retain required checks.`;
 const consult = `If you need fresh architectural advice before revising a plan and have none for this round, save the question and evidence in proposal-<lap>.md and return OUTCOME: CONSULT. On return read revision-<lap>.md and finish your verdict. Consult at most once per round. When your verdict is complete return OUTCOME: DECIDED.`;
 
 export function build() {
@@ -45,6 +47,10 @@ Read proposal-<lap>.md, the goal, affected cards, actual source at check_head an
     if (s.kind === 'script') s.script = compose(s);
     if (s.kind !== 'agent') continue;
     if (['review','final','reconcile','clean','verify'].includes(s.id)) delete s.ask;
+    if (['designSeat','behaviorSeat'].includes(s.id)) s.dispatch += '\n' + panel;
+    if (['implement','inspect','focused','designSeat','behaviorSeat','integration','suite','mutation'].includes(s.id)) {
+      s.dispatch += '\n' + tests;
+    }
     s.dispatch = s.dispatch.replaceAll(decisions,ask).replaceAll(ownerGuidance,guidance)
       .replaceAll('any owner_guidance','applicable decisions in brief.md')
       .replace('including earlier owner answers','and relevant plan decisions')
