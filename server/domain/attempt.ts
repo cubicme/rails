@@ -83,6 +83,26 @@ export function adoptLegacy(id: string, claimedAt: string): Attempt {
     lifecycle: { kind: 'running', claimedAt, orphaned: false }, knowledge: KNOWN };
 }
 
+// An old failed run is not polled. Its inferred failure leaves the end of claimed work unknown.
+export function uncertainLegacy(id: string, claimedAt: string, since: string): Attempt {
+  return {
+    ...adoptLegacy(id, claimedAt),
+    knowledge: { kind: 'unknown', reason: 'The old session did not prove the step ended', since, checks: 0, nextCheckAt: since },
+  };
+}
+
+/** Confirming loss settles that work ended, not what its exit was. Recheck before replay in case
+ * the file was repaired. The saved end stands on a clean scan. A real result can fill in the gap. */
+export function checkConfirmedEnd(attempt: Attempt, seen: Observation): Attempt | Refused {
+  const { lifecycle } = attempt;
+  if (attempt.host !== 'legacy' || lifecycle.kind !== 'ended') return { refused: 'Missing legacy confirmation' };
+  if (seen.kind === 'alive') return { refused: seen.reason ?? 'This step still runs' };
+  if (seen.kind === 'unknown' && !seen.noSurvivorsSeen) return { refused: seen.reason };
+  if (seen.kind !== 'dead' && seen.kind !== 'unknown' && seen.kind !== 'completed') return { refused: 'Cannot check legacy work' };
+  if (lifecycle.end.kind !== 'lost' || seen.kind !== 'completed') return attempt;
+  return end(attempt, seen.at, lifecycle.claimedAt, { kind: 'exited', ...resultOf(seen) }).attempt;
+}
+
 /** Says yes only when every one of these attempts has ended. Whether repeating ended work is wise is for someone else to decide. */
 export function mayReplay(attempts: readonly Attempt[]): { ok: true } | { ok: false; reason: string } {
   const open = attempts.find((a) => a.lifecycle.kind !== 'ended');

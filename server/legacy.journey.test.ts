@@ -67,7 +67,7 @@ async function fixture(t: TestContext, moved = false, code = 137) {
   }
   const upgraded = createEngine({ ...deps, store, terminalSocket: 'another-port', workload: createSupervisedWorkload({ host: stage.host }) });
   const tick = async () => { skew += 65_000; await upgraded.tick(); return get(); };
-  return { old, id, store, legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
+  return { old, id, store, restart: () => createEngine({ ...deps, store, workload: createSupervisedWorkload({ host: stage.host }) }), legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
     finish: async () => { writeFileSync(path.join(root, 'end'), ''); await until(() => existsSync(exit), 'legacy exit'); },
     orphan: async () => {
       // The root, pipeline shells and tee die. Only WF_STEP_DIR still links the task to this step.
@@ -245,5 +245,80 @@ for (const end of ['loss', 'success', 'cancel']) {
     const count = end === 'loss' ? 2 : 1;
     assert.equal((await h.tick()).history.length, count);
     assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, count);
+  });
+}
+
+for (const repair of ['never', 'before confirmation', 'before Resume']) {
+  test(`failed legacy confirmation through HTTP, exit repaired ${repair}`, smoke, async (t) => {
+    const h = await fixture(t);
+    await h.orphan();
+    const failed = h.old;
+    failed.status = 'failed';
+    failed.error = 'step exited 137';
+    Object.assign(failed.history[0], { status: 'failed', exitCode: 137, finishedAt: failed.updatedAt });
+    if (repair !== 'never') failed.resumePoint = { pending: [{ stepId: 'write', retry: { kind: 'fresh', stepIndex: 0 } }], joins: {}, reopen: [] };
+    await h.store.runs.put(failed);
+    writeFileSync(h.exit, 'incomplete');
+    async function api() {
+      const runs = h.restart();
+      const app = express().use(express.json()).use(createApi({ store: h.store, broker: new FakeBrokerClient(), runs })).use(apiErrorHandler);
+      const server = app.listen(0, '127.0.0.1');
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const url = `http://127.0.0.1:${address.port}/runs/${h.id}`;
+      const post = (path: string, input: object) => fetch(url + path, {
+        method: 'POST', body: JSON.stringify(input), headers: { 'content-type': 'application/json' },
+      });
+      return {
+        read: async () => (await fetch(url)).json() as Promise<Run & { confirmations?: { index: number; attemptId: string }[] }>,
+        confirm: (input: object) => post('/steps/0/confirm-ended', input),
+        resume: (expectedUpdatedAt: string) => post('/resume', { expectedUpdatedAt }),
+      };
+    }
+    const first = await api();
+    const shown = await first.read();
+    const target = shown.confirmations?.[0];
+    assert.ok(target?.attemptId && target.index === 0);
+    const input = { expectedUpdatedAt: shown.updatedAt, attemptId: target.attemptId };
+    assert.equal((await first.confirm({ ...input, attemptId: 'other' })).status, 409);
+    assert.equal((await first.confirm({ ...input, expectedUpdatedAt: 'stale' })).status, 409);
+    const live = await first.confirm(input);
+    assert.equal(live.status, 409);
+    assert.match(await live.text(), new RegExp(String(h.pid)));
+    process.kill(h.pid, 'SIGKILL');
+    await until(() => !alive(h.pid), 'writer death');
+    const look = h.legacy.observe;
+    h.legacy.observe = async () => ({ kind: 'unknown', reason: 'ps failed' });
+    assert.equal((await first.confirm(input)).status, 409);
+    h.legacy.observe = look;
+    const refused = await first.resume(shown.updatedAt);
+    assert.equal(refused.status, 409);
+    assert.match(await refused.text(), /legacy exit/);
+    assert.deepEqual(await h.get(), failed);
+    const second = await api();
+    assert.deepEqual((await second.read()).confirmations, shown.confirmations);
+    if (repair === 'before confirmation') writeFileSync(h.exit, '0');
+    const reply = await second.confirm(input);
+    assert.equal(reply.status, 200);
+    const saved = await h.get();
+    assert.deepEqual(await reply.json(), saved);
+    assert.deepEqual([saved.status, saved.pending, saved.history[0].attempt?.lifecycle.kind], ['failed', [], 'ended']);
+    assert.notEqual(saved.updatedAt, shown.updatedAt);
+    assert.equal((await second.confirm({ ...input, expectedUpdatedAt: saved.updatedAt })).status, 409);
+    if (repair === 'before Resume') writeFileSync(h.exit, '0');
+    const third = await api();
+    assert.equal((await third.resume(shown.updatedAt)).status, 409);
+    assert.equal((await third.resume(saved.updatedAt)).status, 200);
+    const result = await h.get();
+    if (repair === 'never') {
+      assert.equal(result.pending.length, 1);
+      assert.equal(result.history[0].exitCode, undefined);
+    } else {
+      assert.deepEqual([result.pending, result.history[0].exitCode, result.history[0].finishedAt], [[], 0, statSync(h.exit).mtime.toISOString()]);
+      assert.equal((await h.tick()).status, 'done');
+    }
+    assert.equal(linesOf(path.join(h.stage.dir, 'starts')).length, 1);
   });
 }

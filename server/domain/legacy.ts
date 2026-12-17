@@ -1,5 +1,5 @@
 // Upgrade old work before deciding whether anything can start or the run can end.
-import { needsEvidence } from '../../shared/recovery';
+import { needsEvidence, resumePlan } from '../../shared/recovery';
 import type { PendingStep, Run, StepRecord } from '../../shared/types';
 import { adoptLegacy } from './attempt';
 
@@ -34,4 +34,13 @@ export function awaitingSource(run: Run, entry: PendingStep): boolean {
 
 export function hasSavedReplay(run: Run, rec: StepRecord): boolean {
   return rec.attempt?.host === 'legacy' && run.pending.some((entry) => entry.retry?.stepIndex === rec.index);
+}
+
+export function legacyConfirmations(run: Run) {
+  if (run.status !== 'failed' || !resumePlan(run).ok) return [];
+  return run.history.filter(needsEvidence).map((rec) => ({ index: rec.index, attemptId: legacyId(run, rec) }));
+}
+
+export function checkingLegacy(run: Run): StepRecord[] {
+  return run.history.filter((rec) => needsEvidence(rec) || run.resumePoint?.confirmedLegacy?.includes(rec.index));
 }

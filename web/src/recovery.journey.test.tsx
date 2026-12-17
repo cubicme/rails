@@ -681,3 +681,26 @@ test('U5.3, V2.S, V2.D: repeated polls never duplicate waits, history or questio
   assert.deepEqual(counts(), [1, 3, 1]);
   assert.doesNotMatch(banners().join('\n'), /Waiting for a runner/);
 });
+
+test('failed legacy confirmation warns about detached work and sends only the displayed identity and version', async () => {
+  const failed = structuredClone(withPoint);
+  failed.history[4].exitCode = 137;
+  const route = 'POST /api/runs/r1/steps/4/confirm-ended';
+  const api = serve({ r1: () => ({ ...failed, confirmations: [{ index: 4, attemptId: 'shown-id' }] }) }, {
+    [route]: () => ({ ...failed, updatedAt: v2 }),
+  });
+  app = await mountApp('/runs/r1');
+  const confirm = await waitFor(() => button('Confirm step #4 ended'), 'legacy confirmation');
+  assert.match(document.body.textContent ?? '', /detached work/);
+  const original = window.confirm;
+  try {
+    window.confirm = () => false;
+    await click(confirm);
+    assert.deepEqual(writes(api), []);
+    window.confirm = () => true;
+    await click(confirm);
+    await waitFor(() => !button('Confirm step #4 ended'), 'confirmation saved');
+    assert.deepEqual(writes(api), [{ route, body: { attemptId: 'shown-id', expectedUpdatedAt: at } }]);
+    assert.match((await openResume()).textContent ?? '', /detached work/);
+  } finally { window.confirm = original; }
+});

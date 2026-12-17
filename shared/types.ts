@@ -493,6 +493,8 @@ export interface StepRecord {
  * `reopen` holds the IDs of the questions the failure closed. Resume restores the point (shared/recovery.ts).
  */
 export interface ResumePoint {
+  /** Legacy ends confirmed while failed. Resume checks for repaired results before consuming these once. */
+  confirmedLegacy?: number[];
   pending: PendingStep[];
   joins: Run['joins'];
   reopen: string[];

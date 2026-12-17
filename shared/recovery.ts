@@ -133,6 +133,10 @@ function liveWork(run: Run): string | undefined {
 
 function pointProblem(run: Run, point: ResumePoint): string | undefined {
   if (!isObject(point) || !Array.isArray(point.pending) || !isObject(point.joins) || !Array.isArray(point.reopen)) return 'is malformed';
+  if (point.confirmedLegacy !== undefined && (!Array.isArray(point.confirmedLegacy) || point.confirmedLegacy.some((index) => {
+    const attempt = run.history[index]?.attempt;
+    return !finished(run, index) || attempt?.host !== 'legacy' || attempt.lifecycle.kind !== 'ended';
+  }))) return 'names an invalid confirmed legacy step';
   if (point.pending.length === 0 && point.reopen.length === 0) return 'holds no work';
   const sources = new Set<number>();
   let reserved = 0;

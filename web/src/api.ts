@@ -1,6 +1,8 @@
 // Typed client for the HTTP contract in shared/api.ts. Base path: /api (proxied by Vite).
 import type {
   AnswerInput,
+  ConfirmEndedInput,
+  RunDetails,
   ContextInput,
   PromptText,
   RequestStatusFilter,
@@ -107,9 +109,10 @@ export const api = {
 
   // Runs
   listRuns: () => request<RunSummary[]>('GET', '/runs'),
-  getRun: (id: string) => request<Run>('GET', `/runs/${enc(id)}`),
+  getRun: (id: string) => request<RunDetails>('GET', `/runs/${enc(id)}`),
   startRun: (input: StartRunInput) => request<Run>('POST', '/runs', input),
   pauseRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/pause`),
+  confirmEnded: (id: string, index: number, input: ConfirmEndedInput) => request<Run>('POST', `/runs/${enc(id)}/steps/${index}/confirm-ended`, input),
   resumeRun: (id: string, input: ResumeInput) => request<Run>('POST', `/runs/${enc(id)}/resume`, input),
   cancelRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/cancel`),
   stepLog: (id: string, index: number, tailBytes?: number) =>

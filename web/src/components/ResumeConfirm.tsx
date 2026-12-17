@@ -13,7 +13,8 @@ interface Props {
 export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) {
   const named = (index: number) => `#${index} ${run.history[index]?.stepName ?? '?'}`;
   const stepName = (stepId: string) => run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
-  const again = plan.pending.filter((entry) => entry.retry !== undefined).map((entry) => againLine(run, entry));
+  const recovered = run.resumePoint?.confirmedLegacy?.filter((i) => run.history[i].exitCode === 0) ?? [];
+  const again = plan.pending.filter((entry) => entry.retry && !recovered.includes(entry.retry.stepIndex)).map((entry) => againLine(run, entry));
   const waiting = plan.pending.filter((entry) => entry.retry === undefined).map((entry) => {
     if (entry.joined) return `${stepName(entry.stepId)}, with ${entry.joined.map(named).join(', ')}`;
     return entry.from === undefined ? stepName(entry.stepId) : `${stepName(entry.stepId)}, after ${named(entry.from)}`;
@@ -35,6 +36,7 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
       {run.calls?.some((call) => call.status === 'released') && (
         <p>Tools released when this run failed stay closed. Steps waiting for them receive a failed result.</p>
       )}
+      <List heading="Recovered results to apply" items={recovered.map(named)} />
       <List heading="Runs again" items={again} />
       <List heading="Not started yet" items={waiting} />
       <List heading="Join inputs kept" items={joins} />
@@ -52,7 +54,7 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
         </p>
       )}
       <p className="warn-text">
-        A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
+        Check for detached work that Rails cannot see. A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
         push or a message.
       </p>
       <div className="panel-actions">

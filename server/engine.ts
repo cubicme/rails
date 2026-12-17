@@ -17,7 +17,7 @@ import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummar
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
-import { attemptCwd, dispatchContext, endingOf, isQuotaStop, needsEvidence, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
+import { attemptCwd, dispatchContext, endingOf, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
   Artifact,
@@ -58,9 +58,9 @@ import {
   runnerRequest,
   type Continuation,
 } from './continuation';
-import { adoptLegacy, attestEnded, authorizeAttempt, dueEffects, launchAnswered, mayReplay, observeAttempt, type Effect as AttemptEffect } from './domain/attempt';
+import { adoptLegacy, attestEnded, authorizeAttempt, checkConfirmedEnd, dueEffects, launchAnswered, mayReplay, observeAttempt, uncertainLegacy, type Refused, type Effect as AttemptEffect } from './domain/attempt';
 import { adoptEnding, closeLate, completeEnding, decideEnding, isOver, running, spoilResume, stoppedText, TERMINAL } from './domain/ending';
-import { adoptLegacyWork, awaitingSource, hasSavedReplay, legacyId } from './domain/legacy';
+import { adoptLegacyWork, awaitingSource, checkingLegacy, hasSavedReplay, legacyConfirmations, legacyId } from './domain/legacy';
 import { createEffects, type Effect } from './effects';
 import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
@@ -201,6 +201,8 @@ const NOTHING: Decided = { changed: false, due: [] };
  */
 interface Pass { asked: Set<string>; looked: boolean }
 const newPass = (): Pass => ({ asked: new Set(), looked: false });
+
+type OldChecks = Map<number, Attempt | Refused>;
 
 /** How a record's work ended. `at` is missing when only the time of the look is known. */
 type Over =
@@ -1904,25 +1906,28 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // Earlier Rails inferred 137 from a missing session. A stopped sibling may have no code at all.
   // An ordinary recorded exit is already a fact. Gather the missing facts before taking the lock.
-  async function checkOldFailures(run: Run): Promise<Map<number, Attempt>> {
-    const checks = run.history.filter(needsEvidence).map(async (rec) => {
-      const attempt = adoptLegacy(legacyId(run, rec), rec.startedAt);
+  async function checkOldFailures(run: Run): Promise<OldChecks> {
+    const checks = checkingLegacy(run).map(async (rec) => {
+      const attempt = rec.attempt ?? adoptLegacy(legacyId(run, rec), rec.startedAt);
       const effect = { kind: 'observe', attemptId: attempt.id, revision: attempt.revision } as const;
       const seen = await observation(run, { ...rec, attempt }, effect)();
-      return [rec.index, observeAttempt(attempt, { ...effect, by: 'observe', seen }, now()).attempt] as const;
+      const checked = rec.attempt ? checkConfirmedEnd(attempt, seen)
+        : observeAttempt(attempt, { ...effect, by: 'observe', seen }, now()).attempt;
+      return [rec.index, checked] as const;
     });
     return new Map(await Promise.all(checks));
   }
 
-  async function recover(run: Run, steps: Map<number, Attempt> | undefined): Promise<Run> {
+  async function recover(run: Run, steps: OldChecks | undefined): Promise<Run> {
     const refuse = (why: string) => new EngineError(409, `cannot resume this failed run: ${why}`);
     const plan = resumePlan(run);
     if (!plan.ok) throw refuse(plan.reason);
     if (run.history.length >= config.maxStepsPerRun) throw refuse(`it has used its ${config.maxStepsPerRun} steps`);
     const late: Finished[] = [];
-    for (const rec of run.history.filter(needsEvidence)) {
+    for (const rec of checkingLegacy(run)) {
       const attempt = steps?.get(rec.index);
       if (!attempt) throw refuse('it changed while Rails checked its steps: try again');
+      if ('refused' in attempt) throw refuse(attempt.refused);
       rec.attempt = attempt;
       const over = overOf(attempt);
       if (over) {
@@ -2024,24 +2029,38 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     function current(run: Run) {
       const rec = run.history[index];
       if (!rec) throw new EngineError(404, `step ${index} of run ${runId} not found`);
-      if (!ticks(run) || rec.status !== 'running' || run.updatedAt !== input.expectedUpdatedAt || rec.attempt?.id !== input.attemptId) {
+      const attempt = ticks(run) && rec.status === 'running' ? rec.attempt
+        : legacyConfirmations(run).some((target) => target.index === index) ? uncertainLegacy(legacyId(run, rec), rec.startedAt, run.updatedAt) : undefined;
+      if (run.updatedAt !== input.expectedUpdatedAt || !attempt || attempt.id !== input.attemptId) {
         throw new EngineError(409, 'This attempt is no longer current. Check the run again.');
       }
-      return rec;
+      return { rec, attempt };
     }
     const before = await loadRun(runId);
-    const rec = current(before);
-    const effect = { kind: 'observe', attemptId: input.attemptId, revision: rec.attempt!.revision } as const;
-    const seen = await observation(before, rec, effect)();
+    const { rec, attempt } = current(before);
+    const effect = { kind: 'observe', attemptId: input.attemptId, revision: attempt.revision } as const;
+    const seen = await observation(before, { ...rec, attempt }, effect)();
     await effects.execute(runId, async () => {
       const run = await loadRun(runId);
       const live = current(run);
-      const next = attestEnded(live.attempt!, effect, now(), seen);
+      const next = attestEnded(live.attempt, effect, now(), seen);
       if ('refused' in next) throw new EngineError(409, next.refused);
+      if (run.status === 'failed') {
+        // Save the old plan before correcting 137: the oldest format inferred it from that very code.
+        const plan = resumePlan(run);
+        if (!plan.ok) throw new EngineError(409, plan.reason);
+        if (plan.legacy) upgradeLegacyReleases(run);
+        const point = run.resumePoint ??= { pending: plan.pending, joins: plan.joins, reopen: plan.reopen };
+        (point.confirmedLegacy ??= []).push(index);
+        live.rec.attempt = next.attempt;
+        recordLegacyEnd({ rec: live.rec, over: overOf(next.attempt)! });
+        await save(run);
+        return [];
+      }
       const pass = newPass();
       return decideLoaded(run, pass, async () => {
-        live.attempt = next.attempt;
-        return afterLooks(run, [{ rec: live, over: overOf(next.attempt)! }], true, pass);
+        live.rec.attempt = next.attempt;
+        return afterLooks(run, [{ rec: live.rec, over: overOf(next.attempt)! }], true, pass);
       });
     });
     return loadRun(runId);
