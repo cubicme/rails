@@ -31,10 +31,11 @@ test('a process is unchanged only with the same start and in the same group', as
 test('a target is signalled only after it was asked again, and the moment of the send is taken in between', async () => {
   const sent: string[] = [];
   let checked = 0, answered = 0;
+  const returned = new Map<string, number>();
   const send = (isUnchanged: () => Promise<boolean>, accepts = (_name: string) => true) =>
     signalTarget(proc, ['SIGTERM', 'SIGHUP'], {
       isUnchanged: async () => { const same = await isUnchanged(); await sleep(5); checked = tick(); return same; },
-      signal: async (pid, name) => { sent.push(`${pid} ${name}`); answered ||= tick(); await sleep(5); return accepts(name); },
+      signal: async (pid, name) => { sent.push(`${pid} ${name}`); answered ||= tick(); await sleep(5); returned.set(name, tick()); return accepts(name); },
     });
   assert.deepEqual(await send(async () => false), {});
   const failed = await send(async () => { throw new Error('ps failed'); });
@@ -45,6 +46,8 @@ test('a target is signalled only after it was asked again, and the moment of the
   assert.ok(both.sent !== undefined && both.sent >= checked && both.sent <= answered, 'the first of the two, at its call');
   assert.deepEqual(sent, ['10 SIGTERM', '10 SIGHUP']);
   const second = await send(async () => true, (name) => name === 'SIGHUP');
-  assert.ok(second.sent !== undefined && second.sent - checked >= 5000, 'the one that was accepted, not the refused one before it');
+  // Taken before the accepted call, so after the refused one returned. A timer of 5 ms can end a little early on the
+  // clock of tick(), so the gap itself is no measure.
+  assert.ok(second.sent !== undefined && second.sent >= returned.get('SIGTERM')! && second.sent > checked, 'the one that was accepted, not the refused one before it');
   assert.deepEqual(await send(async () => true, () => false), {});
 });
