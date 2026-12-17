@@ -44,6 +44,9 @@ For parallel testing and review, install [Master Loop I](workflows/master-loop/R
 with `npm run master-loop:install`. [Master Loop II](workflows/master-loop-ii/README.md)
 adds an architect for contested plans, rework and plan revisions. Install it separately
 with `npm run master-loop-ii:install`.
+[Master Loop III](workflows/master-loop-iii/README.md) lets reviewers and verifiers
+ask the owner directly and apply the answer in the same step. Install it with
+`npm run master-loop-iii:install`.
 
 Every page but the workflow editor has a sidebar on the right. A page with a form puts it on top (start a
 run on Runs, the context form on Contexts); under it is always the account usage. The editor keeps its own

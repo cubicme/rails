@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "master-loop-iii:install": "node workflows/master-loop-iii/install.mjs",
     "master-loop-ii:install": "node workflows/master-loop-ii/install.mjs",
     "master-loop:install": "node workflows/master-loop/install.mjs",
     "workflow:install": "node workflows/review-loop/install.mjs",
@@ -12,7 +13,7 @@
     "dev:broker": "tsx watch broker/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
-    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test \"workflows/review-loop/*.test.mjs\" \"workflows/master-loop/*.test.mjs\" \"workflows/master-loop-ii/*.test.mjs\" \"server/**/*.test.ts\" \"broker/**/*.test.ts\" \"shared/**/*.test.ts\" \"web/src/**/*.test.ts\" \"web/src/**/*.test.tsx\""
+    "test": "TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test \"workflows/review-loop/*.test.mjs\" \"workflows/master-loop/*.test.mjs\" \"workflows/master-loop-ii/*.test.mjs\" \"workflows/master-loop-iii/*.test.mjs\" \"server/**/*.test.ts\" \"broker/**/*.test.ts\" \"shared/**/*.test.ts\" \"web/src/**/*.test.ts\" \"web/src/**/*.test.tsx\""
   },
   "dependencies": {
     "@xyflow/react": "^12.3.0",

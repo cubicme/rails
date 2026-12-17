@@ -15,7 +15,7 @@ const url = 'https://github.com/org/repo/pull/4';
 
 // Exercise the embedded script on failures and retries. Only these two fake commands
 // can observe Git or hosting state. The engine integration covers real Git transfers.
-function fixture(t, mode = 'feature', noFixes = false) {
+function fixture(t, mode = 'feature', noFixes = false, deliveryScript = script) {
   const cwd = mkdtempSync(join(tmpdir(), 'delivery-'));
   t.after(() => rmSync(cwd, {recursive:true, force:true}));
   const dir = join(cwd, 'artifacts');
@@ -73,6 +73,8 @@ esac
   writeFileSync(join(cwd, 'gh'), `#!/bin/sh
 echo "gh $5 $6" >> artifacts/calls
 case "$5 $6" in
+  'GET /repos/org/repo/pulls?'*) echo '[]' ;;
+  'POST /repos/org/repo/pulls') cat > feature; echo "$PR" ;;
   'GET /repos/org/repo/pulls/4') echo "$PR" ;;
   'GET /repos/org/repo/issues/4/comments?'*) if [ -f note ]; then printf '[%s]' "$(cat note)"; else echo '[]'; fi ;;
   'POST /repos/org/repo/issues/4/comments') cat > note; exit 1 ;;
@@ -81,7 +83,7 @@ esac
 `, {mode:0o755});
   function deliver(env = {}, error) {
     write('../run.json', JSON.stringify(run));
-    const result = spawnSync('bash', ['-c', script], {cwd, encoding:'utf8', env:{
+    const result = spawnSync('bash', ['-c', deliveryScript], {cwd, encoding:'utf8', env:{
       PATH:cwd + ':' + process.env.PATH, WF_ARTIFACTS_DIR:dir, WF_RUN_ID:id,
       ORIGIN:origin, PUSH_URL:origin, TIP:sha, SOURCE:source, REMOTE:sha, PR:JSON.stringify(pr), ...env,
     }});
@@ -96,6 +98,25 @@ esac
   const read = name => readFileSync(join(dir, name), 'utf8');
   return {deliver, run, rows, read, write, calls:() => read('calls')};
 }
+
+test('Master Loop III carries the verified handoff into feature PRs and fix dispositions', async t => {
+  const {build} = await import('../master-loop-iii/build.mjs');
+  const deliverScript = build().steps.find(s => s.id === 'deliver').script;
+  const note = 'Unverified checks for the release owner — A7 (after upload)';
+  for (const mode of ['feature','fixes']) {
+    const {deliver,run,read,calls} = fixture(t,mode,false,deliverScript);
+    run.history.find(s => s.stepId === 'checked').report.vars.verification_note = note;
+    if (mode === 'fixes') {
+      run.variables.delivery = 'local';
+      deliver();
+      assert.ok(read('dispositions.md').endsWith(note + '\n'));
+    } else {
+      assert.equal(deliver().pr_url,url);
+      assert.equal(JSON.parse(read('../feature')).body,read('pr-body.md') + '\n\n' + note);
+    }
+    assert.doesNotMatch(calls(), /git push/);
+  }
+});
 
 test('local preference and review mode preclude all Git and hosting activity at delivery', t => {
   const {run, deliver, calls} = fixture(t);

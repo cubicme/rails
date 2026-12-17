@@ -21,13 +21,16 @@ for (const [scenario, name] of [
   ['moved', 'master loop joins isolated checks and blocks delivery after HEAD moves'],
   ['contested', 'master loop II challenges a contested plan and brings the architect back for rework'],
   ['revision', 'master loop II consults the architect on a plan adjustment without repeating the round'],
+  ['handoff', 'master loop III resumes verification with the owner’s answer and hands off only the blocked store check'],
 ] as const) {
   test(name, async t => {
     const moved = scenario === 'moved';
     const contested = scenario === 'contested';
     const revision = scenario === 'revision';
     const secondVersion = contested || revision;
-    const modulePath = secondVersion ? '../workflows/master-loop-ii/build.mjs' : '../workflows/master-loop/build.mjs';
+    const handoff = scenario === 'handoff';
+    const modulePath = handoff ? '../workflows/master-loop-iii/build.mjs'
+      : secondVersion ? '../workflows/master-loop-ii/build.mjs' : '../workflows/master-loop/build.mjs';
     const { build } = await import(modulePath) as { build: () => WorkflowInput };
     const root = await mkdtemp(join(tmpdir(), 'rails-master-'));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -43,6 +46,7 @@ for (const [scenario, name] of [
     const base = git(repo, 'rev-parse', 'HEAD');
     const store = createStore(join(root, 'data'));
     const executor = new FakeExecutor();
+    const harnesses = new FakeHarnessAdapters();
     const dates = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     const workflow = { ...build(), ...dates, id: 'master-loop', version: 1 };
     for (const role of ['reviewer', 'analyst', 'tester']) {
@@ -51,7 +55,7 @@ for (const [scenario, name] of [
     await store.workflows.put(workflow);
     await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
     const engine = createEngine({
-      store, executor, broker: new FakeBrokerClient(), harnesses: new FakeHarnessAdapters(),
+      store, executor, broker: new FakeBrokerClient(), harnesses,
       scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 80, maxParallel: 3, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
@@ -67,6 +71,10 @@ for (const [scenario, name] of [
     let planChecksStarted = false;
     const groups: string[][] = [];
     const issue = { id: 'empty-result', outcome: 'result.txt is empty', evidence: 'result.txt has zero bytes' };
+    const requirements = [{ id: 'A1', expected: 'result.txt contains done' }];
+    if (handoff) requirements.push({ id: 'A2', expected: 'Store listing shows the uploaded release' });
+    const question = 'A2 requires upload. Who will verify it?';
+    const reply = 'Defer A2 to me after upload';
     const disposition = { decision: 'decline', reason: 'The writer already owns validation.', evidence: 'result.txt contains done' };
     const assertArchitectureReport = async (prefix: string, sha: string) => {
       const name = prefix + '-architecture-analysis.md';
@@ -79,6 +87,17 @@ for (const [scenario, name] of [
       await engine.tick();
       const run = (await store.runs.get(id))!;
       if (run.status === 'done' || run.status === 'failed') break;
+      if (run.status === 'waiting') {
+        assert.ok(handoff);
+        assert.equal(run.requests.length, 1);
+        const [request] = run.requests;
+        assert.equal(request.title, question);
+        assert.equal(request.to, 'user');
+        assert.equal(request.runId, id);
+        assert.equal(run.history[request.stepIndex].stepId, 'verify');
+        await engine.answer(request.id, { text: reply });
+        continue;
+      }
       // Let the mutation gate run first, then finish one sibling per tick in reverse launch order.
       const active = run.history.filter(s => s.status === 'running');
       const record = active.find(s => s.kind === 'script') ?? active.at(-1);
@@ -118,24 +137,26 @@ for (const [scenario, name] of [
         const dir = join(vars.branch_dir, key);
         await writeFile(join(dir, 'secret.txt'), 'unlisted');
         if (key !== 'architecture') {
-          const ids = key === 'focused' && vars.lap === '2' ? ['A1', 'issue:' + issue.id] : assignments[key];
+          const ids = [...assignments[key]];
+          if (key === 'focused' && vars.lap === '2') ids.push('issue:' + issue.id);
+          if (handoff && key === 'integration') ids.push('A2');
           const empty = (await readFile(join(step.cwd, 'result.txt'), 'utf8')) === '';
           await writeFile(join(dir, 'evidence.log'), key);
           await writeFile(join(dir, 'result.json'), JSON.stringify({
             head, summary: 'done', files: ['evidence.log'],
-            results: ids.map(id => ({ id, status: empty ? 'fail' : 'pass',
-              actual: empty ? issue.outcome : 'verified', evidence: 'evidence.log' })),
+            results: ids.map(id => ({ id, status: id === 'A2' ? 'blocked' : empty ? 'fail' : 'pass',
+              actual: id === 'A2' ? 'awaiting upload' : empty ? issue.outcome : 'verified', evidence: 'evidence.log' })),
           }));
         }
       } else switch (key) {
         case 'frame':
           await put('goal.md');
-          await put('requirements.json', [{ id: 'A1', expected: 'result.txt contains done' }]);
+          await put('requirements.json', requirements);
           message = 'VARS: ' + JSON.stringify({ start_revision: base });
           break;
         case 'plan':
           for (const name of ['brief.md', 'design.md', 'unit-1.md']) await put(name);
-          await put('plan.json', { units: 1, pending_ends: '1', contested, criteria: [{ id: 'A1', unit: 1 }] });
+          await put('plan.json', { units: 1, pending_ends: '1', contested, criteria: requirements.map(({ id }) => ({ id, unit: 1 })) });
           break;
         case 'challenge':
           await put('challenge.md', 'Check that writing an empty result is rejected.');
@@ -176,6 +197,10 @@ for (const [scenario, name] of [
           if (key === 'impact' && vars.lap === '2') {
             checks.push({ id: 'issue:' + issue.id, action: 'rerun', check: 'Read output', why: 'empty before', paths: ['result.txt'] });
           }
+          if (handoff) {
+            checks.push({ id: 'A2', check: 'Inspect store listing', why: 'Requires uploaded release', paths: [],
+              action: key === 'impact' ? 'defer' : 'new', ...(key === 'impact' && { until: 'final verification' }) });
+          }
           await put('impact-' + vars.check_key + '.json', { head, checks });
           break;
         }
@@ -199,6 +224,7 @@ for (const [scenario, name] of [
               architecture: disposition });
           } else {
             await put('verdict-1.json', { decision: 'accept', plan_check: 'keep', issues: [], callers: [] });
+            if (handoff) message = 'OUTCOME: DECIDED';
           }
           break;
         case 'clean':
@@ -206,20 +232,34 @@ for (const [scenario, name] of [
           break;
         case 'verify': {
           assert.equal(vars.verify_sha, head);
+          if (handoff && !record.continues) {
+            assert.equal(run.requests.length, 0);
+            harnesses.get(record.runner!.kind).session = 'verify-store';
+            message = 'ASK: ' + JSON.stringify({ title: question });
+            break;
+          }
           const evidence = vars.check_key + '-integration-evidence.log';
           const summary = 'verify-' + vars.lap + '.md';
-          await put(summary);
+          const criteria = [{ id: 'A1', actual: 'verified', evidence }];
+          if (handoff) {
+            const [request] = run.requests;
+            assert.deepEqual(record.continues, { request: request.id, resumed: true });
+            assert.ok((await readFile(join(step.stepDir, 'prompt.md'), 'utf8')).includes(reply));
+            const pending = { id: 'A2', actual: 'awaiting upload', evidence, handoff: { step: request.stepIndex, when: 'after upload' } };
+            criteria.push(pending);
+          }
+          await put(summary, handoff ? 'A1 passed. The owner will verify A2 after upload.' : 'evidence');
           await put('verification-' + vars.lap + '.json', {
-            head, pass: true, evidence: [summary, evidence], findings: [],
-            criteria: [{ id: 'A1', actual: 'verified', evidence }],
+            head, ...(handoff ? { ready: true } : { pass: true }), evidence: [summary, evidence], findings: [], criteria,
             mutations: [{ id: 'A1', decision: 'caught', reason: 'verified' }],
           });
-          message = 'OUTCOME: PASS';
+          message = handoff ? 'OUTCOME: READY' : 'OUTCOME: PASS';
           if (moved) git(checkout, 'commit', '-qm', 'Late change', '--allow-empty');
           break;
         }
         case 'report':
           assert.equal(vars.verified_sha, head);
+          if (handoff) assert.equal(vars.pending_verification, '["A2"]');
           break;
         default: assert.fail('Unexpected agent ' + key);
       }
@@ -242,7 +282,7 @@ for (const [scenario, name] of [
         const group = groups.at(-1)!;
         assert.deepEqual([...group].sort(), expected);
         const joinStep = run.history.filter(s => s.joined).at(-1);
-        assert.equal(joinStep?.joined?.length, secondVersion ? 3 : expected.length);
+        assert.equal(joinStep?.joined?.length, secondVersion || handoff ? 3 : expected.length);
         assert.deepEqual(run.history.filter(s => s.context.vars.check_key === vars.check_key && expected.includes(s.stepId))
           .map(s => s.stepId), [...group].reverse());
         for (const role of expected) {
@@ -259,6 +299,15 @@ for (const [scenario, name] of [
     assert.equal(saved.status, moved ? 'failed' : 'done', saved.error);
     assert.equal(groups.length, contested ? 3 : 2);
     assert.equal(planChecksStarted, contested);
+    if (handoff) {
+      const finalSteps = ['finalSplit', 'integration', 'suite', 'mutation', 'finalJoin', 'verify', 'inconclusive', 'checked'];
+      assert.deepEqual(saved.history.map(s => s.stepId).filter(id => finalSteps.includes(id)),
+        ['finalSplit', 'integration', 'suite', 'mutation', 'finalJoin', 'verify', 'verify', 'checked']);
+      assert.equal(saved.requests.length, 1);
+      assert.equal(saved.requests[0].answer?.text, reply);
+      assert.equal(saved.requests[0].answer?.by, 'user');
+      assert.equal(saved.current.vars.pending_verification, '["A2"]');
+    }
     if (secondVersion) {
       const ledger = JSON.parse(await readFile(join(artifacts, 'review-ledger.json'), 'utf8'));
       assert.deepEqual(ledger.reviews.at(-1).verdict.architecture, disposition);
