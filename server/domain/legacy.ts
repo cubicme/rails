@@ -40,7 +40,8 @@ export function adoptLegacyWork(run: Run): boolean {
 
 /** A queued retry can outlive its original broker lookup. Neither may proceed beside its writer. */
 export function awaitingSource(run: Run, entry: PendingStep): boolean {
-  return retrySources(run, entry).some((rec) => needsEvidence(rec) || rec.status === 'running');
+  return retrySources(run, entry).some((rec) =>
+    needsEvidence(rec) || (rec.status === 'running' && rec.attempt?.host === 'legacy'));
 }
 
 /** The successor in history remains even if a late direct result consumes the pending retry. */
