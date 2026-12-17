@@ -227,3 +227,27 @@ test('nothing here writes a run', async (t) => {
   await assert.rejects(s.access.view('missing'), (err: { status?: number }) => err.status === 404);
   await assert.rejects(s.access.rename('r1', ''), (err: { status?: number }) => err.status === 400);
 });
+
+test('polling a finished run coalesces slow checks and respects the next check time', async (t) => {
+  const s = setup(t);
+  await s.store.runs.put(run('r1', [record(0)], { status: 'done' }));
+  s.terminals.set('att-0', session());
+  const answer = held<TerminalAccess>();
+  let calls = 0;
+  s.fake.host.probe = async () => { calls++; return answer.promise; };
+  const view = () => s.access.view('r1');
+  await view();
+  await until(() => calls === 1, 'first check');
+  await Promise.all([view(), view(), view()]);
+  answer.resolve({ kind: 'disconnected', why: 'unreachable', repairable: false });
+  await until(async () => (await view()).nextCheckAt, 'retry time');
+  const delay = Date.parse((await view()).nextCheckAt!) - T0;
+  s.tick(delay - 1);
+  await view();
+  await settle();
+  assert.equal(calls, 1);
+  s.tick(1);
+  await view();
+  await until(async () => (await view()).checkedAt === new Date(T0 + delay).toISOString(), 'due check');
+  assert.equal(calls, 2);
+});

@@ -25,7 +25,10 @@ const FILE = 'terminal.json';
 const RECONNECT_WAIT_MS = 5_000;
 
 export interface TerminalAccessService {
-  /** What was seen last. Asks no terminal. 404 for an unknown run. */
+  /**
+   * What was seen last. 404 for an unknown run. Waits for no terminal: views of finished runs schedule due checks in the background.
+   * The next poll sees the result. The timer handles active runs.
+   */
   view(runId: string): Promise<TerminalView>;
   /** Saves the name at once, then shows it in the terminal when it can. 400 on a bad name. */
   rename(runId: string, name: unknown): Promise<TerminalView>;
@@ -171,8 +174,7 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
     return closes.flat();
   }
 
-  async function viewOf(run: Run): Promise<TerminalView> {
-    const record = await load(run.id);
+  async function viewOf(run: Run, record: TerminalRecord): Promise<TerminalView> {
     const { name, binding } = record;
     const shown = name && { text: name.text, revision: name.revision, applied: record.applied >= name.revision, ...(record.nameProblem ? { problem: record.nameProblem } : {}) };
     const seen = accessView(record);
@@ -200,15 +202,23 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
   }
 
   return {
-    view: async (runId) => viewOf(await runOf(runId)),
+    async view(runId) {
+      const run = await runOf(runId);
+      const record = await load(runId);
+      // Refresh only the part of the archive being viewed. Polls during a slow check need no follow-up.
+      if (TERMINAL.has(run.status) && !checks.has(runId) && checkDue(record, now())) {
+        void check(runId, { probe: true, repair: false });
+      }
+      return viewOf(run, record);
+    },
 
     async rename(runId, input) {
       const run = await runOf(runId);
       const name = validName(input);
       if (!name.ok) throw new EngineError(400, name.why);
-      await decide(runId, (r) => nameRequested(r, name.text, now()));
+      const record = await decide(runId, (r) => nameRequested(r, name.text, now()));
       void check(runId, { probe: false, repair: false });
-      return viewOf(run);
+      return viewOf(run, record);
     },
 
     async reconnect(runId) {
@@ -219,7 +229,7 @@ export function createTerminalAccess({ store, host, workload, terminalSocket, no
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([done, new Promise<void>((resolve) => { timer = setTimeout(resolve, RECONNECT_WAIT_MS); })]);
       clearTimeout(timer);
-      return viewOf(run);
+      return viewOf(run, await load(runId));
     },
 
     opened(runId) {

@@ -3,7 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -42,6 +42,13 @@ async function seen(s: Stage, call: Call, id: string, holds: (v: TerminalView) =
   await until(async () => { await s.access.sync(); view = (await call("GET", `/runs/${id}/terminal`)).body; return holds(view); }, what).catch((err: Error) => { throw new Error(`${err.message}: ${JSON.stringify(view)}`); });
   return view;
 }
+/** Asks the API until it shows what holds, as the run page does every few seconds. Nothing else: no sync, no other call. */
+async function viewed(call: Call, id: string, holds: (v: TerminalView) => boolean, what: string): Promise<TerminalView> {
+  let view!: TerminalView;
+  await until(async () => { view = (await call('GET', `/runs/${id}/terminal`)).body; return holds(view); }, what).catch((err: Error) => { throw new Error(`${err.message}: ${JSON.stringify(view)}`); });
+  return view;
+}
+const saved = (s: Stage, id: string) => JSON.parse(readFileSync(path.join(s.store.runDir(id), 'terminal.json'), 'utf8'));
 async function scriptRunning(s: Stage, name: string): Promise<{ id: string; pid: number; run: Run }> {
   const id = await s.start([script(name)]);
   const run = await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers(name) === 1, 'the step works');
@@ -212,4 +219,47 @@ journey('R7: an agent whose terminal was replaced by one with the same ids: the 
   for (let n = 0; n < 3; n++) { await s.engine.tick(); await s.access.sync(); }
   assert.deepEqual([await s.tmux.strayKeys(), s.tmux.serverPid(), sessionNames(s).includes('mine')], [[], intruder, false]);
   assert.deepEqual([(await s.run(id)).status, s.writers('a')], ['running', 1], 'the agent is known to run');
+}, terminals);
+
+// Unit 7 check 9 (finished-run-terminal-skipped). Windows are kept after a run is over, for inspection. The timer leaves such runs alone,
+// so that it never asks the terminal about the whole archive; looking at one is what has it checked.
+journey('a run that is over is checked while it is viewed: an old run finds its kept session, and a lost socket turns attach into Reconnect', async (s) => {
+  const id = await s.start([script('x')]);
+  await s.reach(id, () => s.writers('x') === 1, 'the step works');
+  const call = await api(s.t, s);
+  await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
+  s.go('x');
+  const done = await s.reach(id, over, 'the run ends');
+  assert.equal(done.status, 'done');
+  // Runs from before attempts had a supervisor: one that is over and one that runs, each with its session on the saved socket.
+  for (const [old, status] of [['historic', 'done'], ['control', 'running']] as const) {
+    const { attempt: _none, ...rec } = done.history[0];
+    await s.store.runs.put({ ...done, id: old, status, history: [rec], sessionNamespace: s.tmux.socket });
+    s.tmux.tmux('new-session', '-d', '-s', `wf-${old}`, 'sleep 90');
+  }
+  const before = { id: bytes(s, id), historic: bytes(s, 'historic'), names: sessionNames(s).sort() };
+  s.engine = s.boot();
+  s.skip(70_000);
+  const checked = saved(s, id).access.checkedAt;
+  for (let n = 0; n < 3; n++) await s.access.sync();
+  assert.equal(saved(s, id).access.checkedAt, checked, 'the timer asks nothing about a run that is over');
+  assert.equal(existsSync(path.join(s.store.runDir('historic'), 'terminal.json')), false);
+  assert.ok((await call('GET', '/runs/control/terminal')).body.attachCommand, 'a run that runs is found by the timer');
+
+  const historic = await viewed(call, 'historic', (v) => v.state === 'connected', 'the old session to be found');
+  assert.deepEqual(historic.actions, ['attach']);
+  assert.match(historic.attachCommand!, /if-shell -F .* "attach-session -t '\\\$\d+'"/);
+  const fresh = await viewed(call, id, (v) => v.checkedAt !== checked, 'the done run to be checked again');
+  assert.deepEqual([fresh.state, fresh.actions], ['connected', ['attach']]);
+
+  const server = s.tmux.serverPid();
+  s.move('away');
+  s.skip(70_000);
+  const lost = await viewed(call, id, (v) => v.state === 'disconnected', 'the lost socket to be seen');
+  assert.deepEqual([lost.actions, lost.attachCommand], [['reconnect'], undefined]);
+  const back = await call('POST', `/runs/${id}/terminal/reconnect`);
+  assert.deepEqual([back.status, back.body.state, s.tmux.serverPid()], [200, 'connected', server], 'the very server listens again');
+  assert.deepEqual(
+    [bytes(s, id).equals(before.id), bytes(s, 'historic').equals(before.historic), sessionNames(s).sort(), s.pids('x').length, (await s.run(id)).updatedAt],
+    [true, true, before.names, 1, done.updatedAt], 'nothing is renamed, started again or written to a run');
 }, terminals);

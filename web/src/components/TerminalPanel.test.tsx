@@ -83,3 +83,20 @@ test('rename sends the name as typed and shows the server\'s answer; a refusal i
   assert.match(panel()!.querySelector('[role="alert"]')!.textContent!, /at most 80 characters/);
   assert.match(panel()!.textContent!, /Ship #2/);
 });
+
+test('the finished run page keeps polling for retained sessions and removes attach after socket loss', async () => {
+  let view: TerminalView = { runId: 'r1', state: 'none', actions: [], closes: [] };
+  serveFakeApi({
+    'GET /api/runs/r1': () => ({ ...run, status: 'done' }),
+    'GET /api/requests': () => [],
+    'GET /api/runs/r1/terminal': () => view,
+  });
+  app = await mountApp('/runs/r1');
+  await waitFor(() => panel()?.textContent?.includes('No terminal yet'), 'first lookup');
+  view = { ...back, name: undefined };
+  const code = await waitFor(() => panel()?.querySelector('code'), 'guarded attach', 6000);
+  assert.equal(code.textContent, back.attachCommand);
+  view = { ...lost, name: undefined, closes: [] };
+  await waitFor(() => button('Reconnect', panel()!), 'reconnect', 6000);
+  assert.equal(panel()!.querySelector('code'), null);
+});
