@@ -7,6 +7,7 @@
 //                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
 //   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort, TerminalRecords
+//   api ──> domain/standing.ts (pure): the RunView that every run route answers with, read from the attempts as the domain keeps them
 //   WorkloadPort (launch and interactive close) ──> TerminalReplacements (the same TerminalRecords instance)
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
@@ -447,9 +448,15 @@ export interface RunService {
    * pause never restarts a run that failed meanwhile. A paused run needs none.
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
-  /** Checks a claimed, uncertain attempt again outside the lock. Rejects stale confirmation or
-   * surviving work with 409. A real exit takes precedence over the operator's confirmation.
-   * A failed run has no current attempt to confirm. */
+  /**
+   * The owner's word that an attempt ended. Allowed only where the run's view offers it (StepStanding.actions
+   * 'confirm-ended', domain/attempt.ts mayAttest): a claimed attempt that is unknown, whose last look found no
+   * survivor of its work, of a run that goes on. `input` names the attempt and the run version that the page
+   * showed; 409 when either changed. Checks the attempt again outside the lock, and answers 409 while any evidence
+   * says that it is alive. A real exit takes precedence over the confirmation. Otherwise the attempt is lost by
+   * 'operator'. A known exit code whose stop could not be settled (EndingSoFar.stopped 'unresolved') is kept as that
+   * exit, confirmed by the operator, with its stop still unresolved. A failed run has no current attempt to confirm.
+   */
   confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
   /**
    * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is

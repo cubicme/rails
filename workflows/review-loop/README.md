@@ -103,5 +103,5 @@ checks. Reviewers still challenge test assumptions and verify integrated behavio
 independently.
 
 `npm test` exercises the scripts and the workflow through Rails with scripted agent
-responses, temporary Git repositories and local fixtures. The executor tests use
-isolated tmux sockets when tmux is available.
+responses, temporary Git repositories and local fixtures. The terminal and execution
+journeys use private tmux servers on sockets of their own when tmux is available.
