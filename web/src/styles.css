@@ -504,6 +504,8 @@ tr.row-link.row-active > th {
 
 .badge.status-paused,
 .badge.status-waiting,
+.badge.phase-launching,
+.badge.phase-stopping,
 .badge.status-open,
 .badge.status-ready,
 .badge.warn,
@@ -519,7 +521,9 @@ tr.row-link.row-active > th {
   color: var(--ok);
 }
 
-.badge.status-failed {
+.badge.status-failed,
+.badge.phase-lost,
+.badge.phase-never-started {
   background: var(--danger-soft);
   color: var(--danger);
 }
@@ -1082,6 +1086,23 @@ tr.row-link.row-active > th {
 
 .run-title h1 {
   margin: 0;
+}
+
+.run-name-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.run-name-edit input {
+  min-width: 260px;
+  font-size: 18px;
+}
+
+.step-standing p,
+.run-ending {
+  margin: 4px 0;
 }
 
 .facts,

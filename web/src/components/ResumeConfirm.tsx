@@ -5,12 +5,14 @@ import { formatDateTime } from '../format';
 interface Props {
   run: Run;
   plan: Extract<ResumePlan, { ok: true }>;
+  /** What to make sure of for each step that was lost (StepStandings repeatCaution). */
+  lost?: string[];
   busy: boolean;
   onConfirm: () => void;
   onDismiss: () => void;
 }
 
-export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) {
+export function ResumeConfirm({ run, plan, lost = [], busy, onConfirm, onDismiss }: Props) {
   const named = (index: number) => `#${index} ${run.history[index]?.stepName ?? '?'}`;
   const stepName = (stepId: string) => run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
   const again = plan.pending.filter((entry) => entry.retry).map((entry) => againLine(run, entry));
@@ -45,6 +47,11 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
           you how to go on instead of starting it again.
         </p>
       )}
+      {lost.map((line, i) => (
+        <p key={i} className="warn-text resume-lost">
+          {line}
+        </p>
+      ))}
       <p className="warn-text">
         Check for detached work that Rails cannot see. A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
         push or a message.

@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from 'react';
-import { MAX_RUN_NAME, type TerminalView } from '../../../shared/api';
+import { useState } from 'react';
+import type { TerminalView, WaitingClose } from '../../../shared/api';
 import type { CloseAction } from '../../../shared/close';
 import { api, errorMessage } from '../api';
 import { formatDateTime } from '../format';
-import { usePoll } from '../hooks/usePoll';
+import type { Poll } from '../hooks/usePoll';
 import { CopyText } from './CopyText';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -21,49 +21,45 @@ const CLOSE_ACTION: Record<CloseAction, string> = {
   cancel: 'Cancel the run. What the agent did in this turn may be lost.',
 };
 
+/** R7: what is left when the agent's own server was replaced. Only a terminal attached before that reaches the original agent. */
+const REPLACED_CLOSE =
+  'If a terminal of yours is still attached to this agent since before its server was replaced, type /exit there: that is the original agent, and Rails then takes its real end. Do not attach again to type it: a new attach reaches the other server.';
+
 /**
- * The run's terminal as the server last saw it: how to attach, its name, and why an interactive agent still waits to be closed.
- * What is shown and done here never changes the run.
+ * The run's terminal as the server last saw it: how to attach, and why an interactive agent still waits to be closed. The page polls it
+ * apart from the run, so that a terminal that cannot be read hides nothing else. What is shown and done here never changes the run.
  */
-export function TerminalPanel({ runId }: { runId: string }) {
-  const poll = usePoll(() => api.terminal(runId), 3000, [runId]);
-  const [name, setName] = useState('');
+export function TerminalPanel({ runId, poll }: { runId: string; poll: Poll<TerminalView> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const view = poll.data?.runId === runId ? poll.data : undefined;
 
-  const act = async (action: () => Promise<TerminalView>) => {
+  const reconnect = async () => {
     setBusy(true);
     setError(undefined);
     try {
-      poll.setData(await action());
+      poll.setData(await api.reconnectTerminal(runId));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
   };
-  const rename = (e: FormEvent) => {
-    e.preventDefault();
-    void act(() => api.renameRun(runId, { name })).then(() => setName(''));
-  };
 
-  if (!view) return null;
+  if (!view) {
+    return poll.error ? (
+      <section className="terminal-panel card">
+        <h2>Terminal</h2>
+        <p className="muted" role="status">
+          Rails cannot show the terminal now: {poll.error}. The run goes on; this is tried again by itself.
+        </p>
+      </section>
+    ) : null;
+  }
   return (
     <section className="terminal-panel card">
       <h2>Terminal</h2>
       <dl className="facts">
-        <dt>Name</dt>
-        <dd className="run-name">
-          {view.name ? (
-            <>
-              {view.name.text}
-              {!view.name.applied && <span className="muted"> (not shown in the terminal yet{view.name.problem ? `: ${view.name.problem}` : ''})</span>}
-            </>
-          ) : (
-            <span className="muted">-</span>
-          )}
-        </dd>
         <dt>State</dt>
         <dd className="terminal-state">
           {STATE[view.state]}
@@ -75,34 +71,37 @@ export function TerminalPanel({ runId }: { runId: string }) {
         <dd>{view.attachCommand ? <CopyText text={view.attachCommand} /> : <span className="muted">Only while connected.</span>}</dd>
       </dl>
       {view.actions.includes('reconnect') && (
-        <button type="button" disabled={busy} onClick={() => act(() => api.reconnectTerminal(runId))}>
+        <button type="button" disabled={busy} onClick={reconnect}>
           Reconnect
         </button>
       )}
-      <form className="rename" onSubmit={rename}>
-        <input aria-label="New name" maxLength={MAX_RUN_NAME} value={name} placeholder="Name this run" onChange={(e) => setName(e.target.value)} />
-        <button type="submit" disabled={busy || !name.trim()}>
-          Rename
-        </button>
-      </form>
       <ErrorBanner error={error} onDismiss={() => setError(undefined)} />
+      {poll.error && <p className="muted">Refresh failed: {poll.error}. Shown is what was seen last.</p>}
       {view.closes.map((c) => (
-        <div key={c.attemptId} className="waiting-banner waiting-close">
-          <strong>
-            Step #{c.index} {c.stepName} finished its turn and still runs.
-          </strong>
-          {c.reason && <p>{c.reason}</p>}
-          <p className="muted">
-            Waiting since {formatDateTime(c.since)}
-            {c.nextTryAt && `; Rails tries again ${formatDateTime(c.nextTryAt)}`}
-          </p>
-          <ul>
-            {c.actions.map((a) => (
-              <li key={a}>{CLOSE_ACTION[a]}</li>
-            ))}
-          </ul>
-        </div>
+        <WaitingCloseNotice key={c.attemptId} close={c} />
       ))}
     </section>
+  );
+}
+
+function WaitingCloseNotice({ close: c }: { close: WaitingClose }) {
+  return (
+    <div className="waiting-banner waiting-close">
+      <strong>
+        Step #{c.index} {c.stepName} finished its turn and still runs.
+      </strong>
+      {c.reason && <p>{c.reason}</p>}
+      <p className="muted">
+        Waiting since {formatDateTime(c.since)}
+        {c.nextTryAt && `; Rails tries again ${formatDateTime(c.nextTryAt)}`}
+      </p>
+      {c.state === 'refused' && <p>{REPLACED_CLOSE}</p>}
+      <ul>
+        {c.actions.map((a) => (
+          <li key={a}>{CLOSE_ACTION[a]}</li>
+        ))}
+      </ul>
+      <p className="muted">The step ends, and its turn counts, only when the agent really exits. Rails never takes this wait for success.</p>
+    </div>
   );
 }

@@ -1,4 +1,4 @@
-// The run page's terminal panel: what the server last saw of the run's terminal, rename and reconnect through the API, and closes that
+// The run page's terminal panel: what the server last saw of the run's terminal, reconnect through the API, and closes that
 // wait. The page decides nothing: it shows the server's view and sends the owner's input.
 // Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/components/TerminalPanel.test.tsx
 import '../testing/dom';
@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import type { TerminalView } from '../../../shared/api';
 import type { Run } from '../../../shared/types';
-import { button, click, mountApp, type, waitFor, type MountedApp } from '../testing/app';
-import { failure, serveFakeApi } from '../testing/fakeApi';
+import { button, click, mountApp, waitFor, type MountedApp } from '../testing/app';
+import { serveFakeApi } from '../testing/fakeApi';
 
 const at = '2026-12-17T10:00:00.000Z';
 const run: Run = {
@@ -45,7 +45,7 @@ test('a lost terminal shows why, offers reconnect and no attach command, and lis
   const text = panel()!.textContent!;
   assert.match(text, /Disconnected/);
   assert.match(text, /The steps go on/);
-  assert.match(text, /Fix login \(not shown in the terminal yet\)/);
+  assert.match(document.querySelector('.run-header')!.textContent!, /Fix login\s*build.*saved; not in the terminal yet/);
   assert.match(text, /Only while connected\./);
   assert.match(text, /Step #0 Implement finished its turn and still runs\./);
   assert.match(text, /Reconnect the terminal; Rails then closes the agent by itself\./);
@@ -55,33 +55,6 @@ test('a lost terminal shows why, offers reconnect and no attach command, and lis
   assert.equal(panel()!.querySelector('.copy-text code')!.textContent, back.attachCommand);
   assert.equal(button('Reconnect', panel()!), undefined);
   assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/terminal/reconnect'), [undefined]);
-});
-
-test('rename sends the name as typed and shows the server\'s answer; a refusal is shown and changes nothing else', async () => {
-  let view: TerminalView = { ...back, name: undefined };
-  const api = serveFakeApi({
-    'GET /api/runs/r1': () => run,
-    'GET /api/requests': () => [],
-    'GET /api/runs/r1/terminal': () => view,
-    'POST /api/runs/r1/rename': (body) => {
-      const { name } = body as { name: string };
-      if (name.length > 80) return failure(400, 'name must be at most 80 characters');
-      return (view = { ...view, name: { text: name.trim(), revision: 2, applied: false } });
-    },
-  });
-  app = await mountApp('/runs/r1');
-  await waitFor(() => panel(), 'the terminal panel');
-  const input = panel()!.querySelector<HTMLInputElement>('input[aria-label="New name"]')!;
-  await type(input, ' Ship #2 ');
-  await click(button('Rename', panel()!)!);
-  await waitFor(() => panel()!.textContent?.includes('Ship #2 (not shown in the terminal yet)'), 'the new name');
-  assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/rename'), [{ name: ' Ship #2 ' }]);
-  input.removeAttribute('maxlength');
-  await type(input, 'x'.repeat(81));
-  await click(button('Rename', panel()!)!);
-  await waitFor(() => panel()!.querySelector('[role="alert"]'), 'the refusal');
-  assert.match(panel()!.querySelector('[role="alert"]')!.textContent!, /at most 80 characters/);
-  assert.match(panel()!.textContent!, /Ship #2/);
 });
 
 test('the finished run page keeps polling for retained sessions and removes attach after socket loss', async () => {

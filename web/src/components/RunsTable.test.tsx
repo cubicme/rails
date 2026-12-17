@@ -132,3 +132,12 @@ test('the Current step column lists every running and pending step, and the wait
   assert.deepEqual(rows.map((r) => r[column]), ['Ideate A, Ideate B', 'Waiting: Which idea? · Ideate B', '-']);
   assert.match(html, /<a href="\/runs\/r4">Waiting: Which idea\?<\/a>/);
 });
+
+test('a named run shows its name, with its workflow under it; an unnamed one its workflow; each step says when it is launching or stopping', () => {
+  const named: RunSummary = { ...run, name: 'Fix login', currentStepNames: ['Compile (launching)', 'Test (stopping)', 'Lint', 'in tool: echo'] };
+  const html = renderToStaticMarkup(<MemoryRouter><RunsTable runs={[named, failed]} onOpen={noop} onRerun={noop} priceOf={() => undefined} /></MemoryRouter>);
+  assert.match(html, /<a href="\/runs\/r1">Fix login<\/a> <div class="muted run-workflow">Ship it v3<\/div>/);
+  assert.match(html, /<a href="\/runs\/r3">Ship it<\/a> <span class="muted">v3<\/span>/);
+  const [header, ...rows] = cells(html);
+  assert.equal(rows[0][header.indexOf('Current step')], 'Compile (launching), Test (stopping), Lint, in tool: echo');
+});

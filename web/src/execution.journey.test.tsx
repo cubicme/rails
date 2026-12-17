@@ -1,0 +1,316 @@
+// The run page as the owner sees steps that stop, cannot be told, are lost or wait to be closed, and the run's name. The page shows
+// what the server reports (RunView.standing, TerminalView) and sends the owner's input with what it showed. It decides nothing about
+// whether work runs.
+// Run with: TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx --test web/src/execution.journey.test.tsx
+import './testing/dom';
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, test } from 'node:test';
+import type { RunView, StepStanding, TerminalView, WaitingClose } from '../../shared/api';
+import type { Run, Step, StepRecord, Workflow } from '../../shared/types';
+import { button, click, mountApp, type, waitFor, type MountedApp } from './testing/app';
+import { failure, held, serveFakeApi, type Handler } from './testing/fakeApi';
+
+const at = '2026-12-18T09:00:00.000Z';
+const v2 = '2026-12-18T09:00:05.000Z';
+const next = '2026-12-18T09:01:00.000Z';
+
+const step = (id: string, name: string, kind: Step['kind'] = 'script'): Step => ({ id, name, kind, model: '', dispatch: '', script: 'make', position: { x: 0, y: 0 } });
+const build: Workflow = {
+  id: 'w1', name: 'build', version: 2, initialStepId: 'a', variables: [], edges: [], createdAt: at, updatedAt: at,
+  steps: [step('a', 'Compile'), step('b', 'Test'), step('c', 'Lint')],
+};
+
+function rec(index: number, stepId: string, over: Partial<StepRecord> = {}): StepRecord {
+  const { name, kind } = build.steps.find((s) => s.id === stepId)!;
+  return {
+    index, stepId, stepName: name, kind, context: { vars: {}, artifacts: [] }, protocol: { outcomes: [], outcomeRequired: false, artifactsDir: '/a' },
+    startedAt: at, status: 'running', artifactsOut: [], ...over,
+  };
+}
+
+function runOf(over: Partial<RunView>): RunView {
+  return {
+    execution: 'supervised', id: 'r1', workflowId: 'w1', workflow: build, contextId: 'c1',
+    context: { id: 'c1', name: 'rails', cwd: '/work/rails', text: '', createdAt: at, updatedAt: at },
+    request: 'Build it', variables: {}, current: { vars: {}, artifacts: [] }, status: 'running', pending: [], joins: {},
+    pauseRequested: false, history: [], requests: [], createdAt: at, updatedAt: at, ...over,
+  };
+}
+
+const none: TerminalView = { runId: 'r1', state: 'connected', actions: ['attach'], attachCommand: 'tmux -S /s attach', closes: [] };
+
+let app: MountedApp | undefined;
+let asked: string[] = [];
+let answer = true;
+beforeEach(() => {
+  asked = [];
+  answer = true;
+  window.confirm = (text?: string) => {
+    asked.push(String(text));
+    return answer;
+  };
+});
+afterEach(() => {
+  app?.unmount();
+  app = undefined;
+});
+
+function serve(run: () => Run | Response, routes: Record<string, Handler> = {}) {
+  return serveFakeApi({
+    'GET /api/runs/r1': () => run(),
+    'GET /api/requests': () => [],
+    'GET /api/runs/r1/terminal': () => none,
+    'GET /api/runs/r1/steps/0/log': () => ({ runId: 'r1', index: 0, log: '' }),
+    'GET /api/workflows': () => [build],
+    'GET /api/contexts': () => [runOf({}).context],
+    ...routes,
+  });
+}
+
+const header = () => document.querySelector('.run-header')!;
+const standings = () => [...document.querySelectorAll('.step-standing')].map((n) => n.textContent ?? '');
+const historyItem = (index: number) => document.querySelectorAll('.history-item')[index]!;
+const writes = (api: ReturnType<typeof serve>) => api.sent.filter((r) => !r.route.startsWith('GET '));
+
+test('1: Cancel with a stop pending shows the run as stopping, then cancelled after a poll; Pause and Resume are off, Cancel stays', async () => {
+  const stopping: StepStanding = { index: 0, attemptId: 'a0', phase: 'stopping', actions: [] };
+  let run: RunView = runOf({ history: [rec(0, 'a', { attempt: undefined })] });
+  const api = serve(() => run, {
+    'POST /api/runs/r1/cancel': () => (run = runOf({ ending: { kind: 'cancel', at: v2 }, updatedAt: v2, history: [rec(0, 'a')], standing: [stopping] })),
+  });
+  app = await mountApp('/runs/r1');
+  await click(await waitFor(() => button('Cancel', header()), 'Cancel'));
+  assert.match(asked[0], /running steps are stopped/);
+  await waitFor(() => header().querySelector('.run-stopping'), 'the stopping badge');
+  assert.match(header().textContent!, /running\s*stopping/);
+  assert.match(document.querySelector('.run-ending')!.textContent!, /Cancelling: Rails stops #0 Compile, and the run has ended once it has\./);
+  assert.match(document.querySelector('.current-steps')!.textContent!, /Compile \(stopping\)/);
+  assert.match(historyItem(0).querySelector('.history-head')!.textContent!, /running\s*stopping/);
+  assert.deepEqual([button('Pause', header())!.disabled, button('Resume', header())!.disabled, button('Cancel', header())!.disabled], [true, true, false]);
+  run = runOf({ status: 'cancelled', error: undefined, updatedAt: next, history: [rec(0, 'a', { status: 'failed', error: 'cancelled', finishedAt: next })] });
+  await waitFor(() => !header().querySelector('.run-stopping') && header().textContent!.includes('cancelled'), 'the cancelled run', 4000);
+  assert.equal(document.querySelector('.run-ending'), null);
+  assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/cancel']);
+});
+
+test('1: a failing run says why while its steps stop, and offers no Cancel, which could not change it', async () => {
+  serve(() => runOf({ ending: { kind: 'failure', reason: 'step exited 3', at }, error: 'step exited 3', history: [rec(0, 'a', { status: 'failed', exitCode: 3 }), rec(1, 'b')], standing: [{ index: 1, attemptId: 'b1', phase: 'stopping', actions: [] }] }));
+  app = await mountApp('/runs/r1');
+  const ending = await waitFor(() => document.querySelector('.run-ending'), 'the ending');
+  assert.match(ending.textContent!, /Failing: step exited 3\. Rails stops #1 Test/);
+  assert.deepEqual([button('Pause', header())!.disabled, button('Resume', header())!.disabled, button('Cancel', header())!.disabled], [true, true, true]);
+});
+
+const unknown = (actions: StepStanding['actions']): StepStanding => ({
+  index: 0, attemptId: 'a0', phase: 'running', actions,
+  wait: { kind: 'unknown', reason: 'the lock file of this step was removed, so its end cannot be proven', since: at, nextCheckAt: next },
+});
+
+test('2: an attempt Rails cannot tell about shows the reason, since when and the next check; confirm only when offered, sent with the attempt and the version shown', async () => {
+  let run = runOf({ history: [rec(0, 'a')], standing: [unknown([])] });
+  const api = serve(() => run, {
+    'POST /api/runs/r1/steps/0/confirm-ended': () => (run = runOf({ status: 'failed', updatedAt: next, error: 'lost: confirmed', history: [rec(0, 'a', { status: 'failed' })], standing: [{ index: 0, attemptId: 'a0', phase: 'lost', evidence: 'operator', actions: [] }] })),
+  });
+  app = await mountApp('/runs/r1');
+  const [shown] = await waitFor(() => standings().length && standings(), 'the notice');
+  assert.match(shown, /#0 Compile \(running\): Rails cannot tell whether it still runs\./);
+  assert.match(shown, /the lock file of this step was removed/);
+  assert.match(shown, /Rails looks again by itself at/);
+  assert.match(shown, /Cancel stops it\./);
+  assert.equal(button('Confirm it ended'), undefined, 'not offered by the server');
+
+  run = runOf({ history: [rec(0, 'a')], standing: [unknown(['confirm-ended'])], updatedAt: v2 });
+  const confirm = await waitFor(() => button('Confirm it ended'), 'the offer', 4000);
+  assert.match(standings()[0], /found nothing of it running/);
+  answer = false;
+  await click(confirm);
+  assert.match(asked.at(-1)!, /Confirm that step #0 Compile has ended\?/);
+  assert.match(asked.at(-1)!, /second process that does the same work/);
+  assert.deepEqual(writes(api), [], 'nothing is sent when the owner declines');
+  answer = true;
+  await click(button('Confirm it ended')!);
+  await waitFor(() => header().textContent!.includes('failed'), 'the confirmed end');
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/steps/0/confirm-ended'), [{ attemptId: 'a0', expectedUpdatedAt: v2 }]);
+  assert.match(standings()[0], /You confirmed that it ended\./);
+});
+
+test('2: a refused confirmation is shown, and the page goes on with the run as it is now', async () => {
+  serve(() => runOf({ history: [rec(0, 'a')], standing: [unknown(['confirm-ended'])] }), {
+    'POST /api/runs/r1/steps/0/confirm-ended': () => failure(409, 'process 4242 of this step still runs'),
+  });
+  app = await mountApp('/runs/r1');
+  await click(await waitFor(() => button('Confirm it ended'), 'the offer'));
+  await waitFor(() => document.body.textContent?.includes('process 4242 of this step still runs'), 'the refusal');
+});
+
+test('3: a lost step and a real exit 137 read differently, and a loss warns before Resume and before Re-run', async () => {
+  const lost: StepStanding = { index: 1, attemptId: 'b1', phase: 'lost', evidence: 'released', actions: [] };
+  const run = runOf({
+    status: 'failed', error: 'lost: this step ended without a result', updatedAt: v2,
+    history: [
+      rec(0, 'a', { status: 'failed', exitCode: 137, finishedAt: at }),
+      rec(1, 'b', { status: 'failed', error: 'lost: this step ended without a result', finishedAt: at }),
+    ],
+    standing: [lost],
+    resumePoint: { pending: [{ stepId: 'b', retry: { kind: 'fresh', stepIndex: 1 } }], joins: {}, reopen: [] },
+  });
+  const api = serve(() => run, { 'GET /api/runs/r1/steps/1/log': () => ({ runId: 'r1', index: 1, log: '' }) });
+  app = await mountApp('/runs/r1');
+  await waitFor(() => document.querySelectorAll('.history-item').length === 2, 'the history');
+  const exit = (i: number) => [...historyItem(i).querySelectorAll('dt')].find((d) => d.textContent === 'Exit code')!.nextElementSibling!.textContent;
+  assert.deepEqual([exit(0), exit(1)], ['137', 'none: lost (released)']);
+  assert.equal(historyItem(0).querySelector('.phase-lost'), null);
+  assert.ok(historyItem(1).querySelector('.badge.phase-lost'));
+  const [notice] = standings();
+  assert.match(notice, /#1 Test \(lost\): Lost: it ended without a result\./);
+  assert.match(notice, /Rails cannot see such a tool/);
+  assert.match(notice, /make sure that nothing it started still runs, and that repeating its work is safe/);
+
+  await click(button('Resume', header())!);
+  const confirm = await waitFor(() => document.querySelector('.resume-confirm'), 'the Resume confirmation');
+  assert.match(confirm.querySelector('.resume-lost')!.textContent!, /#1 Test was lost\. Before you resume or re-run, make sure that nothing it started still runs/);
+  answer = false;
+  await click(button('Re-run', header())!);
+  assert.match(asked.at(-1)!, /Re-run starts a separate run that does all of its work again\.\n\n#1 Test was lost\./);
+  assert.equal(app.location(), '/runs/r1', 'declined: nothing is filled');
+  answer = true;
+  await click(button('Re-run', header())!);
+  assert.match(app.location(), /^\/runs\?rerun=r1/);
+  assert.deepEqual(writes(api), []);
+  app.unmount();
+  app = undefined;
+});
+
+test('6: an old failed run stays readable, says why it cannot resume even with a saved point, offers no confirmation, and calls Re-run separate work', async () => {
+  const api = serve(() => runOf({
+    execution: undefined, status: 'failed', error: 'step exited 137',
+    history: [rec(0, 'a', { status: 'failed', exitCode: 137, finishedAt: at })],
+    resumePoint: { pending: [{ stepId: 'a', retry: { kind: 'fresh', stepIndex: 0 } }], joins: {}, reopen: [] },
+  }));
+  app = await mountApp('/runs/r1');
+  const why = await waitFor(() => document.querySelector('.resume-refused'), 'the refusal');
+  assert.match(why.textContent!, /predates supervised execution\. Check for unfinished work before starting a new run/);
+  assert.match(why.textContent!, /as a separate run: it\s+repeats all the work, and its outside effects, from the start/);
+  assert.equal(button('Resume', header())!.disabled, true);
+  assert.equal(button('Confirm it ended'), undefined);
+  assert.equal(button('Re-run', header())!.disabled, false);
+  assert.match(historyItem(0).textContent!, /Exit code137/);
+  assert.deepEqual(writes(api), []);
+});
+
+test('7: a launch with a problem says why and what is safe, and offers no confirmation', async () => {
+  serve(() => runOf({
+    history: [rec(0, 'a'), rec(1, 'b')],
+    standing: [
+      { index: 0, attemptId: 'a0', phase: 'launching', unclaimed: true, actions: [], wait: { kind: 'launch', reason: 'the original terminal is unreachable, and Rails does not bring it back for this run: another server listens on its socket', nextCheckAt: next } },
+      { index: 1, attemptId: 'b1', phase: 'stopping', unclaimed: true, actions: [], wait: { kind: 'unknown', reason: 'the launch could not be withdrawn: EACCES. Rails tries again by itself', since: at, nextCheckAt: next } },
+    ],
+  }));
+  app = await mountApp('/runs/r1');
+  const [launch, withdrawal] = await waitFor(() => standings().length === 2 && standings(), 'both notices');
+  assert.match(launch, /#0 Compile \(launching\): No terminal has started it yet\./);
+  assert.match(launch, /does not bring it back for this run/);
+  assert.match(launch, /A launch may still arrive.*cannot be confirmed by hand.*Cancel withdraws it\./);
+  assert.match(withdrawal, /#1 Test \(stopping\): Rails cannot tell whether it still runs\./);
+  assert.match(withdrawal, /Rails withdraws it by itself\./);
+  assert.equal(button('Confirm it ended'), undefined);
+  assert.match(document.querySelector('.current-steps')!.textContent!, /Compile \(launching\)Test \(stopping\)/);
+});
+
+const close = (over: Partial<WaitingClose>): WaitingClose => ({
+  index: 0, stepName: 'Compile', attemptId: 'a0', state: 'waiting', since: at, nextTryAt: next, actions: ['repair', 'cancel'],
+  reason: 'The agent finished its turn and waits to be closed, but its terminal cannot be reached: the socket is gone', ...over,
+});
+
+test('7: an interactive agent that waits to be closed shows why and what helps, and the notice goes once it really exits', async () => {
+  let view: TerminalView = { runId: 'r1', state: 'disconnected', actions: ['reconnect'], reason: 'The terminal cannot be reached', closes: [close({})] };
+  let run = runOf({ history: [rec(0, 'a', { kind: 'agent' })] });
+  serve(() => run, { 'GET /api/runs/r1/terminal': () => view });
+  app = await mountApp('/runs/r1');
+  const notice = await waitFor(() => document.querySelector('.waiting-close'), 'the close notice');
+  assert.match(notice.textContent!, /Step #0 Compile finished its turn and still runs\./);
+  assert.match(notice.textContent!, /cannot be reached: the socket is gone/);
+  assert.match(notice.textContent!, /Reconnect the terminal; Rails then closes the agent by itself\./);
+  assert.match(notice.textContent!, /only when the agent really exits/);
+  assert.ok(button('Reconnect'));
+  view = { ...none, closes: [] };
+  run = runOf({ status: 'done', history: [rec(0, 'a', { kind: 'agent', status: 'succeeded', exitCode: 0, finishedAt: next })] });
+  await waitFor(() => !document.querySelector('.waiting-close') && header().textContent!.includes('done'), 'the real exit', 5000);
+});
+
+test('7, R7: a replaced terminal offers no Reconnect, explains the original attachment, and leaves Cancel', async () => {
+  serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
+    'GET /api/runs/r1/terminal': () => ({
+      runId: 'r1', state: 'replaced', actions: [], reason: 'another server listens on its socket',
+      closes: [close({ state: 'refused', nextTryAt: undefined, actions: ['cancel'], reason: 'The agent finished its turn and still runs, but Rails cannot close it: another server. Its message is saved' })],
+    }),
+  });
+  app = await mountApp('/runs/r1');
+  const notice = await waitFor(() => document.querySelector('.waiting-close'), 'the close notice');
+  assert.match(notice.textContent!, /still attached to this agent since before its server was replaced, type \/exit there/);
+  assert.match(notice.textContent!, /Do not attach again/);
+  assert.match(notice.textContent!, /Cancel the run\. What the agent did in this turn may be lost\./);
+  assert.equal(button('Reconnect'), undefined);
+  assert.equal(button('Cancel', header())!.disabled, false);
+});
+
+test('5: a terminal that cannot be read leaves the rest of the page working', async () => {
+  let run = runOf({ history: [rec(0, 'a')] });
+  const api = serve(() => run, {
+    'GET /api/runs/r1/terminal': () => failure(500, 'terminal.json: EACCES'),
+    'POST /api/runs/r1/cancel': () => (run = runOf({ status: 'cancelled', history: [rec(0, 'a', { status: 'failed', error: 'cancelled' })] })),
+  });
+  app = await mountApp('/runs/r1');
+  await waitFor(() => document.querySelector('.terminal-panel')?.textContent?.includes('Rails cannot show the terminal now: terminal.json: EACCES'), 'the terminal problem');
+  assert.ok(document.querySelector('.history-item'));
+  assert.equal(header().querySelector('h1')!.textContent, 'build');
+  await click(button('Cancel', header())!);
+  await waitFor(() => header().textContent!.includes('cancelled'), 'the cancel');
+  assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/cancel']);
+});
+
+test('4: rename in place: saved while disconnected says so; a poll and an error keep what is typed; a pending save keeps it too', async () => {
+  let view: TerminalView = { runId: 'r1', state: 'disconnected', actions: ['reconnect'], closes: [] };
+  const pending = held<unknown>();
+  let mode: 'ok' | 'error' | 'hold' = 'error';
+  const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
+    'GET /api/runs/r1/terminal': () => view,
+    'POST /api/runs/r1/rename': (body) => {
+      const { name } = body as { name: string };
+      if (mode === 'error') return failure(400, 'name has a control character');
+      if (mode === 'hold') return pending.promise;
+      return (view = { ...view, name: { text: name.trim(), revision: 3, applied: false, problem: 'the terminal cannot be reached' } });
+    },
+  });
+  app = await mountApp('/runs/r1');
+  await click(await waitFor(() => button('Rename', header()), 'Rename'));
+  const input = header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!;
+  await type(input, 'Fix login');
+  // A poll of the terminal comes and goes: what is typed stays.
+  view = { ...view, name: { text: 'Older name', revision: 2, applied: true } };
+  await new Promise((r) => setTimeout(r, 3300));
+  await waitFor(() => header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')?.value === 'Fix login', 'the draft after a poll');
+  await click(button('Save', header())!);
+  await waitFor(() => header().querySelector('[role="alert"]'), 'the refusal');
+  assert.match(header().textContent!, /Not renamed: name has a control character/);
+  assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, 'Fix login', 'kept after an error');
+
+  mode = 'hold';
+  await click(button('Save', header())!);
+  assert.equal(button('Saving...', header())!.disabled, true);
+  assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, 'Fix login', 'kept while it is sent');
+  pending.resolve({ ...view, name: { text: 'Fix login', revision: 3, applied: false, problem: 'the terminal cannot be reached' } });
+  await waitFor(() => header().querySelector('h1')?.textContent === 'Fix login', 'the new name');
+  assert.match(header().querySelector('.run-name-pending')!.textContent!, /saved; not in the terminal yet: the terminal cannot be reached/);
+  assert.match(header().textContent!, /Fix login\s*build/);
+
+  mode = 'ok';
+  await click(button('Rename', header())!);
+  await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, ' Ship #2 ');
+  await click(button('Save', header())!);
+  await waitFor(() => header().querySelector('h1')?.textContent === 'Ship #2', 'the newest name');
+  view = { ...view, state: 'connected', name: { text: 'Ship #2', revision: 4, applied: true } };
+  await waitFor(() => !header().querySelector('.run-name-pending'), 'the name applied', 4000);
+  assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/rename'), [{ name: 'Fix login' }, { name: 'Fix login' }, { name: ' Ship #2 ' }]);
+  assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/rename', 'POST /api/runs/r1/rename', 'POST /api/runs/r1/rename'], 'a rename changes nothing else');
+});

@@ -8,13 +8,14 @@ import type {
   RequestSummary,
   ResumeInput,
   RunSummary,
+  RunView,
   StartRunInput,
   StepLog,
   RenameInput,
   TerminalView,
   WorkflowInput,
 } from '../../shared/api';
-import type { Context, Run, Workflow } from '../../shared/types';
+import type { Context, Workflow } from '../../shared/types';
 
 const BASE = '/api';
 
@@ -110,12 +111,12 @@ export const api = {
 
   // Runs
   listRuns: () => request<RunSummary[]>('GET', '/runs'),
-  getRun: (id: string) => request<Run>('GET', `/runs/${enc(id)}`),
-  startRun: (input: StartRunInput) => request<Run>('POST', '/runs', input),
-  pauseRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/pause`),
-  confirmEnded: (id: string, index: number, input: ConfirmEndedInput) => request<Run>('POST', `/runs/${enc(id)}/steps/${index}/confirm-ended`, input),
-  resumeRun: (id: string, input: ResumeInput) => request<Run>('POST', `/runs/${enc(id)}/resume`, input),
-  cancelRun: (id: string) => request<Run>('POST', `/runs/${enc(id)}/cancel`),
+  getRun: (id: string) => request<RunView>('GET', `/runs/${enc(id)}`),
+  startRun: (input: StartRunInput) => request<RunView>('POST', '/runs', input),
+  pauseRun: (id: string) => request<RunView>('POST', `/runs/${enc(id)}/pause`),
+  confirmEnded: (id: string, index: number, input: ConfirmEndedInput) => request<RunView>('POST', `/runs/${enc(id)}/steps/${index}/confirm-ended`, input),
+  resumeRun: (id: string, input: ResumeInput) => request<RunView>('POST', `/runs/${enc(id)}/resume`, input),
+  cancelRun: (id: string) => request<RunView>('POST', `/runs/${enc(id)}/cancel`),
   stepLog: (id: string, index: number, tailBytes?: number) =>
     request<StepLog>('GET', `/runs/${enc(id)}/steps/${index}/log${tail(tailBytes)}`),
   /** The run's terminal: what the server saw last, how to attach, its name and closes that wait. */
@@ -131,7 +132,7 @@ export const api = {
   // Requests
   listRequests: (status: RequestStatusFilter) => request<RequestSummary[]>('GET', `/requests?status=${status}`),
   /** Answers the request; its run continues the asking step. */
-  answerRequest: (id: string, input: AnswerInput) => request<Run>('POST', `/requests/${enc(id)}/answer`, input),
+  answerRequest: (id: string, input: AnswerInput) => request<RunView>('POST', `/requests/${enc(id)}/answer`, input),
   /** Declines the request, which fails its run. A quota question cannot be declined (409). */
-  declineRequest: (id: string) => request<Run>('POST', `/requests/${enc(id)}/decline`),
+  declineRequest: (id: string) => request<RunView>('POST', `/requests/${enc(id)}/decline`),
 };
