@@ -132,9 +132,15 @@ export interface TerminalPlan {
   runId: string;
   label: string;
   cwd: string;
-  /** The last session of this run. The attempt's own saved session takes precedence on retry. */
-  bound?: TerminalSession;
+  /**
+   * Where the run's latest other attempt was launched, earlier or parallel. The attempt's own saved session takes precedence on retry.
+   * `unknown` is no permission to bring back whichever server the socket had last.
+   */
+  last: TerminalLookup;
 }
+
+/** Where an attempt was launched. `none`: it was not launched yet, or its file is gone. */
+export type TerminalLookup = { kind: 'known'; terminal: TerminalSession } | { kind: 'none' } | { kind: 'unknown'; why: string };
 
 export interface WorkloadPort {
   /** Writes what the attempt needs. Once, before the first launch: an attempt whose files are gone must not be made anew. */
@@ -146,8 +152,8 @@ export interface WorkloadPort {
    * on that server only, until that server has ended.
    */
   launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer>;
-  /** The session that the attempt was last launched in, also when that launch was never answered. `none`: it was not launched yet. */
-  terminalOf(ref: AttemptRef): Promise<{ kind: 'known'; terminal: TerminalSession } | { kind: 'none' } | { kind: 'unknown'; why: string }>;
+  /** The session that the attempt was last launched in, also when that launch was never answered. */
+  terminalOf(ref: AttemptRef): Promise<TerminalLookup>;
   /** Changes nothing. Works without any terminal. */
   observe(ref: AttemptRef): Promise<Observation>;
   /**
@@ -204,10 +210,22 @@ export interface TerminalWindow extends TerminalSession { window: string; pane: 
  * The same socket or session ID on a different server does not inherit that decision.
  */
 export interface TerminalReplacements {
+  /**
+   * Where a launch of this run goes, and what it may bring back for that (domain/terminal.ts, launchPlace). Throws if the record
+   * cannot be read: then nothing may be started.
+   */
+  launchPlace(runId: string, own: TerminalSession | undefined, last: TerminalLookup): Promise<LaunchPlace>;
   /** Returns the recorded reason. Throws if the record cannot be read. */
   replacementReason(runId: string, binding: TerminalSession): Promise<string | undefined>;
   /** Records the first observation. Duplicate observations preserve the original reason. */
   recordReplacement(runId: string, binding: TerminalSession, why: string): Promise<void>;
+}
+
+export interface LaunchPlace {
+  /** The session that the launch belongs to. Undefined: no launch of the run is known to have had one. */
+  binding?: TerminalSession;
+  /** Why a server must not be made to listen again for this launch. Undefined: it may. */
+  repairRefusal(server: TerminalServer): string | undefined;
 }
 
 /** A different server answered at the original server's socket. */
@@ -237,7 +255,9 @@ export interface SessionRequest {
   socket: string;
   runId: string;
   cwd: string;
-  bound?: { server: TerminalServer; repair: boolean };
+  bound?: TerminalServer;
+  /** Asked before any server is made to listen again for this run, `bound` or the one that Rails used last on the socket. */
+  repairRefusal: LaunchPlace['repairRefusal'];
 }
 
 export interface TerminalHost {
@@ -246,7 +266,7 @@ export interface TerminalHost {
    * anything there: it is the only proof of where that went if the answer is lost.
    * `bound`: the server that the run was shown on before. Another one is used only once that one has ended.
    * Reuse a session only by its run ID. A matching name cannot authorize a launch.
-   * Never starts over a live server. Only repair a bound server with explicit permission. Report a different
+   * Never starts over a live server. Repairs none that `repairRefusal` excludes. Report a different
    * listener on that binding separately from uncertain failures, including when opening a window.
    */
   ensureSession(run: SessionRequest): Promise<{ kind: 'ready'; terminal: TerminalSession } | TerminalReplacement | NotDone>;

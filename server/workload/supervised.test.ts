@@ -60,7 +60,7 @@ async function realStage(): Promise<RealStage> {
       chmodSync(dir, 0o700);
       if (existsSync(away)) renameSync(away, path.join(dir, 'tree.lock'));
     },
-    plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
+    plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir, last: { kind: 'none' } },
     async make(command, env) {
       const ref = fresh();
       await workload.prepare(ref, { cwd: ref.stepDir, command, env: { WF_STEP_DIR: ref.stepDir, ...env } });
@@ -234,7 +234,7 @@ inTerminal('after a lost answer and a restart the attempt stays with its server,
 
 for (const made of ['alias', 'moved'] as const) {
   inTerminal(`another run starts no work in a server that was made elsewhere, while the original and its work live (${made})`, async (s) => {
-    const first = await s.attempt(), ref = await s.attempt(), plan = { ...s.plan, runId: 'next' };
+    const first = await s.attempt(), ref = await s.attempt(), plan = { ...s.plan, runId: 'next' }, shown = { ...s.plan, runId: 'shown-there' };
     await s.workload.launch(first, s.plan);
     await until(() => s.writers(first) === 1, 'the work in the original');
     const bound = await s.workload.terminalOf(first);
@@ -243,7 +243,7 @@ for (const made of ['alias', 'moved'] as const) {
     await s.tmux.replace('wf-next', made);
     const look = () => s.tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
     const before = look();
-    for (const to of [plan, { ...plan, bound: bound.terminal }, { ...s.plan, bound: bound.terminal }]) {
+    for (const to of [plan, { ...shown, last: bound }, { ...s.plan, last: bound }]) {
       assert.equal((await s.restarted().launch(ref, to)).kind, 'unknown');
       assert.deepEqual(await s.restarted().terminalOf(ref), { kind: 'none' });
     }
@@ -254,7 +254,10 @@ for (const made of ['alias', 'moved'] as const) {
 
     await s.tmux.end();
     rmSync(s.tmux.socketPath, { force: true });
-    assert.equal((await s.restarted().launch(ref, plan)).kind, 'sent');
+    // A run that saw its terminal replaced does not bring the original back, also when nothing names that terminal any more.
+    assert.equal((await s.restarted().launch(ref, shown)).kind, 'unknown');
+    assert.deepEqual([existsSync(s.tmux.socketPath), await s.restarted().terminalOf(ref)], [false, { kind: 'none' }]);
+    assert.equal((await s.restarted().launch(ref, plan)).kind, 'sent', 'another run does');
     await until(() => s.writers(ref) === 1, 'the work');
     const now = await s.workload.terminalOf(ref);
     assert.ok(now.kind === 'known');
@@ -398,12 +401,12 @@ inTerminal('replacement at window open blocks repair for the saved attempt, even
   assert.equal(await records.replacementReason(plan.runId, prior), undefined);
   assert.deepEqual(await tmux.names(), ['foreign']);
   renameSync(tmux.socketPath, `${tmux.socketPath}.foreign`);
-  const retry = await s.restarted().launch(ref, { ...plan, bound: prior });
+  const retry = await s.restarted().launch(ref, { ...plan, last: { kind: 'known', terminal: prior } });
   assert.ok(retry.kind === 'unknown' && retry.why);
   assert.deepEqual([existsSync(tmux.socketPath), s.starts(ref)], [false, 0]);
 
   const other = await s.attempt();
-  assert.equal((await s.restarted().launch(other, { ...plan, runId: 'other', bound: prior })).kind, 'sent');
+  assert.equal((await s.restarted().launch(other, { ...plan, runId: 'other', last: { kind: 'known', terminal: prior } })).kind, 'sent');
   await until(() => s.writers(other) === 1, 'the independent session can still repair');
   assert.deepEqual([tmux.serverPid(), s.starts(ref), s.starts(other)], [server.pid, 0, 1]);
 });

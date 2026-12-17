@@ -13,8 +13,8 @@ export async function until(check: () => unknown, what: string, ms = 15_000): Pr
 }
 
 /** Opens a window for a run, as a launch does. */
-export async function openFor(host: Pick<TerminalHost, 'ensureSession' | 'open'>, { label, argv, ...run }: SessionRequest & { label: string; argv: string[] }): ReturnType<TerminalHost['open']> {
-  const session = await host.ensureSession(run);
+export async function openFor(host: Pick<TerminalHost, 'ensureSession' | 'open'>, { label, argv, ...run }: Omit<SessionRequest, 'repairRefusal'> & { label: string; argv: string[] }): ReturnType<TerminalHost['open']> {
+  const session = await host.ensureSession({ ...run, repairRefusal: () => undefined });
   return session.kind === 'ready' ? host.open({ terminal: session.terminal, label, argv, cwd: run.cwd }) : session;
 }
 
@@ -108,8 +108,11 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
       await s.lose();
       const lost = await s.host.probe(a.server);
       assert.ok(lost.kind === 'disconnected' && lost.repairable && lost.why, JSON.stringify(lost));
-      const blocked = await s.host.ensureSession({ socket: s.socket, runId: 'a', cwd: '/tmp', bound: { server: a.server, repair: false } });
-      assert.equal(blocked.kind, 'unknown');
+      for (const bound of [a.server, undefined]) {
+        const asked: unknown[] = [];
+        const blocked = await s.host.ensureSession({ socket: s.socket, runId: 'a', cwd: '/tmp', bound, repairRefusal: (server) => { asked.push(server); return 'not for this run'; } });
+        assert.deepEqual([blocked, asked], [{ kind: 'unknown', why: 'not for this run' }, [a.server]], 'also the server that Rails used last there');
+      }
       assert.equal((await s.host.probe(a.server)).kind, 'disconnected');
       assert.equal((await s.host.rename(a, { text: 'new', revision: 5 })).kind, 'failed');
       assert.equal((await s.host.sendExit(a)).kind, 'not-sent');
@@ -142,9 +145,9 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     await s.replace('wf-a');
     const before = await s.names();
     // Also what another run looks for does not make it the server of this socket.
-    for (const runId of ['b', 'a']) for (const run of [{ runId }, { runId, bound: { server: bound, repair: true } }]) {
+    for (const runId of ['b', 'a']) for (const run of [{ runId }, { runId, bound }]) {
       const label = JSON.stringify(run);
-      const found = await s.host.find({ socket: s.socket, runId, bound: run.bound?.server });
+      const found = await s.host.find({ socket: s.socket, runId, bound: run.bound });
       assert.ok(found.kind === 'unknown' && found.why, `${label}: ${JSON.stringify(found)}`);
       const opened = await openFor(s.host, { ...plan, ...run });
       assert.ok(opened.kind === (run.bound ? 'replaced' : 'unknown') && opened.why, `${label}: ${JSON.stringify(opened)}`);
@@ -158,7 +161,7 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     assert.equal((await s.host.probe(a.server)).kind, 'ended');
     assert.deepEqual(await s.host.find({ socket: s.socket, runId: 'a', bound }), { kind: 'missing' });
     assert.deepEqual(await s.host.locate(a.server, { id: a.pane, pid: a.panePid }), { kind: 'missing' });
-    const next = await openFor(s.host, { ...plan, runId: 'a', bound: { server: bound, repair: true } });
+    const next = await openFor(s.host, { ...plan, runId: 'a', bound });
     assert.ok(next.kind === 'opened', JSON.stringify(next));
     assert.notDeepEqual(next.window.server, a.server);
     assert.deepEqual((await s.names()).sort(), [...before, `wf-a ${next.window.session}`].sort(), 'a run that was shown elsewhere has no session here from before');
@@ -169,7 +172,7 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     await s.replace('wf-b', made);
     const before = await s.names();
     const refused = async () => {
-      for (const run of [{ runId: 'b' }, { runId: 'a' }, { runId: 'a', bound: { server: bound, repair: true } }]) {
+      for (const run of [{ runId: 'b' }, { runId: 'a' }, { runId: 'a', bound }]) {
         const opened = await openFor(s.host, { ...plan, ...run });
         assert.ok((opened.kind === 'unknown' || opened.kind === 'replaced') && /another/.test(opened.why), `${JSON.stringify(run)}: ${JSON.stringify(opened)}`);
       }
@@ -183,7 +186,7 @@ export function terminalHostContract(name: string, stage: () => Promise<Terminal
     await refused();
     assert.deepEqual(await s.strayKeys(), []);
     await s.end();
-    assert.equal((await openFor(s.host, { ...plan, runId: 'a', bound: { server: bound, repair: true } })).kind, 'opened');
+    assert.equal((await openFor(s.host, { ...plan, runId: 'a', bound })).kind, 'opened');
   });
 
   check('a name that another run has does not keep a run from its own session', async (s) => {

@@ -85,6 +85,7 @@ import type {
   ScriptRunner,
   StartRunOptions,
   Store,
+  TerminalLookup,
   TerminalPlan,
   Transition,
   WorkloadPort,
@@ -1481,12 +1482,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const { id: runId, sessionNamespace } = run;
     const { index } = rec;
     const ref = refOf(run, rec);
-    const plan: TerminalPlan = { socket: sessionNamespace ?? terminalSocket, runId, label: stepLabel(index, rec.stepName), cwd: attemptCwd(rec) };
-    const earlier = run.history.slice(0, index).filter((r) => r.attempt?.host === 'supervised').map((r) => refOf(run, r)).reverse();
+    const plan: Omit<TerminalPlan, 'last'> = { socket: sessionNamespace ?? terminalSocket, runId, label: stepLabel(index, rec.stepName), cwd: attemptCwd(rec) };
+    // Parallel ones too: a later step can have opened the run's session while this one was still waiting for an answer.
+    const others = run.history.filter((r) => r.index !== index && r.attempt?.host === 'supervised').reverse().map((r) => ({ index: r.index, ref: refOf(run, r) }));
     return {
       key: `${ref.attemptId}/launch`,
       async perform() {
-        const answer = await launchIn(ref, plan, earlier);
+        const answer = await launchIn(ref, plan, others);
         if (answer.kind === 'sent') deps.terminalOpened?.(runId);
         return () => decideOn(runId, pass, async (live) => {
           const own = live.history[index];
@@ -1502,16 +1504,24 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /** All attempts of a run are shown on one terminal server for as long as that runs: the one that the last of them was launched on. */
-  async function launchIn(ref: AttemptRef, plan: TerminalPlan, earlier: AttemptRef[]): Promise<LaunchAnswer> {
+  async function launchIn(ref: AttemptRef, plan: Omit<TerminalPlan, 'last'>, others: OtherAttempt[]): Promise<LaunchAnswer> {
     try {
-      for (const before of earlier) {
-        const found = await workload.terminalOf(before);
-        if (found.kind === 'known') return await workload.launch(ref, { ...plan, bound: found.terminal });
-      }
-      return await workload.launch(ref, plan);
+      return await workload.launch(ref, { ...plan, last: await lastTerminal(others) });
     } catch (err) {
       return { kind: 'unknown', why: errorText(err) };
     }
+  }
+
+  type OtherAttempt = { index: number; ref: AttemptRef };
+
+  /** The latest first. One that cannot be read ends the search: the run may have left the session that an older one names. */
+  async function lastTerminal(others: OtherAttempt[]): Promise<TerminalLookup> {
+    for (const { index, ref } of others) {
+      const found = await workload.terminalOf(ref);
+      if (found.kind === 'unknown') return { kind: 'unknown', why: `cannot read where step ${index} was started: ${found.why}` };
+      if (found.kind === 'known') return found;
+    }
+    return { kind: 'none' };
   }
 
   type Look = { index: number; effect: AttemptEffect; seen: Observation };

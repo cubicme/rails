@@ -49,7 +49,7 @@ for (const padding of [0, 16_000]) {
     const host = s.another({ timeoutMs, tmux: { flags: ['-f', '/dev/null'], env: { ...s.env, PADDING: 'x'.repeat(padding) } } });
     await s.freeze();
     const calls = {
-      ensureSession: () => host.ensureSession(planOn(s)), open: () => host.open({ ...planOn(s), terminal: a }), find: () => host.find({ socket: s.socket, runId: 'a' }), locate: () => host.locate(a.server, { id: a.pane, pid: a.panePid }), probe: () => host.probe(a.server),
+      ensureSession: () => host.ensureSession({ ...planOn(s), repairRefusal: () => undefined }), open: () => host.open({ ...planOn(s), terminal: a }), find: () => host.find({ socket: s.socket, runId: 'a' }), locate: () => host.locate(a.server, { id: a.pane, pid: a.panePid }), probe: () => host.probe(a.server),
       repair: () => host.repair(a.server), rename: () => host.rename(a, { text: 'x', revision: 1 }), sendExit: () => host.sendExit(a),
     };
     const timed = async (name: string, call: () => Promise<{ kind: string }>) => {
@@ -296,7 +296,7 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
     assert.ok(['unknown', 'not-sent', 'failed', 'replaced'].includes(kind) && why, `${what}: ${kind}`);
   };
   const everything = async (host = s.another()) => {
-    await refused('ensureSession', host.ensureSession({ ...planOn(s), runId: 'a', bound: { server: bound, repair: false } }));
+    await refused('ensureSession', host.ensureSession({ ...planOn(s), runId: 'a', bound, repairRefusal: () => 'not for this run' }));
     await refused('open', host.open({ ...planOn(s), terminal: a }));
     await refused('find', host.find({ socket: s.socket, runId: 'a', bound }));
     await refused('locate', host.locate(bound, { id: a.pane, pid: a.panePid }));
@@ -317,7 +317,7 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
   await everything();
 
   await s.endReplaced();
-  const next = await s.another().ensureSession({ ...planOn(s), runId: 'a', bound: { server: bound, repair: false } });
+  const next = await s.another().ensureSession({ ...planOn(s), runId: 'a', bound, repairRefusal: () => 'not for this run' });
   assert.ok(next.kind === 'ready' && next.terminal.server.pid === s.serverPid(), JSON.stringify(next));
   assert.equal(await s.nameOf(next.terminal), `wf-a ${next.terminal.session}`, 'not the one that only has its name');
 });
@@ -460,7 +460,7 @@ exec tmux "$@"
   move('', '.foreign');
   move('.away', '');
   assert.equal(s.serverPid(), server.pid);
-  const answer = await swap.ensureSession({ ...planOn(s), runId: 'a', bound: { server, repair: true } });
+  const answer = await swap.ensureSession({ ...planOn(s), runId: 'a', bound: server, repairRefusal: () => undefined });
   assert.deepEqual([s.serverPid(), await s.names()], [other, ['foreign']]);
   assert.equal(answer.kind, 'replaced');
 });

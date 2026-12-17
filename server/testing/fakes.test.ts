@@ -39,7 +39,7 @@ workloadContract('the fake workload', async () => {
   let n = 0;
   return {
     workload, restarted: () => workload,
-    plan: { socket: 's', runId: 'r', label: '0-x', cwd: '/' },
+    plan: { socket: 's', runId: 'r', label: '0-x', cwd: '/', last: { kind: 'none' } },
     async attempt() {
       const ref: AttemptRef = { stepDir: `/steps/${n++}`, attemptId: 'a' };
       await workload.prepare(ref, { cwd: '/', command: 'true' });

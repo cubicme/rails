@@ -9,7 +9,7 @@
 
 import { MAX_RUN_NAME, type TerminalAction, type TerminalState, type TerminalView, type WaitingClose } from '../../shared/api';
 import type { CloseAction, CloseState } from '../../shared/close';
-import type { TerminalAccess, TerminalSession, RenameAnswer } from '../interfaces';
+import type { LaunchPlace, RenameAnswer, TerminalAccess, TerminalLookup, TerminalServer, TerminalSession } from '../interfaces';
 
 const CONNECTED_CHECK_MS = 10_000, FIRST_CHECK_MS = 2_000, LAST_CHECK_MS = 60_000;
 
@@ -48,8 +48,8 @@ export const emptyRecord = (): TerminalRecord => ({ applied: 0 });
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const backOff = (tries: number) => Math.min(FIRST_CHECK_MS * 2 ** (tries - 1), LAST_CHECK_MS);
-const sameServer = (a: TerminalSession, b: TerminalSession) => a.server.path === b.server.path && a.server.boot === b.server.boot && a.server.pid === b.server.pid && a.server.startedAt === b.server.startedAt;
-export const sameBinding = (a: TerminalSession, b: TerminalSession) => sameServer(a, b) && a.session === b.session;
+const sameServer = (a: TerminalServer, b: TerminalServer) => a.path === b.path && a.boot === b.boot && a.pid === b.pid && a.startedAt === b.startedAt;
+export const sameBinding = (a: TerminalSession, b: TerminalSession) => sameServer(a.server, b.server) && a.session === b.session;
 
 /** The name as it is kept: trimmed, at most MAX_RUN_NAME characters, no control characters. */
 export function validName(input: unknown): { ok: true; text: string } | { ok: false; why: string } {
@@ -113,6 +113,26 @@ export function searched(record: TerminalRecord, reason: string, now: number): T
 
 export const replacementOf = (record: TerminalRecord, binding: TerminalSession): ReplacedBinding | undefined =>
   record.replaced?.find((r) => sameBinding(r.binding, binding));
+
+/**
+ * Where a launch goes: to the attempt's own session, else to that of the run's latest other attempt, else to the one in this record.
+ *
+ * The server on the run's socket can also be brought back without any of them, as the one that Rails used last there. So the refusal
+ * is asked by server. Of a session that is known there it is exact. Without one, any replacement that this run saw there counts, and so
+ * does doubt: an attempt that cannot be read may have been in a session that must not come back.
+ */
+export function launchPlace(record: TerminalRecord, own: TerminalSession | undefined, last: TerminalLookup): LaunchPlace {
+  const binding = own ?? (last.kind === 'known' ? last.terminal : record.binding);
+  return {
+    ...(binding ? { binding } : {}),
+    repairRefusal(server) {
+      const known = [binding, record.binding].find((b) => b && sameServer(b.server, server));
+      const fact = known ? replacementOf(record, known) : record.replaced?.find((r) => sameServer(r.binding.server, server));
+      if (fact) return `the original terminal is unreachable, and Rails does not bring it back for this run: ${fact.why}`;
+      return !known && last.kind === 'unknown' ? `the terminal is unreachable, and Rails cannot tell whether it may bring it back: ${last.why}` : undefined;
+    },
+  };
+}
 
 const replacedAccess = (why: string, since: string, now: number): AccessSeen => ({
   state: 'replaced', since, checkedAt: iso(now), nextCheckAt: iso(now + LAST_CHECK_MS), tries: 0,

@@ -3,7 +3,7 @@
 // place of a binding, none of them can authorize repair or automatic input there again.
 
 import path from 'node:path';
-import { emptyRecord, replacementOf, replacementSeen, type TerminalRecord } from '../domain/terminal';
+import { emptyRecord, launchPlace, replacementOf, replacementSeen, type TerminalRecord } from '../domain/terminal';
 import type { Store, TerminalReplacements } from '../interfaces';
 import { createLocks } from '../locks';
 import { readJson, writeJsonAtomic } from '../store';
@@ -38,6 +38,7 @@ export function createTerminalRecords({ store, now = Date.now }: { store: Pick<S
   return {
     load,
     decide,
+    launchPlace: async (runId, own, last) => launchPlace(await load(runId), own, last),
     replacementReason: async (runId, binding) => replacementOf(await load(runId), binding)?.why,
     async recordReplacement(runId, binding, why) {
       await decide(runId, (r) => replacementSeen(r, binding, why, now()));

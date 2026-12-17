@@ -37,17 +37,15 @@ export function createSupervisedWorkload({ host, replacements, files = createAtt
       await files.prepare(ref, commandScript(spec));
     },
 
-    async launch(ref, { label, ...run }) {
+    async launch(ref, { label, last, ...run }) {
       const found = await files.observe(ref);
       if (found.kind === 'unknown') return { kind: 'unknown', why: found.reason };
       // Another window would only show that it has nothing to do.
       if (found.kind !== 'unclaimed') return { kind: 'sent' };
       try {
         const before = await files.terminalOf(ref);
-        const binding = before ?? run.bound;
-        const replaced = binding && await replacements.replacementReason(run.runId, binding);
-        const bound = binding && { server: binding.server, repair: replaced === undefined };
-        const session = await host.ensureSession({ ...run, bound });
+        const { binding, repairRefusal } = await replacements.launchPlace(run.runId, before, last);
+        const session = await host.ensureSession({ ...run, bound: binding?.server, repairRefusal });
         if (session.kind === 'replaced') {
           if (binding) await replacements.recordReplacement(run.runId, binding, session.why);
           return { kind: 'unknown', why: session.why };

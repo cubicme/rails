@@ -51,6 +51,7 @@ import type {
   Store,
   TerminalAccess,
   TerminalHost,
+  SessionRequest,
   TerminalPlan,
   TerminalServer,
   TerminalSession,
@@ -207,11 +208,11 @@ export class FakeTerminalHost implements TerminalHost {
     else if (access.kind === 'disconnected' && !access.repairable) it.queued.push(() => act(it));
     return access;
   }
-  /** The server for a run. Started if `start` and there is none. */
-  private serverFor(socket: string, bound: TerminalServer | undefined, start: boolean): FakeServer | { why: string } {
+  /** The server for a run. With `start`, one is started if there is none, and repaired unless that refuses. */
+  private serverFor(socket: string, bound: TerminalServer | undefined, start?: SessionRequest['repairRefusal']): FakeServer | { why: string } {
     const before = bound && this.running(bound) ? bound : this.used.get(`/fake/${socket}`);
     if (before && this.running(before)) {
-      const access = start ? this.repaired(before) : this.access(before);
+      const access = start ? this.repaired(before, start) : this.access(before);
       return access.kind === 'connected' ? this.running(before)! : { why: access.why };
     }
     if (!this.listening.has(socket)) {
@@ -224,9 +225,12 @@ export class FakeTerminalHost implements TerminalHost {
     this.used.set(it.server.path, it.server);
     return it;
   }
-  private repaired(server: TerminalServer): TerminalAccess {
+  private repaired(server: TerminalServer, refusal?: SessionRequest['repairRefusal']): TerminalAccess {
     const access = this.access(server);
-    if (access.kind === 'disconnected' && access.repairable) this.running(server)!.lost = false;
+    const repairable = access.kind === 'disconnected' && access.repairable;
+    const refused = repairable ? refusal?.(server) : undefined;
+    if (refused !== undefined) return { kind: 'disconnected', why: refused, repairable: false };
+    if (repairable) this.running(server)!.lost = false;
     return this.access(server);
   }
   private sessionOf(it: FakeServer, runId: string, byName: boolean): FakeSession | undefined {
@@ -237,13 +241,10 @@ export class FakeTerminalHost implements TerminalHost {
   /** No two sessions have the same name. */
   private free(it: FakeServer, name: string, session: string): string { return it.sessions.some((s) => s.session !== session && s.name === name) ? `${name} ${session}` : name; }
 
-  ensureSession: TerminalHost['ensureSession'] = async ({ socket, runId, bound }) => {
-    if (bound) {
-      const seen = this.access(bound.server);
-      if (seen.kind === 'replaced') return seen;
-      if (seen.kind === 'disconnected' && !bound.repair) return { kind: 'unknown', why: seen.why };
-    }
-    const it = this.serverFor(socket, bound?.server, true);
+  ensureSession: TerminalHost['ensureSession'] = async ({ socket, runId, bound, repairRefusal }) => {
+    const seen = bound && this.access(bound);
+    if (seen?.kind === 'replaced') return seen;
+    const it = this.serverFor(socket, bound, repairRefusal);
     if ('why' in it) return { kind: 'unknown', why: it.why };
     let session = this.sessionOf(it, runId, false);
     if (!session) {
@@ -269,7 +270,7 @@ export class FakeTerminalHost implements TerminalHost {
 
   find: TerminalHost['find'] = async ({ socket, runId, bound }) => {
     if (bound && !this.running(bound)) return { kind: 'missing' };
-    const it = this.serverFor(socket, bound, false);
+    const it = this.serverFor(socket, bound);
     if ('why' in it) return { kind: 'unknown', why: it.why };
     const session = this.sessionOf(it, runId, !bound);
     return session ? { kind: 'found', terminal: { server: it.server, session: session.session } } : { kind: 'missing' };
@@ -398,7 +399,7 @@ export class FakeWorkload implements WorkloadPort {
     if (it.claimedAt !== undefined || it.withdrawn !== undefined) return { kind: 'sent' };
     if (this.terminal === 'broken') return { kind: 'refused', why: 'the fake terminal cannot be run' };
     it.launches.push(structuredClone(plan));
-    it.terminal ??= plan.bound ?? { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
+    it.terminal ??= plan.last.kind === 'known' ? plan.last.terminal : { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
     const start = () => {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
       it.claimedAt = this.iso();

@@ -178,10 +178,13 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     });
   }
 
+  type Refusal = SessionRequest['repairRefusal'];
   /** Only atPath. */
-  async function bringBack(budget: Budget, server: TerminalServer): Promise<TerminalAccess> {
+  async function bringBack(budget: Budget, server: TerminalServer, refusal: Refusal): Promise<TerminalAccess> {
     const before = await access(budget, server);
     if (before.kind !== 'disconnected' || !before.repairable) return before;
+    const refused = refusal(server);
+    if (refused !== undefined) return { kind: 'disconnected', why: refused, repairable: false };
     // A server makes its socket on SIGUSR1, and takes the path from whoever listens there. So only while the path
     // is free, and only a server that acts on it now: a suspended one would do so whenever it goes on.
     const free = await lstat(server.path).then(() => false, (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
@@ -198,7 +201,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
   const isFailure = (v: object): v is Failure | TerminalReplacement => 'kind' in v;
 
   /** The server for new windows. One that has to be started for this comes with the run's session. */
-  async function connect(budget: Budget, { socket, runId, cwd }: { socket: string; runId: string; cwd: string }): Promise<TerminalServer | TerminalSession | Failure> {
+  async function connect(budget: Budget, { socket, runId, cwd, repairRefusal }: SessionRequest): Promise<TerminalServer | TerminalSession | Failure> {
     const path = await tmux.socketPath(socket);
     const first = await identify(budget, { name: socket });
     if (first.kind !== 'absent' && first.kind !== 'refusing') return answering(path, first);
@@ -209,7 +212,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       if (found.kind !== 'absent' && found.kind !== 'refusing') return answering(path, found);
       const last = (await savedServers())[path];
       if (last && (await lifeOf(last)) !== 'gone') {
-        const now = await bringBack(budget, last);
+        const now = await bringBack(budget, last, repairRefusal);
         if (now.kind === 'connected') return last;
         // Starting a server now would take the path from it for good.
         if (now.kind !== 'ended') return { kind: 'unknown' as const, why: now.why };
@@ -227,12 +230,9 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
   /** The server for this run: the one it is bound to for as long as that runs, else the one that Rails uses on the socket. */
   async function serverFor(budget: Budget, run: SessionRequest): Promise<TerminalServer | TerminalSession | Failure | TerminalReplacement> {
     if (run.bound) {
-      const { server, repair } = run.bound;
+      const server = run.bound;
       let now = await access(budget, server);
-      if (now.kind === 'disconnected' && now.repairable) {
-        if (!repair) return { kind: 'unknown', why: 'the original terminal is unreachable and its socket repair is disabled for this session' };
-        now = await repaired(budget, server);
-      }
+      if (now.kind === 'disconnected' && now.repairable) now = await repaired(budget, server, run.repairRefusal);
       if (now.kind === 'connected') return (await adopt(server.path, server)) ?? server;
       if (now.kind === 'replaced') return now;
       if (now.kind !== 'ended') return { kind: 'unknown', why: now.why };
@@ -293,8 +293,8 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
     return session === undefined ? undefined : { server, session, window, pane, panePid: Number(pid) };
   }
 
-  async function repaired(budget: Budget, server: TerminalServer): Promise<TerminalAccess> {
-    const now = await atPath(budget, server.path, () => bringBack(budget, server));
+  async function repaired(budget: Budget, server: TerminalServer, refusal: Refusal): Promise<TerminalAccess> {
+    const now = await atPath(budget, server.path, () => bringBack(budget, server, refusal));
     return now.kind === 'silent' ? { kind: 'disconnected', why: now.why, repairable: false } : now;
   }
 
@@ -309,7 +309,7 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       if (isFailure(connection)) return connection;
       if ('session' in connection) return { kind: 'ready' as const, terminal: connection };
       // After the previous server ended we may be looking at a new one. Its replies cannot retire the old binding.
-      const forBound = run.bound && same(run.bound.server, connection);
+      const forBound = run.bound && same(run.bound, connection);
       const found = await sessionOf(budget, connection, runId, false);
       if (found.kind === 'replaced') return forBound ? found : { kind: 'unknown' as const, why: found.why };
       if (found.kind === 'found') return { kind: 'ready' as const, terminal: found.terminal };
@@ -354,7 +354,8 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
 
     probe: (server) => access(new Budget(), server).catch((err: unknown) => ({ kind: 'disconnected' as const, why: why(err), repairable: false })),
 
-    repair: (server) => repaired(new Budget(), server).catch((err: unknown) => ({ kind: 'disconnected' as const, why: why(err), repairable: false })),
+    // The owner asks for this one. TerminalAccessService has checked that it was not replaced.
+    repair: (server) => repaired(new Budget(), server, () => undefined).catch((err: unknown) => ({ kind: 'disconnected' as const, why: why(err), repairable: false })),
 
     async rename({ server, session }, { text, revision }) {
       const budget = new Budget();

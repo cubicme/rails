@@ -3,7 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import type { Run } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import { until } from './testing/contracts';
 import { linesOf, reader } from './testing/privateTmux';
-import { agent, assertFinished, journey, over, script, working, type Stage } from './testing/journey';
+import { agent, assertFinished, journey, over, script, split, working, type Stage } from './testing/journey';
 
 const terminals = { terminals: true };
 
@@ -341,7 +341,8 @@ journey('a replacement seen by the close first: once the other server moved asid
   assert.deepEqual([s.tmux.serverPid(), sessionNames(s), await s.tmux.strayKeys()], [foreign, ['foreign'], []], 'the other server is as it was');
 }, terminals);
 
-for (const first of ['none', 'access', 'launch']) journey(`a later launch after socket loss, replacement seen by ${first}`, async (s) => {
+for (const [first, prior] of [['none'], ['access'], ['launch'], ['none', 'unreadable'], ['access', 'unreadable'], ['access', 'missing']] as const)
+journey(`a later launch after socket loss, replacement seen by ${first}${prior ? `, where the step before was started is ${prior}` : ''}`, async (s) => {
   const id = await s.start([script('x'), agent('a')], [['x', 'a']]);
   await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers('x') === 1, 'the first writer');
   const call = await api(s.t, s);
@@ -373,6 +374,9 @@ for (const first of ['none', 'access', 'launch']) journey(`a later launch after 
   s.skip(30_000);
   if (first !== 'none') assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).status, 409);
   assert.equal(existsSync(socket), false);
+  const before = await s.attemptFile(id, 0, 'terminal.json');
+  if (prior === 'unreadable') chmodSync(before, 0);
+  if (prior === 'missing') renameSync(before, `${before}.away`);
   if (first !== 'launch') s.go('x');
   const count = first === 'launch' ? 2 : 1;
   const run = await s.reach(id, (r) => answered(r, count) || s.writers('a') > 0 || over(r), 'the launch answer');
@@ -383,10 +387,96 @@ for (const first of ['none', 'access', 'launch']) journey(`a later launch after 
     assert.deepEqual({ server, session }, binding);
   } else {
     assert.ok(answered(run, count), 'the launch was tried and its problem saved');
-    assert.deepEqual([existsSync(socket), s.pids('a'), saved(s, id).access.state], [false, [], 'replaced']);
+    const refused = () => assert.deepEqual([existsSync(socket), s.pids('a'), saved(s, id).access.state], [false, [], 'replaced']);
+    refused();
+    if (prior) {
+      // The refusal is the run's. It depends neither on this boot nor on that file.
+      for (const [sends, readable] of [[2, false], [3, true]] as const) {
+        if (readable && prior === 'unreadable') chmodSync(before, 0o600);
+        if (readable && prior === 'missing') renameSync(`${before}.away`, before);
+        s.engine = s.boot();
+        s.skip(30_000);
+        assert.ok(answered(await s.reach(id, (r) => answered(r, sends) || s.writers('a') > 0 || over(r), 'the next launch answer'), sends));
+        refused();
+      }
+    }
     renameSync(`${socket}.foreign`, socket);
     assert.deepEqual([snapshot(), await s.tmux.strayKeys()], [foreign, []]);
   }
+}, terminals);
+
+for (const replaced of [false, true]) journey(`a step that had no session yet when its later sibling opened one is launched again after ${replaced ? 'a replacement' : 'socket loss'}`, async (s) => {
+  const ahead = s.file('left');
+  mkdirSync(ahead);
+  const id = await s.start([split, { ...script('left'), cwd: ahead }, script('right')], [['split', 'left'], ['split', 'right']]);
+  const call = await api(s.t, s);
+  const { tmux } = s, socket = tmux.socketPath, { another } = tmux;
+  tmux.tmux('new-session', '-d', '-s', 'fixture', 'sleep 90');
+  const original = tmux.serverPid();
+  // Only the order is arranged: the real host asks the frozen server for the first step, and the thawed one for the second.
+  // The engine asks for both at once, so the first one is told by its directory.
+  const answers: Record<string, string> = {};
+  let goOn!: () => void;
+  const first = new Promise<void>((resolve) => { goOn = resolve; });
+  tmux.another = (changed) => {
+    const host = another(changed);
+    return { ...host, async ensureSession(run) {
+      const isFirst = run.cwd === ahead;
+      // Its sibling may need another send. Until that runs, this one gets no second chance.
+      if (isFirst && answers.left) return { kind: 'unknown', why: 'not yet' };
+      if (isFirst) await tmux.freeze();
+      else await first;
+      const answer = await host.ensureSession(run);
+      answers[isFirst ? 'left' : 'right'] = answer.kind;
+      if (isFirst) { await tmux.thaw(); goOn(); }
+      return answer;
+    } };
+  };
+  s.engine = s.boot();
+  const before = await s.reach(id, () => s.writers('right') === 1, 'the later sibling');
+  assert.deepEqual(answers, { left: 'unknown', right: 'ready' }, 'control: the first one got no session');
+  assert.equal(existsSync(await s.attemptFile(id, 1, 'terminal.json')), false);
+  await viewed(call, id, (v) => !!v.attachCommand, 'the session of the sibling');
+  const { binding } = saved(s, id), right = s.pids('right');
+  tmux.another = another;
+
+  let foreign: string | undefined;
+  const snapshot = () => tmux.tmux('list-panes', '-a', '-F', '#{pid} #{session_id} #{session_name} [#{@rails_run}] #{window_id} #{pane_id} #{pane_pid}');
+  if (replaced) {
+    await tmux.replace('foreign');
+    foreign = snapshot();
+    assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).body.state, 'replaced');
+    renameSync(socket, `${socket}.foreign`);
+  } else await tmux.lose();
+
+  const sendsOf = (r: Run) => { const launch = r.history[1].attempt!.lifecycle; return launch.kind === 'launching' ? launch.sends : 0; };
+  for (let sends = sendsOf(before) + 1, n = 0; n < (replaced ? 2 : 1); n++, sends++) {
+    s.engine = s.boot();
+    s.skip(30_000);
+    if (replaced) assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).status, 409);
+    assert.equal(existsSync(socket), false);
+    const run = await s.reach(id, (r) => {
+      const launch = r.history[1].attempt!.lifecycle;
+      return s.writers('left') > 0 || over(r) || (launch.kind === 'launching' && launch.sends >= sends && !!launch.problem && launch.problem !== 'not yet');
+    }, 'the answer to the next launch');
+    const launch = run.history[1].attempt!.lifecycle;
+    assert.deepEqual([s.pids('right'), s.writers('right')], [right, 1], 'the sibling goes on');
+    if (replaced) {
+      assert.ok(launch.kind === 'launching' && launch.sends >= sends && /another terminal server/.test(launch.problem ?? ''), JSON.stringify(launch));
+      assert.deepEqual([existsSync(socket), s.pids('left'), saved(s, id).access.state], [false, [], 'replaced']);
+    } else {
+      assert.deepEqual([tmux.serverPid(), s.pids('left').length, s.writers('left')], [original, 1, 1]);
+      const { server, session } = JSON.parse(readFileSync(await s.attemptFile(id, 1, 'terminal.json'), 'utf8'));
+      assert.deepEqual({ server, session }, binding);
+    }
+  }
+  if (replaced) {
+    renameSync(`${socket}.foreign`, socket);
+    assert.deepEqual([snapshot(), await tmux.strayKeys()], [foreign, []]);
+  }
+  s.go('left');
+  s.go('right');
+  await until(() => s.writers('left') + s.writers('right') === 0, 'both to end');
 }, terminals);
 
 for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked namesake on ${inspect ? 'Reconnect' : 'first launch'}`, async (s) => {
