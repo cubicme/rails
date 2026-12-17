@@ -12,7 +12,7 @@ import { ReviewLink } from '../components/ReviewLink';
 import { RequestBody } from '../components/RequestBody';
 import { ResumeConfirm } from '../components/ResumeConfirm';
 import { RunName } from '../components/RunName';
-import { confirmEndedText, PHASE, repeatCaution, StepStandings } from '../components/StepStandings';
+import { confirmEndedText, lossCautions, PHASE, StepStandings } from '../components/StepStandings';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -97,9 +97,8 @@ function RunDetail({ id }: { id: string }) {
   const canCancel = (status === 'running' || status === 'paused' || status === 'waiting') && ending?.kind !== 'failure';
   const confirmEnded = (s: StepStanding) =>
     act((runId) => api.confirmEnded(runId, s.index, { attemptId: s.attemptId, expectedUpdatedAt: run.updatedAt }), confirmEndedText(run, s));
-  const lost = standing.filter((s) => s.phase === 'lost' && s.evidence !== 'operator');
   const rerun = () => {
-    const caution = lost.map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''} was lost. ${repeatCaution(s)}`);
+    const caution = lossCautions(run);
     if (caution.length && !window.confirm(`Re-run starts a separate run that does all of its work again.\n\n${caution.join('\n\n')}`)) return;
     navigate(rerunPath(run.id));
   };
@@ -242,7 +241,7 @@ function RunDetail({ id }: { id: string }) {
         <ResumeConfirm
           run={run}
           plan={plan}
-          lost={lost.map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''} was lost. ${repeatCaution(s)}`)}
+          lost={lossCautions(run)}
           busy={busy}
           onConfirm={() => void confirmResume(run.updatedAt)}
           onDismiss={() => setConfirmingVersion(undefined)}

@@ -1,4 +1,4 @@
-import type { StepStanding } from '../../../shared/api';
+import type { RunView, StepStanding } from '../../../shared/api';
 import type { Run } from '../../../shared/types';
 import { formatDateTime } from '../format';
 
@@ -24,6 +24,17 @@ const LOST: Record<NonNullable<StepStanding['evidence']>, string> = {
 export function repeatCaution(standing: StepStanding): string {
   const detached = standing.evidence === 'reboot' ? '' : 'that nothing it started still runs, and ';
   return `Before you resume or re-run, make sure ${detached}that repeating its work is safe: a script runs again from the start, and an agent may repeat outside effects such as a push or a message.`;
+}
+
+/**
+ * One caution per step of `run` that was lost without the owner's confirmation: what to make sure of
+ * before a separate Re-run repeats its work. The run page asks before it opens Re-run, and Start a run
+ * shows the same cautions for as long as it is filled from that run, whichever way it was opened.
+ */
+export function lossCautions(run: RunView): string[] {
+  return (run.standing ?? [])
+    .filter((s) => s.phase === 'lost' && s.evidence !== 'operator')
+    .map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''} was lost. ${repeatCaution(s)}`);
 }
 
 /** Whether the owner must know of this step beyond its status: Rails waits for something, its supervisor is gone, or it was lost. */
