@@ -242,7 +242,7 @@ test('7, R7: a replaced terminal offers no Reconnect, explains the original atta
   serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
     'GET /api/runs/r1/terminal': () => ({
       runId: 'r1', state: 'replaced', actions: [], reason: 'another server listens on its socket',
-      closes: [close({ state: 'refused', nextTryAt: undefined, actions: ['cancel'], reason: 'The agent finished its turn and still runs, but Rails cannot close it: another server. Its message is saved' })],
+      closes: [close({ state: 'refused', nextTryAt: undefined, actions: ['cancel'], replaced: true, messageSaved: true, reason: 'The agent finished its turn and still runs, but Rails cannot close it: another server' })],
     }),
   });
   app = await mountApp('/runs/r1');
@@ -385,4 +385,22 @@ test('4: an older or unnamed terminal view that arrives late takes back neither 
   assert.equal(header().querySelector('h1')?.textContent, 'Latest');
   assert.match(document.querySelector('.terminal-state')!.textContent!, /^Connected/);
   assert.equal(document.querySelector('.terminal-reason'), null, 'no reason of the older check');
+});
+
+test('7: a close notice says the message is saved only when the server says so, and R7 whenever the step\'s binding was replaced, also while its request cannot be read', async () => {
+  let closes: WaitingClose[] = [close({ messageSaved: true })];
+  serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
+    'GET /api/runs/r1/terminal': () => ({ runId: 'r1', state: 'disconnected', actions: ['reconnect'], closes }),
+  });
+  app = await mountApp('/runs/r1');
+  let notice = await waitFor(() => document.querySelector('.waiting-close'), 'the close notice');
+  assert.match(notice.textContent!, /The agent's message of this turn is saved\./);
+  assert.doesNotMatch(notice.textContent!, /attached to this agent since before/, 'not replaced: no R7');
+
+  closes = [close({ state: 'unreadable', replaced: true, actions: ['cancel'], reason: "The agent's Stop hook asked to close it, but Rails cannot read that request" })];
+  notice = await waitFor(() => (document.querySelector('.waiting-close')?.textContent?.includes('cannot read that request') ? document.querySelector('.waiting-close') : undefined), 'the unreadable request', 5000);
+  assert.match(notice.textContent!, /still attached to this agent since before its server was replaced, type \/exit there/);
+  assert.match(notice.textContent!, /Do not attach again/);
+  assert.doesNotMatch(notice.textContent!, /Type \/exit in the step's terminal\.|Reconnect the terminal/, 'no unqualified input and no repair');
+  assert.doesNotMatch(notice.textContent!, /message of this turn is saved/, 'nothing is known of the message');
 });

@@ -5,6 +5,7 @@
 //     The Stop hook itself. Reads the hook JSON on stdin, writes `last_assistant_message`
 //     atomically to F, `transcript_path` to T and `session_id` to I, then asks Rails in C to end the session
 //     (CloseRequest in shared/close.ts), not before N ms from now, so claude can finish the hook first.
+//     The request says whether this very hook saved the message of the turn (`messageSaved`).
 //     C is in the directory of the step's attempt. Never exits 2: that would stop claude from stopping.
 //     Without C the session was started by an older Rails: nothing ends it, and the log says what to do.
 //
@@ -94,26 +95,30 @@ function writeSettings(options) {
   writeAtomically(required(options, 'write-settings'), `${JSON.stringify(settings, null, 2)}\n`);
 }
 
-/** @param {string} file @param {number} delay */
-function requestClose(file, delay) {
+/** @param {string} file @param {number} delay @param {boolean} messageSaved */
+function requestClose(file, delay, messageSaved) {
   const now = Date.now();
   const attempt = path.basename(path.dirname(file)).replace(/^attempt-/, '');
   /** @type {import('../shared/close').CloseRequest} */
-  const request = { attempt, id: randomUUID(), at: new Date(now).toISOString(), notBefore: new Date(now + delay).toISOString() };
+  const request = { attempt, id: randomUUID(), at: new Date(now).toISOString(), notBefore: new Date(now + delay).toISOString(), messageSaved };
   writeAtomically(file, `${JSON.stringify(request)}\n`);
 }
 
-const BY_HAND = 'The agent finished its turn, but this session was started by an older version of Rails, which cannot end it safely. '
+/** @param {boolean} messageSaved */
+const byHand = (messageSaved) => 'The agent finished its turn, but this session was started by an older version of Rails, which cannot end it safely. '
   + 'Open the step\'s terminal and type /exit there. If that terminal was replaced by another one, do not type anything: cancel the run. '
-  + 'The message of this turn is saved, but a cancelled run does not use it.';
+  + (messageSaved ? 'The message of this turn is saved, but a cancelled run does not use it.' : 'The message of this turn could not be saved.');
 
 /** @param {Record<string, string | true>} options */
 function onStop(options) {
+  // Only what this hook wrote for this turn: a file left by an earlier turn says nothing about this one.
+  let messageSaved = false;
   try {
     const payload = JSON.parse(readFileSync(0, 'utf8'));
     const message = payload?.last_assistant_message;
     if (typeof message === 'string' && message.trim() !== '') {
       writeAtomically(required(options, 'last-message-file'), message);
+      messageSaved = true;
     }
     if (typeof payload?.transcript_path === 'string') {
       writeAtomically(required(options, 'transcript-path-file'), payload.transcript_path);
@@ -123,10 +128,11 @@ function onStop(options) {
     }
   } finally {
     // The step must end whatever happened above; the wrapper reports a missing message.
-    if (options['close-request-file'] !== undefined) requestClose(required(options, 'close-request-file'), exitDelayMs(options));
+    if (options['close-request-file'] !== undefined) requestClose(required(options, 'close-request-file'), exitDelayMs(options), messageSaved);
     else {
-      try { appendFileSync(path.join(path.dirname(required(options, 'last-message-file')), 'log.txt'), `claude-step: ${BY_HAND}\n`); } catch { /* claude shows it as well. */ }
-      process.stderr.write(`claude-stop-hook: ${BY_HAND}\n`);
+      const text = byHand(messageSaved);
+      try { appendFileSync(path.join(path.dirname(required(options, 'last-message-file')), 'log.txt'), `claude-step: ${text}\n`); } catch { /* claude shows it as well. */ }
+      process.stderr.write(`claude-stop-hook: ${text}\n`);
       process.exitCode = 1;
     }
   }

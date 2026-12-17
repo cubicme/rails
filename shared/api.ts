@@ -210,6 +210,13 @@ export interface WaitingClose {
   nextTryAt?: string;
   /** What is safe for the owner to do. Cancel may discard what the agent did in that turn. */
   actions: CloseAction[];
+  /** The hook of the turn that waits saved the agent's message. Absent when that is not known: no request read, an older hook, none saved. */
+  messageSaved?: true;
+  /**
+   * Another server took the place of the terminal that this step was started in (R7). Only a terminal of the owner that is still
+   * attached since before that reaches the agent. Nothing is offered that types or repairs there.
+   */
+  replaced?: true;
 }
 
 export interface TerminalView {

@@ -95,7 +95,8 @@ function WaitingCloseNotice({ close: c }: { close: WaitingClose }) {
         Waiting since {formatDateTime(c.since)}
         {c.nextTryAt && `; Rails tries again ${formatDateTime(c.nextTryAt)}`}
       </p>
-      {c.state === 'refused' && <p>{REPLACED_CLOSE}</p>}
+      {c.replaced && <p>{REPLACED_CLOSE}</p>}
+      {c.messageSaved && <p className="close-message-saved">The agent&apos;s message of this turn is saved.</p>}
       <ul>
         {c.actions.map((a) => (
           <li key={a}>{CLOSE_ACTION[a]}</li>

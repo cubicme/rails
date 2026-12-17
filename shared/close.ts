@@ -3,7 +3,18 @@
 // directory. Neither says that the step has ended: only its real exit does. What Rails keeps is a CloseState.
 
 /** Written by bin/claude-stop-hook.mjs. A later turn of the same agent replaces it, with another `id`. */
-export interface CloseRequest { attempt: string; id: string; at: string; /** So that the agent can finish its hook first. */ notBefore: string }
+export interface CloseRequest {
+  attempt: string;
+  id: string;
+  at: string;
+  /** So that the agent can finish its hook first. */
+  notBefore: string;
+  /**
+   * True when the hook that wrote this request saved the agent's message of this turn. False when there was none or it could not be
+   * written. Absent from a request of an older hook: that proves nothing either way.
+   */
+  messageSaved?: boolean;
+}
 
 /**
  * What the owner can do about a close that waits. Cancel is always possible too, but what the turn left in the agent is then lost.
@@ -33,6 +44,8 @@ export interface CloseDelivery {
   /** Why the agent still runs, for the owner. */
   reason?: string;
   action?: CloseAction;
+  /** The hook of this request saved the message of the turn (CloseRequest.messageSaved). */
+  messageSaved?: true;
 }
 
 /**

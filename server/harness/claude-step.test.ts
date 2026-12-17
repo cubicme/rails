@@ -103,6 +103,22 @@ describe('claude Stop hook', () => {
     assert.equal((await closeRequest()).attempt, ATTEMPT);
   });
 
+  it('says in each close request whether this very hook saved the message of the turn: saved, none, a failed write, unreadable input', async () => {
+    runHook(JSON.stringify({ last_assistant_message: 'DONE' }));
+    assert.equal((await closeRequest()).messageSaved, true);
+    // The file of the turn before is still there: it says nothing about this turn.
+    runHook(JSON.stringify({ transcript_path: '/t/s.jsonl' }));
+    assert.deepEqual([(await closeRequest()).messageSaved, await readFile(path.join(tmp, 'last.md'), 'utf8')], [false, 'DONE']);
+    runHook('not json');
+    assert.equal((await closeRequest()).messageSaved, false);
+    // A message that cannot be written: last.md is a directory now.
+    await rm(path.join(tmp, 'last.md'));
+    await mkdir(path.join(tmp, 'last.md'));
+    const res = runHook(JSON.stringify({ last_assistant_message: 'LOST' }));
+    assert.equal(res.status, 1, 'the write failed, and the hook says so');
+    assert.equal((await closeRequest()).messageSaved, false, 'the request is still written');
+  });
+
   it('answers AskUserQuestion with a deny that points the model at the ASK line', () => {
     const res = spawnSync(process.execPath, [HOOK, '--deny-ask'], {
       input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: {} }),

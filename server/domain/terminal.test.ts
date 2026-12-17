@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TerminalServer, TerminalSession } from '../interfaces';
-import { accessSeen, bindingFound, checkDue, emptyRecord, launchBound, launchPlace, nameAnswered, nameDue, nameRequested, replacementOf, replacementSeen, type TerminalRecord } from './terminal';
+import type { CloseDelivery, CloseUnreadable } from '../../shared/close';
+import { accessSeen, bindingFound, checkDue, emptyRecord, launchBound, launchPlace, nameAnswered, nameDue, nameRequested, replacementOf, replacementSeen, waitingClose, type TerminalRecord } from './terminal';
 
 const server = (pid: number): TerminalServer => ({ path: '/s', boot: 'b', pid, startedAt: pid });
 const on = (pid: number, session = '$1'): TerminalSession => ({ server: server(pid), session });
@@ -61,4 +62,42 @@ test('a replacement says nothing about another server, or about another session 
 test('ordinary loss refuses nothing', () => {
   const lost = accessSeen(bound(on(1)), { kind: 'disconnected', why: 'no socket', repairable: true }, 0);
   for (const record of [lost, emptyRecord()]) for (const own of [undefined, on(1)]) assert.equal(launchPlace(record, own).repairRefusal(server(1)), undefined);
+});
+
+// ---- waiting closes (C1, R7) --------------------------------------------------------------------------------------------------
+
+const delivery = (over: Partial<CloseDelivery> = {}): CloseDelivery => ({
+  attempt: 'a0', request: 'q1', revision: 2, state: 'waiting', since: 'T', tries: 1, nextTryAt: 'T2', reason: 'cannot be reached', action: 'exit-by-hand', ...over,
+});
+const unreadable = (held?: CloseDelivery): CloseUnreadable => ({
+  attempt: 'a0', state: 'unreadable', revision: 3, since: 'T', tries: 1, nextTryAt: 'T2', reason: 'cannot read the request', action: 'exit-by-hand', ...(held ? { held } : {}),
+});
+const disconnectedRecord = (to: TerminalSession) => accessSeen(bound(to), { kind: 'disconnected', why: 'socket gone', repairable: true }, 0);
+
+test('a close of a step whose own binding was replaced offers only Cancel and says R7, whatever the delivery is doing; after restart too, since it is all saved', () => {
+  const mine = on(7);
+  const record = replaced(mine, bound(mine));
+  for (const close of [delivery(), delivery({ state: 'sent', action: 'exit-by-hand' }), delivery({ action: 'repair' }), unreadable(delivery({ messageSaved: true })), delivery({ state: 'refused', action: 'cancel' })]) {
+    const shown = waitingClose(close, record, mine)!;
+    assert.deepEqual([shown.actions, shown.replaced, shown.reason], [['cancel'], true, close.reason], close.state);
+  }
+  // A replacement that the close itself saw (refused) is R7 even when the attempt's binding cannot be read now.
+  assert.equal(waitingClose(delivery({ state: 'refused', action: 'cancel' }), emptyRecord())!.replaced, true);
+});
+
+test('a replacement of another binding of the run, or none, leaves the close its own advice; Reconnect is offered only for the binding it repairs', () => {
+  const old = on(7), later = on(8, '$2');
+  const record = replaced(old, bound(later, bound(old)));
+  assert.deepEqual(waitingClose(delivery(), record, later), { state: 'waiting', since: 'T', reason: 'cannot be reached', nextTryAt: 'T2', actions: ['exit-by-hand', 'cancel'] });
+  assert.deepEqual(waitingClose(delivery({ action: 'repair' }), disconnectedRecord(later), later)!.actions, ['repair', 'cancel']);
+  assert.deepEqual(waitingClose(delivery({ action: 'repair' }), disconnectedRecord(later), old)!.actions, ['cancel'], 'Reconnect repairs another session');
+  assert.deepEqual(waitingClose(delivery({ action: 'repair' }), disconnectedRecord(later))!.actions, ['repair', 'cancel'], 'unknown binding: as before');
+});
+
+test('the message counts as saved only for the request being delivered, never while the request cannot be read', () => {
+  const record = bound(on(7));
+  assert.equal(waitingClose(delivery({ messageSaved: true }), record, on(7))!.messageSaved, true);
+  assert.equal(waitingClose(delivery(), record, on(7))!.messageSaved, undefined);
+  assert.equal(waitingClose(unreadable(delivery({ messageSaved: true })), record, on(7))!.messageSaved, undefined, 'the agent may have ended another turn');
+  assert.equal(waitingClose(delivery({ state: 'refused', action: 'cancel', messageSaved: true }), record, on(7))!.messageSaved, true);
 });

@@ -49,7 +49,7 @@ export interface TerminalAccessDeps {
   /** The same instance that the workload's close uses, so that both save under one lock. */
   records: TerminalRecords;
   host: Pick<TerminalHost, 'probe' | 'repair' | 'rename' | 'find' | 'attachCommand'>;
-  workload: Pick<WorkloadPort, 'closeOf' | 'wakeClose'>;
+  workload: Pick<WorkloadPort, 'closeOf' | 'wakeClose' | 'terminalOf'>;
   /** The socket of runs that do not name their own (Run.sessionNamespace). */
   terminalSocket: string;
   now?: () => number;
@@ -152,7 +152,9 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
 
   async function closesOf(run: Run, record: TerminalRecord): Promise<WaitingClose[]> {
     const closes = await Promise.all(running(run).filter(isClosable).map(async (rec) => {
-      const shown = waitingClose(await workload.closeOf(refOf(run, rec)).catch(() => undefined), record);
+      const ref = refOf(run, rec);
+      const [close, bound] = await Promise.all([workload.closeOf(ref).catch(() => undefined), workload.terminalOf(ref).catch(() => undefined)]);
+      const shown = waitingClose(close, record, bound?.kind === 'known' ? bound.terminal : undefined);
       return shown ? [{ index: rec.index, stepName: rec.stepName, attemptId: rec.attempt!.id, ...shown }] : [];
     }));
     return closes.flat();

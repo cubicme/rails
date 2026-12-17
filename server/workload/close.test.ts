@@ -209,7 +209,7 @@ test('a replacement that the owner\'s view saved refuses the close, also when th
   t2.now += 1000;
   await t2.close();
   assert.deepEqual([t2.typed, t2.saved().state, t2.saved().action], [[], 'refused', 'cancel']);
-  assert.match(t2.saved().reason!, /Rails cannot close it: another server listens at \/s\. Its message is saved/);
+  assert.match(t2.saved().reason!, /Rails cannot close it: another server listens at \/s$/, 'the reason claims nothing about the message');
 });
 
 test('a replacement during pane lookup is saved even after a successful probe', async (t) => {

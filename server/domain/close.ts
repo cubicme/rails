@@ -29,7 +29,10 @@ const backOff = (tries: number) => Math.min(FIRST_TRY_MS * 2 ** (tries - 1), LAS
 export function deliveryOf(request: CloseRequest, before: CloseState | undefined): CloseDelivery {
   const last = before?.state === 'unreadable' ? before.held : before;
   if (last && last.attempt === request.attempt && last.request === request.id) return last === before ? last : { ...last, revision: before!.revision + 1 };
-  return { attempt: request.attempt, request: request.id, revision: (before?.revision ?? 0) + 1, state: 'waiting', since: request.at, tries: 0, nextTryAt: request.notBefore };
+  return {
+    attempt: request.attempt, request: request.id, revision: (before?.revision ?? 0) + 1, state: 'waiting', since: request.at, tries: 0, nextTryAt: request.notBefore,
+    ...(request.messageSaved === true ? { messageSaved: true } : {}),
+  };
 }
 
 export const isCloseDue = ({ nextTryAt }: CloseState, now: number): boolean => nextTryAt !== undefined && Date.parse(nextTryAt) <= now;
@@ -60,9 +63,9 @@ export function requestUnreadable({ attempt, saved, held = saved?.state === 'unr
 }
 
 function change(delivery: CloseDelivery, state: CloseDelivery['state'], next: { at?: number; reason?: string; action?: CloseAction; tries?: number }): CloseDelivery {
-  const { attempt, request, since } = delivery;
+  const { attempt, request, since, messageSaved } = delivery;
   return {
-    attempt, request, since, state, revision: delivery.revision + 1, tries: next.tries ?? delivery.tries,
+    attempt, request, since, state, revision: delivery.revision + 1, tries: next.tries ?? delivery.tries, ...(messageSaved ? { messageSaved } : {}),
     ...(next.at === undefined ? {} : { nextTryAt: iso(next.at) }), ...(next.reason === undefined ? {} : { reason: next.reason }), ...(next.action ? { action: next.action } : {}),
   };
 }
@@ -81,7 +84,7 @@ export function decideClose(delivery: CloseDelivery, access: CloseAccess, now: n
     case 'ready': return { type: true, delivery: change(delivery, 'sending', { at: now + SETTLE_MS, ...(delivery.reason === undefined ? {} : { reason: delivery.reason }) }) };
     case 'unreachable': return { type: false, delivery: tryLater(delivery, now, `The agent finished its turn and waits to be closed, but its terminal cannot be reached: ${access.why}`, access.repairable ? 'repair' : undefined) };
     case 'replaced': return { type: false, delivery: change(delivery, 'refused', {
-      reason: `The agent finished its turn and still runs, but Rails cannot close it: ${access.why}. Its message is saved`, action: 'cancel',
+      reason: `The agent finished its turn and still runs, but Rails cannot close it: ${access.why}`, action: 'cancel',
     }) };
   }
 }

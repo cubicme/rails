@@ -210,13 +210,24 @@ export function accessView(record: TerminalRecord): Pick<TerminalView, 'state' |
 
 /**
  * A close that waits, as the owner sees it: not one that waits for its own delay, or for the keys that are being typed now. Cancel is
- * always safe; a repair only while the terminal may come back.
+ * always safe; a repair only while the terminal may come back. `bound`: the session that the step was started in, if known.
+ *
+ * Once that session's server was replaced (R7), whatever the delivery is doing, nothing is offered that types into the terminal or
+ * repairs it: a new attach or a repair reaches the other server. A replacement of another binding of the run says nothing about it.
+ * The message counts as saved only when the hook of the request being delivered said so: not while the request cannot be read, since
+ * the agent may have ended another turn.
  */
-export function waitingClose(close: CloseState | undefined, record: TerminalRecord): Omit<WaitingClose, 'index' | 'stepName' | 'attemptId'> | undefined {
+export function waitingClose(close: CloseState | undefined, record: TerminalRecord, bound?: TerminalSession): Omit<WaitingClose, 'index' | 'stepName' | 'attemptId'> | undefined {
   if (!close || close.reason === undefined || close.state === 'sending') return undefined;
-  const repairable = record.access?.state === 'disconnected' && record.access.repairable === true;
-  const extra: CloseAction[] = close.action && close.action !== 'cancel' && (close.action !== 'repair' || repairable) ? [close.action] : [];
-  return { state: close.state, since: close.since, reason: close.reason, ...(close.nextTryAt === undefined ? {} : { nextTryAt: close.nextTryAt }), actions: [...extra, 'cancel'] };
+  const replaced = close.state === 'refused' || (bound !== undefined && replacementOf(record, bound) !== undefined);
+  // Reconnect repairs the run's current binding: that helps only a step that was started there.
+  const elsewhere = bound !== undefined && record.binding !== undefined && !sameBinding(record.binding, bound);
+  const repairable = record.access?.state === 'disconnected' && record.access.repairable === true && !elsewhere;
+  const extra: CloseAction[] = !replaced && close.action && close.action !== 'cancel' && (close.action !== 'repair' || repairable) ? [close.action] : [];
+  return {
+    state: close.state, since: close.since, reason: close.reason, ...(close.nextTryAt === undefined ? {} : { nextTryAt: close.nextTryAt }), actions: [...extra, 'cancel'],
+    ...(close.state !== 'unreadable' && close.messageSaved ? { messageSaved: true } : {}), ...(replaced ? { replaced: true } : {}),
+  };
 }
 
 /** Whether a check found the server again after it could not be reached. */

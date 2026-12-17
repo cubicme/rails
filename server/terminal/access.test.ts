@@ -58,16 +58,22 @@ function setup(t: TestContext) {
   const fake = fakeHost();
   const closes = new Map<string, CloseState>();
   const woken: string[] = [];
-  const workload: Pick<WorkloadPort, 'closeOf' | 'wakeClose'> = {
+  /** Where each attempt was started, as its claim says. */
+  const bound = new Map<string, TerminalSession>();
+  const workload: Pick<WorkloadPort, 'closeOf' | 'wakeClose' | 'terminalOf'> = {
     closeOf: async (ref) => closes.get(ref.attemptId),
     wakeClose: (ref: AttemptRef) => void woken.push(ref.attemptId),
+    terminalOf: async (ref) => {
+      const terminal = bound.get(ref.attemptId);
+      return terminal ? { kind: 'known', terminal } : { kind: 'none' };
+    },
   };
   let now = T0;
   const records = createTerminalRecords({ store, now: () => now });
   const make = (shared = createTerminalRecords({ store, now: () => now })) => createTerminalAccess({ store, records: shared, host: fake.host, workload, terminalSocket: 'rails-test', now: () => now });
   /** What a launch does before it opens its window. */
   const launched = async (runId: string, terminal: TerminalSession) => assert.ok(await records.bindLaunch(runId, terminal, await records.launchPlace(runId, undefined)));
-  return { store, fake, launched, closes, woken, records, make, access: make(records), tick: (ms: number) => { now += ms; }, file: (id: string) => path.join(store.runDir(id), 'terminal.json') };
+  return { store, fake, launched, closes, bound, woken, records, make, access: make(records), tick: (ms: number) => { now += ms; }, file: (id: string) => path.join(store.runDir(id), 'terminal.json') };
 }
 
 function record(index: number, over: Partial<StepRecord> = {}): StepRecord {

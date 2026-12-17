@@ -3,7 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -214,7 +214,7 @@ journey('R7: an agent whose terminal was replaced by one with the same ids: the 
   s.engine = s.boot();
   const view = await seen(s, call, id, (v) => v.state === 'replaced' && v.closes.length === 1, 'the wait to be shown');
   assert.deepEqual([view.closes[0].state, view.closes[0].actions, view.actions, view.attachCommand], ['refused', ['cancel'], [], undefined]);
-  assert.match(view.closes[0].reason!, /Its message is saved/);
+  assert.deepEqual([view.closes[0].replaced, view.closes[0].messageSaved], [true, true], 'R7, and the stub hook saved DONE for this turn');
   assert.equal((await call('POST', `/runs/${id}/terminal/reconnect`)).status, 409);
   assert.equal((await call('POST', `/runs/${id}/rename`, { name: 'mine' })).status, 200);
   for (let n = 0; n < 3; n++) { await s.engine.tick(); await s.access.sync(); }
@@ -672,4 +672,67 @@ journey('one run ID owns concurrent rename revisions, replacement and failed Res
   assert.equal(replies[1].status, 404);
   assert.deepEqual(replies.map((r) => r.status).sort(), [200, 404, 409]);
   assert.equal((await s.run(id)).status, 'running');
+}, terminals);
+
+// Lap 28 review (close-message-evidence). The real Stop hook says in its request whether it saved the message of this turn; the view
+// reports a saved message only for that request, across a restart of Rails. A missing message is not reported as saved.
+for (const mode of ['disconnected', 'replaced', 'replaced, no message'] as const) {
+  journey(`a close that waits on a ${mode} terminal reports the message as saved only when this turn's hook saved one`, async (s) => {
+    const message = mode !== 'replaced, no message';
+    if (!message) {
+      const stub = s.file('stubs/claude');
+      const before = readFileSync(stub, 'utf8');
+      const after = before.replace('last_assistant_message: "DONE",', '');
+      assert.notEqual(after, before, 'the stub sends the message this way');
+      writeFileSync(stub, after);
+    }
+    const id = await working(s, 'a');
+    await until(async () => { await s.access.sync(); return (await s.access.view(id)).state === 'connected'; }, 'the terminal to be checked');
+    if (mode === 'disconnected') await s.tmux.lose(); else await s.tmux.replace();
+    s.go('a');
+    await until(async () => { await s.engine.tick(); return (await s.delivery(id))?.reason; }, 'the hook and a first try');
+    s.skip(70_000);
+    s.engine = s.boot();
+    await s.engine.tick();
+    await s.access.sync();
+    const view = await s.access.view(id);
+    const last = path.join(s.store.stepDir(id, 0), 'last.md');
+    assert.equal(existsSync(last) ? readFileSync(last, 'utf8') : null, message ? 'DONE' : null);
+    assert.equal(view.closes.length, 1);
+    assert.deepEqual([view.closes[0].messageSaved, view.closes[0].replaced], [message ? true : undefined, mode === 'disconnected' ? undefined : true]);
+    assert.doesNotMatch(view.closes[0].reason ?? '', /saved/);
+    assert.equal(s.writers('a'), 1);
+    if (mode === 'disconnected') {
+      await s.access.reconnect(id);
+      await assertFinished(s, id, 'a');
+    } else {
+      assert.deepEqual(await s.tmux.strayKeys(), []);
+      await s.engine.cancel(id);
+      assert.equal((await s.reach(id, over, 'cancel')).status, 'cancelled');
+    }
+    assert.equal(s.writers('a'), 0);
+  }, terminals);
+}
+
+// Lap 28 review (replacement-close-advice). R7 is a fact of the step's binding, not of the delivery: with the hook's request
+// unreadable after the replacement, the view still offers only Cancel and says R7, also after a restart. Nothing is typed.
+journey('a replaced terminal and an unreadable close request: Cancel only, R7, no keys, after a restart too', async (s) => {
+  const id = await working(s, 'a');
+  await until(async () => { await s.access.sync(); return (await s.access.view(id)).state === 'connected'; }, 'the terminal to be checked');
+  await s.tmux.replace();
+  s.go('a');
+  const request = await s.attemptFile(id, 0, 'close.json');
+  await until(() => existsSync(request), 'the hook request');
+  writeFileSync(request, '{');
+  s.skip(70_000);
+  await s.access.sync();
+  await s.engine.tick();
+  s.engine = s.boot();
+  const view = await s.access.view(id);
+  assert.equal(view.state, 'replaced');
+  assert.deepEqual([view.closes[0]?.state, view.closes[0]?.actions, view.closes[0]?.replaced, view.closes[0]?.messageSaved], ['unreadable', ['cancel'], true, undefined]);
+  assert.equal(s.writers('a'), 1);
+  assert.deepEqual(await s.tmux.strayKeys(), []);
+  await s.engine.cancel(id);
+  assert.equal((await s.reach(id, over, 'cancel')).status, 'cancelled');
 }, terminals);

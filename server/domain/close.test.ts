@@ -85,3 +85,17 @@ test('a request that cannot be read holds what was under way, backs off, and nev
   const none = requestUnreadable({ attempt: 'a1', saved: undefined }, 'close.json: EACCES', T0);
   assert.deepEqual([none.revision, 'held' in none, deliveryOf(request, none).state, deliveryOf(request, none).revision], [1, false, 'waiting', 2]);
 });
+
+test('a delivery keeps whether the hook of its own request saved the message, through every change; another turn starts from its own request', () => {
+  const saved = deliveryOf({ ...request, messageSaved: true }, undefined);
+  assert.equal(saved.messageSaved, true);
+  const typing = decideClose(saved, { kind: 'ready' }, T0 + 1000).delivery;
+  const refused = decideClose(saved, { kind: 'replaced', why: 'another server listens' }, T0 + 1000).delivery;
+  const later = exitAnswered(typing, answerTo(typing, { kind: 'unknown', why: 'timeout' }), T0 + 2000)!;
+  assert.deepEqual([typing.messageSaved, refused.messageSaved, later.messageSaved], [true, true, true]);
+  assert.doesNotMatch(refused.reason!, /saved/, 'the reason claims nothing about the message');
+  for (const messageSaved of [false, undefined]) {
+    assert.equal('messageSaved' in deliveryOf({ ...request, id: 'r2', messageSaved }, saved), false, `a request with ${messageSaved} proves no save`);
+  }
+  assert.equal('messageSaved' in deliveryOf(request, undefined), false, 'an older hook proves nothing');
+});
