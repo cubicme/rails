@@ -2,7 +2,7 @@
 // Count the writer by the PID it writes, independently of Rails' process listings.
 import express from 'express';
 import { once } from 'node:events';
-import { apiErrorHandler, createApi } from './api';
+import { apiErrorHandler, createApi, toRunView } from './api';
 import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -10,6 +10,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
+import type { RunView } from '../shared/api';
 import type { Run, Step } from '../shared/types';
 import { createEngine, EngineError } from './engine';
 import { createFsm } from './fsm';
@@ -215,8 +216,9 @@ test('confirm-ended checks the displayed version, current identity and fresh evi
   const confirm = { ...input, expectedUpdatedAt: current.updatedAt };
   const reply = await post(confirm);
   assert.equal(reply.status, 200);
-  const result = await reply.json() as Run;
-  assert.deepEqual(result, await h.get());
+  const result = await reply.json() as RunView;
+  assert.deepEqual(result, toRunView(await h.get()));
+  assert.deepEqual(result.standing, [{ index: 0, attemptId: input.attemptId, phase: 'lost', evidence: 'operator', legacy: true, actions: [] }]);
   const lifecycle = result.history[0].attempt!.lifecycle;
   assert.ok(lifecycle.kind === 'ended');
   assert.deepEqual(lifecycle.end, { kind: 'lost', evidence: 'operator' });
@@ -227,7 +229,7 @@ test('confirm-ended checks the displayed version, current identity and fresh evi
   writeFileSync(h.exit, '0');
   await assert.rejects(restarted.resume(h.id, { expectedUpdatedAt: result.updatedAt }), /predates supervised execution/);
   await restarted.tick();
-  assert.deepEqual(await h.get(), result);
+  assert.deepEqual(toRunView(await h.get()), result);
   assert.deepEqual(linesOf(path.join(h.stage.dir, 'starts')), [String(h.pid)]);
 });
 
