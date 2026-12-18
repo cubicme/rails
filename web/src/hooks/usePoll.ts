@@ -6,7 +6,10 @@ export interface Poll<T> {
   error: string | undefined;
   /** Fetch now and restart the interval. */
   refresh: () => void;
-  /** Replace the data locally, e.g. with the response of a mutation. A load already in flight is then dropped. */
+  /**
+   * Replace the data locally, e.g. with the response of a mutation. A load already in flight is then dropped, unless the poll has
+   * `reconcile`: that load may carry newer facts than the response, and `reconcile` decides which one is shown. Its error is dropped either way.
+   */
   setData: Dispatch<SetStateAction<T | undefined>>;
 }
 
@@ -16,8 +19,8 @@ export type Reconcile<T> = (shown: T | undefined, arrived: T) => T;
 /**
  * Calls `load` immediately and then `intervalMs` after each completion (requests never overlap).
  * Restarts when `deps` change. Disabled polls keep their last data. With `reconcile`, every value that
- * arrives, from a load or from setData, passes through it, so responses that arrive out of order cannot
- * take back what a later one showed.
+ * arrives, from a load or from setData, passes through it, also a load that was on its way when setData ran,
+ * so responses that arrive out of order cannot take back what a later one showed.
  */
 export function usePoll<T>(
   load: () => Promise<T>,
@@ -52,7 +55,8 @@ export function usePoll<T>(
       try {
         const value = await loadRef.current();
         if (cancelled) return;
-        if (generation.current === seen) {
+        // A response given to setData meanwhile may be older or newer than this load: with `reconcile`, it decides.
+        if (generation.current === seen || reconcileRef.current) {
           setState((shown) => arrive(shown, value));
           setError(undefined);
         }

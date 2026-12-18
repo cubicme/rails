@@ -412,52 +412,126 @@ const cases = {
     newer: { runId: 'r1', revision: 3, state: 'disconnected', actions: ['reconnect'], reason: 'Rails has not looked at this terminal yet', closes: [], name: latest(false) },
     action: 'reconnect', badge: 'saved; not in the terminal yet', connected: false,
   },
-} satisfies Record<string, { before: TerminalView; late: TerminalView; newer: TerminalView; action: 'rename' | 'reconnect'; badge: string | undefined; connected: boolean }>;
+  'pending, then renamed again': {
+    before: { runId: 'r1', revision: 1, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [] },
+    late: { runId: 'r1', revision: 2, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: latest(false) },
+    newer: { runId: 'r1', revision: 3, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: { text: 'Second', revision: 2, applied: true } },
+    action: 'rename', badge: undefined, connected: true, title: 'Second',
+  },
+  'connected by Reconnect, then replaced': {
+    before: { runId: 'r1', revision: 1, state: 'disconnected', checkedAt: at, actions: ['reconnect'], reason: 'the socket is gone', closes: [], name: latest(true) },
+    late: { runId: 'r1', revision: 2, state: 'connected', checkedAt: v2, actions: ['attach'], attachCommand: attach, closes: [], name: latest(true) },
+    newer: { runId: 'r1', revision: 3, state: 'replaced', checkedAt: v2, actions: [], reason: 'another server listens at /s', closes: [], name: latest(true) },
+    action: 'reconnect', badge: undefined, connected: false, state: /^Replaced/,
+  },
+} satisfies Record<string, { before: TerminalView; late: TerminalView; newer: TerminalView; action: 'rename' | 'reconnect'; badge: string | undefined; connected: boolean; title?: string; state?: RegExp }>;
 
-for (const [what, c] of Object.entries(cases)) for (const order of ['in order', 'the reply last'] as const) {
-  test(`10: ${what}, ${order}: the page shows the newer saved facts before another poll`, { timeout: 20_000 }, async () => {
+for (const [what, c] of Object.entries(cases)) {
+  for (const order of ['in order', 'the reply last'] as const) {
+    test(`10: ${what}, ${order}: the page shows the newer saved facts before another poll`, { timeout: 20_000 }, async () => {
+      const reply = held<unknown>();
+      let stored: TerminalView = c.before;
+      const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
+        'GET /api/runs/r1/terminal': () => stored,
+        // The reply is made from `late`; the next change is saved before it arrives.
+        'POST /api/runs/r1/rename': () => { stored = c.newer; return reply.promise; },
+        'POST /api/runs/r1/terminal/reconnect': () => { stored = c.newer; return reply.promise; },
+      });
+      app = await mountApp('/runs/r1');
+      const badge = () => header().querySelector('.run-name-pending')?.textContent ?? undefined;
+      const attachShown = () => document.querySelector('.terminal-panel')!.textContent!.includes(attach);
+      await act(c);
+      if (order === 'in order') {
+        reply.resolve(c.late);
+        await new Promise((r) => setTimeout(r, 150));
+        await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the newer view, from the next poll', 6000);
+      } else {
+        const seen = api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length;
+        await waitFor(() => api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length > seen, 'a poll while the reply is on its way', 6000);
+        // While a rename is sent, its form hides the name; the terminal panel shows that poll.
+        if (c.action === 'rename') await new Promise((r) => setTimeout(r, 150));
+        else await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the page to show that poll', 4000);
+        reply.resolve(c.late);
+        // The reply is taken once its request settles; give it the moment it needs, well before the next poll.
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      await assertNewer(c);
+    });
+  }
+
+  // The poll was sent before the action's reply was taken, and answers after it, with the newer record.
+  test(`10: ${what}, the reply first and then a poll that was on its way: the page shows the newer saved facts before another poll`, { timeout: 20_000 }, async () => {
     const reply = held<unknown>();
+    let poll: ReturnType<typeof held<unknown>> | undefined;
     let stored: TerminalView = c.before;
     const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
-      'GET /api/runs/r1/terminal': () => stored,
-      // The reply is made from `late`; the next change is saved before it arrives.
+      'GET /api/runs/r1/terminal': () => poll?.promise ?? stored,
       'POST /api/runs/r1/rename': () => { stored = c.newer; return reply.promise; },
       'POST /api/runs/r1/terminal/reconnect': () => { stored = c.newer; return reply.promise; },
     });
     app = await mountApp('/runs/r1');
-    const title = () => header().querySelector('h1')?.textContent;
-    const badge = () => header().querySelector('.run-name-pending')?.textContent ?? undefined;
-    const attachShown = () => document.querySelector('.terminal-panel')!.textContent!.includes(attach);
-    if (c.action === 'rename') {
-      await click(await waitFor(() => button('Rename', header()), 'Rename'));
-      await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, 'Latest');
-      await click(button('Save', header())!);
-    } else {
-      await waitFor(() => title() === 'Latest', 'the name');
-      await click(await waitFor(() => button('Reconnect'), 'Reconnect'));
-    }
-    if (order === 'in order') {
-      reply.resolve(c.late);
-      await new Promise((r) => setTimeout(r, 150));
-      await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the newer view, from the next poll', 6000);
-    } else {
-      const seen = api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length;
-      await waitFor(() => api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length > seen, 'a poll while the reply is on its way', 6000);
-      // While a rename is sent, its form hides the name; the terminal panel shows that poll.
-      if (c.action === 'rename') await new Promise((r) => setTimeout(r, 150));
-      else await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the page to show that poll', 4000);
-      reply.resolve(c.late);
-      // The reply is taken once its request settles; give it the moment it needs, well before the next poll.
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.equal(title(), 'Latest');
-    assert.equal(badge(), c.badge, 'the badge and problem of the newer record');
-    assert.equal(attachShown(), c.connected, 'the access of the newer record');
-    assert.match(document.querySelector('.terminal-state')!.textContent!, c.connected ? /^Connected/ : /^Disconnected/);
-    // The next edit starts from what is shown.
-    await click(button('Rename', header())!);
-    assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, 'Latest');
+    await act(c);
+    poll = held<unknown>();
+    const polls = () => api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length;
+    const seen = polls();
+    await waitFor(() => polls() > seen, 'a poll while the reply is on its way', 6000);
+    reply.resolve(c.late);
+    await new Promise((r) => setTimeout(r, 150));
+    const answer = poll;
+    poll = undefined;
+    answer.resolve(c.newer);
+    // Taken once its request settles; well before the next poll, which comes 3 s after this one.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(polls(), seen + 1, 'no other poll came in between');
+    await assertNewer(c);
   });
+}
+
+test('10: a poll that was on its way with an older record arrives after the reply: the page keeps the reply', { timeout: 20_000 }, async () => {
+  const c = cases['pending, then shown without a check'];
+  const reply = held<unknown>();
+  let poll: ReturnType<typeof held<unknown>> | undefined;
+  const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
+    'GET /api/runs/r1/terminal': () => poll?.promise ?? c.before,
+    'POST /api/runs/r1/rename': () => reply.promise,
+  });
+  app = await mountApp('/runs/r1');
+  await act(c);
+  poll = held<unknown>();
+  const polls = () => api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length;
+  const seen = polls();
+  await waitFor(() => polls() > seen, 'a poll while the reply is on its way', 6000);
+  reply.resolve(c.late);
+  await new Promise((r) => setTimeout(r, 150));
+  const answer = poll;
+  poll = undefined;
+  answer.resolve(c.before);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(polls(), seen + 1, 'no other poll came in between');
+  assert.equal(header().querySelector('h1')?.textContent, 'Latest', 'the older poll does not take the name back');
+  assert.equal(header().querySelector('.run-name-pending')?.textContent, 'saved; not in the terminal yet');
+});
+
+async function act(c: (typeof cases)[keyof typeof cases]) {
+  if (c.action === 'rename') {
+    await click(await waitFor(() => button('Rename', header()), 'Rename'));
+    await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, 'Latest');
+    await click(button('Save', header())!);
+  } else {
+    await waitFor(() => header().querySelector('h1')?.textContent === 'Latest', 'the name');
+    await click(await waitFor(() => button('Reconnect'), 'Reconnect'));
+  }
+}
+
+async function assertNewer(c: (typeof cases)[keyof typeof cases]) {
+  const name = 'title' in c ? c.title : 'Latest';
+  assert.equal(header().querySelector('h1')?.textContent, name);
+  assert.equal(header().querySelector('.run-name-pending')?.textContent ?? undefined, c.badge, 'the badge and problem of the newer record');
+  assert.equal(document.querySelector('.terminal-panel')!.textContent!.includes(attach), c.connected, 'the access of the newer record');
+  assert.match(document.querySelector('.terminal-state')!.textContent!, 'state' in c ? c.state : c.connected ? /^Connected/ : /^Disconnected/);
+  // The next edit starts from what is shown.
+  await click(button('Rename', header())!);
+  assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, name);
 }
 
 test('7: a close notice says the message is saved only when the server says so, and R7 whenever the step\'s binding was replaced, also while its request cannot be read', async () => {
