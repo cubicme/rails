@@ -449,13 +449,18 @@ export interface RunService {
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**
-   * The owner's word that an attempt ended. Allowed only where the run's view offers it (StepStanding.actions
-   * 'confirm-ended', domain/attempt.ts mayAttest): a claimed attempt that is unknown, whose last look found no
-   * survivor of its work, of a run that goes on. `input` names the attempt and the run version that the page
-   * showed; 409 when either changed. Checks the attempt again outside the lock, and answers 409 while any evidence
-   * says that it is alive. A real exit takes precedence over the confirmation. Otherwise the attempt is lost by
-   * 'operator'. A known exit code whose stop could not be settled (EndingSoFar.stopped 'unresolved') is kept as that
-   * exit, confirmed by the operator, with its stop still unresolved. A failed run has no current attempt to confirm.
+   * The owner's word that an attempt ended. The run's view offers it (StepStanding.actions 'confirm-ended',
+   * domain/attempt.ts mayAttest) when the last look at a claimed, running attempt of a run that goes on was in
+   * doubt and found no survivor of its work. That offer is advice, not a condition: this command decides on a
+   * fresh look (domain/attempt.ts attestEnded), taken outside the lock. `input` names the attempt and the run
+   * version that the page showed; 409 when either changed, while the attempt is launching, when Rails is not in
+   * doubt about it, when the fresh look sees it alive, and when the fresh look cannot tell either (with its
+   * reason). So a fresh clear look can accept a confirmation that the page did not offer, and a fresh blind one
+   * refuses one that it did. An end that the fresh look proves decides: a real exit such as 137 keeps its code,
+   * a gone supervisor is lost by 'released'. When it finds no survivor but proves nothing more, a result read
+   * before stays, with a stop that could not be settled (EndingSoFar.stopped 'unresolved') kept open and the exit
+   * confirmed by the operator. Only an attempt without any result is lost by 'operator'. A failed run has no
+   * current attempt to confirm.
    */
   confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
   /**

@@ -90,8 +90,16 @@ Rails runs steps on **macOS only**. The supervisor and the checks use the boot s
 - The supervisor sends TERM, and KILL only to work that provably belongs to the step. When the supervisor is
   gone, or 10 s pass, Rails stops the step's proven processes itself, and checks again.
 - Cancel answers within about 2.5 s with the run as it is then. The run is cancelled when every step ended.
-- A step that ends with exit 0 after Rails asked it to stop did not finish its work: Resume runs it again.
-  A step that ended by itself before the stop keeps its result.
+- A saved stop does not by itself decide how a step ended. What counts is whether a stop signal reached it
+  before it exited:
+  - No signal was sent before it exited: it ended by itself and keeps its result, also when the stop was
+    saved already. Exit 0 counts as done work, and Resume does not run it again.
+  - A stop signal that Rails or the supervisor sent was taken before it exited: it was stopped. Resume runs
+    it again.
+  - A signal was sent in the same moment as the exit, or Rails began to send one and did not learn whether
+    it arrived: it stays open whether the stop ended it. Rails keeps its real exit code, but does not count
+    it as done work, so Resume runs it again. It may have done its work already: check its effects before
+    Resume.
 - Rails keeps the run's tmux session and its windows after Cancel, a failure or the end of the run, for a
   look at what happened. Rails never ends a session. A kept window holds its output in the server's memory
   until the server ends. Close the windows that you do not need yourself.
@@ -118,7 +126,8 @@ see that such a tool came from the step. Before you press Resume on a lost step,
 2. End the ones that belong to the step.
 3. Check what outside effects the step already had.
 
-The run page reminds you of this before Resume and before its Re-run.
+The run page reminds you of this before Resume and before its Re-run. Start a run shows the same caution
+for as long as it is filled from such a run, also when it was opened from the Runs tab or a direct link.
 
 ### When Rails cannot tell
 
@@ -130,9 +139,17 @@ from every 2 s up to every 60 s. The run page shows the reason, since when, and 
 - When the last look found no process of the step, the page offers **Confirm it ended**. Before you use it,
   make sure that no process of the step runs anywhere. If one still runs, a second process can do the same
   work. The page sends the attempt and the version of the run that it showed
-  (`POST /api/runs/:id/steps/:index/confirm-ended` with `{ "attemptId", "expectedUpdatedAt" }`). Rails
-  answers 409 when either changed, or when any evidence says that the step is alive. The step is then lost
-  by `operator`.
+  (`POST /api/runs/:id/steps/:index/confirm-ended` with `{ "attemptId", "expectedUpdatedAt" }`).
+- The offer comes from the last look. The request itself does not rely on it: Rails looks at the step
+  again first, and decides on that fresh look. It answers 409 when the attempt or the version changed,
+  while a launch may still arrive, when the fresh look finds the step alive, and when the fresh look cannot
+  tell either (with its reason). When the fresh look proves how the step ended, that proof decides and your
+  word adds nothing: a real exit such as 137 keeps its code, and a step whose supervisor is gone is lost by
+  `released`. When the fresh look finds no process of the step but proves nothing more, a result that was
+  already read stays, with its stop left open if that could not be settled. Only without any result is the
+  step lost by `operator`.
+  So a request can succeed when the page showed no offer, if the fresh look is clear, and it can be refused
+  when the page showed one.
 - Cancel still works. It stops what Rails can prove belongs to the step.
 
 A step whose supervisor was killed while its command runs stays running, marked as orphaned, with the
@@ -148,13 +165,16 @@ to answer leaves the rest of the page working. The terminal is in one of these s
   and **Reconnect** when that is safe. Reconnect (`POST /api/runs/:id/terminal/reconnect`) looks at once.
   When the socket file was removed but Rails' own server still runs, it makes that server listen again.
 - **replaced**: another server listens at the socket path. Rails never types into it, opens nothing there,
-  and repairs nothing. Reconnect answers 409. End that other server once nothing in it is needed.
+  and repairs nothing. Reconnect answers 409. That other server is not Rails' and not this run's: leave it
+  alone. A terminal of yours that was attached before the replacement still shows Rails' own server, if
+  that still runs.
 - **ended**: the server ended. Steps that ran there end by their own records.
 
 **Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
 of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the
 page says "saved; not in the terminal yet". The latest name wins: a late answer for an older name changes
-nothing. A poll of the page does not overwrite a name that you are typing.
+nothing. A poll of the page does not overwrite a name that you are typing, and a late reply of Reconnect or
+Rename does not bring back an older name.
 
 Rename and Reconnect never change the run, its version or its steps.
 
@@ -900,9 +920,18 @@ needs it and names a codex model cannot be saved: no harness that runs the model
 - When Rails cannot reach the terminal to type `/exit`, the agent waits. The run page shows the reason,
   since when, the next try, and Reconnect when that is safe. Once the terminal answers again, Rails closes
   the agent by itself, with its message and transcript.
+- When Rails cannot tell whether its `/exit` arrived (a timeout, or a restart of Rails while it typed), it
+  types it again, later each time. It does so only for the same close request, in the same pane on the same
+  server, and only while that server can be reached: a second `/exit` to the same agent changes nothing.
+  When the agent ended another turn since, the new request starts over. Keys that the terminal took are not
+  typed again.
+- The run page says that the agent's message of this turn is saved only when the Stop hook of this very
+  turn saved it. It says nothing about it while the close request cannot be read.
 - When another server replaced the agent's own server, Rails never types into it, and refuses the close
-  for good. If a terminal of yours is still attached to the agent since before the replacement, type
-  `/exit` there: that is the original agent, and Rails takes its real end. Do not attach again to type it:
+  for good. The run page then offers only Cancel, also while the close request cannot be read or still
+  waits, and leaves the other server alone. If a terminal of yours is still attached to the agent since
+  before the replacement, type `/exit` there: that is the original agent, and Rails takes its real end.
+  Do not attach again to type it:
   a new attach reaches the other server. Otherwise Cancel the run: it stops the agent, and the turn can be
   lost. Resume is refused while the agent runs.
 - A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
