@@ -256,10 +256,41 @@ test('9: a waiting launch says how many more Rails sends; the last says it withd
   assert.doesNotMatch(document.querySelector('.run-error')!.textContent!, /tries again|Cancel/);
   assert.deepEqual([button('Resume', header())!.disabled, button('Cancel', header())!.disabled], [false, true]);
 
+  // A step that never started earlier, and that this Resume does not start again (it was started again already), is not promised.
+  run = {
+    ...run, updatedAt: '2026-12-18T09:02:30.000Z', error: 'step exited 3',
+    history: [rec(0, 'a', { status: 'failed', error, finishedAt: next }), rec(1, 'a', { status: 'failed', exitCode: 3, finishedAt: next })],
+    resumePoint: { pending: [{ stepId: 'a', retry: { kind: 'fresh', stepIndex: 1 } }], joins: {}, reopen: [] },
+  };
+  await waitFor(() => (document.querySelector('.resume-hint') ? undefined : true), 'no hint for the earlier step', 4000);
+  assert.equal(button('Resume', header())!.disabled, false, 'control: Resume is offered');
+
   // Without a recovery point that starts it again, nothing promises Resume.
   run = { ...run, resumePoint: null, updatedAt: '2026-12-18T09:03:00.000Z' };
   await waitFor(() => (document.querySelector('.resume-refused') ? true : undefined), 'Resume refused', 4000);
   assert.equal(document.querySelector('.resume-hint'), null);
+});
+
+// Ordinary polls keep dropping a load that was on its way when an action's reply was shown: without a way to order them, the reply wins.
+test('9: a run poll that was on its way when Cancel answered does not take the cancel back', { timeout: 20_000 }, async () => {
+  let poll: ReturnType<typeof held<unknown>> | undefined;
+  const running = runOf({ history: [rec(0, 'a')] });
+  const api = serve(() => (poll?.promise as unknown as Run) ?? running, {
+    'POST /api/runs/r1/cancel': () => runOf({ ending: { kind: 'cancel', at: v2 }, updatedAt: v2, history: [rec(0, 'a')], standing: [{ index: 0, attemptId: 'a0', phase: 'stopping', actions: [] }] }),
+  });
+  app = await mountApp('/runs/r1');
+  await waitFor(() => button('Cancel', header()), 'Cancel');
+  poll = held<unknown>();
+  const polls = () => api.sent.filter((r) => r.route === 'GET /api/runs/r1').length;
+  const seen = polls();
+  await waitFor(() => polls() > seen, 'a run poll on its way', 4000);
+  await click(button('Cancel', header())!);
+  await waitFor(() => header().querySelector('.run-stopping'), 'the stopping badge');
+  const answer = poll;
+  poll = undefined;
+  answer.resolve(running);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(header().querySelector('.run-stopping'), 'the older poll is dropped');
 });
 
 const close = (over: Partial<WaitingClose>): WaitingClose => ({
