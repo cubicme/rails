@@ -17,12 +17,12 @@ const run: Run = {
   context: { id: 'c1', name: 'rails', cwd: '/work/rails', text: '', createdAt: at, updatedAt: at },
 };
 const lost: TerminalView = {
-  runId: 'r1', state: 'disconnected', since: at, checkedAt: at, nextCheckAt: at, actions: ['reconnect'],
+  runId: 'r1', revision: 4, state: 'disconnected', since: at, checkedAt: at, nextCheckAt: at, actions: ['reconnect'],
   reason: 'The terminal cannot be reached, so attach and rename wait. The steps go on: the socket of the terminal server is missing',
   name: { text: 'Fix login', revision: 1, applied: false },
   closes: [{ index: 0, stepName: 'Implement', attemptId: 'a1', state: 'waiting', since: at, nextTryAt: at, reason: 'The agent finished its turn and waits to be closed', actions: ['repair', 'cancel'] }],
 };
-const back: TerminalView = { ...lost, state: 'connected', reason: undefined, actions: ['attach'], attachCommand: 'tmux -N -S /s if-shell -F x "attach-session -t \'\\$0\'"', name: { text: 'Fix login', revision: 1, applied: true }, closes: [] };
+const back: TerminalView = { ...lost, revision: 6, state: 'connected', reason: undefined, actions: ['attach'], attachCommand: 'tmux -N -S /s if-shell -F x "attach-session -t \'\\$0\'"', name: { text: 'Fix login', revision: 1, applied: true }, closes: [] };
 
 let app: MountedApp | undefined;
 afterEach(() => {
@@ -58,7 +58,7 @@ test('a lost terminal shows why, offers reconnect and no attach command, and lis
 });
 
 test('the finished run page keeps polling for retained sessions and removes attach after socket loss', async () => {
-  let view: TerminalView = { runId: 'r1', state: 'none', actions: [], closes: [] };
+  let view: TerminalView = { runId: 'r1', revision: 0, state: 'none', actions: [], closes: [] };
   serveFakeApi({
     'GET /api/runs/r1': () => ({ ...run, status: 'done' }),
     'GET /api/requests': () => [],
@@ -69,7 +69,7 @@ test('the finished run page keeps polling for retained sessions and removes atta
   view = { ...back, name: undefined };
   const code = await waitFor(() => panel()?.querySelector('code'), 'guarded attach', 6000);
   assert.equal(code.textContent, back.attachCommand);
-  view = { ...lost, name: undefined, closes: [] };
+  view = { ...lost, revision: 7, name: undefined, closes: [] };
   await waitFor(() => button('Reconnect', panel()!), 'reconnect', 6000);
   assert.equal(panel()!.querySelector('code'), null);
 });

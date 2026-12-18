@@ -15,7 +15,8 @@
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
 // WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
 // TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
-// name, the session its launches were bound to and what was seen there. It never writes a run, and the engine never waits for it.
+// name, the session its launches were bound to and what was seen there. Each saved change of that record has a higher revision,
+// which its view carries so that the page can order views of the run. It never writes a run, and the engine never waits for it.
 // TerminalReplacements is the part of that record that launch and interactive close share (terminal/records.ts): the session that
 // the run's latest launch goes to, which the launch itself saves, and that another server took the place of a binding. Whoever
 // sees that first saves it, and neither types into nor repairs that binding again.

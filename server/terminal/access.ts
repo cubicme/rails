@@ -165,7 +165,7 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
     const shown = name && { text: name.text, revision: name.revision, applied: record.applied >= name.revision, ...(record.nameProblem ? { problem: record.nameProblem } : {}) };
     const seen = accessView(record);
     return {
-      runId: run.id, ...(shown ? { name: shown } : {}), ...seen, closes: await closesOf(run, record),
+      runId: run.id, revision: record.revision ?? 0, ...(shown ? { name: shown } : {}), ...seen, closes: await closesOf(run, record),
       // Only for the server that was just proven: the command itself checks again when it is run.
       ...(binding && seen.state === 'connected' ? { attachCommand: host.attachCommand(binding) } : {}),
     };

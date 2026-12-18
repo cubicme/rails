@@ -30,6 +30,11 @@ export interface AccessSeen {
 
 /** `<runDir>/terminal.json`. */
 export interface TerminalRecord {
+  /**
+   * One more with each saved change of this record (TerminalRecords.decide), whatever changed: the name, an answer to it, the binding or
+   * what was seen there. Absent in records from before it, which counts as 0. Not the revision of the name, which counts requests.
+   */
+  revision?: number;
   name?: { text: string; revision: number; at: string };
   /** The highest revision of the name that the terminal took. */
   applied: number;

@@ -37,7 +37,7 @@ function runOf(over: Partial<RunView>): RunView {
   };
 }
 
-const none: TerminalView = { runId: 'r1', state: 'connected', actions: ['attach'], attachCommand: 'tmux -S /s attach', closes: [] };
+const none: TerminalView = { runId: 'r1', revision: 1, state: 'connected', actions: ['attach'], attachCommand: 'tmux -S /s attach', closes: [] };
 
 let app: MountedApp | undefined;
 let asked: string[] = [];
@@ -223,7 +223,7 @@ const close = (over: Partial<WaitingClose>): WaitingClose => ({
 });
 
 test('7: an interactive agent that waits to be closed shows why and what helps, and the notice goes once it really exits', async () => {
-  let view: TerminalView = { runId: 'r1', state: 'disconnected', actions: ['reconnect'], reason: 'The terminal cannot be reached', closes: [close({})] };
+  let view: TerminalView = { runId: 'r1', revision: 1, state: 'disconnected', actions: ['reconnect'], reason: 'The terminal cannot be reached', closes: [close({})] };
   let run = runOf({ history: [rec(0, 'a', { kind: 'agent' })] });
   serve(() => run, { 'GET /api/runs/r1/terminal': () => view });
   app = await mountApp('/runs/r1');
@@ -233,7 +233,7 @@ test('7: an interactive agent that waits to be closed shows why and what helps, 
   assert.match(notice.textContent!, /Reconnect the terminal; Rails then closes the agent by itself\./);
   assert.match(notice.textContent!, /only when the agent really exits/);
   assert.ok(button('Reconnect'));
-  view = { ...none, closes: [] };
+  view = { ...none, revision: 2, closes: [] };
   run = runOf({ status: 'done', history: [rec(0, 'a', { kind: 'agent', status: 'succeeded', exitCode: 0, finishedAt: next })] });
   await waitFor(() => !document.querySelector('.waiting-close') && header().textContent!.includes('done'), 'the real exit', 5000);
 });
@@ -241,7 +241,7 @@ test('7: an interactive agent that waits to be closed shows why and what helps, 
 test('7, R7: a replaced terminal offers no Reconnect, explains the original attachment, and leaves Cancel', async () => {
   serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
     'GET /api/runs/r1/terminal': () => ({
-      runId: 'r1', state: 'replaced', actions: [], reason: 'another server listens on its socket',
+      runId: 'r1', revision: 1, state: 'replaced', actions: [], reason: 'another server listens on its socket',
       closes: [close({ state: 'refused', nextTryAt: undefined, actions: ['cancel'], replaced: true, messageSaved: true, reason: 'The agent finished its turn and still runs, but Rails cannot close it: another server' })],
     }),
   });
@@ -270,7 +270,7 @@ test('5: a terminal that cannot be read leaves the rest of the page working', as
 });
 
 test('4: rename in place: saved while disconnected says so; a poll and an error keep what is typed; a pending save keeps it too', async () => {
-  let view: TerminalView = { runId: 'r1', state: 'disconnected', actions: ['reconnect'], closes: [] };
+  let view: TerminalView = { runId: 'r1', revision: 1, state: 'disconnected', actions: ['reconnect'], closes: [] };
   const pending = held<unknown>();
   let mode: 'ok' | 'error' | 'hold' = 'error';
   const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
@@ -279,7 +279,7 @@ test('4: rename in place: saved while disconnected says so; a poll and an error 
       const { name } = body as { name: string };
       if (mode === 'error') return failure(400, 'name has a control character');
       if (mode === 'hold') return pending.promise;
-      return (view = { ...view, name: { text: name.trim(), revision: 3, applied: false, problem: 'the terminal cannot be reached' } });
+      return (view = { ...view, revision: view.revision + 1, name: { text: name.trim(), revision: 3, applied: false, problem: 'the terminal cannot be reached' } });
     },
   });
   app = await mountApp('/runs/r1');
@@ -287,7 +287,7 @@ test('4: rename in place: saved while disconnected says so; a poll and an error 
   const input = header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!;
   await type(input, 'Fix login');
   // A poll of the terminal comes and goes: what is typed stays.
-  view = { ...view, name: { text: 'Older name', revision: 2, applied: true } };
+  view = { ...view, revision: 2, name: { text: 'Older name', revision: 2, applied: true } };
   await new Promise((r) => setTimeout(r, 3300));
   await waitFor(() => header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')?.value === 'Fix login', 'the draft after a poll');
   await click(button('Save', header())!);
@@ -299,7 +299,8 @@ test('4: rename in place: saved while disconnected says so; a poll and an error 
   await click(button('Save', header())!);
   assert.equal(button('Saving...', header())!.disabled, true);
   assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, 'Fix login', 'kept while it is sent');
-  pending.resolve({ ...view, name: { text: 'Fix login', revision: 3, applied: false, problem: 'the terminal cannot be reached' } });
+  view = { ...view, revision: 3, name: { text: 'Fix login', revision: 3, applied: false, problem: 'the terminal cannot be reached' } };
+  pending.resolve(view);
   await waitFor(() => header().querySelector('h1')?.textContent === 'Fix login', 'the new name');
   assert.match(header().querySelector('.run-name-pending')!.textContent!, /saved; not in the terminal yet: the terminal cannot be reached/);
   assert.match(header().textContent!, /Fix login\s*build/);
@@ -309,7 +310,7 @@ test('4: rename in place: saved while disconnected says so; a poll and an error 
   await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, ' Ship #2 ');
   await click(button('Save', header())!);
   await waitFor(() => header().querySelector('h1')?.textContent === 'Ship #2', 'the newest name');
-  view = { ...view, state: 'connected', name: { text: 'Ship #2', revision: 4, applied: true } };
+  view = { ...view, revision: view.revision + 1, state: 'connected', name: { text: 'Ship #2', revision: 4, applied: true } };
   await waitFor(() => !header().querySelector('.run-name-pending'), 'the name applied', 4000);
   assert.deepEqual(api.bodiesSentTo('POST /api/runs/r1/rename'), [{ name: 'Fix login' }, { name: 'Fix login' }, { name: ' Ship #2 ' }]);
   assert.deepEqual(writes(api).map((r) => r.route), ['POST /api/runs/r1/rename', 'POST /api/runs/r1/rename', 'POST /api/runs/r1/rename'], 'a rename changes nothing else');
@@ -319,15 +320,16 @@ for (const order of ['before', 'after'] as const) {
   test(`4: a Reconnect reply that arrives ${order} a later Rename reply keeps the newer name, and its newer connection, also in the next edit and after a poll`, async () => {
     const t1 = '2026-12-18T09:00:10.000Z';
     const t2 = '2026-12-18T09:00:20.000Z';
-    const disconnected: TerminalView = { runId: 'r1', state: 'disconnected', checkedAt: t1, actions: ['reconnect'], closes: [], name: { text: 'First', revision: 1, applied: true } };
+    const disconnected: TerminalView = { runId: 'r1', revision: 1, state: 'disconnected', checkedAt: t1, actions: ['reconnect'], closes: [], name: { text: 'First', revision: 1, applied: true } };
     // What Reconnect found: the terminal is back. It read the record before the rename was saved, so it still has the first name.
-    const reconnected: TerminalView = { runId: 'r1', state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'First', revision: 1, applied: true } };
+    const reconnected: TerminalView = { runId: 'r1', revision: 2, state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'First', revision: 1, applied: true } };
     const reply = held<unknown>();
     let stored = disconnected;
     const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
       'GET /api/runs/r1/terminal': () => stored,
       'POST /api/runs/r1/terminal/reconnect': () => reply.promise,
-      'POST /api/runs/r1/rename': (body) => (stored = { ...disconnected, name: { text: (body as { name: string }).name, revision: 2, applied: false } }),
+      // Saved after the check of Reconnect, in the same record: the connection that it found is in the view of the rename too.
+      'POST /api/runs/r1/rename': (body) => (stored = { ...reconnected, revision: 3, name: { text: (body as { name: string }).name, revision: 2, applied: false } }),
     });
     app = await mountApp('/runs/r1');
     const title = () => header().querySelector('h1')?.textContent;
@@ -365,9 +367,9 @@ for (const order of ['before', 'after'] as const) {
 test('4: an older or unnamed terminal view that arrives late takes back neither the name nor a newer check', async () => {
   const t1 = '2026-12-18T09:00:10.000Z';
   const t2 = '2026-12-18T09:00:20.000Z';
-  const named: TerminalView = { runId: 'r1', state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'Latest', revision: 2, applied: true } };
+  const named: TerminalView = { runId: 'r1', revision: 3, state: 'connected', checkedAt: t2, actions: ['attach'], attachCommand: 'tmux -S /s attach -t $0', closes: [], name: { text: 'Latest', revision: 2, applied: true } };
   // Checked before the view above, without a name: what a Reconnect started first might answer last.
-  const stale: TerminalView = { runId: 'r1', state: 'disconnected', checkedAt: t1, reason: 'the socket is gone', actions: ['reconnect'], closes: [] };
+  const stale: TerminalView = { runId: 'r1', revision: 1, state: 'disconnected', checkedAt: t1, reason: 'the socket is gone', actions: ['reconnect'], closes: [] };
   const reply = held<unknown>();
   let stored: TerminalView = { ...stale, state: 'disconnected' };
   serve(() => runOf({ history: [rec(0, 'a')] }), {
@@ -387,10 +389,81 @@ test('4: an older or unnamed terminal view that arrives late takes back neither 
   assert.equal(document.querySelector('.terminal-reason'), null, 'no reason of the older check');
 });
 
+// The views below are as the server makes them (web/src/terminalView.test.ts makes them with the real service): each saved change of the
+// run's terminal record has a higher `revision`. A name can be shown without a new check, and a new session has no check yet.
+const latest = (applied: boolean, problem?: string) => ({ text: 'Latest', revision: 1, applied, ...(problem ? { problem } : {}) });
+const attach = 'tmux -S /s attach -t $1';
+const cases = {
+  'pending, then shown without a check': {
+    before: { runId: 'r1', revision: 1, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [] },
+    late: { runId: 'r1', revision: 2, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: latest(false) },
+    newer: { runId: 'r1', revision: 3, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: latest(true) },
+    action: 'rename', badge: undefined, connected: true,
+  },
+  'pending, then refused at the same check time': {
+    before: { runId: 'r1', revision: 1, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [] },
+    late: { runId: 'r1', revision: 2, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: latest(false) },
+    newer: { runId: 'r1', revision: 3, state: 'connected', checkedAt: at, actions: ['attach'], attachCommand: attach, closes: [], name: latest(false, 'not shown yet: fixture refusal. Rails tries again') },
+    action: 'rename', badge: 'saved; not in the terminal yet: not shown yet: fixture refusal. Rails tries again', connected: true,
+  },
+  'applied by Reconnect, then a new session before its first check': {
+    before: { runId: 'r1', revision: 1, state: 'disconnected', checkedAt: at, actions: ['reconnect'], reason: 'the socket is gone', closes: [], name: latest(false) },
+    late: { runId: 'r1', revision: 2, state: 'connected', checkedAt: v2, actions: ['attach'], attachCommand: attach, closes: [], name: latest(true) },
+    newer: { runId: 'r1', revision: 3, state: 'disconnected', actions: ['reconnect'], reason: 'Rails has not looked at this terminal yet', closes: [], name: latest(false) },
+    action: 'reconnect', badge: 'saved; not in the terminal yet', connected: false,
+  },
+} satisfies Record<string, { before: TerminalView; late: TerminalView; newer: TerminalView; action: 'rename' | 'reconnect'; badge: string | undefined; connected: boolean }>;
+
+for (const [what, c] of Object.entries(cases)) for (const order of ['in order', 'the reply last'] as const) {
+  test(`10: ${what}, ${order}: the page shows the newer saved facts before another poll`, { timeout: 20_000 }, async () => {
+    const reply = held<unknown>();
+    let stored: TerminalView = c.before;
+    const api = serve(() => runOf({ history: [rec(0, 'a')] }), {
+      'GET /api/runs/r1/terminal': () => stored,
+      // The reply is made from `late`; the next change is saved before it arrives.
+      'POST /api/runs/r1/rename': () => { stored = c.newer; return reply.promise; },
+      'POST /api/runs/r1/terminal/reconnect': () => { stored = c.newer; return reply.promise; },
+    });
+    app = await mountApp('/runs/r1');
+    const title = () => header().querySelector('h1')?.textContent;
+    const badge = () => header().querySelector('.run-name-pending')?.textContent ?? undefined;
+    const attachShown = () => document.querySelector('.terminal-panel')!.textContent!.includes(attach);
+    if (c.action === 'rename') {
+      await click(await waitFor(() => button('Rename', header()), 'Rename'));
+      await type(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!, 'Latest');
+      await click(button('Save', header())!);
+    } else {
+      await waitFor(() => title() === 'Latest', 'the name');
+      await click(await waitFor(() => button('Reconnect'), 'Reconnect'));
+    }
+    if (order === 'in order') {
+      reply.resolve(c.late);
+      await new Promise((r) => setTimeout(r, 150));
+      await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the newer view, from the next poll', 6000);
+    } else {
+      const seen = api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length;
+      await waitFor(() => api.sent.filter((r) => r.route === 'GET /api/runs/r1/terminal').length > seen, 'a poll while the reply is on its way', 6000);
+      // While a rename is sent, its form hides the name; the terminal panel shows that poll.
+      if (c.action === 'rename') await new Promise((r) => setTimeout(r, 150));
+      else await waitFor(() => badge() === c.badge && attachShown() === c.connected, 'the page to show that poll', 4000);
+      reply.resolve(c.late);
+      // The reply is taken once its request settles; give it the moment it needs, well before the next poll.
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(title(), 'Latest');
+    assert.equal(badge(), c.badge, 'the badge and problem of the newer record');
+    assert.equal(attachShown(), c.connected, 'the access of the newer record');
+    assert.match(document.querySelector('.terminal-state')!.textContent!, c.connected ? /^Connected/ : /^Disconnected/);
+    // The next edit starts from what is shown.
+    await click(button('Rename', header())!);
+    assert.equal(header().querySelector<HTMLInputElement>('input[aria-label="Run name"]')!.value, 'Latest');
+  });
+}
+
 test('7: a close notice says the message is saved only when the server says so, and R7 whenever the step\'s binding was replaced, also while its request cannot be read', async () => {
   let closes: WaitingClose[] = [close({ messageSaved: true })];
   serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
-    'GET /api/runs/r1/terminal': () => ({ runId: 'r1', state: 'disconnected', actions: ['reconnect'], closes }),
+    'GET /api/runs/r1/terminal': () => ({ runId: 'r1', revision: 1, state: 'disconnected', actions: ['reconnect'], closes }),
   });
   app = await mountApp('/runs/r1');
   let notice = await waitFor(() => document.querySelector('.waiting-close'), 'the close notice');

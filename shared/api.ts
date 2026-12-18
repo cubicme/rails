@@ -221,6 +221,12 @@ export interface WaitingClose {
 
 export interface TerminalView {
   runId: string;
+  /**
+   * The revision of the run's saved terminal record that this view shows. Each saved change of it has a higher one, whether it is a
+   * name, an answer to it, a new session or a check. Of two views of the run, the one with the higher revision is the newer, whichever
+   * arrived last. The waiting closes are read beside it and have no order of their own.
+   */
+  revision: number;
   /** The name asked for last. `applied`: the terminal shows it. */
   name?: { text: string; revision: number; applied: boolean; problem?: string };
   state: TerminalState;

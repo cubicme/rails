@@ -173,8 +173,10 @@ to answer leaves the rest of the page working. The terminal is in one of these s
 **Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
 of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the
 page says "saved; not in the terminal yet". The latest name wins: a late answer for an older name changes
-nothing. A poll of the page does not overwrite a name that you are typing, and a late reply of Reconnect or
-Rename does not bring back an older name.
+nothing. A poll of the page does not overwrite a name that you are typing. Each saved change of the run's
+terminal record (`terminal.json`) has a higher `revision` in the view, also after a restart. So the page keeps
+the newer view when a reply of Reconnect or Rename arrives after a poll: a late reply does not bring back an
+older name, a "not in the terminal yet" badge, a cleared problem or an older connection.
 
 Rename and Reconnect never change the run, its version or its steps.
 

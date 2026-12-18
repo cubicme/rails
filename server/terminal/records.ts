@@ -13,7 +13,10 @@ const FILE = 'terminal.json';
 
 export interface TerminalRecords extends TerminalReplacements {
   load(runId: string): Promise<TerminalRecord>;
-  /** Decides on the saved record under the lock, and saves what changed. */
+  /**
+   * Decides on the saved record under the lock, and saves what changed with the next record revision. So the revision orders every saved
+   * state of the run's record, also across restarts: a view made from a later one has a higher revision.
+   */
   decide(runId: string, change: (record: TerminalRecord) => TerminalRecord): Promise<TerminalRecord>;
 }
 
@@ -33,8 +36,10 @@ export function createTerminalRecords({ store, now = Date.now }: { store: Pick<S
   const decide: TerminalRecords['decide'] = (runId, change) => withLock(runId, async () => {
     const before = await read(runId);
     const after = change(before);
-    if (after !== before) await writeJsonAtomic(fileOf(runId), after);
-    return after;
+    if (after === before) return before;
+    const saved = { ...after, revision: (before.revision ?? 0) + 1 };
+    await writeJsonAtomic(fileOf(runId), saved);
+    return saved;
   });
   return {
     load,
