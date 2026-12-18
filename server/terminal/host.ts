@@ -125,7 +125,8 @@ export function createTerminalHost({ file, tmux: options, timeoutMs = 15_000, sy
       return undefined;
     });
   }
-  const madeElsewhere = (path: string, other: { pid: number; path: string }): Failure => ({ kind: 'unknown', why: `another terminal server listens at ${path}, and Rails does not use it: process ${other.pid}, which was made at ${other.path}. Once nothing in it is needed any more, end it: kill ${other.pid}` });
+  // Not Rails' server, and maybe not this user's work alone: Rails neither uses nor ends it, and says nothing to do to it or its socket.
+  const madeElsewhere = (path: string, other: { pid: number; path: string }): Failure => ({ kind: 'unknown', why: `another terminal server listens at ${path}, and Rails does not use it: process ${other.pid}, which was made at ${other.path}. It is not Rails' server, so leave it alone. Rails opens nothing there and tries again by itself: the launch goes on once whoever runs that server takes it away from this path. Cancel the run if it should not wait` });
   async function displaced(server: TerminalServer): Promise<string> {
     const proof = await proofOf(server);
     return `another terminal server listens at ${server.path}, and Rails does not use it. ${proof.ok

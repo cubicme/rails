@@ -3,6 +3,7 @@
 // was, its steps keep their processes, and Rails never touches a server that took the place of the run's own.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,7 +12,7 @@ import type { TestContext } from 'node:test';
 import express from 'express';
 import type { TerminalView } from '../shared/api';
 import type { Run } from '../shared/types';
-import { apiErrorHandler, createApi } from './api';
+import { apiErrorHandler, createApi, toRunView } from './api';
 import { until } from './testing/contracts';
 import { linesOf, reader } from './testing/privateTmux';
 import { agent, assertFinished, journey, over, script, split, working, type Stage } from './testing/journey';
@@ -793,3 +794,61 @@ for (const request of ['sent', 'unreadable'] as const) {
     assert.equal(s.writers('a'), 0);
   }, terminals);
 }
+
+// Lap 29 binding decision (recovery-guidance). A launch is refused by a server that was made elsewhere and now answers at the run's
+// socket. The reason on the run says to leave it alone, that Rails tries again and that Cancel is there; it says nothing to end or
+// delete. Once whoever runs that server takes it away from the path, the launch goes on in Rails' own server, and the other server
+// and its panes are as they were. One writer per run at most, all along.
+for (const made of ['alias', 'moved'] as const) {
+  journey(`a launch blocked by a server made elsewhere (${made}) says to leave it alone, and goes on once its owner takes it away`, async (s) => {
+    const FORMAT = '#{pid}/#{pane_pid}/#{session_name}/#{socket_path}';
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const first = await working(s, 'a');
+    const original = s.tmux.serverPid();
+    await s.tmux.replace('foreign', made);
+    const other = s.tmux.serverPid();
+    assert.notEqual(other, original);
+    const before = s.tmux.tmux('list-panes', '-a', '-F', FORMAT);
+    const id = await s.start([script('b')]);
+    await s.reach(id, (r) => !!toRunView(r).standing?.[0]?.wait, 'the launch to wait');
+    const wait = toRunView(await s.run(id)).standing![0]!.wait!;
+    assert.match(wait.reason, new RegExp(`process ${other}, which was made at .*leave it alone\\. Rails opens nothing there and tries again by itself`));
+    assert.match(wait.reason, /Cancel the run if it should not wait/);
+    assert.doesNotMatch(wait.reason, /kill|delete|remove/, 'nothing to do to the other server or its socket');
+    assert.deepEqual([s.writers('a'), s.writers('b')], [1, 0]);
+    s.skip(12_000);
+    await s.engine.tick();
+    assert.deepEqual([s.writers('a'), s.writers('b'), s.tmux.tmux('list-panes', '-a', '-F', FORMAT)], [1, 0, before], 'a retry while it is there changes nothing');
+
+    const away = made === 'moved' ? `${s.tmux.socketPath}-elsewhere` : `${s.tmux.socketPath}-away`;
+    renameSync(s.tmux.socketPath, away);
+    s.skip(70_000);
+    await s.reach(id, () => s.writers('b') === 1, 'the second run to start');
+    const after = spawnSync('tmux', ['-f', '/dev/null', '-N', '-S', away, 'list-panes', '-a', '-F', FORMAT], { env: s.tmux.env, encoding: 'utf8', timeout: 5000 }).stdout.trim();
+    assert.deepEqual([after, alive(other)], [before, true], 'the other server and its panes are as they were');
+    assert.equal(s.tmux.serverPid(), original, 'Rails\' own server is used again');
+    assert.deepEqual([s.writers('a'), s.writers('b')], [1, 1], 'one writer per run');
+    s.go('a'); s.go('b');
+    for (const run of [first, id]) assert.equal((await s.reach(run, over, 'done')).status, 'done');
+    assert.deepEqual([s.writers('a'), s.writers('b')], [0, 0]);
+  }, terminals);
+}
+
+journey('a launch blocked by a server made elsewhere can be cancelled while it waits: nothing starts there, and that server is as it was', async (s) => {
+  const FORMAT = '#{pid}/#{pane_pid}/#{session_name}/#{socket_path}';
+  const first = await working(s, 'a');
+  await s.tmux.replace('foreign', 'alias');
+  const other = s.tmux.serverPid();
+  const before = s.tmux.tmux('list-panes', '-a', '-F', FORMAT);
+  const id = await s.start([script('b')]);
+  await s.reach(id, (r) => !!toRunView(r).standing?.[0]?.wait, 'the launch to wait');
+  await s.engine.cancel(id);
+  const done = await s.reach(id, over, 'Cancel to end the wait');
+  assert.equal(done.status, 'cancelled');
+  s.skip(70_000);
+  await s.engine.tick();
+  assert.deepEqual([s.writers('a'), s.writers('b'), s.tmux.tmux('list-panes', '-a', '-F', FORMAT), s.tmux.serverPid()], [1, 0, before, other]);
+  // The interactive agent of run a cannot be closed through a socket that another server holds: Cancel ends it too.
+  await s.engine.cancel(first);
+  assert.deepEqual([(await s.reach(first, over, 'cancel a')).status, s.writers('a'), s.tmux.tmux('list-panes', '-a', '-F', FORMAT)], ['cancelled', 0, before]);
+}, terminals);

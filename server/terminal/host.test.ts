@@ -323,7 +323,7 @@ onTmux('the server of a run stays the one it was bound to, after a restart and w
 });
 
 for (const made of ['alias', 'moved'] as const) {
-  onTmux(`a server that was made elsewhere leaves the list as it is, and once it ended the original is used again (${made})`, async (s) => {
+  onTmux(`a server that was made elsewhere leaves the list as it is, is left alone, and once its owner takes it away the original is used again (${made})`, async (s) => {
     const a = await s.show('a', '0-x'), list = readFileSync(s.file, 'utf8');
     await s.replace('wf-b', made);
     const other = s.serverPid(), look = () => s.tmux('list-panes', '-a', '-F', '#{pid} #{socket_path} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}');
@@ -336,20 +336,23 @@ for (const made of ['alias', 'moved'] as const) {
       }
     }
     const refused = await openFor(s.another(), planOn(s));
-    assert.ok(refused.kind === 'unknown' && refused.why.includes(`kill ${other}`), JSON.stringify(refused));
+    assert.ok(refused.kind === 'unknown', JSON.stringify(refused));
+    assert.match(refused.why, new RegExp(`process ${other}, which was made at `));
+    assert.match(refused.why, /leave it alone\. Rails opens nothing there and tries again by itself/);
+    assert.match(refused.why, /Cancel the run if it should not wait/);
+    assert.doesNotMatch(refused.why, /kill|delete|remove|rm /, 'nothing to do to the other server or its socket');
     assert.deepEqual([look(), readFileSync(s.file, 'utf8')], [before, list]);
     assert.ok(alive(a.server.pid) && alive(a.panePid));
 
-    // As it says. The file stays when the server ends, and then the next answer says what to do about it.
-    process.kill(other, 'SIGTERM');
-    await until(() => !alive(other), 'the other server to end');
-    const left = await openFor(s.another(), planOn(s));
-    assert.ok(left.kind === 'unknown' && left.why.includes(`If nothing listens at ${s.socketPath}, delete that file`), JSON.stringify(left));
-    rmSync(s.socketPath);
+    // Whoever runs the other server takes it away from this path; nothing is ended. Rails then makes its own server listen again.
+    const away = made === 'moved' ? `${s.socketPath}-elsewhere` : `${s.socketPath}-away`;
+    renameSync(s.socketPath, away);
     const back = await openFor(s.another(), planOn(s));
     assert.ok(back.kind === 'opened', JSON.stringify(back));
     assert.deepEqual([back.window.server, readFileSync(s.file, 'utf8')], [a.server, list]);
     assert.ok(alive(a.panePid));
+    const theirs = spawnSync('tmux', ['-f', '/dev/null', '-N', '-S', away, 'list-panes', '-a', '-F', '#{pid} #{socket_path} #{session_name} [#{@rails_run}] #{window_name} #{pane_id}'], { encoding: 'utf8', env: s.env, timeout: 5000 });
+    assert.deepEqual([theirs.stdout.trim(), alive(other)], [before, true], 'the other server and its panes are as they were');
   });
 
   onTmux(`a server that was made elsewhere is not used when Rails knows of no other one (${made})`, async (s) => {

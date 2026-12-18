@@ -170,6 +170,13 @@ to answer leaves the rest of the page working. The terminal is in one of these s
   that still runs.
 - **ended**: the server ended. Steps that ran there end by their own records.
 
+**A launch that waits for the socket.** A tmux server that Rails did not make can answer at the run's socket
+path, for example one that was made at another spelling of that path or moved there. Rails does not launch
+into it, and its step waits with the reason on the run page. That server is not Rails': leave it alone. Do not
+end it or touch its socket: ending it can leave its socket file in the way. Rails tries again by itself and launches
+in its own server once whoever runs the other server takes it away from that path. Cancel the run if it
+should not wait.
+
 **Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
 of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the
 page says "saved; not in the terminal yet". The latest name wins: a late answer for an older name changes
