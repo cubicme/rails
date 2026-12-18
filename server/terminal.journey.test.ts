@@ -736,3 +736,60 @@ journey('a replaced terminal and an unreadable close request: Cancel only, R7, n
   await s.engine.cancel(id);
   assert.equal((await s.reach(id, over, 'cancel')).status, 'cancelled');
 }, terminals);
+
+// Lap 29 binding decision (replacement-close-advice, Unit 8 check 12). The step's own binding is in its attempt's terminal.json. When
+// that cannot be read and the run has seen a replacement, nothing proves which session was replaced: the API offers Cancel only, says
+// it may be the step's (mayBeReplaced, not replaced), keeps the reason and the saved message, and types nothing. Restored, it is R7 again.
+for (const request of ['sent', 'unreadable'] as const) {
+  journey(`a replaced terminal whose step binding is missing, damaged or restored, with a ${request} close request, after a restart: Cancel only, no keys`, async (s) => {
+    if (request === 'sent') {
+      // An agent that does not end on /exit, so the verified send leaves it running.
+      const stub = s.file('stubs/claude'), before = readFileSync(stub, 'utf8'), after = before.replace('[ "$line" = /exit ] && exit 0', 'true');
+      assert.notEqual(after, before, 'control: the stub ends on /exit');
+      writeFileSync(stub, after);
+    }
+    const call = await api(s.t, s);
+    const id = await working(s, 'a');
+    await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
+    s.go('a');
+    if (request === 'sent') {
+      await until(async () => { await s.engine.tick(); return (await s.delivery(id))?.state === 'sent' && existsSync(s.file('typed.a')); }, 'the verified send');
+      s.skip(12_000);
+      await s.engine.tick();
+      const early = (await call('GET', `/runs/${id}/terminal`)).body.closes[0];
+      assert.deepEqual([early?.state, early?.actions, early?.mayBeReplaced], ['sent', ['exit-by-hand', 'cancel'], undefined], 'control: before any replacement');
+    } else {
+      const file = await s.attemptFile(id, 0, 'close.json');
+      await until(() => existsSync(file), 'the hook request');
+      writeFileSync(file, '{');
+    }
+    await s.tmux.replace();
+    s.skip(70_000);
+    await s.access.sync();
+    await s.engine.tick();
+    const binding = await s.attemptFile(id, 0, 'terminal.json'), original = readFileSync(binding, 'utf8');
+    const shown = async () => {
+      s.engine = s.boot();
+      await s.engine.tick();
+      const view = (await call('GET', `/runs/${id}/terminal`)).body;
+      assert.equal(view.closes.length, 1, JSON.stringify(view));
+      return view.closes[0]!;
+    };
+    const saved = request === 'sent' ? true : undefined;
+    const known = await shown();
+    assert.deepEqual([known.state, known.actions, known.replaced, known.mayBeReplaced, known.messageSaved], [request, ['cancel'], true, undefined, saved], 'readable: R7');
+    for (const [what, damage] of [['missing', () => renameSync(binding, `${binding}.held`)], ['invalid', () => writeFileSync(binding, '{')]] as const) {
+      damage();
+      const unknown = await shown();
+      assert.deepEqual([unknown.state, unknown.actions, unknown.replaced, unknown.mayBeReplaced, unknown.messageSaved, !!unknown.reason], [request, ['cancel'], undefined, true, saved, true], what);
+      if (what === 'missing') renameSync(`${binding}.held`, binding);
+    }
+    writeFileSync(binding, original);
+    const restored = await shown();
+    assert.deepEqual([restored.actions, restored.replaced, restored.mayBeReplaced], [['cancel'], true, undefined], 'restored: R7 again');
+    assert.deepEqual([await s.tmux.strayKeys(), s.writers('a')], [[], 1], 'nothing typed on the other server; the agent runs');
+    await s.engine.cancel(id);
+    assert.equal((await s.reach(id, over, 'cancel')).status, 'cancelled');
+    assert.equal(s.writers('a'), 0);
+  }, terminals);
+}

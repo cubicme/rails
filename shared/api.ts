@@ -217,6 +217,11 @@ export interface WaitingClose {
    * attached since before that reaches the agent. Nothing is offered that types or repairs there.
    */
   replaced?: true;
+  /**
+   * Rails cannot tell which terminal this step was started in, and another server took the place of a terminal of this run. That may
+   * be this step's (R7), so nothing is offered that types or repairs there. Unlike `replaced`, nothing proves it.
+   */
+  mayBeReplaced?: true;
 }
 
 export interface TerminalView {

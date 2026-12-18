@@ -477,3 +477,28 @@ test('7: a close notice says the message is saved only when the server says so, 
   assert.doesNotMatch(notice.textContent!, /Type \/exit in the step's terminal\.|Reconnect the terminal/, 'no unqualified input and no repair');
   assert.doesNotMatch(notice.textContent!, /message of this turn is saved/, 'nothing is known of the message');
 });
+
+test('12: a close whose step binding is not known, in a run with a replaced terminal: Cancel only, the advice is conditional, and no replacement is claimed', async () => {
+  let closes: WaitingClose[] = [close({ state: 'sent', actions: ['cancel'], mayBeReplaced: true, messageSaved: true, reason: "Rails typed /exit in this step's terminal, but its agent still runs" })];
+  serve(() => runOf({ history: [rec(0, 'a', { kind: 'agent' })] }), {
+    // The run's current terminal is a later session that Reconnect could repair: that is no reason to repair for this step.
+    'GET /api/runs/r1/terminal': () => ({ runId: 'r1', revision: 1, state: 'disconnected', actions: ['reconnect'], reason: 'the socket is gone', closes }),
+  });
+  app = await mountApp('/runs/r1');
+  let notice = await waitFor(() => document.querySelector('.waiting-close'), 'the close notice');
+  assert.match(notice.textContent!, /Rails typed \/exit in this step's terminal, but its agent still runs/, 'the reason');
+  assert.match(notice.textContent!, /cannot tell which terminal this agent was started in/);
+  assert.match(notice.textContent!, /If a terminal of yours is still attached to this agent since before that, type \/exit there/);
+  assert.match(notice.textContent!, /Do not attach again or reconnect to type it/);
+  assert.match(notice.textContent!, /Cancel the run\. What the agent did in this turn may be lost\./);
+  assert.match(notice.textContent!, /The agent's message of this turn is saved\./);
+  assert.doesNotMatch(notice.textContent!, /since before its server was replaced/, 'no proven replacement is claimed');
+  assert.doesNotMatch(notice.textContent!, /Type \/exit in the step's terminal\.|Reconnect the terminal; Rails then closes/, 'no unqualified input and no repair');
+  assert.equal(button('Cancel', header())!.disabled, false);
+
+  // Without the flag (no replacement in the run) the close keeps its own advice.
+  closes = [close({ state: 'sent', actions: ['exit-by-hand', 'cancel'], reason: 'typed, still runs' })];
+  notice = await waitFor(() => (document.querySelector('.waiting-close')?.textContent?.includes('typed, still runs') ? document.querySelector('.waiting-close') : undefined), 'the control', 5000);
+  assert.match(notice.textContent!, /Type \/exit in the step's terminal\./);
+  assert.doesNotMatch(notice.textContent!, /cannot tell which terminal/);
+});

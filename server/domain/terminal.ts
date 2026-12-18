@@ -218,20 +218,26 @@ export function accessView(record: TerminalRecord): Pick<TerminalView, 'state' |
  * always safe; a repair only while the terminal may come back. `bound`: the session that the step was started in, if known.
  *
  * Once that session's server was replaced (R7), whatever the delivery is doing, nothing is offered that types into the terminal or
- * repairs it: a new attach or a repair reaches the other server. A replacement of another binding of the run says nothing about it.
+ * repairs it: a new attach or a repair reaches the other server. A replacement of another known binding of the run says nothing about
+ * it. Without the step's binding (its record is missing or damaged, or the step is older than bindings), a replacement that this run
+ * saw at any of its bindings may be the step's: then too only Cancel is offered, with `mayBeReplaced` and not `replaced`, since
+ * nothing proves which session was replaced. Without any replacement the close keeps its own advice.
  * The message counts as saved only when the hook of the request being delivered said so: not while the request cannot be read, since
  * the agent may have ended another turn.
  */
 export function waitingClose(close: CloseState | undefined, record: TerminalRecord, bound?: TerminalSession): Omit<WaitingClose, 'index' | 'stepName' | 'attemptId'> | undefined {
   if (!close || close.reason === undefined || close.state === 'sending') return undefined;
   const replaced = close.state === 'refused' || (bound !== undefined && replacementOf(record, bound) !== undefined);
+  const mayBeReplaced = !replaced && bound === undefined && (record.replaced?.length ?? 0) > 0;
   // Reconnect repairs the run's current binding: that helps only a step that was started there.
   const elsewhere = bound !== undefined && record.binding !== undefined && !sameBinding(record.binding, bound);
   const repairable = record.access?.state === 'disconnected' && record.access.repairable === true && !elsewhere;
-  const extra: CloseAction[] = !replaced && close.action && close.action !== 'cancel' && (close.action !== 'repair' || repairable) ? [close.action] : [];
+  const safe = !replaced && !mayBeReplaced;
+  const extra: CloseAction[] = safe && close.action && close.action !== 'cancel' && (close.action !== 'repair' || repairable) ? [close.action] : [];
   return {
     state: close.state, since: close.since, reason: close.reason, ...(close.nextTryAt === undefined ? {} : { nextTryAt: close.nextTryAt }), actions: [...extra, 'cancel'],
     ...(close.state !== 'unreadable' && close.messageSaved ? { messageSaved: true } : {}), ...(replaced ? { replaced: true } : {}),
+    ...(mayBeReplaced ? { mayBeReplaced: true } : {}),
   };
 }
 

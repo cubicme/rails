@@ -25,6 +25,10 @@ const CLOSE_ACTION: Record<CloseAction, string> = {
 const REPLACED_CLOSE =
   'If a terminal of yours is still attached to this agent since before its server was replaced, type /exit there: that is the original agent, and Rails then takes its real end. Do not attach again to type it: a new attach reaches the other server.';
 
+/** R7 without proof: the step's own terminal is not known, and a terminal of the run was replaced. */
+const MAYBE_REPLACED_CLOSE =
+  'Rails cannot tell which terminal this agent was started in, and another server took the place of a terminal of this run, which may be this one. If a terminal of yours is still attached to this agent since before that, type /exit there: Rails then takes its real end. Do not attach again or reconnect to type it: that may reach the other server.';
+
 /**
  * The run's terminal as the server last saw it: how to attach, and why an interactive agent still waits to be closed. The page polls it
  * apart from the run, so that a terminal that cannot be read hides nothing else. What is shown and done here never changes the run.
@@ -96,6 +100,7 @@ function WaitingCloseNotice({ close: c }: { close: WaitingClose }) {
         {c.nextTryAt && `; Rails tries again ${formatDateTime(c.nextTryAt)}`}
       </p>
       {c.replaced && <p>{REPLACED_CLOSE}</p>}
+      {c.mayBeReplaced && <p>{MAYBE_REPLACED_CLOSE}</p>}
       {c.messageSaved && <p className="close-message-saved">The agent&apos;s message of this turn is saved.</p>}
       <ul>
         {c.actions.map((a) => (

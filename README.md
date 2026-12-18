@@ -936,6 +936,12 @@ needs it and names a codex model cannot be saved: no harness that runs the model
   Do not attach again to type it:
   a new attach reaches the other server. Otherwise Cancel the run: it stops the agent, and the turn can be
   lost. Resume is refused while the agent runs.
+- When the step's own terminal is not known (its attempt's `terminal.json` is missing or damaged, or the
+  step is older than bindings) and a terminal of the run was replaced, that may have been the step's. The
+  run page then offers only Cancel too, and says that Rails cannot tell. It does not say that the step's
+  server was replaced, and it offers neither `/exit` in a new attach nor Reconnect. The same `/exit` advice
+  holds for a terminal of yours that was attached before the replacement. Rails' own typing is not changed:
+  it types only into a pane that it verified.
 - A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
   its turn with an `ASK:` line instead. For a step that may not ask (`WF_ASK=0`, which the wrapper
   passes on as `--ask 0`), the reason tells the model to decide with what it knows, finish, and say

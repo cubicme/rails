@@ -94,6 +94,27 @@ test('a replacement of another binding of the run, or none, leaves the close its
   assert.deepEqual(waitingClose(delivery({ action: 'repair' }), disconnectedRecord(later))!.actions, ['repair', 'cancel'], 'unknown binding: as before');
 });
 
+test('without the step\'s binding, a replacement that the run saw withholds typing and repair: Cancel only, with mayBeReplaced and not replaced', () => {
+  const old = on(7), later = on(8, '$2');
+  const closes = [delivery({ messageSaved: true }), delivery({ state: 'sent', action: 'exit-by-hand' }), delivery({ action: 'repair' }), unreadable(delivery({ messageSaved: true }))];
+  // The replaced binding is the current one; or it was, and the run went on to a later session that can be repaired now.
+  const records = { current: replaced(old, bound(old)), retained: accessSeen(bound(later, replaced(old, bound(old))), { kind: 'disconnected', why: 'socket gone', repairable: true }, 0) };
+  for (const [which, record] of Object.entries(records)) for (const close of closes) {
+    const shown = waitingClose(close, record)!;
+    assert.deepEqual([shown.actions, shown.mayBeReplaced, shown.replaced, shown.reason, shown.since, shown.nextTryAt], [['cancel'], true, undefined, close.reason, 'T', 'T2'], `${which} ${close.state} ${close.action}`);
+    assert.equal(shown.messageSaved, close.state === 'unreadable' ? undefined : (close.messageSaved || undefined), 'the saved evidence stays as it is');
+    // The same record with the step's binding known: R7 for the replaced one, its own advice for the later one.
+    assert.deepEqual([waitingClose(close, record, old)!.replaced, waitingClose(close, record, old)!.mayBeReplaced, waitingClose(close, record, old)!.actions], [true, undefined, ['cancel']]);
+    const own = waitingClose(close, record, later)!;
+    assert.equal(own.mayBeReplaced, undefined);
+    assert.equal(own.replaced, undefined);
+  }
+  assert.deepEqual(waitingClose(delivery({ action: 'repair' }), records.retained, later)!.actions, ['repair', 'cancel'], 'a known later session is repaired');
+  // A close that saw the replacement itself (refused) is proven: replaced, not mayBeReplaced.
+  const refused = waitingClose(delivery({ state: 'refused', action: 'cancel' }), records.current)!;
+  assert.deepEqual([refused.replaced, refused.mayBeReplaced], [true, undefined]);
+});
+
 test('the message counts as saved only for the request being delivered, never while the request cannot be read', () => {
   const record = bound(on(7));
   assert.equal(waitingClose(delivery({ messageSaved: true }), record, on(7))!.messageSaved, true);
