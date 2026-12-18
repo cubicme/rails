@@ -296,7 +296,7 @@ exec tmux "$@"
     if (made) {
       const look = () => s.tmux.tmux('-N', 'list-panes', '-a', '-F', format), before = linesOf(seen).join('\n'), other = s.tmux.serverPid();
       assert.match(before, new RegExp(`^${other} ${at} outside \\[\\] \\S+ \\S+ \\d+$`), 'control: only its own session');
-      assert.ok(answer.kind === 'unknown' && answer.why.includes(`kill ${other}`) && answer.why.includes(at), JSON.stringify(answer));
+      assert.ok(answer.kind === 'unknown' && answer.why.includes(`process ${other}`) && answer.why.includes(at) && answer.why.includes('leave it alone') && !/kill|delete|remove/.test(answer.why), JSON.stringify(answer));
       for (const again of [racing, s.restarted(), s.restarted()]) {
         assert.equal(look(), before);
         assert.equal((await again.launch(ref, plan)).kind, 'unknown');
