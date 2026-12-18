@@ -4,7 +4,7 @@
 import type { StepPhase, StepStanding, StepWait } from '../../shared/api';
 import type { Attempt } from '../../shared/attempt';
 import type { Run, StepRecord } from '../../shared/types';
-import { mayAttest, waitOf } from './attempt';
+import { mayAttest, sendsLeft, waitOf } from './attempt';
 
 /** The phase of a step that runs. Stopping goes before launching. Undefined when it does not run. */
 export function phaseOf(rec: StepRecord): Extract<StepPhase, 'launching' | 'running' | 'stopping'> | undefined {
@@ -19,8 +19,8 @@ function waitOfAttempt({ lifecycle, knowledge }: Attempt): StepWait | undefined 
   const wait = waitOf(knowledge);
   if (wait) return { kind: knowledge.kind === 'unknown' ? 'unknown' : 'blocked', reason: wait.reason, since: wait.since, nextCheckAt: wait.nextCheckAt };
   if (lifecycle.kind !== 'launching') return undefined;
-  if (lifecycle.givenUp !== undefined) return { kind: 'launch', reason: `Rails sends it no more and withdraws it: ${lifecycle.givenUp}` };
-  if (lifecycle.problem !== undefined) return { kind: 'launch', reason: lifecycle.problem, nextCheckAt: lifecycle.nextSendAt };
+  if (lifecycle.givenUp !== undefined) return { kind: 'launch', reason: `Rails sends it no more and withdraws it: ${lifecycle.givenUp}`, sendsLeft: 0 };
+  if (lifecycle.problem !== undefined) return { kind: 'launch', reason: lifecycle.problem, nextCheckAt: lifecycle.nextSendAt, sendsLeft: sendsLeft(lifecycle) };
   return undefined;
 }
 

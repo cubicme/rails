@@ -250,12 +250,20 @@ function resultOf<S>({ code, signal, stopped }: { code: number; signal?: string;
 
 const STOP_TEXT: Record<StopReason, string> = { cancelled: 'the run was cancelled', 'run-failed': 'the run failed' };
 
+type Launching = Extract<Lifecycle, { kind: 'launching' }>;
+
+/**
+ * How many more times Rails sends this launch by itself. 0: none. Once the last one sent has had its time (nextSendAt) without a claim,
+ * Rails withdraws the attempt, and it ends as never started unless one that was sent starts it first.
+ */
+export const sendsLeft = ({ sends, givenUp }: Launching): number => (givenUp !== undefined ? 0 : Math.max(MAX_SENDS - sends, 0));
+
 /** Why an attempt that is not claimed must never start, or undefined while it may. */
 function withdrawal({ intent, lifecycle }: Attempt, now: number): string | undefined {
   if (lifecycle.kind !== 'launching') return undefined;
   if (lifecycle.givenUp !== undefined) return lifecycle.givenUp;
   if (intent.kind === 'stop') return STOP_TEXT[intent.why];
-  if (lifecycle.sends < MAX_SENDS || !due(lifecycle.nextSendAt, now)) return undefined;
+  if (sendsLeft(lifecycle) > 0 || !due(lifecycle.nextSendAt, now)) return undefined;
   return `no terminal started it after ${lifecycle.sends} tries${lifecycle.problem === undefined ? '' : `. The last one: ${lifecycle.problem}`}`;
 }
 

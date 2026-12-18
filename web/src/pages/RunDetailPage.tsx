@@ -107,6 +107,9 @@ function RunDetail({ id }: { id: string }) {
   const waitingOn = openRequests(run);
   const current = currentSteps(run, standing);
   const stopping = standing.filter((s) => s.phase === 'stopping');
+  // Steps of this failure that never started, and that Resume starts again: their records are in the recovery point.
+  const restarted = new Set(plan?.ok ? plan.pending.flatMap((entry) => (entry.retry ? [entry.retry.stepIndex] : [])) : []);
+  const neverStarted = standing.filter((s) => s.phase === 'never-started' && restarted.has(s.index));
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
   const priceOf = priceLookup(catalog?.models);
@@ -227,6 +230,13 @@ function RunDetail({ id }: { id: string }) {
         <div className="error-banner run-error" role="alert">
           <strong>Run error:</strong> {run.error}
         </div>
+      )}
+      {plan?.ok && neverStarted.length > 0 && (
+        <p className="resume-hint help" role="status">
+          {neverStarted.map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''}`).join(', ')} never started: nothing of{' '}
+          {neverStarted.length > 1 ? 'them' : 'it'} ran, and Rails does not try again by itself. Put right what the error names, then
+          Resume starts {neverStarted.length > 1 ? 'them' : 'it'} again in this run.
+        </p>
       )}
       {plan && !plan.ok && (
         <p className="resume-refused help" role="status">

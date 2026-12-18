@@ -1512,7 +1512,8 @@ test('runs: a run tells, for each attempt that is not simply done, its phase, wh
     exited137: undefined,
   });
   assert.deepEqual(names.filter((n) => shown.get(n)?.unclaimed), ['launching', 'launch problem', 'launch given up', 'stopping launch', 'unknown launch']);
-  assert.deepEqual(shown.get('launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time', nextCheckAt: new Date(ms(6)).toISOString() });
+  assert.deepEqual(shown.get('launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time', nextCheckAt: new Date(ms(6)).toISOString(), sendsLeft: 4 });
+  assert.equal(shown.get('launch given up')!.wait!.sendsLeft, 0);
   assert.match(shown.get('launch given up')!.wait!.reason, /withdraws it: tmux is not installed/);
   assert.deepEqual(shown.get('unknown, clear')!.wait, { kind: 'unknown', reason: 'the lock file is gone', since: new Date(ms(2)).toISOString(), nextCheckAt: new Date(ms(4)).toISOString() });
   assert.equal(shown.get('unknown, clear')!.attemptId, 'att-1');

@@ -217,6 +217,51 @@ test('7: a launch with a problem says why and what is safe, and offers no confir
   assert.match(document.querySelector('.current-steps')!.textContent!, /Compile \(launching\)Test \(stopping\)/);
 });
 
+// review-30-limit (recovery-guidance). The page says what the domain counts: more launches, the last one, and after the withdrawal
+// that only Resume starts the step again. The reason is shown as it is and not read.
+test('9: a waiting launch says how many more Rails sends; the last says it withdraws it then, and a failed run that never started it offers Resume', async () => {
+  const reason = "another terminal server listens at /s, and Rails does not use it: process 9, which was made at /s-elsewhere. It is not Rails' server, so leave it alone. Rails opens nothing there, and can use this path again once whoever runs that server takes it away from it";
+  const launching = (sendsLeft: number): StepStanding => ({ index: 0, attemptId: 'a0', phase: 'launching', unclaimed: true, actions: [], wait: { kind: 'launch', reason, nextCheckAt: next, sendsLeft } });
+  let run = runOf({ history: [rec(0, 'a')], standing: [launching(2)] });
+  serve(() => run);
+  app = await mountApp('/runs/r1');
+  let [shown] = await waitFor(() => (standings().length ? standings() : undefined), 'the notice');
+  assert.ok(shown.includes(reason), 'the reason as it is');
+  assert.match(shown, /Rails sends it again at .*, up to 2 more times\./);
+  assert.match(shown, /Rails tries again by itself\./);
+  assert.match(shown, /Cancel withdraws it\./);
+
+  run = runOf({ history: [rec(0, 'a')], standing: [launching(1)], updatedAt: v2 });
+  [shown] = await waitFor(() => (standings()[0]?.includes('one more time') ? standings() : undefined), 'one more', 4000);
+  assert.match(shown, /Rails sends it again at .*, one more time\./);
+
+  run = runOf({ history: [rec(0, 'a')], standing: [launching(0)], updatedAt: next });
+  [shown] = await waitFor(() => (standings()[0]?.includes('last launch') ? standings() : undefined), 'the last one', 4000);
+  assert.match(shown, /This was the last launch that Rails sends\. Rails withdraws it at .*, unless it starts before\./);
+  assert.match(shown, /Rails sends it no more\. Unless a launch already sent starts it, Rails withdraws it, the step never starts and the run fails\./);
+  assert.match(shown, /Resume the failed run, if it offers that, to launch it again\./);
+  assert.match(shown, /Cancel withdraws it now\./);
+  assert.doesNotMatch(shown, /tries again|looks again/, 'no retry promised after the last');
+  assert.equal(button('Cancel', header())!.disabled, false);
+
+  const error = `could not start step: no terminal started it after 5 tries. The last one: ${reason}`;
+  run = runOf({
+    status: 'failed', error, updatedAt: '2026-12-18T09:02:00.000Z',
+    history: [rec(0, 'a', { status: 'failed', error, finishedAt: next })],
+    standing: [{ index: 0, attemptId: 'a0', phase: 'never-started', actions: [] }],
+    resumePoint: { pending: [{ stepId: 'a', retry: { kind: 'fresh', stepIndex: 0 } }], joins: {}, reopen: [] },
+  });
+  const hint = await waitFor(() => document.querySelector('.resume-hint'), 'the Resume hint', 4000);
+  assert.match(hint.textContent!, /#0 Compile never started: nothing of it ran, and Rails does not try again by itself\. Put right what the error names, then Resume starts it again in this run\./);
+  assert.doesNotMatch(document.querySelector('.run-error')!.textContent!, /tries again|Cancel/);
+  assert.deepEqual([button('Resume', header())!.disabled, button('Cancel', header())!.disabled], [false, true]);
+
+  // Without a recovery point that starts it again, nothing promises Resume.
+  run = { ...run, resumePoint: null, updatedAt: '2026-12-18T09:03:00.000Z' };
+  await waitFor(() => (document.querySelector('.resume-refused') ? true : undefined), 'Resume refused', 4000);
+  assert.equal(document.querySelector('.resume-hint'), null);
+});
+
 const close = (over: Partial<WaitingClose>): WaitingClose => ({
   index: 0, stepName: 'Compile', attemptId: 'a0', state: 'waiting', since: at, nextTryAt: next, actions: ['repair', 'cancel'],
   reason: 'The agent finished its turn and waits to be closed, but its terminal cannot be reached: the socket is gone', ...over,

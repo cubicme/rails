@@ -10,7 +10,8 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
 import express from 'express';
-import type { TerminalView } from '../shared/api';
+import type { RunView, TerminalView } from '../shared/api';
+import { resumePlan } from '../shared/recovery';
 import type { Run } from '../shared/types';
 import { apiErrorHandler, createApi, toRunView } from './api';
 import { until } from './testing/contracts';
@@ -796,8 +797,8 @@ for (const request of ['sent', 'unreadable'] as const) {
 }
 
 // Lap 29 binding decision (recovery-guidance). A launch is refused by a server that was made elsewhere and now answers at the run's
-// socket. The reason on the run says to leave it alone, that Rails tries again and that Cancel is there; it says nothing to end or
-// delete. Once whoever runs that server takes it away from the path, the launch goes on in Rails' own server, and the other server
+// socket. The reason on the run says to leave it alone, and nothing to end or delete; the step's wait says how many more launches Rails
+// sends by itself (lap 31: the reason itself promises no retry and names no Cancel, which hold only while launches are left). Once whoever runs that server takes it away from the path, the launch goes on in Rails' own server, and the other server
 // and its panes are as they were. One writer per run at most, all along.
 for (const made of ['alias', 'moved'] as const) {
   journey(`a launch blocked by a server made elsewhere (${made}) says to leave it alone, and goes on once its owner takes it away`, async (s) => {
@@ -812,8 +813,9 @@ for (const made of ['alias', 'moved'] as const) {
     const id = await s.start([script('b')]);
     await s.reach(id, (r) => !!toRunView(r).standing?.[0]?.wait, 'the launch to wait');
     const wait = toRunView(await s.run(id)).standing![0]!.wait!;
-    assert.match(wait.reason, new RegExp(`process ${other}, which was made at .*leave it alone\\. Rails opens nothing there and tries again by itself`));
-    assert.match(wait.reason, /Cancel the run if it should not wait/);
+    assert.match(wait.reason, new RegExp(`process ${other}, which was made at .*leave it alone\\. Rails opens nothing there`));
+    assert.doesNotMatch(wait.reason, /tries again|Cancel/, 'the reason is what is so; the wait says what Rails does next');
+    assert.equal(wait.sendsLeft, 4);
     assert.doesNotMatch(wait.reason, /kill|delete|remove/, 'nothing to do to the other server or its socket');
     assert.deepEqual([s.writers('a'), s.writers('b')], [1, 0]);
     s.skip(12_000);
@@ -833,6 +835,52 @@ for (const made of ['alias', 'moved'] as const) {
     assert.deepEqual([s.writers('a'), s.writers('b')], [0, 0]);
   }, terminals);
 }
+
+// review-30-limit (recovery-guidance). The fifth and last launch is refused; the owner takes the other server away before Rails withdraws
+// the launch. Rails sends no sixth one: the step never starts and the run fails. Nothing on the way says that Rails tries again or offers
+// Cancel once that no longer holds; explicit Resume then launches it in Rails' own server, and the other server is as it was.
+journey('the last refused launch says that Rails sends no more: clearing the path then needs Resume, and the failure promises no retry', async (s) => {
+  const call = await api(s.t, s);
+  const FORMAT = '#{pid}/#{pane_pid}/#{session_name}';
+  const first = await working(s, 'a');
+  const original = s.tmux.serverPid();
+  await s.tmux.replace('private-other', 'moved');
+  const before = s.tmux.tmux('list-panes', '-a', '-F', FORMAT);
+  const id = await s.start([script('b')]);
+  const read = async () => (await call<RunView>('GET', `/runs/${id}`)).body;
+  for (let i = 1; i <= 5; i++) {
+    await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'launching' && r.history[0].attempt.lifecycle.sends === i, `send ${i}`);
+    const { wait } = (await read()).standing![0]!;
+    assert.deepEqual([wait?.kind, wait?.sendsLeft], ['launch', 5 - i], `send ${i}: launches left`);
+    assert.match(wait!.reason, /leave it alone/);
+    assert.doesNotMatch(wait!.reason, /tries again|Cancel/, `send ${i}: the reason promises nothing`);
+    assert.equal(s.writers('b'), 0);
+    if (i < 5) s.skip(50_000);
+  }
+  const away = `${s.tmux.socketPath}-elsewhere`;
+  renameSync(s.tmux.socketPath, away);
+  s.skip(50_000);
+  const failed = await s.reach(id, over, 'the withdrawal');
+  const view = await read();
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(view.standing!.map((x) => [x.index, x.phase]), [[0, 'never-started']]);
+  for (const text of [view.error!, view.history[0]!.error!]) {
+    assert.match(text, /no terminal started it after 5 tries\. The last one: .*leave it alone/);
+    assert.doesNotMatch(text, /tries again|Cancel/, 'a failed launch promises no retry and offers no Cancel');
+  }
+  assert.equal(s.writers('b'), 0, 'clearing the path did not start it');
+  const plan = resumePlan(failed);
+  assert.ok(plan.ok && plan.pending.some((entry) => entry.retry?.stepIndex === 0), 'Resume is offered, and starts the step again');
+
+  assert.equal((await call('POST', `/runs/${id}/resume`, { expectedUpdatedAt: view.updatedAt })).status, 200);
+  await s.reach(id, () => s.writers('b') === 1, 'Resume to start it');
+  const after = spawnSync('tmux', ['-f', '/dev/null', '-N', '-S', away, 'list-panes', '-a', '-F', FORMAT], { encoding: 'utf8', timeout: 5000, env: s.tmux.env }).stdout.trim();
+  assert.deepEqual([after, s.tmux.serverPid()], [before, original], 'the other server is as it was, and Rails\' own server is used');
+  assert.deepEqual([s.writers('a'), s.writers('b')], [1, 1], 'one writer per run');
+  s.go('a'); s.go('b');
+  for (const run of [first, id]) assert.equal((await s.reach(run, over, 'done')).status, 'done');
+  assert.deepEqual([s.writers('a'), s.writers('b')], [0, 0]);
+}, terminals);
 
 journey('a launch blocked by a server made elsewhere can be cancelled while it waits: nothing starts there, and that server is as it was', async (s) => {
   const FORMAT = '#{pid}/#{pane_pid}/#{session_name}/#{socket_path}';

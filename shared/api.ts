@@ -129,7 +129,17 @@ export type StepPhase = 'launching' | 'running' | 'stopping' | 'lost' | 'never-s
  * - `blocked`: it runs, and cannot end yet.
  * - `launch`: no terminal has started it yet.
  */
-export interface StepWait { kind: 'unknown' | 'blocked' | 'launch'; reason: string; since?: string; nextCheckAt?: string }
+export interface StepWait {
+  kind: 'unknown' | 'blocked' | 'launch';
+  reason: string;
+  since?: string;
+  nextCheckAt?: string;
+  /**
+   * `launch` only: how many more times Rails sends the launch by itself (the domain's own count). 0: none. Then, unless a launch already
+   * sent starts the step by `nextCheckAt`, Rails withdraws it at that time, the step never starts, and the run fails.
+   */
+  sendsLeft?: number;
+}
 
 /** `confirm-ended`: POST /runs/:id/steps/:index/confirm-ended with `attemptId` and the run's updatedAt as shown. */
 export type StepAction = 'confirm-ended';

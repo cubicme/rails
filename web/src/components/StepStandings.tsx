@@ -48,11 +48,29 @@ function headline(s: StepStanding): string {
   return s.phase === 'stopping' ? 'It still runs, and has not stopped yet.' : 'It still runs, and cannot end yet.';
 }
 
+/** What Rails does by itself at `nextCheckAt`. */
+function nextStep({ kind, nextCheckAt, sendsLeft }: NonNullable<StepStanding['wait']>): string {
+  const at = formatDateTime(nextCheckAt!);
+  if (kind !== 'launch' || sendsLeft === undefined) return `Rails looks again by itself at ${at}.`;
+  if (sendsLeft === 0) return `This was the last launch that Rails sends. Rails withdraws it at ${at}, unless it starts before.`;
+  return `Rails sends it again at ${at}, ${sendsLeft === 1 ? 'one more time' : `up to ${sendsLeft} more times`}.`;
+}
+
 function advice(s: StepStanding): string[] {
   if (s.phase === 'lost') return [LOST[s.evidence!], ...(s.evidence === 'operator' ? [] : [repeatCaution(s)])];
   const cancel = s.phase === 'stopping' ? 'Rails goes on stopping it by itself.' : 'Cancel stops it.';
   if (s.wait?.kind === 'launch' || (s.wait?.kind === 'unknown' && s.unclaimed)) {
-    return ['A launch may still arrive, so nothing else starts in its place and its end cannot be confirmed by hand. Rails tries again by itself.', s.phase === 'stopping' ? 'Rails withdraws it by itself.' : 'Cancel withdraws it.'];
+    const arrive = 'A launch may still arrive, so nothing else starts in its place and its end cannot be confirmed by hand.';
+    if (s.phase === 'stopping') return [`${arrive} Rails tries again by itself.`, 'Rails withdraws it by itself.'];
+    // The domain's own count: after the last send, Rails does not try again, and only Resume of the failed run launches it anew.
+    if (s.wait.kind === 'launch' && s.wait.sendsLeft === 0) {
+      return [
+        `${arrive} Rails sends it no more. Unless a launch already sent starts it, Rails withdraws it, the step never starts and the run fails. ` +
+          'Putting right what the reason names does not start it then: Resume the failed run, if it offers that, to launch it again.',
+        'Cancel withdraws it now.',
+      ];
+    }
+    return [`${arrive} Rails tries again by itself.`, 'Cancel withdraws it.'];
   }
   if (s.wait?.kind === 'unknown') {
     return [
@@ -90,7 +108,7 @@ export function StepStandings({ run, standing, busy, onConfirmEnded }: Props) {
             {wait && (wait.since || wait.nextCheckAt) && (
               <p className="muted">
                 {wait.since && `Since ${formatDateTime(wait.since)}. `}
-                {wait.nextCheckAt && `Rails looks again by itself at ${formatDateTime(wait.nextCheckAt)}.`}
+                {wait.nextCheckAt && nextStep(wait)}
               </p>
             )}
             {advice(s).map((line, i) => (

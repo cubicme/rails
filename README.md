@@ -76,6 +76,8 @@ Rails runs steps on **macOS only**. The supervisor and the checks use the boot s
 - A launch can arrive twice or late. The claim lets the work start once at most, and an attempt that
   Rails withdrew never starts. A launch that no supervisor claims is sent again after 5, 10, 20 and 40 s.
   When 40 s more pass without a claim, Rails withdraws it: it ends as never started, or it is found running.
+  The run page says how many more launches Rails sends. A step that never started fails its run, and Rails
+  does not try it again by itself: Resume of the failed run launches it again.
 - Work time for usage limits counts from the claim, not from the launch.
 - The run page and the Runs tab show each step that runs as **launching** (no supervisor claimed it
   yet), running or **stopping**. A step that ended without a result shows as **lost** or **never started**.
@@ -173,9 +175,12 @@ to answer leaves the rest of the page working. The terminal is in one of these s
 **A launch that waits for the socket.** A tmux server that Rails did not make can answer at the run's socket
 path, for example one that was made at another spelling of that path or moved there. Rails does not launch
 into it, and its step waits with the reason on the run page. That server is not Rails': leave it alone. Do not
-end it or touch its socket: ending it can leave its socket file in the way. Rails tries again by itself and launches
-in its own server once whoever runs the other server takes it away from that path. Cancel the run if it
-should not wait.
+end it or touch its socket: ending it can leave its socket file in the way. Rails sends the launch again by itself
+while it has launches left (five in all, see [How a step runs](#how-a-step-runs)), and the run page says how many.
+A later one launches in Rails' own server once whoever runs the other server takes it away from that path.
+After the last one Rails sends no more: unless one already sent starts the step, Rails withdraws it, the step never
+starts and the run fails, also when the path is clear by then. Resume of the failed run then launches it again.
+While the step waits, Cancel the run if it should not wait.
 
 **Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
 of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the

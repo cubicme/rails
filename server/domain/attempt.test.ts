@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Attempt, EndingSoFar, LaunchAnswer, Observation } from '../../shared/attempt';
-import { attestEnded, authorizeAttempt, dueEffects, giveUpLaunch, launchAnswered, MAX_SENDS, mayAttest, mayReplay, observeAttempt, requestStop, waitOf, type Change, type Effect } from './attempt';
+import { attestEnded, authorizeAttempt, dueEffects, giveUpLaunch, launchAnswered, MAX_SENDS, mayAttest, mayReplay, observeAttempt, requestStop, sendsLeft, waitOf, type Change, type Effect } from './attempt';
 
 const T0 = Date.parse('2026-01-02T03:04:05.000Z');
 const at = (s: number) => new Date(T0 + s * 1000).toISOString();
@@ -293,6 +293,35 @@ test('an unclaimed launch is sent again after 5, 10, 20 and 40 s, then only with
     // It was started after all.
     assert.deepEqual(kinds(look(a, seen.alive, 120, { by: 'revoke' }).attempt, 120), ['observe']);
   }
+});
+
+// recovery-guidance: the count that the owner is shown is the one that decides. After each send it says how many more Rails really sends;
+// once it says none, nothing more is sent and only the withdrawal is left, also when the conflict went away before it.
+test('the launches left count down to the withdrawal: none is sent after the count says none', () => {
+  let a = authorized();
+  const left = (x: Attempt) => (x.lifecycle.kind === 'launching' ? sendsLeft(x.lifecycle) : -1);
+  assert.equal(left(a), MAX_SENDS);
+  const shown: number[] = [];
+  let launches = 0;
+  for (let s = 0; s < 1000; s++) {
+    const effects = dueEffects(a, time(s));
+    if (effects[0]?.kind === 'revoke') break;
+    if (effects[0]?.kind !== 'launch') continue;
+    launches += 1;
+    ({ attempt: a } = answer(a, { kind: 'unknown', why: 'another server listens there' }, s));
+    shown.push(left(a));
+    // As many more as it says are sent, if no one claims it.
+    let more = 0;
+    for (let b = a, t = s + 1; t < 1000; t++) {
+      const next = dueEffects(b, time(t));
+      if (next[0]?.kind === 'revoke') break;
+      if (next[0]?.kind === 'launch') { more += 1; ({ attempt: b } = answer(b, { kind: 'unknown', why: 'another server listens there' }, t)); }
+    }
+    assert.equal(more, left(a), `after send ${launches}`);
+  }
+  assert.deepEqual(shown, [4, 3, 2, 1, 0]);
+  // Given up: none.
+  assert.equal(left(giveUpLaunch(authorized(), { attemptId: 'a', revision: 1, why: 'tmux is not installed' }, time(0)).attempt), 0);
 });
 
 test('a launch answer counts once, and not after the state it was sent for', () => {

@@ -338,8 +338,9 @@ for (const made of ['alias', 'moved'] as const) {
     const refused = await openFor(s.another(), planOn(s));
     assert.ok(refused.kind === 'unknown', JSON.stringify(refused));
     assert.match(refused.why, new RegExp(`process ${other}, which was made at `));
-    assert.match(refused.why, /leave it alone\. Rails opens nothing there and tries again by itself/);
-    assert.match(refused.why, /Cancel the run if it should not wait/);
+    assert.match(refused.why, /leave it alone\. Rails opens nothing there, and can use this path again once whoever runs that server takes it away/);
+    // Whether Rails tries again, and whether Cancel is there, is for the launch or the run to say (recovery-guidance).
+    assert.doesNotMatch(refused.why, /tries again|Cancel/);
     assert.doesNotMatch(refused.why, /kill|delete|remove|rm /, 'nothing to do to the other server or its socket');
     assert.deepEqual([look(), readFileSync(s.file, 'utf8')], [before, list]);
     assert.ok(alive(a.server.pid) && alive(a.panePid));
