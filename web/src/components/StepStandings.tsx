@@ -61,7 +61,11 @@ function advice(s: StepStanding): string[] {
   const cancel = s.phase === 'stopping' ? 'Rails goes on stopping it by itself.' : 'Cancel stops it.';
   if (s.wait?.kind === 'launch' || (s.wait?.kind === 'unknown' && s.unclaimed)) {
     const arrive = 'A launch may still arrive, so nothing else starts in its place and its end cannot be confirmed by hand.';
-    if (s.phase === 'stopping') return [`${arrive} Rails tries again by itself.`, 'Rails withdraws it by itself.'];
+    if (s.phase === 'stopping') {
+      // A withdrawal that could not be made yet is tried again at its own time. Otherwise it is due now, and no launch follows.
+      if (s.wait.kind === 'unknown') return [`${arrive} Rails tries again by itself.`, 'Rails withdraws it by itself.'];
+      return [arrive, 'Rails sends it no more and withdraws it by itself. If a launch that was sent before starts it first, Rails stops it.'];
+    }
     // The domain's own count: after the last send, Rails does not try again, and only Resume of the failed run launches it anew.
     if (s.wait.kind === 'launch' && s.wait.sendsLeft === 0) {
       return [

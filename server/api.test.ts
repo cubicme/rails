@@ -1473,6 +1473,8 @@ const ATTEMPTS = {
   'launch given up': () => attemptOf([(a) => sentTo(a, { kind: 'refused', why: 'tmux is not installed' })]),
   running: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: false })]),
   'stopping launch': () => attemptOf([sentTo, stopped]),
+  'stopping launch problem': () => attemptOf([(a) => sentTo(a, { kind: 'unknown', why: 'the terminal server did not answer in time' }), stopped]),
+  'stopping given up': () => attemptOf([(a) => sentTo(a, { kind: 'refused', why: 'tmux is not installed' }), stopped]),
   stopping: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: false }), stopped]),
   orphaned: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: true, reason: 'process 12 still runs' })]),
   'unknown, clear': () => attemptOf([sentTo, seenAs({ kind: 'unknown', claimedAt: claim, noSurvivorsSeen: true, reason: 'the lock file is gone' })]),
@@ -1503,6 +1505,8 @@ test('runs: a run tells, for each attempt that is not simply done, its phase, wh
     'launch given up': 'launching launch ',
     running: 'running ',
     'stopping launch': 'stopping ',
+    'stopping launch problem': 'stopping launch ',
+    'stopping given up': 'stopping launch ',
     stopping: 'stopping ',
     orphaned: 'running blocked  true',
     'unknown, clear': 'running unknown confirm-ended',
@@ -1511,10 +1515,14 @@ test('runs: a run tells, for each attempt that is not simply done, its phase, wh
     lost: 'lost  released',
     exited137: undefined,
   });
-  assert.deepEqual(names.filter((n) => shown.get(n)?.unclaimed), ['launching', 'launch problem', 'launch given up', 'stopping launch', 'unknown launch']);
+  assert.deepEqual(names.filter((n) => shown.get(n)?.unclaimed), ['launching', 'launch problem', 'launch given up', 'stopping launch', 'stopping launch problem', 'stopping given up', 'unknown launch']);
   assert.deepEqual(shown.get('launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time', nextCheckAt: new Date(ms(6)).toISOString(), sendsLeft: 4 });
   assert.equal(shown.get('launch given up')!.wait!.sendsLeft, 0);
   assert.match(shown.get('launch given up')!.wait!.reason, /withdraws it: tmux is not installed/);
+  // recovery-guidance (review 31). Once the run wants the step to end, Rails sends no more and withdraws it now: the reason stays, and
+  // no send count or send time is shown, because none of them applies any more.
+  assert.deepEqual(shown.get('stopping launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time' });
+  assert.deepEqual(shown.get('stopping given up')!.wait, { kind: 'launch', reason: 'Rails sends it no more and withdraws it: tmux is not installed' });
   assert.deepEqual(shown.get('unknown, clear')!.wait, { kind: 'unknown', reason: 'the lock file is gone', since: new Date(ms(2)).toISOString(), nextCheckAt: new Date(ms(4)).toISOString() });
   assert.equal(shown.get('unknown, clear')!.attemptId, 'att-1');
 

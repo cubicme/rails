@@ -15,12 +15,14 @@ export function phaseOf(rec: StepRecord): Extract<StepPhase, 'launching' | 'runn
   return attempt.lifecycle.kind === 'launching' ? 'launching' : 'running';
 }
 
-function waitOfAttempt({ lifecycle, knowledge }: Attempt): StepWait | undefined {
+function waitOfAttempt({ intent, lifecycle, knowledge }: Attempt): StepWait | undefined {
   const wait = waitOf(knowledge);
   if (wait) return { kind: knowledge.kind === 'unknown' ? 'unknown' : 'blocked', reason: wait.reason, since: wait.since, nextCheckAt: wait.nextCheckAt };
   if (lifecycle.kind !== 'launching') return undefined;
-  if (lifecycle.givenUp !== undefined) return { kind: 'launch', reason: `Rails sends it no more and withdraws it: ${lifecycle.givenUp}`, sendsLeft: 0 };
-  if (lifecycle.problem !== undefined) return { kind: 'launch', reason: lifecycle.problem, nextCheckAt: lifecycle.nextSendAt, sendsLeft: sendsLeft(lifecycle) };
+  // Once the run wants it to end, Rails sends no more and withdraws it at once (dueEffects): the send count and send time no longer apply.
+  const schedule = intent.kind === 'stop' ? undefined : lifecycle;
+  if (lifecycle.givenUp !== undefined) return { kind: 'launch', reason: `Rails sends it no more and withdraws it: ${lifecycle.givenUp}`, ...(schedule && { sendsLeft: 0 }) };
+  if (lifecycle.problem !== undefined) return { kind: 'launch', reason: lifecycle.problem, ...(schedule && { nextCheckAt: schedule.nextSendAt, sendsLeft: sendsLeft(schedule) }) };
   return undefined;
 }
 

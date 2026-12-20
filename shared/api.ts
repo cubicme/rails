@@ -137,6 +137,7 @@ export interface StepWait {
   /**
    * `launch` only: how many more times Rails sends the launch by itself (the domain's own count). 0: none. Then, unless a launch already
    * sent starts the step by `nextCheckAt`, Rails withdraws it at that time, the step never starts, and the run fails.
+   * A `stopping` step has neither this nor `nextCheckAt` for its launch: Rails sends no more and withdraws it now.
    */
   sendsLeft?: number;
 }

@@ -14,6 +14,8 @@ import type { RunView, TerminalView } from '../shared/api';
 import { resumePlan } from '../shared/recovery';
 import type { Run } from '../shared/types';
 import { apiErrorHandler, createApi, toRunView } from './api';
+import { dueEffects } from './domain/attempt';
+import type { WorkloadPort } from './interfaces';
 import { until } from './testing/contracts';
 import { linesOf, reader } from './testing/privateTmux';
 import { agent, assertFinished, journey, over, script, split, working, type Stage } from './testing/journey';
@@ -881,6 +883,55 @@ journey('the last refused launch says that Rails sends no more: clearing the pat
   for (const run of [first, id]) assert.equal((await s.reach(run, over, 'done')).status, 'done');
   assert.deepEqual([s.writers('a'), s.writers('b')], [0, 0]);
 }, terminals);
+
+// review-31 (recovery-guidance). Cancel after the first and after the last refused launch, with the real withdrawal held at the workload
+// port so that the saved stopping record stays readable. Every HTTP view of it, also the Cancel reply, keeps the reason and shows neither
+// the old send count nor the old send time: the domain only withdraws it, also after that time. Released, the withdrawal ends the run as
+// cancelled. Nothing starts, the other server's panes are as they were, and the other run goes on.
+for (const send of [1, 5] as const) {
+  journey(`Cancel after refused launch ${send} of 5 shows the withdrawal and not the old launch schedule while it is on its way`, async (s) => {
+    const call = await api(s.t, s);
+    const FORMAT = '#{pid}/#{pane_pid}/#{session_name}';
+    // A script, so that the other run can end while the other server holds the socket path.
+    const { id: first } = await scriptRunning(s, 'a');
+    await s.tmux.replace('foreign', 'moved');
+    const before = s.tmux.tmux('list-panes', '-a', '-F', FORMAT);
+    const id = await s.start([script('b')]);
+    const read = async () => (await call<RunView>('GET', `/runs/${id}`)).body;
+    for (let i = 1; i <= send; i++) {
+      if (i > 1) s.skip(50_000);
+      await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'launching' && r.history[0].attempt.lifecycle.sends === i, `send ${i}`);
+    }
+    const waiting = (await read()).standing![0]!.wait!;
+    assert.deepEqual([waiting.kind, waiting.sendsLeft, typeof waiting.nextCheckAt], ['launch', 5 - send, 'string'], 'control: while it waits, the count and time show');
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let revokes = 0;
+    s.engine = s.boot({ workload: (w): WorkloadPort => ({ ...w, async revoke(ref, why) { revokes++; await gate; return w.revoke(ref, why); } }) });
+    const cancel = call<RunView>('POST', `/runs/${id}/cancel`, {});
+    try {
+      await until(async () => revokes > 0, 'the withdrawal to be on its way');
+      for (const [what, view] of [['a poll', await read()], ['the Cancel reply', (await cancel).body]] as const) {
+        const standing = view.standing![0]!;
+        assert.deepEqual([view.ending?.kind, standing.phase, standing.unclaimed], ['cancel', 'stopping', true], what);
+        assert.deepEqual(standing.wait, { kind: 'launch', reason: waiting.reason }, `${what}: the reason stays, without a send count or send time`);
+        const later = Date.parse(waiting.nextCheckAt!) + 60_000;
+        assert.deepEqual(dueEffects(view.history[0]!.attempt!, later).map((e) => e.kind), ['revoke'], `${what}: the domain only withdraws it`);
+      }
+    } finally {
+      release();
+    }
+    const done = await s.reach(id, over, 'the withdrawal');
+    assert.equal(done.status, 'cancelled');
+    assert.deepEqual((await read()).standing!.map((x) => x.phase), ['never-started']);
+    assert.ok(revokes >= 1);
+    assert.deepEqual([s.pids('b'), s.tmux.tmux('list-panes', '-a', '-F', FORMAT)], [[], before], 'nothing started; the other server is as it was');
+    assert.equal(s.writers('a'), 1);
+    s.go('a');
+    assert.equal((await s.reach(first, over, 'the other run')).status, 'done');
+  }, terminals);
+}
 
 journey('a launch blocked by a server made elsewhere can be cancelled while it waits: nothing starts there, and that server is as it was', async (s) => {
   const FORMAT = '#{pid}/#{pane_pid}/#{session_name}/#{socket_path}';

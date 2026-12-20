@@ -271,6 +271,24 @@ test('9: a waiting launch says how many more Rails sends; the last says it withd
   assert.equal(document.querySelector('.resume-hint'), null);
 });
 
+// review-31 (recovery-guidance). After Cancel of a launch that waits, the server shows the reason without a send count or send time: Rails
+// sends no more and withdraws it now. The page says that, and that a launch sent before may still start it first, and not that Rails
+// sends it again or tries again. A withdrawal that failed (test 7) still has its own time to look again.
+test('9: a waiting launch that the run stops says that Rails withdraws it, and promises no further launch', async () => {
+  const reason = "another terminal server listens at /s, and Rails does not use it: process 9, which was made at /s-elsewhere. It is not Rails' server, so leave it alone. Rails opens nothing there, and can use this path again once whoever runs that server takes it away from it";
+  serve(() => runOf({
+    ending: { kind: 'cancel', at: v2 }, updatedAt: v2, history: [rec(0, 'a')],
+    standing: [{ index: 0, attemptId: 'a0', phase: 'stopping', unclaimed: true, actions: [], wait: { kind: 'launch', reason } }],
+  }));
+  app = await mountApp('/runs/r1');
+  const [shown] = await waitFor(() => (standings().length ? standings() : undefined), 'the notice');
+  assert.match(shown, /#0 Compile \(stopping\): No terminal has started it yet\./);
+  assert.ok(shown.includes(reason), 'the reason as it is');
+  assert.match(shown, /A launch may still arrive, so nothing else starts in its place and its end cannot be confirmed by hand\./);
+  assert.match(shown, /Rails sends it no more and withdraws it by itself\. If a launch that was sent before starts it first, Rails stops it\./);
+  assert.doesNotMatch(shown, /sends it again|more times?|one more|tries again|looks again|last launch|Cancel withdraws/, 'no launch, count, time or retry after the stop');
+});
+
 // Ordinary polls keep dropping a load that was on its way when an action's reply was shown: without a way to order them, the reply wins.
 test('9: a run poll that was on its way when Cancel answered does not take the cancel back', { timeout: 20_000 }, async () => {
   let poll: ReturnType<typeof held<unknown>> | undefined;

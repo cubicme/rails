@@ -180,7 +180,8 @@ while it has launches left (five in all, see [How a step runs](#how-a-step-runs)
 A later one launches in Rails' own server once whoever runs the other server takes it away from that path.
 After the last one Rails sends no more: unless one already sent starts the step, Rails withdraws it, the step never
 starts and the run fails, also when the path is clear by then. Resume of the failed run then launches it again.
-While the step waits, Cancel the run if it should not wait.
+While the step waits, Cancel the run if it should not wait. After Cancel, the run page keeps the reason but no longer shows
+a send count or time: Rails sends no more and withdraws the launch. One sent before can still start the step first, and Rails then stops it.
 
 **Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
 of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the
