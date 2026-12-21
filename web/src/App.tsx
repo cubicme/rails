@@ -62,6 +62,8 @@ function Layout() {
               </span>
             )}
           </NavLink>
+          {/* The dashboard is its own app, so this is a plain link: the browser loads its page. */}
+          <a href="/jira/">Jira</a>
         </nav>
       </header>
       {sidebar ? (

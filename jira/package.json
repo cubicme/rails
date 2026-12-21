@@ -1,0 +1,31 @@
+{
+  "name": "jira-dispatch",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "scripts": {
+    "test": "node --import tsx --test \"test/**/*.test.ts\" \"test/**/*.test.tsx\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check:live": "node --import tsx checks/live.ts",
+    "check:flow": "node --import tsx checks/flow.ts",
+    "dev": "node --import tsx src/server/index.ts",
+    "check:board": "node --import tsx checks/board.ts"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "^21.0.4",
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vite": "^5.4.0"
+  }
+}
