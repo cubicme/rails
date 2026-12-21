@@ -16,7 +16,7 @@ import type { Attempt, LaunchAnswer, Lifecycle, Observation } from '../shared/at
 import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
 import { REQUEST_STATUS_FILTERS } from '../shared/api';
 import type { Assignment, AttemptReport, Catalog, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
-import { activeCaller, callableTools, findTool, lineage, openCalls, openCallViews, toolView, workingCalls } from '../shared/calls';
+import { activeCaller, callableTools, findTool, lineage, openCallViews, toolView, workingCalls } from '../shared/calls';
 import { attemptCwd, dispatchContext, endingOf, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
@@ -90,7 +90,7 @@ import type {
   Transition,
   WorkloadPort,
 } from './interfaces';
-import { answerRequest, CALLER, cancelOpenRequests, declineRequest, openRequestOf, quotaAsk, raiseRequest } from './requests';
+import { answerRequest, CALLER, declineRequest, openRequestOf, quotaAsk, raiseRequest } from './requests';
 import { blocksFor, capacityLink, chainOf, firstAttemptOf, isCapacityRetry, notBeforeOf, originOf, planRetry, restartEntry, stepForRetry } from './retries';
 
 export interface EngineDeps {
@@ -1351,7 +1351,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
         });
         await writeFile(inv.promptFile, fsm.renderPrompt(prompt));
       }
-      attempt = authorize(run, plan);
+      attempt = authorize(plan);
       await workload.prepare({ stepDir, attemptId: attempt.id }, { cwd, command, env });
     } catch (err) {
       if (runner === undefined) throw err;
@@ -1382,7 +1382,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   /** The attempts whose work a new one repeats or goes on with must all have ended. */
-  function authorize(run: Run, { source, continuation, chain }: AttemptPlan): Attempt {
+  function authorize({ source, continuation, chain }: AttemptPlan): Attempt {
     const before = new Set([source, continuation?.asking, ...(chain ?? [])]);
     const attempt = authorizeAttempt({ id: randomUUID(), replaces: [...before].flatMap((rec) => rec?.attempt ?? []) }, now());
     if ('refused' in attempt) throw new Error(attempt.refused);
