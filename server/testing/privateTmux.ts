@@ -26,7 +26,7 @@ export interface PrivateTmux extends TerminalStage {
   serverPid(): number;
 }
 
-export async function privateTmux({ config = '/dev/null', patience = 10_000, impatience = 600 } = {}): Promise<PrivateTmux> {
+export async function privateTmux({ config = '/dev/null', patience = 10_000, impatience = 600, processes = listProcesses } = {}): Promise<PrivateTmux> {
   // tmux takes a socket path of about 100 characters at most.
   const dir = mkdtempSync('/tmp/rails-tmux-');
   const socket = 'stage';
@@ -50,7 +50,10 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
     return pid;
   }
   /** Tests also save servers that never were. */
-  const isOurs = async (pid: number) => (await listProcesses()).some((p) => p.pid === pid && p.args.includes('tmux') && `${p.args} ${p.environment ?? ''}`.includes(`TMUX_TMPDIR=${dir}`));
+  const isOurs = async (saved: number[]) => {
+    const listed = await processes();
+    return saved.filter((pid) => listed.some((p) => p.pid === pid && p.args.includes('tmux') && `${p.args} ${p.environment ?? ''}`.includes(`TMUX_TMPDIR=${dir}`)));
+  };
   const another: PrivateTmux['another'] = (changed) => createTerminalHost({ file, tmux: { flags: ['-f', config], env }, timeoutMs: patience, ...changed });
   const host = another(), impatient = another({ timeoutMs: impatience });
   const keys = ({ server, pane }: Pick<TerminalWindow, 'server' | 'pane'>) => path.join(dir, `keys-${server.pid}-${pane}`);
@@ -104,14 +107,23 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
     strayKeys: async () => linesOf(path.join(dir, 'stray')),
     async close() {
       if (!frozen) { try { serverPid(); } catch { /* none listens */ } }
-      // One that lost its socket can only be found here.
-      if (existsSync(file)) for (const { pid } of Object.values(JSON.parse(readFileSync(file, 'utf8')) as Record<string, TerminalServer>)) if (await isOurs(pid)) pids.add(pid);
-      for (const pid of pids) { try { process.kill(pid, 'SIGCONT'); process.kill(pid, 'SIGTERM'); } catch { /* ended */ } }
-      // On SIGTERM a server ends its panes first.
-      await until(() => [...pids].every((pid) => { try { process.kill(pid, 0); return false; } catch { return true; } }), 'the servers to end').catch(() => {
-        for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* ended */ } }
-      });
-      rmSync(dir, { recursive: true, force: true });
+      // One that lost its socket can only be found here. Without a process list it stays unproven and is left alone, but
+      // the servers already known to be ours still end, and the test is told.
+      let unchecked: Error | undefined;
+      try {
+        const saved = existsSync(file) ? Object.values(JSON.parse(readFileSync(file, 'utf8')) as Record<string, TerminalServer>).map((s) => s.pid) : [];
+        if (saved.length) for (const pid of await isOurs(saved)) pids.add(pid);
+      } catch (err) {
+        unchecked = new Error(`the saved terminal servers could not be checked, so one that lost its socket below ${dir} may still run`, { cause: err });
+      }
+      try {
+        for (const pid of pids) { try { process.kill(pid, 'SIGCONT'); process.kill(pid, 'SIGTERM'); } catch { /* ended */ } }
+        // On SIGTERM a server ends its panes first.
+        await until(() => [...pids].every((pid) => { try { process.kill(pid, 0); return false; } catch { return true; } }), 'the servers to end').catch(() => {
+          for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* ended */ } }
+        });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+      if (unchecked) throw unchecked;
     },
   };
   return stage;
