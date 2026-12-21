@@ -1,11 +1,13 @@
 // @ts-check
 // Hooks for an interactive claude step (see bin/claude-step). Plain Node, no dependencies.
 //
-//   claude-stop-hook.mjs --last-message-file F --transcript-path-file T --session-file I --pane P [--exit-delay-ms N]
+//   claude-stop-hook.mjs --last-message-file F --transcript-path-file T --session-file I --close-request-file C [--exit-delay-ms N]
 //     The Stop hook itself. Reads the hook JSON on stdin, writes `last_assistant_message`
-//     atomically to F, `transcript_path` to T and `session_id` to I, then types `/exit` into
-//     tmux pane P after N ms from a detached process, so claude can finish the hook before the
-//     keys arrive. Never exits 2: that would stop claude from stopping.
+//     atomically to F, `transcript_path` to T and `session_id` to I, then asks Rails in C to end the session
+//     (CloseRequest in shared/close.ts), not before N ms from now, so claude can finish the hook first.
+//     The request says whether this very hook saved the message of the turn (`messageSaved`).
+//     C is in the directory of the step's attempt. Never exits 2: that would stop claude from stopping.
+//     Without C the session was started by an older Rails: nothing ends it, and the log says what to do.
 //
 //   claude-stop-hook.mjs --write-settings S <same options> [--ask 0|1]
 //     Writes the claude settings file S with this hook as its one Stop hook, and a PreToolUse
@@ -16,12 +18,9 @@
 //     The PreToolUse hook: denies AskUserQuestion, since nobody watches the pane to answer it,
 //     and tells the model to end its turn with an ASK: line instead. With --no-ask the step may
 //     not ask, so it tells the model to decide and finish.
-//
-//   claude-stop-hook.mjs --send-exit --tmux-bin B --pane P [--exit-delay-ms N]
-//     The detached sender: waits N ms, then uses the captured tmux executable B.
 
-import { execFile, spawn } from 'node:child_process';
-import { accessSync, constants, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -81,7 +80,7 @@ function writeSettings(options) {
     '--last-message-file', required(options, 'last-message-file'),
     '--transcript-path-file', required(options, 'transcript-path-file'),
     '--session-file', required(options, 'session-file'),
-    '--pane', required(options, 'pane'),
+    '--close-request-file', required(options, 'close-request-file'),
     '--exit-delay-ms', String(exitDelayMs(options)),
   ];
   const denyAsk = [process.execPath, SELF, '--deny-ask', ...(options.ask === '0' ? ['--no-ask'] : [])];
@@ -96,49 +95,30 @@ function writeSettings(options) {
   writeAtomically(required(options, 'write-settings'), `${JSON.stringify(settings, null, 2)}\n`);
 }
 
-/** Resolve before detaching: if a test stub disappears, never fall through to real tmux. */
-function tmuxExecutable() {
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    const candidate = path.resolve(dir, 'tmux');
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {
-      // Try the next PATH entry while the hook's environment is still intact.
-    }
-  }
-  throw new Error('tmux executable not found on PATH');
+/** @param {string} file @param {number} delay @param {boolean} messageSaved */
+function requestClose(file, delay, messageSaved) {
+  const now = Date.now();
+  const attempt = path.basename(path.dirname(file)).replace(/^attempt-/, '');
+  /** @type {import('../shared/close').CloseRequest} */
+  const request = { attempt, id: randomUUID(), at: new Date(now).toISOString(), notBefore: new Date(now + delay).toISOString(), messageSaved };
+  writeAtomically(file, `${JSON.stringify(request)}\n`);
 }
 
-/** Starts the detached /exit sender and lets this process exit without waiting for it. @param {string} pane @param {number} delay */
-function scheduleExit(pane, delay) {
-  const tmuxBin = tmuxExecutable();
-  spawn(process.execPath, [SELF, '--send-exit', '--tmux-bin', tmuxBin, '--pane', pane, '--exit-delay-ms', String(delay)], {
-    detached: true,
-    stdio: 'ignore',
-  }).unref();
-}
-
-/** @param {Record<string, string | true>} options */
-function sendExit(options) {
-  const pane = required(options, 'pane');
-  const tmuxBin = required(options, 'tmux-bin');
-  if (!path.isAbsolute(tmuxBin)) throw new Error('--tmux-bin must be an absolute path');
-  setTimeout(() => {
-    execFile(tmuxBin, ['send-keys', '-t', pane, '/exit', 'Enter'], (err) => {
-      if (err) process.exitCode = 1;
-    });
-  }, exitDelayMs(options));
-}
+/** @param {boolean} messageSaved */
+const byHand = (messageSaved) => 'The agent finished its turn, but this session was started by an older version of Rails, which cannot end it safely. '
+  + 'Open the step\'s terminal and type /exit there. If that terminal was replaced by another one, do not type anything: cancel the run. '
+  + (messageSaved ? 'The message of this turn is saved, but a cancelled run does not use it.' : 'The message of this turn could not be saved.');
 
 /** @param {Record<string, string | true>} options */
 function onStop(options) {
-  const pane = required(options, 'pane');
+  // Only what this hook wrote for this turn: a file left by an earlier turn says nothing about this one.
+  let messageSaved = false;
   try {
     const payload = JSON.parse(readFileSync(0, 'utf8'));
     const message = payload?.last_assistant_message;
     if (typeof message === 'string' && message.trim() !== '') {
       writeAtomically(required(options, 'last-message-file'), message);
+      messageSaved = true;
     }
     if (typeof payload?.transcript_path === 'string') {
       writeAtomically(required(options, 'transcript-path-file'), payload.transcript_path);
@@ -148,7 +128,13 @@ function onStop(options) {
     }
   } finally {
     // The step must end whatever happened above; the wrapper reports a missing message.
-    scheduleExit(pane, exitDelayMs(options));
+    if (options['close-request-file'] !== undefined) requestClose(required(options, 'close-request-file'), exitDelayMs(options), messageSaved);
+    else {
+      const text = byHand(messageSaved);
+      try { appendFileSync(path.join(path.dirname(required(options, 'last-message-file')), 'log.txt'), `claude-step: ${text}\n`); } catch { /* claude shows it as well. */ }
+      process.stderr.write(`claude-stop-hook: ${text}\n`);
+      process.exitCode = 1;
+    }
   }
 }
 
@@ -165,7 +151,6 @@ const options = parseOptions(process.argv.slice(2));
 try {
   if (options['deny-ask']) denyAsk(options);
   else if (options['write-settings']) writeSettings(options);
-  else if (options['send-exit']) sendExit(options);
   else onStop(options);
 } catch (err) {
   process.stderr.write(`claude-stop-hook: ${err instanceof Error ? err.message : String(err)}\n`);

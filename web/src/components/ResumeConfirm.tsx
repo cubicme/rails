@@ -5,15 +5,17 @@ import { formatDateTime } from '../format';
 interface Props {
   run: Run;
   plan: Extract<ResumePlan, { ok: true }>;
+  /** What to make sure of for each step that was lost (StepStandings repeatCaution). */
+  lost?: string[];
   busy: boolean;
   onConfirm: () => void;
   onDismiss: () => void;
 }
 
-export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) {
+export function ResumeConfirm({ run, plan, lost = [], busy, onConfirm, onDismiss }: Props) {
   const named = (index: number) => `#${index} ${run.history[index]?.stepName ?? '?'}`;
   const stepName = (stepId: string) => run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
-  const again = plan.pending.filter((entry) => entry.retry !== undefined).map((entry) => againLine(run, entry));
+  const again = plan.pending.filter((entry) => entry.retry).map((entry) => againLine(run, entry));
   const waiting = plan.pending.filter((entry) => entry.retry === undefined).map((entry) => {
     if (entry.joined) return `${stepName(entry.stepId)}, with ${entry.joined.map(named).join(', ')}`;
     return entry.from === undefined ? stepName(entry.stepId) : `${stepName(entry.stepId)}, after ${named(entry.from)}`;
@@ -39,20 +41,19 @@ export function ResumeConfirm({ run, plan, busy, onConfirm, onDismiss }: Props) 
       <List heading="Not started yet" items={waiting} />
       <List heading="Join inputs kept" items={joins} />
       <List heading="Asked again" items={questions} />
-      {plan.legacy && (
-        <p>
-          This run failed before Rails saved recovery points, so only its last step runs again. If that step stopped on a
-          usage limit, Rails may ask you how to go on instead.
-        </p>
-      )}
-      {!plan.legacy && plan.pending.some((entry) => resumeMayAsk(run, entry)) && (
+      {plan.pending.some((entry) => resumeMayAsk(run, entry)) && (
         <p>
           A step that stopped on a usage limit has no answer to a quota question. If its session worked long, Rails asks
           you how to go on instead of starting it again.
         </p>
       )}
+      {lost.map((line, i) => (
+        <p key={i} className="warn-text resume-lost">
+          {line}
+        </p>
+      ))}
       <p className="warn-text">
-        A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
+        Check for detached work that Rails cannot see. A step that runs again repeats its work. A script runs again, and an agent may repeat outside effects such as a
         push or a message.
       </p>
       <div className="panel-actions">

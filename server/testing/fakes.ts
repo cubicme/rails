@@ -1,7 +1,6 @@
 // In-memory fakes of the engine's dependencies, for tests only.
 // Run, step and artifact directories are real (under a temp root) because the engine writes
-// prompt and message files there and the fake executor signals completion through the same
-// `exit` file as the real one.
+// prompt and message files there.
 
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
@@ -21,9 +20,13 @@ import type {
   TokenUsage,
 } from '../../shared/broker';
 import { EFFORT_LEVELS } from '../../shared/broker';
+import type { EndingSoFar, LaunchAnswer, Observation } from '../../shared/attempt';
 import { RESERVED_VARS } from '../../shared/types';
 import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
+import { attachCommand } from '../terminal/attach';
+import { openWithdrawal } from '../workload/attemptFiles';
+import { workdirProblem } from '../workload/attemptProtocol.mjs';
 import type {
   AgentFailure,
   Context,
@@ -38,17 +41,25 @@ import type {
 } from '../../shared/types';
 import type {
   AgentInvocation,
+  AttemptRef,
   BrokerClient,
   Collection,
-  Executor,
   Fsm,
   HarnessAdapter,
   HarnessAdapters,
   PromptInput,
-  RunStepOptions,
   ScriptRunner,
   Store,
+  TerminalAccess,
+  TerminalHost,
+  SessionRequest,
+  TerminalPlan,
+  TerminalServer,
+  TerminalSession,
+  TerminalWindow,
   Transition,
+  WorkloadPort,
+  WorkloadSpec,
 } from '../interfaces';
 
 async function readIfExists(file: string): Promise<string | undefined> {
@@ -134,56 +145,332 @@ export class FakeScriptRunner implements ScriptRunner {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Executor: sessions are a set of run ids; nothing is executed.
-// ---------------------------------------------------------------------------
+interface FakeWindow { window: string; pane: string; panePid: number; label: string; argv: string[]; live: boolean; synchronized: boolean; typed: string[] }
+interface FakeSession { session: string; runId: string; name: string; revision: number; windows: FakeWindow[] }
+interface FakeServer { server: TerminalServer; lost: boolean; frozen: boolean; sessions: FakeSession[]; queued: (() => void)[] }
 
-export class FakeExecutor implements Executor {
-  /** Run ids whose session is "alive". */
-  readonly sessions = new Set<string>();
-  readonly ensured: { runId: string; cwd: string }[] = [];
-  readonly steps: RunStepOptions[] = [];
-  readonly killed: string[] = [];
-  /** When set, runStep rejects with this message. */
-  failRunStep?: string;
-  /** An inconclusive session probe must prevent both cleanup and new launches. */
-  failSessionProbe?: string;
+/**
+ * Terminal servers in memory. It keeps the promises of TerminalHost: see contracts.ts, which runs the same tests on this one and on
+ * real tmux. A call to a frozen server is answered at once as timed out, and is carried out when it thaws.
+ */
+export class FakeTerminalHost implements TerminalHost {
+  private readonly listening = new Map<string, FakeServer>();
+  /** They run, but another one has their path. */
+  private displaced: FakeServer[] = [];
+  /** The server that Rails uses, by path. */
+  private readonly used = new Map<string, TerminalServer>();
+  private pid = 1000;
 
-  async ensureSession(runId: string, cwd: string): Promise<void> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    this.ensured.push({ runId, cwd });
-    this.sessions.add(runId);
+  // What tests do to the server on a socket.
+  lose(socket: string): void { this.on(socket).lost = true; }
+  freeze(socket: string): void { this.on(socket).frozen = true; }
+  thaw(socket: string): void {
+    const it = this.on(socket);
+    it.frozen = false;
+    for (const late of it.queued.splice(0)) late();
   }
-  async runStep(opts: RunStepOptions): Promise<void> {
-    if (this.failRunStep) throw new Error(this.failRunStep);
-    if (!this.sessions.has(opts.runId)) throw new Error(`no session for run ${opts.runId}`);
-    this.steps.push(structuredClone(opts));
+  end(socket: string): void { this.listening.delete(socket); }
+  /** Another server takes the path. Its ids are the same as those of the first one, and its first session has this name. `made`: it says that its own path is another one. */
+  replace(socket: string, name = 'other', made?: string): void {
+    const before = this.on(socket);
+    const copy = structuredClone(before.sessions).map((s, i) => ({ ...s, runId: '', name: i ? `other ${s.session}` : name, windows: s.windows.map((w) => ({ ...w, panePid: ++this.pid, typed: [] })) }));
+    this.displaced.push(before);
+    const it = this.made(socket);
+    if (made !== undefined) it.server.path = `/fake/${made}/${socket}`;
+    this.listening.set(socket, { ...it, sessions: copy });
   }
-  async stepExit(stepDir: string): Promise<number | undefined> {
-    const raw = await readIfExists(path.join(stepDir, 'exit'));
-    if (raw === undefined || !/^\s*-?\d+\s*$/.test(raw)) return undefined;
-    return Number.parseInt(raw, 10);
+  endDisplaced(): void { this.displaced = []; }
+  synchronize(window: TerminalWindow, on: boolean): void { this.running(window.server)!.sessions.flatMap((s) => s.windows).find((w) => w.pane === window.pane)!.synchronized = on; }
+  sessionsOn(socket: string): readonly FakeSession[] { return this.on(socket).sessions; }
+  windowsOf({ server, session }: TerminalSession): readonly FakeWindow[] { return this.running(server)?.sessions.find((s) => s.session === session)?.windows ?? []; }
+
+  private on(socket: string): FakeServer {
+    const it = this.listening.get(socket);
+    if (!it) throw new Error(`no fake terminal server on ${socket}`);
+    return it;
   }
-  async isSessionAlive(runId: string): Promise<boolean> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    return this.sessions.has(runId);
+  private made(socket: string): FakeServer {
+    return { server: { path: `/fake/${socket}`, boot: 'boot', pid: ++this.pid, startedAt: this.pid }, lost: false, frozen: false, sessions: [], queued: [] };
   }
-  async killSession(runId: string): Promise<void> {
-    if (this.failSessionProbe) throw new Error(this.failSessionProbe);
-    this.killed.push(runId);
-    this.sessions.delete(runId);
+  private running({ pid, startedAt, boot, path: at }: TerminalServer): FakeServer | undefined {
+    return [...this.listening.values(), ...this.displaced].find(({ server: s }) => s.pid === pid && s.startedAt === startedAt && s.boot === boot && s.path === at);
   }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
+  private access(server: TerminalServer): TerminalAccess {
+    const it = this.running(server);
+    if (!it) return { kind: 'ended', why: 'the fake server ended' };
+    if (this.displaced.includes(it)) return { kind: 'replaced', why: 'another fake server listens' };
+    if (it.frozen) return { kind: 'disconnected', why: 'the fake server is frozen', repairable: false };
+    return it.lost ? { kind: 'disconnected', why: 'the fake socket is missing', repairable: true } : { kind: 'connected' };
+  }
+  /** Carries it out now, or when the server thaws. */
+  private ask(server: TerminalServer, act: (it: FakeServer) => void): TerminalAccess {
+    const access = this.access(server), it = this.running(server)!;
+    if (access.kind === 'connected') act(it);
+    else if (access.kind === 'disconnected' && !access.repairable) it.queued.push(() => act(it));
+    return access;
+  }
+  /** The server for a run. With `start`, one is started if there is none, and repaired unless that refuses. */
+  private serverFor(socket: string, bound: TerminalServer | undefined, start?: SessionRequest['repairRefusal']): FakeServer | { why: string } {
+    const before = bound && this.running(bound) ? bound : this.used.get(`/fake/${socket}`);
+    if (before && this.running(before)) {
+      const access = start ? this.repaired(before, start) : this.access(before);
+      return access.kind === 'connected' ? this.running(before)! : { why: access.why };
+    }
+    if (!this.listening.has(socket)) {
+      if (!start) return { why: 'no fake server listens' };
+      this.listening.set(socket, this.made(socket));
+    }
+    const it = this.on(socket), access = this.access(it.server);
+    if (access.kind !== 'connected') return { why: access.why };
+    if (it.server.path !== `/fake/${socket}`) return { why: `another fake server listens, which was made at ${it.server.path}` };
+    this.used.set(it.server.path, it.server);
+    return it;
+  }
+  private repaired(server: TerminalServer, refusal?: SessionRequest['repairRefusal']): TerminalAccess {
+    const access = this.access(server);
+    const repairable = access.kind === 'disconnected' && access.repairable;
+    const refused = repairable ? refusal?.(server) : undefined;
+    if (refused !== undefined) return { kind: 'disconnected', why: refused, repairable: false };
+    if (repairable) this.running(server)!.lost = false;
+    return this.access(server);
+  }
+  private sessionOf(it: FakeServer, runId: string, byName: boolean): FakeSession | undefined {
+    const session = it.sessions.find((s) => s.runId === runId) ?? (byName ? it.sessions.find((s) => s.runId === '' && s.name === `wf-${runId}`) : undefined);
+    if (session) session.runId = runId;
+    return session;
+  }
+  /** No two sessions have the same name. */
+  private free(it: FakeServer, name: string, session: string): string { return it.sessions.some((s) => s.session !== session && s.name === name) ? `${name} ${session}` : name; }
+
+  ensureSession: TerminalHost['ensureSession'] = async ({ socket, runId, bound, repairRefusal }) => {
+    const seen = bound && this.access(bound);
+    if (seen?.kind === 'replaced') return seen;
+    const it = this.serverFor(socket, bound, repairRefusal);
+    if ('why' in it) return { kind: 'unknown', why: it.why };
+    let session = this.sessionOf(it, runId, false);
+    if (!session) {
+      const id = `$${it.sessions.length}`;
+      it.sessions.push(session = { session: id, runId, name: this.free(it, `wf-${runId}`, id), revision: 0, windows: [] });
+    }
+    return { kind: 'ready', terminal: { server: it.server, session: session.session } };
+  };
+
+  open: TerminalHost['open'] = async ({ terminal: { server, session }, label, argv }) => {
+    let window: FakeWindow | undefined;
+    const access = this.ask(server, (it) => {
+      const ids = it.sessions.flatMap((s) => s.windows).length + 1;
+      const made: FakeWindow = { window: `@${ids}`, pane: `%${ids}`, panePid: ++this.pid, label, argv, live: true, synchronized: false, typed: [] };
+      const to = it.sessions.find((s) => s.session === session);
+      to?.windows.push(made);
+      window = to && made;
+    });
+    if (access.kind === 'replaced') return access;
+    if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
+    return window ? { kind: 'opened', window: { server, session, window: window.window, pane: window.pane, panePid: window.panePid } } : { kind: 'unknown', why: 'no such session' };
+  };
+
+  find: TerminalHost['find'] = async ({ socket, runId, bound }) => {
+    if (bound && !this.running(bound)) return { kind: 'missing' };
+    const it = this.serverFor(socket, bound);
+    if ('why' in it) return { kind: 'unknown', why: it.why };
+    const session = this.sessionOf(it, runId, !bound);
+    return session ? { kind: 'found', terminal: { server: it.server, session: session.session } } : { kind: 'missing' };
+  };
+
+  locate: TerminalHost['locate'] = async (server, pane) => {
+    const access = this.access(server);
+    if (access.kind === 'ended') return { kind: 'missing' };
+    if (access.kind === 'replaced') return access;
+    if (access.kind !== 'connected') return { kind: 'unknown', why: access.why };
+    for (const s of this.running(server)!.sessions) {
+      const w = s.windows.find((x) => x.pane === pane.id && x.panePid === pane.pid);
+      if (w) return { kind: 'found', window: { server, session: s.session, window: w.window, pane: w.pane, panePid: w.panePid } };
+    }
+    return { kind: 'missing' };
+  };
+
+  probe: TerminalHost['probe'] = async (server) => this.access(server);
+
+  repair: TerminalHost['repair'] = async (server) => this.repaired(server);
+
+  rename: TerminalHost['rename'] = async ({ server, session }, { text, revision }) => {
+    let answer: 'applied' | 'superseded' | 'gone' = 'gone';
+    const access = this.ask(server, (at) => {
+      const it = at.sessions.find((s) => s.session === session);
+      if (!it) return;
+      answer = revision < it.revision ? 'superseded' : 'applied';
+      if (answer === 'applied') Object.assign(it, { name: this.free(at, text, session), revision });
+    });
+    if (access.kind === 'replaced') return access;
+    return access.kind === 'connected' ? { kind: answer } : { kind: 'failed', why: access.why };
+  };
+
+  attachCommand: TerminalHost['attachCommand'] = attachCommand;
+
+  sendExit: TerminalHost['sendExit'] = async (window: TerminalWindow) => {
+    let problem: string | undefined = 'no such pane';
+    const access = this.ask(window.server, () => {
+      const it = this.windowsOf(window).find((w) => w.window === window.window && w.pane === window.pane && w.panePid === window.panePid && w.live);
+      if (!it) return;
+      problem = it.synchronized ? 'the panes of this fake window are synchronized' : undefined;
+      if (!it.synchronized) it.typed.push('/exit');
+    });
+    if (access.kind === 'connected') return problem === undefined ? { kind: 'sent' } : { kind: 'not-sent', why: problem };
+    const frozen = access.kind === 'disconnected' && !access.repairable;
+    return { kind: frozen ? 'unknown' : 'not-sent', why: access.why };
+  };
+}
+
+export interface FakeStep extends AttemptRef, WorkloadSpec { runId: string; stepIndex: number; label: string }
+interface FakeAttempt { spec: WorkloadSpec; launches: TerminalPlan[]; starts: number; claimedAt?: string; ended?: EndingSoFar; withdrawn?: string; terminal?: TerminalSession; stopAsked: boolean; lost?: boolean; orphaned: boolean; pid: number }
+
+/**
+ * Attempts in memory. A launch starts one at once, unless `terminal` says otherwise. It keeps the promises of WorkloadPort
+ * (contracts.ts). Tests end the work with finish() or lose(), and make it unobservable with `unclear`.
+ */
+export class FakeWorkload implements WorkloadPort {
+  private readonly attempts = new Map<string, FakeAttempt>();
+  private pid = 5000;
+  /** What a launch meets. `frozen`: it is not answered, and arrives with thaw(). */
+  terminal: 'ready' | 'frozen' | 'broken' = 'ready';
+  private readonly frozen: (() => void)[] = [];
+  /** Why no attempt can be observed, while set. */
+  unclear?: string;
+  /** Why the attempts in these step directories cannot be observed, while set. */
+  readonly hidden = new Map<string, string>();
+  /** Whether the work ends when it is asked to. */
+  obeys = true;
+  /** The attempts whose work began, in that order. */
+  readonly steps: FakeStep[] = [];
+  /** The attempts that were asked to stop. */
+  readonly stops: AttemptRef[] = [];
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  private key({ stepDir, attemptId }: AttemptRef): string { return path.join(stepDir, attemptId); }
+  of(ref: AttemptRef): Readonly<FakeAttempt> | undefined { return this.attempts.get(this.key(ref)); }
+  private made(ref: AttemptRef): FakeAttempt {
+    const it = this.attempts.get(this.key(ref));
+    if (!it) throw new Error(`no fake attempt ${this.key(ref)}`);
+    return it;
+  }
+  private iso(): string { return new Date(this.now()).toISOString(); }
+
+  finish(ref: AttemptRef, code: number, signal?: string): void {
+    const it = this.made(ref);
+    if (it.claimedAt === undefined) throw new Error('the attempt was not started');
+    it.ended ??= { at: this.iso(), code, ...(signal === undefined ? {} : { signal }), stopped: it.stopAsked };
+  }
+  /** The newest attempt of the step in this directory. */
+  latest(stepDir: string): AttemptRef {
+    const step = [...this.steps].reverse().find((s) => s.stepDir === stepDir);
+    if (!step) throw new Error(`nothing was started in ${stepDir}`);
+    return step;
+  }
+  finishStep(stepDir: string, code: number): void { this.finish(this.latest(stepDir), code); }
+  /** The newest attempt at this step of the run. */
+  launched(runId: string, index: number): FakeStep | undefined { return [...this.steps].reverse().find((s) => s.runId === runId && s.stepIndex === index); }
+  isLive(ref: AttemptRef): boolean { return this.look(ref).kind === 'alive'; }
+  /** The run's steps that still work. */
+  live(runId: string): FakeStep[] { return this.steps.filter((s) => s.runId === runId && this.isLive(s)); }
+  /** What works for the run dies without a result, as when the machine restarts. */
+  loseRun(runId: string): void { for (const step of this.live(runId)) this.lose(step); }
+  /** Takes back what stops did to the run's steps, for a test that goes back to before them. */
+  revive(runId: string): void {
+    for (const step of this.steps.filter((s) => s.runId === runId)) {
+      const it = this.made(step);
+      if (it.stopAsked) Object.assign(it, { stopAsked: false, ended: undefined });
+    }
+  }
+  /** It dies without a result. */
+  lose(ref: AttemptRef): void { this.made(ref).lost = true; }
+  orphan(ref: AttemptRef): void { this.made(ref).orphaned = true; }
+  thaw(): void {
+    this.terminal = 'ready';
+    for (const late of this.frozen.splice(0)) late();
   }
 
-  /** The options the step with `index` of `runId` was launched with (latest launch wins). */
-  launched(runId: string, index: number): RunStepOptions | undefined {
-    return [...this.steps].reverse().find((s) => s.runId === runId && s.stepIndex === index);
+  prepare: WorkloadPort['prepare'] = async (ref, spec) => {
+    this.attempts.set(this.key(ref), { spec: structuredClone(spec), launches: [], starts: 0, stopAsked: false, orphaned: false, pid: ++this.pid });
+  };
+
+  launch: WorkloadPort['launch'] = async (ref, plan) => {
+    const it = this.attempts.get(this.key(ref));
+    if (!it) return { kind: 'unknown', why: 'the attempt\'s directory is missing' } satisfies LaunchAnswer;
+    if (it.claimedAt !== undefined || it.withdrawn !== undefined) return { kind: 'sent' };
+    if (this.terminal === 'broken') return { kind: 'refused', why: 'the fake terminal cannot be run' };
+    it.launches.push(structuredClone(plan));
+    it.terminal ??= { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
+    const start = () => {
+      if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
+      // As the supervisor does once it holds the claim: work never runs outside its directory.
+      const missing = workdirProblem(it.spec.cwd);
+      if (missing !== undefined) {
+        it.withdrawn = missing;
+        return;
+      }
+      it.claimedAt = this.iso();
+      it.starts++;
+      this.steps.push({ ...ref, ...structuredClone(it.spec), runId: plan.runId, stepIndex: Number.parseInt(plan.label, 10), label: plan.label });
+    };
+    if (this.terminal === 'frozen') {
+      this.frozen.push(start);
+      return { kind: 'unknown', why: 'the fake terminal does not answer' };
+    }
+    start();
+    return { kind: 'sent' };
+  };
+
+  terminalOf: WorkloadPort['terminalOf'] = async (ref) => {
+    const it = this.attempts.get(this.key(ref));
+    if (this.unclear !== undefined || !it) return { kind: 'unknown', why: this.unclear ?? 'the attempt\'s directory is missing' };
+    return it.terminal ? { kind: 'known', terminal: it.terminal } : { kind: 'none' };
+  };
+
+  observe: WorkloadPort['observe'] = async (ref) => this.look(ref);
+  private look(ref: AttemptRef): Observation {
+    const it = this.attempts.get(this.key(ref));
+    const unclear = this.unclear ?? this.hidden.get(ref.stepDir);
+    if (unclear !== undefined) return { kind: 'unknown', reason: unclear };
+    if (!it) return { kind: 'unknown', reason: 'the attempt\'s directory is missing' };
+    if (it.withdrawn !== undefined) return { kind: 'never-started', why: it.withdrawn };
+    const { claimedAt, ended } = it;
+    if (claimedAt === undefined) return { kind: 'unclaimed' };
+    if (ended) return ended.stopped === 'unresolved' ? { kind: 'unknown', reason: 'it is open whether it was stopped', claimedAt, ended, noSurvivorsSeen: true } : { kind: 'completed', claimedAt, ...ended, stopped: ended.stopped };
+    if (it.lost) return { kind: 'dead', claimedAt, evidence: 'released' };
+    return { kind: 'alive', claimedAt, orphaned: it.orphaned, pane: { id: `%${it.pid}`, pid: it.pid }, ...(it.orphaned ? { reason: `process ${it.pid + 1} that this step started still runs` } : {}) };
   }
-  /** Test helper: simulates the step's run.sh finishing with `code`. */
-  async finish(stepDir: string, code: number): Promise<void> {
-    await writeFile(path.join(stepDir, 'exit'), `${code}\n`);
+
+  revoke: WorkloadPort['revoke'] = async (ref, why) => {
+    const it = this.attempts.get(this.key(ref));
+    if (this.unclear === undefined && it && it.claimedAt === undefined) it.withdrawn ??= why;
+    const found = this.look(ref);
+    return found.kind === 'unknown' && found.claimedAt === undefined ? { ...found, reason: `${found.reason}. ${openWithdrawal(this.key(ref))}` } : found;
+  };
+  stop: WorkloadPort['stop'] = async (ref) => {
+    const it = this.attempts.get(this.key(ref));
+    this.stops.push(ref);
+    if (it?.claimedAt !== undefined && !it.ended && !it.orphaned && this.obeys) this.kill(it, 143, 'SIGTERM');
+    return this.look(ref);
+  };
+  forceStop: WorkloadPort['forceStop'] = async (ref) => {
+    const it = this.attempts.get(this.key(ref));
+    if (it?.claimedAt !== undefined && !it.ended) {
+      if (it.orphaned) it.lost = true;
+      else this.kill(it, 137, 'SIGKILL');
+    }
+    return this.look(ref);
+  };
+  /** The attempts that were looked at for a turn that is over, with the question that goes before typing. */
+  readonly closing: { ref: AttemptRef; mayClose: () => Promise<boolean> }[] = [];
+  closeTurn: WorkloadPort['closeTurn'] = async (ref, { mayClose }) => void this.closing.push({ ref, mayClose });
+  closeOf: WorkloadPort['closeOf'] = async () => undefined;
+  /** Attempts whose close was woken, in order. */
+  readonly woken: string[] = [];
+  wakeClose: WorkloadPort['wakeClose'] = (ref) => void this.woken.push(ref.attemptId);
+  private kill(it: FakeAttempt, code: number, signal: string): void {
+    it.stopAsked = true;
+    it.ended = { at: this.iso(), code, signal, stopped: true };
   }
 }
 

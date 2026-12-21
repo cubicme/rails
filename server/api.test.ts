@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import express from 'express';
-import type { AnswerInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, StepLog } from '../shared/api';
+import type { AnswerInput, ConfirmEndedInput, PromptText, RequestStatusFilter, RequestSummary, RunSummary, RunView, StepLog } from '../shared/api';
+import type { Attempt, LaunchAnswer, Observation } from '../shared/attempt';
+import { authorizeAttempt, launchAnswered, observeAttempt, requestStop } from './domain/attempt';
 import type { Artifact, Context, Request, Run, RunContext, StepRecord, Workflow } from '../shared/types';
 import { apiErrorHandler, createApi } from './api';
 import type { Collection, RunService, StartRunOptions, Store } from './interfaces';
@@ -98,6 +100,10 @@ class FakeRuns implements RunService {
     this.calls.at(-1)!.args.push(opts);
     return run;
   }
+  async confirmEnded(runId: string, index: number, input: ConfirmEndedInput) {
+    this.calls.push({ method: 'confirmEnded', args: [runId, index, input] });
+    return (await this.store.runs.get(runId))!;
+  }
   cancel(runId: string) {
     return this.act('cancel', runId, { status: 'cancelled' });
   }
@@ -128,9 +134,6 @@ class FakeRuns implements RunService {
   async artifact(runId: string, name: string, tailBytes?: number): Promise<string> {
     this.calls.push({ method: 'artifact', args: [runId, name, tailBytes] });
     return `contents of ${name}`;
-  }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
   }
 }
 
@@ -1304,7 +1307,7 @@ test('runs: step log returns StepLog and validates params', async (t) => {
 
   const reply = await call<StepLog>('GET', '/runs/run-1/steps/0/log?tail=4096');
   assert.equal(reply.status, 200);
-  assert.deepEqual(reply.body, { runId: 'run-1', index: 0, log: 'log of run-1/0', attachCommand: 'tmux attach -t wf-run-1' });
+  assert.deepEqual(reply.body, { runId: 'run-1', index: 0, log: 'log of run-1/0' }, 'how to attach is the terminal\'s: GET /runs/:id/terminal');
   assert.deepEqual(runs.calls.at(-1), { method: 'stepLog', args: ['run-1', 0, 4096] });
 
   await call('GET', '/runs/run-1/steps/0/log');
@@ -1448,4 +1451,117 @@ test('requests: POST /requests/:id/decline delegates and passes service errors t
   runs.failNext.decline = Object.assign(new Error('run run-1 is running, not waiting'), { status: 409 });
   assertError(await call('POST', '/requests/req-1/decline'), 409, /not waiting/);
   assertError(await call('GET', '/requests/req-1'), 404, /No route for GET/);
+});
+
+// ---------------------------------------------------------------------------
+// What the owner must know of each attempt (domain/standing.ts), in the run and in the list
+// ---------------------------------------------------------------------------
+
+const ms = (s: number) => Date.parse(T0) + s * 1000;
+function attemptOf(steps: ((a: Attempt) => Attempt)[]): Attempt {
+  const made = authorizeAttempt({ id: 'att-1', replaces: [] }, ms(0));
+  assert.ok(!('refused' in made));
+  return steps.reduce((a, step) => step(a), made);
+}
+const sentTo = (a: Attempt, answer: LaunchAnswer = { kind: 'sent' }) => launchAnswered(a, { attemptId: a.id, revision: a.revision, answer }, ms(1)).attempt;
+const seenAs = (seen: Observation, s = 2) => (a: Attempt) => observeAttempt(a, { attemptId: a.id, revision: a.revision, by: 'observe', seen }, ms(s)).attempt;
+const stopped = (a: Attempt) => requestStop(a, 'cancelled', ms(3)).attempt;
+const claim = T0;
+const ATTEMPTS = {
+  launching: () => attemptOf([sentTo]),
+  'launch problem': () => attemptOf([(a) => sentTo(a, { kind: 'unknown', why: 'the terminal server did not answer in time' })]),
+  'launch given up': () => attemptOf([(a) => sentTo(a, { kind: 'refused', why: 'tmux is not installed' })]),
+  running: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: false })]),
+  'stopping launch': () => attemptOf([sentTo, stopped]),
+  'stopping launch problem': () => attemptOf([(a) => sentTo(a, { kind: 'unknown', why: 'the terminal server did not answer in time' }), stopped]),
+  'stopping given up': () => attemptOf([(a) => sentTo(a, { kind: 'refused', why: 'tmux is not installed' }), stopped]),
+  stopping: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: false }), stopped]),
+  orphaned: () => attemptOf([sentTo, seenAs({ kind: 'alive', claimedAt: claim, orphaned: true, reason: 'process 12 still runs' })]),
+  'unknown, clear': () => attemptOf([sentTo, seenAs({ kind: 'unknown', claimedAt: claim, noSurvivorsSeen: true, reason: 'the lock file is gone' })]),
+  'unknown, blind': () => attemptOf([sentTo, seenAs({ kind: 'unknown', claimedAt: claim, reason: 'ps failed' })]),
+  'unknown launch': () => attemptOf([sentTo, seenAs({ kind: 'unknown', reason: 'EACCES on the attempt directory' })]),
+  lost: () => attemptOf([sentTo, seenAs({ kind: 'dead', claimedAt: claim, evidence: 'released' })]),
+  exited137: () => attemptOf([sentTo, seenAs({ kind: 'completed', claimedAt: claim, at: T0, code: 137, signal: 'SIGKILL', stopped: false })]),
+} satisfies Record<string, () => Attempt>;
+
+test('runs: a run tells, for each attempt that is not simply done, its phase, why it waits and whether the owner may confirm its end', async (t) => {
+  const { call, store } = await setup(t);
+  const names = Object.keys(ATTEMPTS) as (keyof typeof ATTEMPTS)[];
+  const history = names.map((name, index) => {
+    const attempt = ATTEMPTS[name]();
+    const ended = attempt.lifecycle.kind === 'ended';
+    return makeRecord({ index, stepName: name, attempt, status: ended ? 'failed' : 'running', ...(name === 'exited137' ? { exitCode: 137 } : {}) });
+  });
+  await store.runs.put(makeRun({ id: 'mixed', history }));
+  const { body } = await call<RunView>('GET', '/runs/mixed');
+  const shown = new Map(body.standing!.map((s) => [history[s.index].stepName, s]));
+  const brief = (name: string) => {
+    const s = shown.get(name);
+    return s && [s.phase, s.wait?.kind, s.actions.join(), s.evidence, s.orphaned].filter((v) => v !== undefined).join(' ');
+  };
+  assert.deepEqual(Object.fromEntries(names.map((n) => [n, brief(n)])), {
+    launching: 'launching ',
+    'launch problem': 'launching launch ',
+    'launch given up': 'launching launch ',
+    running: 'running ',
+    'stopping launch': 'stopping ',
+    'stopping launch problem': 'stopping launch ',
+    'stopping given up': 'stopping launch ',
+    stopping: 'stopping ',
+    orphaned: 'running blocked  true',
+    'unknown, clear': 'running unknown confirm-ended',
+    'unknown, blind': 'running unknown ',
+    'unknown launch': 'launching unknown ',
+    lost: 'lost  released',
+    exited137: undefined,
+  });
+  assert.deepEqual(names.filter((n) => shown.get(n)?.unclaimed), ['launching', 'launch problem', 'launch given up', 'stopping launch', 'stopping launch problem', 'stopping given up', 'unknown launch']);
+  assert.deepEqual(shown.get('launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time', nextCheckAt: new Date(ms(6)).toISOString(), sendsLeft: 4 });
+  assert.equal(shown.get('launch given up')!.wait!.sendsLeft, 0);
+  assert.match(shown.get('launch given up')!.wait!.reason, /withdraws it: tmux is not installed/);
+  // recovery-guidance (review 31). Once the run wants the step to end, Rails sends no more and withdraws it now: the reason stays, and
+  // no send count or send time is shown, because none of them applies any more.
+  assert.deepEqual(shown.get('stopping launch problem')!.wait, { kind: 'launch', reason: 'the terminal server did not answer in time' });
+  assert.deepEqual(shown.get('stopping given up')!.wait, { kind: 'launch', reason: 'Rails sends it no more and withdraws it: tmux is not installed' });
+  assert.deepEqual(shown.get('unknown, clear')!.wait, { kind: 'unknown', reason: 'the lock file is gone', since: new Date(ms(2)).toISOString(), nextCheckAt: new Date(ms(4)).toISOString() });
+  assert.equal(shown.get('unknown, clear')!.attemptId, 'att-1');
+
+  // A run that no longer goes on takes no confirmation, and a run with nothing to tell has no standing at all.
+  await store.runs.put(makeRun({ id: 'over', status: 'failed', history: [history[names.indexOf('unknown, clear')]] }));
+  assert.deepEqual((await call<RunView>('GET', '/runs/over')).body.standing!.map((s) => s.actions), [[]]);
+  await store.runs.put(makeRun({ id: 'plain', history: [makeRecord({ index: 0 })] }));
+  assert.equal('standing' in (await call<RunView>('GET', '/runs/plain')).body, false);
+});
+
+test('runs: every route that answers a run answers it with its standing', async (t) => {
+  const { call, store } = await setup(t);
+  const running = makeRecord({ index: 0, status: 'running', attempt: ATTEMPTS['unknown, clear']() });
+  await store.runs.put(makeRun({ id: 'run-1', history: [running] }));
+  for (const [method, path, body] of [
+    ['GET', '/runs/run-1'], ['POST', '/runs/run-1/pause'], ['POST', '/runs/run-1/resume', {}],
+    ['POST', '/runs/run-1/steps/0/confirm-ended', { attemptId: 'att-1', expectedUpdatedAt: T0 }],
+  ] as const) {
+    const reply = await call<RunView>(method, path, body);
+    assert.deepEqual(reply.body.standing?.map((s) => s.actions), [['confirm-ended']], `${method} ${path}`);
+  }
+  const cancelled = await call<RunView>('POST', '/runs/run-1/cancel');
+  assert.deepEqual(cancelled.body.standing?.map((s) => s.actions), [[]], 'a cancelled run takes no confirmation');
+});
+
+test('runs: the list tells launching, running and stopping steps apart, with stop first, and counts only steps that are over', async (t) => {
+  const { call, store } = await setup(t);
+  const rec = (index: number, stepName: string, attempt?: Attempt, status: StepRecord['status'] = 'running') => makeRecord({ index, stepName, status, ...(attempt ? { attempt } : {}) });
+  await store.runs.put(makeRun({
+    id: 'mixed',
+    history: [
+      rec(0, 'Plan', undefined, 'succeeded'), rec(1, 'Old', undefined), rec(2, 'Launch', ATTEMPTS.launching()), rec(3, 'Work', ATTEMPTS.running()),
+      rec(4, 'Halt', ATTEMPTS['stopping launch']()), rec(5, 'Stop', ATTEMPTS.stopping()), rec(6, 'Gone', ATTEMPTS.lost(), 'failed'),
+      rec(7, 'Doubt', ATTEMPTS['unknown, clear']()),
+    ],
+    pending: [{ stepId: 'review', from: 0 }],
+    calls: [{ id: 'c1', tool: 'echo', stepIndex: 3, status: 'working', input: {}, answers: [] } as unknown as NonNullable<Run['calls']>[number]],
+  }));
+  const [summary] = (await call<RunSummary[]>('GET', '/runs')).body;
+  assert.deepEqual(summary.currentStepNames, ['Old', 'Launch (launching)', 'Work', 'Halt (stopping)', 'Stop (stopping)', 'Doubt', 'Review', 'in tool: echo']);
+  assert.equal(summary.stepsCompleted, 2);
 });

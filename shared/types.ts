@@ -11,6 +11,7 @@
 
 export type { Capability, Driver, Effort, HarnessKind, TokenUsage } from './broker';
 export { DRIVERS, EFFORT_LEVELS } from './broker';
+import type { Attempt, RunEnding } from './attempt';
 import type { Capability, Effort, Runner, RunnerRequest, TokenUsage } from './broker';
 
 // ---------------------------------------------------------------------------
@@ -375,12 +376,13 @@ export interface PendingRestart {
  * Where an agent entry is with the broker. `asking`: the request was saved and is being sent, so after a
  * crash it is sent again unchanged, before any other dispatch takes its index, with `context`, the run
  * context the dispatch was decided with (absent in a lookup saved before it was kept: the run's context
- * then). After a runner whose only misfit was a login the request blocked, it holds that request under a
- * new key. `waiting`: the broker had no runner until `notBefore`, or the entry waits for a login to reset;
- * `reason` says why.
+ * then). `assignmentId` is the runner that the broker gave for it, kept while no step has started with it (the
+ * run was paused meanwhile): whoever drops the entry hands that runner back. After a runner whose only misfit
+ * was a login the request blocked, it holds that request under a new key. `waiting`: the broker had no runner
+ * until `notBefore`, or the entry waits for a login to reset; `reason` says why.
  */
 export type RunnerSelection =
-  | { kind: 'asking'; request: RunnerRequest; context?: RunContext }
+  | { kind: 'asking'; request: RunnerRequest; context?: RunContext; assignmentId?: string }
   | { kind: 'waiting'; notBefore: string; reason: string };
 
 /**
@@ -472,6 +474,8 @@ export interface StepRecord {
   finishedAt?: string;
   exitCode?: number;
   status: StepStatus;
+  /** Agent and script steps: the one authority on whether this record's work runs, and how it ended. Absent on records from before attempts. */
+  attempt?: Attempt;
   /** Parsed from the step's output once finished. */
   report?: Report;
   /** Name of the artifact holding the step's final message, once finished. */
@@ -496,7 +500,9 @@ export interface ResumePoint {
 
 export interface Run {
   id: string;
-  /** Executor namespace pinned at start. Older runs may predate it. */
+  /** Set only at creation, including for child runs. Older runs may have a recovery point but no supervised attempts. */
+  execution?: 'supervised';
+  /** Terminal namespace pinned at start. Older runs may predate it. */
   sessionNamespace?: string;
   workflowId: string;
   /** Immutable snapshot taken at start. */
@@ -530,7 +536,7 @@ export interface Run {
    * Set on a run that has not ended: the failure is decided and saved, with `error` and `failedStep`,
    * and its cleanup (kill the session, stop what still runs, end the run) is not finished. The next
    * tick, pause, resume or cancel finishes it.
-   * Absent on a run that failed before points were saved: Resume then checks its last step alone.
+   * Absent on a run that failed before points were saved. Such a failure cannot be resumed.
    * Resume consumes it.
    */
   resumePoint?: ResumePoint | null;
@@ -541,6 +547,8 @@ export interface Run {
    * saved and not yet finished.
    */
   failedStep?: number | null;
+  /** Set while a decided end waits for attempts to stop. `status` stays as it was until they have. */
+  ending?: RunEnding;
   createdAt: string;
   /** Advances on every save, also within one millisecond, so a client can name the version it showed. */
   updatedAt: string;

@@ -9,7 +9,8 @@ import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createScriptRunner } from './harness';
 import { createStore } from './store';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
+import { FakeBrokerClient, FakeHarnessAdapters, FakeWorkload } from './testing/fakes';
+import { createLegacyWorkload } from './workload/legacy';
 
 const assignments: Record<string, string[]> = {
   inspect: ['review'], focused: ['A1'], comments: ['audit'],
@@ -45,7 +46,7 @@ for (const [scenario, name] of [
     git(repo, 'commit', '-qm', 'base', '--allow-empty');
     const base = git(repo, 'rev-parse', 'HEAD');
     const store = createStore(join(root, 'data'));
-    const executor = new FakeExecutor();
+    const workload = new FakeWorkload();
     const harnesses = new FakeHarnessAdapters();
     const dates = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     const workflow = { ...build(), ...dates, id: 'master-loop', version: 1 };
@@ -55,7 +56,8 @@ for (const [scenario, name] of [
     await store.workflows.put(workflow);
     await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
     const engine = createEngine({
-      store, executor, broker: new FakeBrokerClient(), harnesses,
+      store, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(),
+      broker: new FakeBrokerClient(), harnesses,
       scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 80, maxParallel: 3, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
@@ -102,7 +104,7 @@ for (const [scenario, name] of [
       const active = run.history.filter(s => s.status === 'running');
       const record = active.find(s => s.kind === 'script') ?? active.at(-1);
       assert.ok(record, 'No work running: ' + run.status);
-      const step = executor.launched(id, record.index)!;
+      const step = workload.launched(id, record.index)!;
       const key = record.stepId;
       const vars = record.context.vars;
       if (record.kind === 'script') {
@@ -111,7 +113,7 @@ for (const [scenario, name] of [
         });
         if (moved && key === 'checked') assert.equal(result.status, 1);
         else assert.equal(result.status, 0, key + '\n' + result.stdout + result.stderr);
-        await executor.finish(step.stepDir, result.status!);
+        workload.finish(step, result.status!);
         continue;
       }
       let message = 'done';
@@ -305,7 +307,7 @@ for (const [scenario, name] of [
         }
       }
       await writeFile(join(step.stepDir, 'last.md'), message);
-      await executor.finish(step.stepDir, 0);
+      workload.finish(step, 0);
     }
     const saved = (await store.runs.get(id))!;
     assert.equal(saved.status, moved ? 'failed' : 'done', saved.error);

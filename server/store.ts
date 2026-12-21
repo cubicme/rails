@@ -99,7 +99,7 @@ function isObject(value: unknown): value is object {
 type Migrate<T> = (raw: object, id: string) => T | Promise<T>;
 
 function createCollection<T extends { id: string }>(
-  name: string,
+  name: 'context' | 'workflow' | 'run',
   layout: Layout,
   migrate?: Migrate<T>,
 ): Collection<T> {
@@ -126,6 +126,9 @@ function createCollection<T extends { id: string }>(
     if (!migrate) return readJson<T>(layout.file(id));
     return exclusive(id, async () => {
       const raw = await readJson<unknown>(layout.file(id));
+      // A case-insensitive volume can resolve two lock keys to one run. Only the stored
+      // spelling may reach migration (which can write artifacts) or a run decision.
+      if (name === 'run' && (!isObject(raw) || !('id' in raw) || raw.id !== id)) return undefined;
       if (!isObject(raw)) return raw as T | undefined;
       const item = await migrate(raw, id);
       if (item !== raw) {

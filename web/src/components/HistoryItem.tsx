@@ -2,12 +2,14 @@ import { ArtifactContent } from './ArtifactContent';
 import { ReviewLink } from './ReviewLink';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import type { StepStanding } from '../../../shared/api';
 import type { ModelPrice } from '../../../shared/broker';
 import { costUsd, counts } from '../../../shared/cost';
 import { RESERVED_VARS, type AgentFailure, type Call, type Request, type StepRecord } from '../../../shared/types';
 import { isGateway } from '../../../shared/variables';
 import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { PromptView } from './PromptView';
+import { PHASE } from './StepStandings';
 import { StatusBadge } from './StatusBadge';
 import { StepLogView } from './StepLogView';
 import { TokensCost } from './TokensCost';
@@ -16,6 +18,8 @@ import { VarsTable } from './VarsTable';
 interface Props {
   runId: string;
   record: StepRecord;
+  /** What the server says of its attempt beyond its status, when anything. */
+  standing?: StepStanding;
   /** The run's requests, for the titles of what a step asked or continues. */
   requests: Request[];
   calls: Call[];
@@ -23,12 +27,11 @@ interface Props {
   price?: ModelPrice;
   /** Opens an artifact of the run, like the step's message, in the run's artifact viewer. */
   onViewArtifact: (name: string) => void;
-  onAttachCommand?: (command: string) => void;
 }
 
 type Panel = 'prompt' | 'log';
 
-export function HistoryItem({ runId, record, requests, calls, price, onViewArtifact, onAttachCommand }: Props) {
+export function HistoryItem({ runId, record, standing, requests, calls, price, onViewArtifact }: Props) {
   const [open, setOpen] = useState<Record<Panel, boolean>>({ prompt: false, log: false });
   const toggle = (panel: Panel) => setOpen((o) => ({ ...o, [panel]: !o[panel] }));
   const isAgent = record.kind === 'agent';
@@ -54,6 +57,7 @@ export function HistoryItem({ runId, record, requests, calls, price, onViewArtif
         <strong>{record.stepName}</strong>
         <span className={`badge kind-${record.kind}`}>{record.kind}</span>
         <StatusBadge status={record.status} />
+        {standing && standing.phase !== 'running' && <span className={`badge phase-${standing.phase}`}>{PHASE[standing.phase]}</span>}
         {runner && (
           <span className="badge harness" title={runner.reason}>
             {runner.harness}
@@ -150,7 +154,13 @@ export function HistoryItem({ runId, record, requests, calls, price, onViewArtif
           </>
         )}
         <dt>Exit code</dt>
-        <dd>{record.exitCode ?? '-'}</dd>
+        <dd>
+          {standing?.phase === 'lost' ? (
+            <span className="warn-text" title="It ended without a result, so it has no exit code">none: lost{standing.evidence ? ` (${standing.evidence})` : ''}</span>
+          ) : (
+            record.exitCode ?? '-'
+          )}
+        </dd>
         {record.called ? (
           <CalledFacts id={record.called} call={callOf(record.called)} />
         ) : record.answered ? (
@@ -215,7 +225,7 @@ export function HistoryItem({ runId, record, requests, calls, price, onViewArtif
           <PromptView runId={runId} index={record.index} />
         </div>
       )}
-      {open.log && <StepLogView runId={runId} index={record.index} onAttachCommand={onAttachCommand} />}
+      {open.log && <StepLogView runId={runId} index={record.index} />}
     </li>
   );
 }

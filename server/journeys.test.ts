@@ -1,11 +1,12 @@
 // User journeys over HTTP with every real module wired as in index.ts, except tmux and usage:
-// a recording executor stands in for tmux, and the real broker runs in-process on the shipped
+// a workload in memory stands in for tmux, and the real broker runs in-process on the shipped
 // broker.json with usage the test sets (every account has room unless a journey exhausts it).
 // Rails talks to it through the real HTTP client. The test plays each agent by leaving the files
 // its CLI would leave: the stream-json log `claude -p` tees (batch), the last-message and session
 // files claude-step's Stop hook writes (interactive), or the -o file and the JSONL log of
 // `codex exec --json`.
 
+import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -21,7 +22,7 @@ import type { BrokerConfig } from '../broker/config.types';
 import { createAssignmentStore } from '../broker/infra/assignments';
 import { brokerErrorHandler, createBrokerRouter } from '../broker/infra/http';
 import { exhaustedWindow, fableWeek, FakeUsageReader } from '../broker/testing/fakes';
-import { CLAUDE_LIMIT_TEXT, claudeLog } from './testing/fakes';
+import { CLAUDE_LIMIT_TEXT, claudeLog, FakeWorkload, type FakeStep } from './testing/fakes';
 import type { PromptText, RequestSummary, RunSummary } from '../shared/api';
 import type { AssignmentRecord, CostReport, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Run, Step, StepRecord, Workflow } from '../shared/types';
@@ -30,7 +31,7 @@ import { createBrokerClient } from './brokerClient';
 import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createHarnessAdapters, createScriptRunner } from './harness/index';
-import type { AppConfig, BrokerClient, Executor, RunStepOptions, Store } from './interfaces';
+import type { AppConfig, BrokerClient, Store } from './interfaces';
 import { createStore } from './store';
 
 const BROKER_JSON = fileURLToPath(new URL('../broker.json', import.meta.url));
@@ -38,38 +39,6 @@ const shippedConfig = JSON.parse(readFileSync(fileURLToPath(new URL('../config.j
 
 /** The shipped config.json, so a journey runs with what production reads. The broker url is the in-process broker's. */
 const journeyConfig: AppConfig = { ...shippedConfig, maxStepsPerRun: 30 };
-
-/** Records launches instead of opening tmux windows; a step finishes when the test writes its exit file. */
-class RecordingExecutor implements Executor {
-  readonly sessions = new Set<string>();
-  readonly launched: RunStepOptions[] = [];
-
-  async ensureSession(runId: string): Promise<void> {
-    this.sessions.add(runId);
-  }
-  async runStep(opts: RunStepOptions): Promise<void> {
-    if (!this.sessions.has(opts.runId)) throw new Error(`no session for run ${opts.runId}`);
-    this.launched.push(structuredClone(opts));
-  }
-  async stepExit(stepDir: string): Promise<number | undefined> {
-    let raw: string;
-    try {
-      raw = await readFile(path.join(stepDir, 'exit'), 'utf8');
-    } catch {
-      return undefined;
-    }
-    return /^\s*-?\d+\s*$/.test(raw) ? Number.parseInt(raw, 10) : undefined;
-  }
-  async isSessionAlive(runId: string): Promise<boolean> {
-    return this.sessions.has(runId);
-  }
-  async killSession(runId: string): Promise<void> {
-    this.sessions.delete(runId);
-  }
-  attachCommand(runId: string): string {
-    return `tmux attach -t wf-${runId}`;
-  }
-}
 
 /** Listens on a free loopback port and closes when the test ends. Returns the base URL. */
 async function serve(t: TestContext, app: express.Express): Promise<string> {
@@ -111,7 +80,7 @@ async function app(
   const config: AppConfig = { ...journeyConfig, broker: { url: broker.url } };
   const client = createBrokerClient(config.broker.url);
   const store = createStore(dataDir);
-  const executor = new RecordingExecutor();
+  const workload = new FakeWorkload(opts.now);
 
   const crash: { after?: (request: RunnerRequest) => boolean; dead: boolean } = { dead: false };
   function engineOver(dir: string) {
@@ -144,7 +113,9 @@ async function app(
       broker: lossy,
       harnesses: createHarnessAdapters(),
       scripts: createScriptRunner(),
-      executor,
+      workload,
+      terminalSocket: 'rails-test',
+      legacy: createLegacyWorkload(),
       fsm: createFsm(),
       config,
       now: opts.now ?? Date.now,
@@ -200,13 +171,13 @@ async function app(
   }
 
   const dispatched = (index: number) => (run: Run) =>
-    run.history.length > index && executor.launched.some((l) => l.runId === run.id && l.stepIndex === index);
+    run.history.length > index && workload.launched(run.id, index) !== undefined;
   const ended = (run: Run) => run.status !== 'running' && run.status !== 'paused' && run.status !== 'waiting';
   const waiting = (run: Run) => run.status === 'waiting';
 
-  /** What the engine handed the executor for step `index` of a run. */
-  function launch(runId: string, index: number): RunStepOptions {
-    const found = executor.launched.filter((l) => l.runId === runId && l.stepIndex === index).at(-1);
+  /** What the engine had started for step `index` of a run. */
+  function launch(runId: string, index: number): FakeStep {
+    const found = workload.launched(runId, index);
     assert.ok(found, `step ${index} of run ${runId} was launched`);
     return found;
   }
@@ -255,7 +226,7 @@ async function app(
       const events = [...thread, { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 70 } }];
       await writeFile(named(/ \| tee "([^"]+)"/, 'log file'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     }
-    await writeFile(path.join(stepDir, 'exit'), `${opts.exitCode ?? 0}\n`);
+    workload.finishStep(stepDir, opts.exitCode ?? 0);
   }
 
   async function createProject(extra: Record<string, unknown> = {}): Promise<Context> {
@@ -300,7 +271,7 @@ async function app(
     startRun,
     projectDir,
     dataDir,
-    executor,
+    workload,
   };
 }
 
@@ -334,7 +305,7 @@ test('journey: a capacity retry persists its deadline, respects Pause, and resum
     { type: 'error', message },
     { type: 'turn.failed', error: { message } },
   ].map((event) => JSON.stringify(event)).join('\n'));
-  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(first.stepDir, 1);
   const scheduled = await h.settle(run.id, (r) => !!r.pending[0]?.retry, 'the retry is scheduled');
   assert.equal(scheduled.status, 'running');
   assert.equal(scheduled.history[0].error, message);
@@ -738,11 +709,11 @@ test('journey: Rails dies after the broker kept the answer to a lookup it saved;
   assert.deepEqual(records.map((x) => x.key).slice(0, 2), [`${run.id}/1`, reserved.key], 'one row per key: the saved lookup was answered from the store');
   assert.equal(records.length, 3);
   assert.match(records[2].key, new RegExp(`^${run.id}/2/[0-9a-f-]{36}$`), 'A asks again under a new key');
-  assert.deepEqual([h.launch(run.id, 1).stepName, h.launch(run.id, 2).stepName], ['b', 'a']);
+  assert.deepEqual([h.launch(run.id, 1).label, h.launch(run.id, 2).label], ['1-b', '2-a']);
 });
 
 /** Whether step `index` of the run was launched, without failing when it was not. */
-function wasLaunched(launch: (runId: string, index: number) => RunStepOptions, runId: string, index: number): boolean {
+function wasLaunched(launch: (runId: string, index: number) => FakeStep, runId: string, index: number): boolean {
   try {
     launch(runId, index);
     return true;
@@ -1330,7 +1301,7 @@ test('journey: cancelling a waiting run cancels its request, and declining one f
 });
 
 test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel -> join -> Solve -> Test', async (t) => {
-  const { call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
+  const { workload, call, settle, dispatched, ended, launch, agentFinishes, createProject, saveWorkflow, startRun } = await app(t);
   const context = await createProject();
   const gateway = (id: string, name: string, kind: 'split' | 'join') => step(id, { name, kind, model: '', dispatch: '' });
   const saved = await saveWorkflow({
@@ -1360,7 +1331,7 @@ test('journey: team-solve: Plan -> split -> Ideate A and Ideate B in parallel ->
   const scriptFinishes = async (runId: string, index: number, log: string) => {
     const { stepDir } = launch(runId, index);
     await writeFile(path.join(stepDir, 'log.txt'), log);
-    await writeFile(path.join(stepDir, 'exit'), '0\n');
+    workload.finishStep(stepDir, 0);
   };
   const prompt = async (runId: string, index: number) => (await call<PromptText>('GET', `/runs/${runId}/steps/${index}/prompt`)).body.text;
 
@@ -1412,7 +1383,7 @@ test('journey (unit 3): Claude runs out on a long Settle design, which asks over
   h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: reset }));
   const first = h.launch(run.id, 0);
   await writeFile(/ \| tee "([^"]+)"/.exec(first.command)![1], claudeLog('settle-design-0001', { limit: { resetsAt: 1797280200 } }));
-  await writeFile(path.join(first.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(first.stepDir, 1);
   let r = await h.settle(run.id, h.waiting, 'the run waits for the owner');
   assert.deepEqual([r.history[0].failure, r.history[0].runner?.model, r.history[0].runner?.account, r.history[0].report], [
     { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: reset }, 'fable', 'claude-work', { vars: {} },
@@ -1446,7 +1417,7 @@ test('journey (unit 3): Claude runs out on a long Settle design, which asks over
   h.broker.usage.exhaust('claude-work', exhaustedWindow({ resetsAt: new Date(time + 3_600_000).toISOString() }));
   const launched = h.launch(review.id, 0);
   await writeFile(/ \| tee "([^"]+)"/.exec(launched.command)![1], claudeLog('review-0002', { limit: { resetsAt: Math.floor(time / 1000) + 3_600 } }));
-  await writeFile(path.join(launched.stepDir, 'exit'), '1\n');
+  h.workload.finishStep(launched.stepDir, 1);
   r = await h.settle(review.id, h.dispatched(1), 'the fresh attempt starts');
   assert.deepEqual([r.requests.length, r.history[1].retry, r.history[1].runner?.model, r.history[1].runner?.account], [
     0, { kind: 'fresh', of: 0, resumed: false }, 'opus', 'claude-personal',
@@ -1503,9 +1474,8 @@ async function incident(
   return { run, file, bytes };
 }
 
-test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; Resume switches Review by itself and asks about Settle design (U4.1)', async (t) => {
-  let time = Date.parse('2026-12-15T08:00:00.000Z');
-  const h = await app(t, { now: () => time });
+test('journey (unit 4): both pre-upgrade failures remain unchanged after GET, Resume and restart', async (t) => {
+  const h = await app(t);
   const context = await h.createProject();
   const review = await incident(h, context, {
     id: 'a1061dba-review', name: 'pstack - review fixes', model: 'opus', asked: true,
@@ -1529,35 +1499,16 @@ test('journey (unit 4): both incidents, copied as saved, stay untouched on GET; 
   const bare = await h.call('POST', `/runs/${review.run.id}/resume`);
   assert.equal(bare.status, 409, `R25-F2: a Resume that names no version is refused: ${bare.text}`);
   assert.equal(await readFile(review.file, 'utf8'), review.bytes, 'R25-F2: the refusal leaves the file as it was');
-  const resumed = await h.call<Run>('POST', `/runs/${review.run.id}/resume`, { expectedUpdatedAt: review.run.updatedAt });
-  assert.equal(resumed.status, 200, resumed.text);
-  let r = await h.getRun(review.run.id);
-  assert.deepEqual([r.status, r.error, r.resumePoint, r.history.length], ['running', undefined, undefined, 8]);
-  assert.deepEqual(r.history[7].failure, { kind: 'usage_limit', message: CLAUDE_LIMIT_TEXT, resetAt: '2026-12-14T20:30:00.000Z' });
-  assert.deepEqual(r.pending, [{ stepId: 'review', from: 6, retry: { kind: 'fresh', stepIndex: 7 } }]);
-  assert.deepEqual(r.requests.map((q) => [q.id, q.status]), [[`${review.run.id}-q0`, 'answered']], "Review's earlier answer stays");
-  assert.equal(h.executor.launched.length, 0, 'nothing launches before a tick');
-  r = await h.settle(review.run.id, h.dispatched(8), 'the fresh attempt starts');
-  assert.deepEqual([r.history[8].retry, r.history[8].runner?.model, r.history[8].runner?.account], [{ kind: 'fresh', of: 7, resumed: false }, 'opus', 'claude-personal']);
-  assert.doesNotMatch(h.launch(review.run.id, 8).command, /--resume/);
-
-  const asked = await h.call<Run>('POST', `/runs/${settle.run.id}/resume`, { expectedUpdatedAt: settle.run.updatedAt });
-  assert.equal(asked.status, 200, asked.text);
-  r = await h.getRun(settle.run.id);
-  assert.deepEqual([r.status, r.pending, r.requests.length], ['waiting', [], 1]);
-  const [question] = r.requests;
-  assert.deepEqual([question.purpose, question.stepIndex, question.status, r.history[4].asked], ['quota', 4, 'open', question.id]);
-  assert.equal(question.title,
-    'Settle design used 33 minutes on fable with claude-work. Wait until 20:30 UTC on 14 Dec to try this session again, switch now to a fresh session with the files, or stop the whole run?');
-  const open = (await h.call<RequestSummary[]>('GET', '/requests?status=open')).body;
-  assert.deepEqual(open.map((s) => s.request.id), [question.id]);
-
-  assert.equal((await h.call('POST', `/requests/${question.id}/answer`, { option: 'Wait', text: '' })).status, 200);
-  time += 1_000;
-  r = await h.settle(settle.run.id, h.dispatched(5), 'the wait attempt starts');
-  assert.deepEqual([r.history[5].retry, r.history[5].runner?.account, r.history[5].runner?.model], [{ kind: 'wait', of: 4, resumed: true }, 'claude-work', 'fable']);
-  assert.match(h.launch(settle.run.id, 5).command, /--resume "5cf18e7b-settle-session"/);
-  assert.equal((await h.call('POST', `/runs/${settle.run.id}/resume`)).status, 200, 'a bodyless Resume of a running run does nothing');
+  h.restart();
+  for (const { run, file, bytes } of [review, settle]) {
+    const reply = await h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: run.updatedAt });
+    assert.equal(reply.status, 409, reply.text);
+    assert.match(reply.text, /predates supervised execution/);
+    await h.tick();
+    assert.equal(await readFile(file, 'utf8'), bytes);
+  }
+  assert.equal(h.workload.steps.length, 0);
+  assert.deepEqual((await h.call<RequestSummary[]>('GET', '/requests?status=open')).body, []);
 });
 
 test('journey (unit 4): Resume over HTTP checks its body and version, restores once under racing calls, and survives a lost answer or a crash (U4.4)', async (t) => {
@@ -1587,13 +1538,13 @@ test('journey (unit 4): Resume over HTTP checks its body and version, restores o
   h.restart();
   assert.deepEqual(await h.getRun(run.id), failed);
 
-  const launched = h.executor.launched.length;
+  const launched = h.workload.steps.length;
   const clicks = await Promise.all([1, 2].map(() => h.call('POST', `/runs/${run.id}/resume`, { expectedUpdatedAt: failed.updatedAt })));
   assert.deepEqual(clicks.map((c) => c.status).sort(), [200, 409]);
   r = await h.getRun(run.id);
   assert.deepEqual([r.status, r.requests.map((q) => q.status), r.pending.map((p) => p.retry)], ['running', ['cancelled', 'open'], [{ kind: 'fresh', stepIndex: 2 }]]);
   assert.equal(r.history[1].asked, r.requests[1].id);
-  assert.equal(h.executor.launched.length, launched);
+  assert.equal(h.workload.steps.length, launched);
   const restored = r;
   assert.equal((await h.call('POST', `/requests/${failed.requests[0].id}/answer`, { text: 'old' })).status, 409);
 

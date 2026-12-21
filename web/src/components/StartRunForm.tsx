@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { Context, Run, Vars, Workflow } from '../../../shared/types';
+import type { RunView } from '../../../shared/api';
+import type { Context, Vars, Workflow } from '../../../shared/types';
 import { api, errorMessage } from '../api';
 import { contextToStart } from '../dispatch';
 import { useCatalog } from '../hooks/useCatalog';
 import { rerunPrefill, startValues, type RerunPrefill } from '../rerun';
 import { ErrorBanner } from './ErrorBanner';
+import { lossCautions } from './StepStandings';
 import { VariableValueInput } from './VariableValueInput';
 
 interface Props {
@@ -24,6 +26,8 @@ interface Draft {
   request: string;
   /** The re-run the draft is filled from. */
   prefill?: RerunPrefill;
+  /** What to make sure of first, for each step of the source run that was lost (from the run as read for this fill). */
+  cautions?: string[];
 }
 
 /** Nothing picked: Start is off until the workflows and contexts are read. */
@@ -35,7 +39,9 @@ function freshDraft(workflows: Workflow[], contexts: Context[], dispatchedContex
 }
 
 /** The draft filled from `prefill`, against the workflows and contexts stored now, and what it could not keep. */
-function filledDraft(prefill: RerunPrefill, runId: string, workflows: Workflow[], contexts: Context[]) {
+function filledDraft(run: RunView, workflows: Workflow[], contexts: Context[]) {
+  const prefill = rerunPrefill(run, workflows);
+  const runId = run.id;
   const warnings: string[] = [];
   if (prefill.missingWorkflow) warnings.push(`The workflow of run ${runId} no longer exists; pick one.`);
   if (!contexts.some((c) => c.id === prefill.contextId)) {
@@ -46,6 +52,7 @@ function filledDraft(prefill: RerunPrefill, runId: string, workflows: Workflow[]
     contextId: contextToStart(contexts, prefill.contextId),
     request: prefill.request,
     prefill,
+    cautions: lossCautions(run),
   };
   return { draft, warnings };
 }
@@ -55,7 +62,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
   const [workflows, setWorkflows] = useState<Workflow[]>();
   const [contexts, setContexts] = useState<Context[]>();
   const [draft, setDraft] = useState<Draft>(BLANK);
-  const { workflowId, contextId, request, prefill } = draft;
+  const { workflowId, contextId, request, prefill, cautions } = draft;
   /** The run's variable values; reset to the workflow's defaults (and the re-run's values) when another workflow is picked. */
   const [values, setValues] = useState<Vars>({});
   const requestField = useRef<HTMLTextAreaElement>(null);
@@ -118,7 +125,7 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
           return;
         }
         const { workflows: wfs, contexts: ctxs } = read;
-        const { draft: filled, warnings } = filledDraft(rerunPrefill(result.run, wfs), result.run.id, wfs, ctxs);
+        const { draft: filled, warnings } = filledDraft(result.run, wfs, ctxs);
         warnings.forEach((warning) => console.warn(`Re-run of ${result.run.id}: ${warning}`));
         setDraft(filled);
         setFillWarnings(warnings);
@@ -206,6 +213,18 @@ export function StartRunForm({ dispatchedContextId, rerunOf, rerunKey }: Props) 
         <p className="muted">
           Filled from run <Link to={`/runs/${rerunOf}`}>{rerunOf}</Link>. Start uses the workflow as stored now.
         </p>
+      )}
+      {prefill && rerunOf && cautions && cautions.length > 0 && (
+        <div className="waiting-banner rerun-caution" role="alert">
+          <p>
+            <strong>Start begins a separate run that does all of its work again.</strong>
+          </p>
+          {cautions.map((caution) => (
+            <p key={caution} className="warn-text">
+              {caution}
+            </p>
+          ))}
+        </div>
       )}
       {workflows.length === 0 && (
         <p className="muted">
@@ -295,6 +314,6 @@ function readLists(who: string): Promise<{ workflows: Workflow[]; contexts: Cont
 }
 
 /** The run `runId`, or why it could not be read (logged): the form shows the reason instead of filling. */
-function readRun(runId: string, who: string): Promise<{ run: Run } | { error: unknown }> {
+function readRun(runId: string, who: string): Promise<{ run: RunView } | { error: unknown }> {
   return api.getRun(runId).then((run) => ({ run }), failed(who, 'the run'));
 }

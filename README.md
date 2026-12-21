@@ -52,18 +52,170 @@ Every page but the workflow editor has a sidebar on the right. A page with a for
 run on Runs, the context form on Contexts); under it is always the account usage. The editor keeps its own
 panels and full height.
 
-Inspect a live run with the attach command shown on the run page:
+Runs live on a tmux server of Rails' own, not on yours: `tmux ls` in your own terminal does not list
+them. The server is named `rails-<port>`, so a second instance on another port gets its own. `tmuxSocket`
+in config.json sets another name. Each new run saves the server that it uses. Restart Rails under the same
+user with the same tmux socket directory (`TMUX_TMPDIR`).
+
+While Rails can reach the run's terminal, the run page shows an attach command. Copy it from the page.
+It has this shape:
 
 ```
-tmux -L rails-3001 attach -t wf-<run id>
+tmux -N -S <socket path> if-shell -F "<is this the same server, in this boot?>" "attach-session -t '<session id>'" \
+  "display-message -p 'This terminal is gone: its server ended, or another one has its place.'"
 ```
 
-Runs live on a tmux server of rails' own, not on yours: `tmux ls` in your own terminal does not list
-them, and `tmux -L rails-3001 ls` does. The server is named `rails-<port>`, so a second instance on
-another port gets its own. `tmuxSocket` in config.json sets another name.
-Each new run saves its server name for monitoring, cleanup and retries across port or configuration
-changes. Restart under the same user with the same tmux socket directory (`TMUX_TMPDIR`).
-If a session check times out, Rails leaves steps without exit files running and checks again next tick.
+It attaches only to the server and the session that Rails started, also when you run it much later.
+When that server ended or another server has its place, it says so and attaches to nothing.
+
+Steps do not depend on the terminal. Rails asks the step's own files and processes whether it runs, never
+tmux. When the terminal cannot be reached, steps go on, end and are stopped as usual. See
+[Execution and recovery](#execution-and-recovery) and [Terminals](#terminals-reconnect-and-rename).
+
+## Execution and recovery
+
+Rails runs steps on **macOS only**. The supervisor and the checks use the boot session of the Mac
+(`kern.bootsessionuuid`), `ps` and file locks as macOS has them.
+
+### How a step runs
+
+- Rails saves each attempt of a step before it launches it. In the step's window,
+  `bin/attempt-supervisor.mjs` claims the attempt, runs the command, and writes its result.
+- A launch can arrive twice or late. The claim lets the work start once at most, and an attempt that
+  Rails withdrew never starts. A launch that no supervisor claims is sent again after 5, 10, 20 and 40 s.
+  When 40 s more pass without a claim, Rails withdraws it: it ends as never started, or it is found running.
+  The run page says how many more launches Rails sends. A step that never started fails its run, and Rails
+  does not try it again by itself: Resume of the failed run launches it again.
+- The command runs only in the step's working directory, however late its launch arrives. The supervisor
+  checks the directory once it holds the claim and starts the command in it. When it is gone, nothing runs,
+  and the step fails with `could not start step: working directory does not exist: <dir>`. Restore the
+  directory, then Resume. A window opens in the home directory when its own is gone; the command never does.
+- Work time for usage limits counts from the claim, not from the launch.
+- The run page and the Runs tab show each step that runs as **launching** (no supervisor claimed it
+  yet), running or **stopping**. A step that ended without a result shows as **lost** or **never started**.
+- Rails cannot make an effect happen only once. It starts each attempt once at most, but a step that runs
+  again repeats its work and its outside effects, such as a push or a message.
+
+### Stop and Cancel
+
+- Cancel saves the stop first. The run then shows **stopping** with the steps that are still being stopped,
+  until the process of each one is gone. Pause and Resume are disabled while the run stops. Cancel stays
+  available, but not while a failure ends the run: that ending stops the same steps.
+- The supervisor sends TERM, and KILL only to work that provably belongs to the step. When the supervisor is
+  gone, or 10 s pass, Rails stops the step's proven processes itself, and checks again.
+- Cancel answers within about 2.5 s with the run as it is then. The run is cancelled when every step ended.
+- A saved stop does not by itself decide how a step ended. What counts is whether a stop signal reached it
+  before it exited:
+  - No signal was sent before it exited: it ended by itself and keeps its result, also when the stop was
+    saved already. Exit 0 counts as done work, and Resume does not run it again.
+  - A stop signal that Rails or the supervisor sent was taken before it exited: it was stopped. Resume runs
+    it again.
+  - A signal was sent in the same moment as the exit, or Rails began to send one and did not learn whether
+    it arrived: it stays open whether the stop ended it. Rails keeps its real exit code, but does not count
+    it as done work, so Resume runs it again. It may have done its work already: check its effects before
+    Resume.
+- Rails keeps the run's tmux session and its windows after Cancel, a failure or the end of the run, for a
+  look at what happened. Rails never ends a session. A kept window holds its output in the server's memory
+  until the server ends. Close the windows that you do not need yourself.
+
+### Lost steps
+
+A step is **lost** when it ended without a result. It has no exit code. A real exit 137 (a kill) is not a
+loss: it keeps its code. The run page says how Rails knows that the main command of the step ended:
+
+- `released`: its supervisor is gone, and no process with the step's mark is left.
+- `reboot`: the step was claimed in an earlier boot of the Mac.
+- `operator`: you confirmed that it ended.
+- `no-process`: a run from before supervised execution, and no process names its step.
+
+A lost step follows its `error` edge when it has one. Otherwise the run fails with a recovery point, and only
+your Resume runs the step again.
+
+**What a loss cannot exclude.** `released` and `no-process` say that the main command of the step ended,
+and all of its work that Rails can see. A tool that an agent started in a process group of its own can
+still run. macOS hides the environment of its own programs, such as `/bin/zsh`, from `ps`, so Rails cannot
+see that such a tool came from the step. Before you press Resume on a lost step, or Re-run the workflow:
+
+1. Look for processes that still work in the step's directory, for example with `lsof +D <directory>`.
+2. End the ones that belong to the step.
+3. Check what outside effects the step already had.
+
+The run page reminds you of this before Resume and before its Re-run. Start a run shows the same caution
+for as long as it is filled from such a run, also when it was opened from the Runs tab or a direct link.
+
+### When Rails cannot tell
+
+A step is **unknown** when Rails cannot tell whether it still runs. For example, its lock file was removed,
+or a process listing failed. Then Rails changes nothing: no end, no transition, no replay. It checks again,
+from every 2 s up to every 60 s. The run page shows the reason, since when, and the next check. To recover:
+
+- When the reason names a cause, fix it. The next check then finds the step.
+- When the last look found no process of the step, the page offers **Confirm it ended**. Before you use it,
+  make sure that no process of the step runs anywhere. If one still runs, a second process can do the same
+  work. The page sends the attempt and the version of the run that it showed
+  (`POST /api/runs/:id/steps/:index/confirm-ended` with `{ "attemptId", "expectedUpdatedAt" }`).
+- The offer comes from the last look. The request itself does not rely on it: Rails looks at the step
+  again first, and decides on that fresh look. It answers 409 when the attempt or the version changed,
+  while a launch may still arrive, when the fresh look finds the step alive, and when the fresh look cannot
+  tell either (with its reason). When the fresh look proves how the step ended, that proof decides and your
+  word adds nothing: a real exit such as 137 keeps its code, and a step whose supervisor is gone is lost by
+  `released`. When the fresh look finds no process of the step but proves nothing more, a result that was
+  already read stays, with its stop left open if that could not be settled. Only without any result is the
+  step lost by `operator`.
+  So a request can succeed when the page showed no offer, if the fresh look is clear, and it can be refused
+  when the page showed one.
+- Cancel still works. It stops what Rails can prove belongs to the step.
+
+A step whose supervisor was killed while its command runs stays running, marked as orphaned, with the
+reason. No result can be recorded for it any more. Cancel ends it.
+
+### Terminals: reconnect and rename
+
+The run page reads the terminal apart from the run (`GET /api/runs/:id/terminal`). A terminal that fails
+to answer leaves the rest of the page working. The terminal is in one of these states:
+
+- **connected**: the page shows the attach command.
+- **disconnected**: Rails cannot reach the server now. The page shows the reason, since when, the next check,
+  and **Reconnect** when that is safe. Reconnect (`POST /api/runs/:id/terminal/reconnect`) looks at once.
+  When the socket file was removed but Rails' own server still runs, it makes that server listen again.
+- **replaced**: another server listens at the socket path. Rails never types into it, opens nothing there,
+  and repairs nothing. Reconnect answers 409. That other server is not Rails' and not this run's: leave it
+  alone. A terminal of yours that was attached before the replacement still shows Rails' own server, if
+  that still runs.
+- **ended**: the server ended. Steps that ran there end by their own records.
+
+**A launch that waits for the socket.** A tmux server that Rails did not make can answer at the run's socket
+path, for example one that was made at another spelling of that path or moved there. Rails does not launch
+into it, and its step waits with the reason on the run page. That server is not Rails': leave it alone. Do not
+end it or touch its socket: ending it can leave its socket file in the way. Rails sends the launch again by itself
+while it has launches left (five in all, see [How a step runs](#how-a-step-runs)), and the run page says how many.
+A later one launches in Rails' own server once whoever runs the other server takes it away from that path.
+After the last one Rails sends no more: unless one already sent starts the step, Rails withdraws it, the step never
+starts and the run fails, also when the path is clear by then. Resume of the failed run then launches it again.
+While the step waits, Cancel the run if it should not wait. After Cancel, the run page keeps the reason but no longer shows
+a send count or time: Rails sends no more and withdraws the launch. One sent before can still start the step first, and Rails then stops it.
+
+**Rename.** The run page header has **Rename**. The name is saved at once, and the Runs tab shows it in place
+of the workflow name. Rails gives it to the tmux session once the terminal can be reached. Until then the
+page says "saved; not in the terminal yet". The latest name wins: a late answer for an older name changes
+nothing. A poll of the page does not overwrite a name that you are typing. Each saved change of the run's
+terminal record (`terminal.json`) has a higher `revision` in the view, also after a restart. So the page keeps
+the newer view when a reply of Reconnect or Rename arrives after a poll: a late reply does not bring back an
+older name, a "not in the terminal yet" badge, a cleared problem or an older connection.
+
+Rename and Reconnect never change the run, its version or its steps.
+
+### Runs from before supervised execution
+
+This upgrade is not backward compatible for failed runs. **Before you upgrade, finish all runs**, including
+paused and waiting runs and their tools.
+
+- A run that failed before the upgrade stays available for inspection: its page, logs and artifacts. Resume
+  and Confirm it ended answer 409 on it, also when it has a recovery point. Use **Re-run** to start a new run
+  after you checked for surviving processes and for the effects already performed.
+- A run that still runs at the upgrade is watched through its old process tree. Its real exit is applied
+  with its real time, also late. Cancel stops only its verified `run.sh` tree. A legacy loss
+  (`no-process`, or an exit 137 that was inferred and not seen) never enables Resume.
 
 ## Domain
 
@@ -156,9 +308,10 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   as `<index>-<step>.md`, so a reviewer can read a plan written three steps earlier.
 - Pause takes effect at the next step boundary: nothing more starts, and the run is paused once no step
   runs. A tool's run that a step called and that has not started does not start until Resume; one that
-  already runs goes on. Cancel kills the tmux session and cancels every open request.
-- A failed run's tmux session is killed too, as a cancelled one is, so its windows are gone. Each step's
-  output stays in its log (the Log button). A run that ends done keeps its session.
+  already runs goes on. Cancel stops every step and cancels every open request (see
+  [Stop and Cancel](#stop-and-cancel)).
+- A failed or cancelled run keeps its tmux session, so its windows stay for a look. Each step's output
+  also stays in its log (the Log button).
 - A failed run's page has **Resume** when its failure can be resumed: the run goes on in place, from
   where it failed. See [Resume a failed run](#resume-a-failed-run).
 - Every row of the Runs tab has a Re-run button, whatever the run's status. A failed run also has
@@ -170,6 +323,32 @@ not told about `ASK`, and an `ASK:` line in its message is ignored.
   When the run's workflow or context was deleted, the form says so and picks the first one.
   The source run is not changed, even when it is still running or waiting.
 - `maxStepsPerRun` in config.json stops runaway loops.
+
+### Processes that a step starts
+
+A step says that it is done by ending. Before that, it must do one of these for every process it started:
+
+- wait for it,
+- end it, or
+- hand it over.
+
+Agent steps are told this in `How to finish`. Scripts must do it themselves.
+
+Work that a step leaves behind without handing it over keeps the step open, also when its command has
+already ended. Rails keeps the real exit code and time, names the process, and counts them once it has
+ended. A stop ends what is still in the step's own process group. It spares what left that group, because
+other work may use it, such as a tmux server.
+
+To hand a process over, start it in a process group of its own, without file descriptor 3, `WF_ATTEMPT`
+and `WF_STEP_DIR`:
+
+```bash
+env -u WF_ATTEMPT -u WF_STEP_DIR /bin/bash -c 'set -m; my-service < /dev/null > service.log 2>&1 &' 3>&-
+```
+
+From then on it is not work of the step. Rails does not wait for it, stop it or report it, and a step that
+runs again can meet it. A process that closes the descriptor and hides its identity in some other way
+breaks this rule. Rails does not promise to find it.
 
 ### Parallel steps: split and join
 
@@ -193,9 +372,14 @@ The rules while steps run in parallel:
   `.pending-failure.json` for that exact run version. The next tick can finish cleanup even after a
   restart. If neither file can be written, Rails warns and retries with the session still live.
 - **Steps may finish during cleanup.** With a recovery point, Rails keeps each late success and applies
-  [Usage limits](#usage-limits) to a late refusal the provider confirms. Rails marks remaining siblings
-  failed with `run failed: <reason>` and skips their error edges. If Rails cannot confirm that the
-  session stopped, processes may still run and Resume is disabled.
+  [Usage limits](#usage-limits) to a late refusal the provider confirms. A late model-capacity failure
+  gets its [capacity retry](#model-capacity-retries) in the recovery point, so Resume starts it at its
+  deadline. Rails marks remaining siblings failed with `run failed: <reason>` and skips their error
+  edges. Each one keeps its real exit code and provider failure, in the history, the API and the
+  broker report. The broker hears `succeeded` or `failed` when the step exited by itself, and `cancelled` otherwise,
+  also for a step whose provider refusal Rails applies after it sent the stop. After Cancel, a step
+  that ended by itself keeps the same facts, but Rails retries nothing and takes no transition. If Rails
+  cannot confirm that the session stopped, processes may still run and Resume is disabled.
 - **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
   `waiting` only while nothing runs, nothing is pending and a request is open. Answering continues the
   asking step, even while others run; declining fails the run.
@@ -240,13 +424,18 @@ exhausted; then the step fails as in [When the broker has no runner](#when-the-b
 If the failed session can resume, the retry continues that session. Otherwise, it starts a new session with the task context.
 The prompt tells the agent to inspect existing work and avoid repeated external actions. Retries cannot guarantee exactly-once external actions.
 
-The run stores the retry count and deadline, so a server restart keeps the schedule.
+The run stores the retry count and deadline, so a server restart keeps the schedule. This also applies
+to a capacity failure that arrives while the run ends after another step failed.
 Pause and Cancel work during the delay. Resume keeps the original deadline.
 Each attempt has separate logs and a history record, and is reported to the broker on its own.
 The run page shows the pending retry and its earliest start time. Retries count toward `maxStepsPerRun`.
 
 The Codex adapter detects the terminal `turn.failed` event in the step log.
 It accepts the exact capacity message, or `server_overloaded` when the event includes that code.
+Rails reads the step log once for each decision about that exit, and uses that one reading for the
+retry, the history, the API and the broker report. When the log cannot be read, Rails tries twice more,
+50 ms apart. If it still cannot read it, it never assumes a refusal: the step counts as an exit without
+a provider failure, and its error says `could not read the provider's failure` with the reason.
 Warnings, failed tool commands, ordinary errors and lost sessions do not trigger retries.
 After the last retry fails, the engine takes the workflow's error edge. Without an error edge, the run fails with the capacity message.
 The engine preserves artifacts from capacity failures but ignores their partial `VARS`, `ASK` and `OUTCOME` reports.
@@ -294,6 +483,11 @@ Pause holds every wait. Cancel clears them. The history record of each new attem
 shows the login, the model and the broker's reason. The reason of a fallback starts with `fallback to <model>:`.
 
 ### Resume a failed run
+
+**Before upgrading to supervised execution**, finish all runs, including paused and waiting runs
+and their tools. Rails keeps earlier failures available for inspection. Resume on those failures
+returns 409, even if they have a recovery point. Check for surviving processes and review any
+effects already performed before using **Re-run** to start a new run.
 
 When a step fails the run, Rails saves a **recovery point** with the run. It holds what the run had not
 finished:
@@ -343,16 +537,10 @@ Resume is disabled, and the page says why, in these cases:
   only misfit is a login the request blocked keeps a recovery point too: a broker older than the server ignores
   the block. Resume then sends the same request again, with its blocks, under a new key.
 - The run still has live work, or the owner chose Stop on a quota question.
-- The run failed before Rails saved recovery points, and its history is not simple enough. For such a run,
-  Resume runs its last step again only when that step is a failed agent or script step, and every other step
-  finished in a line or in one split whose join fired. Rails reads that step's log when you press Resume run.
-  A usage limit found there goes on as in [Usage limits](#usage-limits), so Resume may ask the quota question
-  instead. The list says that it may ask.
+- The run predates supervised execution or has no recovery point.
 
-Rails checks again when you press Resume run. It answers 409 if the run used all its steps or Rails cannot
-confirm that its tmux session ended. For older runs without a saved server name, a missing session on a
-new port cannot prove a step ended. If an exit file is missing for a running step or a reported exit 137,
-restart Rails with its original `PORT` or `tmuxSocket` setting to check the session.
+Rails checks again when you press Resume run. It answers 409 if the run used all its steps or
+Rails cannot establish that every earlier attempt ended. Terminal connectivity is separate.
 
 The page sends the version of the run it showed
 (`POST /api/runs/:id/resume` with `{ "expectedUpdatedAt": "<updatedAt>" }`). When the run changed since, for
@@ -638,15 +826,24 @@ pick a runner, and its HTTP routes.
 
 1. Rails resolves the step's variables and checks the step against the broker's catalog, cached
    for a minute. When only catalog information contradicts an assigned runner, Rails refreshes
-   once and checks the same assignment again. A failed refresh keeps the reservation for Resume.
+   once and checks the same assignment again. A failed refresh fails the run. Resume sends the
+   same request and gets the same runner.
 2. It asks the broker for a runner: the key `<run id>/<step index>`, the model, the effort, `needs`,
    and `personal` when the run's context is personal. A continuation, a capacity retry and a Wait after a
    usage limit add a pin (see [Inbox and requests](#inbox-and-requests)). A fresh attempt after a usage limit
    has no pin: it lists the logins that ran out in `blocked` (see [Usage limits](#usage-limits)).
-   The same key always gets the same answer.
+   The same key always gets the same answer. Rails saves the request first and does not hold up anything
+   while it waits: other runs, and the steps of this run that already work, go on. No other step of this run
+   starts until the answer is there. **Pause** takes effect at once, and **Resume** sends the same request again.
+   A runner that arrives while the run is paused waits for **Resume**. After **Cancel** or a failure, a runner that
+   has arrived or still arrives is reported as cancelled and starts nothing. Reports for one runner are sent in
+   order, so a resumed step's own result is the one the broker keeps.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.
 5. When the step ends, rails reads the token counts from the log and reports the attempt to the broker.
+   The report leaves once Rails has saved what it decided about that end, and that decision has let go of
+   the run, so a broker that is slow to answer holds up no decision. When the save fails, nothing is
+   reported, and the decision and its report are made again from what was saved.
 
 The runner carries the harness, the account, the model (and the name the harness CLI wants for it), the
 effort, the driver, the account's environment (such as `CLAUDE_CONFIG_DIR` for the personal Claude login),
@@ -774,8 +971,33 @@ needs it and names a codex model cannot be saved: no harness that runs the model
   The adapter puts the repo's `bin/` first on `PATH` and gives the wrapper the server's node binary.
 - The wrapper installs two hooks (`bin/claude-stop-hook.mjs`) through `--settings`. When claude
   finishes its turn, the Stop hook writes the final message to the step's `last.md`, the session id
-  to the step's `session` file, and types `/exit` into the pane. The step log is the session
-  transcript (JSON lines), added when claude exits.
+  to the step's `session` file, and a close request beside the attempt. Rails then types `/exit`
+  into the pane once, after it checked that the pane is on the server where the step was launched.
+  The step log is the session transcript (JSON lines), added when claude exits.
+- The step ends, and its turn counts, only when the agent really exits. A message alone is no end.
+- When Rails cannot reach the terminal to type `/exit`, the agent waits. The run page shows the reason,
+  since when, the next try, and Reconnect when that is safe. Once the terminal answers again, Rails closes
+  the agent by itself, with its message and transcript.
+- When Rails cannot tell whether its `/exit` arrived (a timeout, or a restart of Rails while it typed), it
+  types it again, later each time. It does so only for the same close request, in the same pane on the same
+  server, and only while that server can be reached: a second `/exit` to the same agent changes nothing.
+  When the agent ended another turn since, the new request starts over. Keys that the terminal took are not
+  typed again.
+- The run page says that the agent's message of this turn is saved only when the Stop hook of this very
+  turn saved it. It says nothing about it while the close request cannot be read.
+- When another server replaced the agent's own server, Rails never types into it, and refuses the close
+  for good. The run page then offers only Cancel, also while the close request cannot be read or still
+  waits, and leaves the other server alone. If a terminal of yours is still attached to the agent since
+  before the replacement, type `/exit` there: that is the original agent, and Rails takes its real end.
+  Do not attach again to type it:
+  a new attach reaches the other server. Otherwise Cancel the run: it stops the agent, and the turn can be
+  lost. Resume is refused while the agent runs.
+- When the step's own terminal is not known (its attempt's `terminal.json` is missing or damaged, or the
+  step is older than bindings) and a terminal of the run was replaced, that may have been the step's. The
+  run page then offers only Cancel too, and says that Rails cannot tell. It does not say that the step's
+  server was replaced, and it offers neither `/exit` in a new attach nor Reconnect. The same `/exit` advice
+  holds for a terminal of yours that was attached before the replacement. Rails' own typing is not changed:
+  it types only into a pane that it verified.
 - A PreToolUse hook denies `AskUserQuestion`: nobody watches the pane, so the model is told to end
   its turn with an `ASK:` line instead. For a step that may not ask (`WF_ASK=0`, which the wrapper
   passes on as `--ask 0`), the reason tells the model to decide with what it knows, finish, and say
@@ -788,7 +1010,7 @@ Requirements and limits:
   step until someone attaches and answers it.
 - Permission prompts stop the step until someone attaches
   (the attach command in the UI) and answers.
-- Cancel kills the tmux session, so the hook does not run and no message is written.
+- Cancel stops the agent. When it stops before its turn ends, no message is written.
 
 ### Workflows and runs from before round 7
 
@@ -821,13 +1043,17 @@ server/migrations.ts   what workflows and runs from older versions become when r
 server/brokerClient.ts the broker over HTTP: catalog (cached 60 s), runner requests, reports
 server/harness/        claude, codex and script adapters: render a runner's command, read logs
 bin/                   claude-step wrapper and its hooks (interactive claude steps)
-server/executor.ts     tmux
+server/domain/         attempt lifecycle, run ending, terminal and close decisions, what the page shows of each step
+server/terminal/       the tmux host, terminal records, attach command, and the owner's view of the terminal
+bin/attempt-supervisor.mjs  claims an attempt in its window, runs it and writes its result
 server/fsm.ts          prompt, protocol, report parsing, transitions
 server/engine.ts       run lifecycle, artifacts, tick; asks the broker for every agent step
+server/effects.ts      how a decision under a run's lock and the slow work it asks for take turns
 server/requests.ts     the request rules of a run that asks (raise, answer, decline, cancel)
 server/calls.ts        the call rules of a step that uses a tool (make, answer, child outcome, release, caller action)
 server/continuation.ts how an answered or called-back step runs again: pinned runner, resumed or fresh
 server/retries.ts      the capacity retry policy
+server/workload/       one attempt's claim, lock, result and stop: the files shared with bin/attempt-supervisor.mjs
 server/hooks.ts        onRequest, run detached
 server/api.ts          Express routes
 web/                   React + React Flow UI; reads the broker through the Vite proxy /broker

@@ -2,7 +2,64 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Effort } from '../../shared/broker';
 import { BrokerRequestError } from '../brokerClient';
-import { FAKE_CATALOG, FakeBrokerClient } from './fakes';
+import type { AttemptRef } from '../interfaces';
+import { openFor, terminalHostContract, workloadContract, type WorkloadStage } from './contracts';
+import { FAKE_CATALOG, FakeBrokerClient, FakeTerminalHost, FakeWorkload } from './fakes';
+
+terminalHostContract('the fake terminal host', async () => {
+  const host = new FakeTerminalHost(), socket = 's';
+  let replaced = false;
+  return {
+    host, socket,
+    async show(runId, label) {
+      const opened = await openFor(host, { socket, runId, label, cwd: '/', argv: ['reader'] });
+      assert.ok(opened.kind === 'opened', JSON.stringify(opened));
+      return opened.window;
+    },
+    typed: async (window) => host.windowsOf(window).find((w) => w.pane === window.pane)!.typed,
+    labels: async (terminal) => host.windowsOf(terminal).map((w) => w.label),
+    nameOf: async ({ session }) => host.sessionsOn(socket).find((s) => s.session === session)?.name,
+    names: async () => host.sessionsOn(socket).map((s) => s.name),
+    lose: async () => { host.lose(socket); },
+    freeze: async () => { host.freeze(socket); },
+    thaw: async () => { host.thaw(socket); },
+    end: async () => { host.end(socket); },
+    replace: async (name, made) => { host.replace(socket, name, made); replaced = true; },
+    endReplaced: async () => { host.endDisplaced(); },
+    split: async () => undefined, // it has no windows with several panes
+    synchronize: async (window, on) => { host.synchronize(window, on); },
+    isSynchronized: async (window) => host.windowsOf(window).find((w) => w.pane === window.pane)!.synchronized,
+    strayKeys: async () => (replaced ? host.sessionsOn(socket).flatMap((s) => s.windows.flatMap((w) => w.typed)) : []),
+    close: async () => {},
+  };
+});
+
+workloadContract('the fake workload', async () => {
+  const workload = new FakeWorkload();
+  let n = 0;
+  const stage: WorkloadStage = {
+    workload, restarted: () => workload,
+    plan: { socket: 's', runId: 'r', label: '0-x', cwd: '/' },
+    attempt: () => stage.attemptIn('/'),
+    async attemptIn(cwd) {
+      const ref: AttemptRef = { stepDir: `/steps/${n++}`, attemptId: 'a' };
+      await workload.prepare(ref, { cwd, command: 'true' });
+      return ref;
+    },
+    unprepared: () => ({ stepDir: `/steps/${n++}`, attemptId: 'a' }),
+    finish: async (ref, code) => { workload.finish(ref, code); },
+    starts: (ref) => workload.of(ref)?.starts ?? 0,
+    freeze: async () => { workload.terminal = 'frozen'; },
+    thaw: async () => { workload.thaw(); },
+    hold: async () => { workload.terminal = 'frozen'; },
+    release: async () => { workload.thaw(); },
+    deny: async (_ref, what) => { workload.unclear = `${what} is missing`; },
+    allow: async () => { workload.unclear = undefined; },
+    writers: (refs) => refs.map((ref) => workload.of(ref)).filter((a) => a?.claimedAt !== undefined && !a.ended && !a.lost).length,
+    close: async () => {},
+  };
+  return stage;
+});
 
 describe('FakeBrokerClient', () => {
   it('the fake broker picks the first catalog harness that runs the model, with its default driver', async () => {

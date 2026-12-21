@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { api } from '../api';
 import { usePoll } from '../hooks/usePoll';
 import { ErrorBanner } from './ErrorBanner';
@@ -8,18 +8,13 @@ const TAIL_BYTES = 20000;
 interface Props {
   runId: string;
   index: number;
-  onAttachCommand?: (command: string) => void;
 }
 
 /** Polls the step log tail every 2 s while mounted and keeps the view pinned to the bottom. */
-export function StepLogView({ runId, index, onAttachCommand }: Props) {
+export function StepLogView({ runId, index }: Props) {
   const { data, error } = usePoll(() => api.stepLog(runId, index, TAIL_BYTES), 2000, [runId, index]);
   const preRef = useRef<HTMLPreElement>(null);
   const pinnedRef = useRef(true);
-
-  useEffect(() => {
-    if (data?.attachCommand) onAttachCommand?.(data.attachCommand);
-  }, [data?.attachCommand, onAttachCommand]);
 
   useLayoutEffect(() => {
     const pre = preRef.current;

@@ -48,8 +48,15 @@ export function RunsTable({ runs, onOpen, onRerun, priceOf }: Props) {
                   ↳{' '}
                 </span>
               )}
-              <Link to={`/runs/${run.id}`}>{run.workflowName}</Link>{' '}
-              <span className="muted">v{run.workflowVersion}</span>
+              {/* The owner's name for the run, else its workflow's. */}
+              <Link to={`/runs/${run.id}`}>{run.name ?? run.workflowName}</Link>{' '}
+              {run.name ? (
+                <div className="muted run-workflow">
+                  {run.workflowName} v{run.workflowVersion}
+                </div>
+              ) : (
+                <span className="muted">v{run.workflowVersion}</span>
+              )}
             </td>
             <td>{run.contextName}</td>
             <td>

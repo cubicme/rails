@@ -9,7 +9,8 @@ import { createEngine } from './engine';
 import { createFsm } from './fsm';
 import { createScriptRunner } from './harness';
 import { createStore } from './store';
-import { FakeBrokerClient, FakeExecutor, FakeHarnessAdapters } from './testing/fakes';
+import { FakeBrokerClient, FakeHarnessAdapters, FakeWorkload } from './testing/fakes';
+import { createLegacyWorkload } from './workload/legacy';
 
 const modulePath = '../workflows/review-loop/build.mjs';
 const prUrl = 'https://gitlab.com/cubicme/rails/-/merge_requests/17';
@@ -87,7 +88,7 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
     const remoteHeads = () => git(origin, 'show-ref', '--heads');
     const before = remoteHeads();
     const store = createStore(join(root, 'data'));
-    const executor = new FakeExecutor();
+    const workload = new FakeWorkload();
     const broker = new FakeBrokerClient();
     const dates = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     const workflow = { ...build(), ...dates, id: 'review-loop', version: 1 };
@@ -95,7 +96,8 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
     await store.workflows.put(workflow);
     await store.contexts.put({ ...dates, id: 'project', name: 'Local', cwd: repo, text: '' });
     const engine = createEngine({
-      store, broker, executor, harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
+      store, broker, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(),
+      harnesses: new FakeHarnessAdapters(), scripts: createScriptRunner(), fsm: createFsm(),
       config: { port: 0, tickMs: 1, maxStepsPerRun: 120, maxParallel: 2, quotaAskAfterMs: 600_000, broker: { url: 'fake' } },
     });
     // Override one of the two Opus defaults at a time to catch coupled model bindings.
@@ -138,7 +140,7 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
           assert.match(decision, /work is lost/);
           assert.deepEqual(implementationLaps, [1, 2, 3]);
           await engine.tick();
-          assert.equal(executor.steps.length, consumed);
+          assert.equal(workload.steps.length, consumed);
           await engine.answer(request.id, { text: ownerDecision });
           continue;
         }
@@ -149,8 +151,8 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
         await engine.answer(request.id, { text:'The fixture is available again.' });
         continue;
       }
-      while (consumed < executor.steps.length) {
-        const step = executor.steps[consumed++];
+      while (consumed < workload.steps.length) {
+        const step = workload.steps[consumed++];
         const record = run.history[step.stepIndex];
         const key = record.stepId;
         const vars = record.context.vars;
@@ -306,7 +308,7 @@ for (const scenario of ['feature', 'fixes', 'review', 'contested zero fixes']) {
           }
           await writeFile(join(step.stepDir, 'last.md'), message);
         }
-        await executor.finish(step.stepDir, 0);
+        workload.finish(step, 0);
       }
     }
     const saved = (await store.runs.get(id))!;

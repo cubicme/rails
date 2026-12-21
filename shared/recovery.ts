@@ -1,3 +1,4 @@
+import type { RunEnding } from './attempt';
 import { RESERVED_VARS } from './types';
 import type { PendingStep, Request, ResumePoint, Run, RunContext, RunnerSelection, StepRecord } from './types';
 
@@ -54,11 +55,24 @@ export function waitEnd(run: Run, entry: PendingStep): 'reset' | 'check' | undef
 }
 
 export type ResumePlan =
-  | { ok: true; pending: PendingStep[]; joins: Run['joins']; reopen: string[]; legacy: boolean }
+  | { ok: true; pending: PendingStep[]; joins: Run['joins']; reopen: string[] }
   | { ok: false; reason: string };
 
 export function isQuotaStop(request: Request): boolean {
   return request.purpose === 'quota' && request.status === 'answered' && request.answer?.option === 'Stop';
+}
+
+/**
+ * The end of a run that is decided, while its steps are still being stopped. Undefined before that and once the run has ended.
+ * Only this reads how runs say so that were saved before they had `ending`: a recovery point on a run that has not
+ * ended, or an answered Stop.
+ */
+export function endingOf(run: Run): RunEnding | undefined {
+  if (run.status === 'done' || run.status === 'failed' || run.status === 'cancelled') return undefined;
+  if (run.ending) return run.ending;
+  if (run.resumePoint !== undefined) return { kind: 'failure', reason: run.error ?? 'no reason was saved', at: run.updatedAt };
+  if (run.requests.some(isQuotaStop)) return { kind: 'cancel', at: run.updatedAt };
+  return undefined;
 }
 
 export function againOf(rec: StepRecord): PendingStep {
@@ -71,19 +85,26 @@ export function againOf(rec: StepRecord): PendingStep {
   };
 }
 
+// Older releases also saved recovery points. Check the protocol at creation because a broker
+// refusal can leave a new run without attempts. Adopting an old writer never makes it supervised.
+export function usesSupervisedExecution(run: Run): boolean {
+  return run.execution === 'supervised' && !run.history.some((rec) => rec.attempt?.host === 'legacy');
+}
+
 export function resumePlan(run: Run): ResumePlan {
   const no = (reason: string): ResumePlan => ({ ok: false, reason });
   if (run.status !== 'failed') return no(`it is ${run.status}, not failed`);
+  if (!usesSupervisedExecution(run)) return no('this run predates supervised execution. Check for unfinished work before starting a new run');
   if (run.requests.some(isQuotaStop)) return no('the owner chose Stop on a quota question');
   const live = liveWork(run);
   if (live) return no(live);
   const point = run.resumePoint;
   if (point === null) return no(`its failure is not safe to resume: ${run.error ?? 'no reason was saved'}`);
-  if (point === undefined) return legacyPlan(run);
+  if (point === undefined) return no('it has no saved recovery point');
   const problem = pointProblem(run, point);
   if (problem) return no(`its saved recovery point ${problem}`);
   const { pending, joins, reopen } = structuredClone(point);
-  return { ok: true, pending, joins, reopen, legacy: false };
+  return { ok: true, pending, joins, reopen };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -101,6 +122,13 @@ function finished(run: Run, index: unknown): index is number {
 
 function isExecutable(rec: StepRecord): boolean {
   return rec.kind === 'agent' || rec.kind === 'script';
+}
+
+/** Before attempts, a lost session was recorded as 137 and a stopped sibling had no result.
+ * Neither establishes that the work ended. A runner refusal never launched work. */
+export function needsEvidence(rec: StepRecord): boolean {
+  return !rec.attempt && isExecutable(rec) && rec.status === 'failed' &&
+    (rec.exitCode === 137 || rec.exitCode === undefined) && !rec.error?.startsWith('no runner: ');
 }
 
 function liveWork(run: Run): string | undefined {
@@ -186,9 +214,10 @@ function retryProblem(run: Run, entry: PendingStep): string | undefined {
 
 function isSelection(selection: RunnerSelection): boolean {
   if (selection?.kind === 'asking') {
-    const { request, context } = selection;
+    const { request, context, assignmentId } = selection;
     const contextOk = context === undefined || (isObject(context) && isObject(context.vars) && Array.isArray(context.artifacts));
-    return isObject(request) && typeof request.key === 'string' && typeof request.model === 'string' && contextOk;
+    return isObject(request) && typeof request.key === 'string' && typeof request.model === 'string' && contextOk &&
+      (assignmentId === undefined || typeof assignmentId === 'string');
   }
   if (selection?.kind === 'waiting') return isTime(selection.notBefore) && typeof selection.reason === 'string';
   return false;
@@ -207,78 +236,5 @@ function arrivalsProblem(run: Run, joinId: string, arrivals: unknown): string | 
       return `holds an arrival at join "${join.name}" that does not match its edge ${JSON.stringify(edgeId)}`;
     }
   }
-  return undefined;
-}
-
-function legacyPlan(run: Run): ResumePlan {
-  const no = (why: string): ResumePlan => ({ ok: false, reason: `it failed before recovery points were saved, and ${why}` });
-  const tail = run.history.at(-1);
-  if (!run.error) return no('it names no cause');
-  if (run.error.includes("could not kill the run's session")) return no('its session could not be killed');
-  if (run.requests.some((request) => request.status !== 'answered')) return no('it closed a question that cannot be asked again');
-  if (!tail || !isExecutable(tail) || tail.status !== 'failed') return no('its last step is not a failed agent or script step');
-  if (!causes(run.error, tail)) return no(`its error does not name the failure of its last step "${tail.stepName}"`);
-  if (run.workflow.edges.some((e) => e.from === tail.stepId && e.rule.kind === 'error')) {
-    return no(`"${tail.stepName}" has an error edge, so its failure did not end the run`);
-  }
-  const open = lastOfSeries(run.history).find((rec) => rec !== tail && !resolved(run, rec));
-  if (open) return no(`step ${open.index} "${open.stepName}" did not finish either`);
-  const topology = topologyProblem(run, tail);
-  if (topology) return no(topology);
-  const entry: PendingStep = { ...againOf(tail), retry: { kind: 'fresh', stepIndex: tail.index } };
-  if (entry.answer !== undefined && entryProblem(run, entry)) return no(`"${tail.stepName}" continues a question that is not answered`);
-  if (entry.call !== undefined && entryProblem(run, entry)) return no(`"${tail.stepName}" has no matching call or answer for its tool result`);
-  return { ok: true, pending: [entry], joins: {}, reopen: [], legacy: true };
-}
-
-function causes(error: string, rec: StepRecord): boolean {
-  if (rec.error !== undefined && /^(no runner|could not start step): /.test(rec.error)) return error === rec.error;
-  if (rec.exitCode === undefined || rec.exitCode === 0 || rec.error?.startsWith('run failed: ')) return false;
-  return error === `step exited ${rec.exitCode}` || error === `agent exited ${rec.exitCode}` ||
-    (rec.error !== undefined && error === `step exited ${rec.exitCode}: ${rec.error}`);
-}
-
-function lastOfSeries(history: StepRecord[]): StepRecord[] {
-  const last = new Map<number, StepRecord>();
-  for (const rec of history) last.set(rec.retry !== undefined && !('kind' in rec.retry) ? rec.retry.of : rec.index, rec);
-  return [...last.values()];
-}
-
-function resolved(run: Run, rec: StepRecord): boolean {
-  if (rec.status === 'succeeded') return true;
-  if (rec.status !== 'failed' || rec.error?.startsWith('run failed: ')) return false;
-  return run.workflow.edges.some((e) => e.from === rec.stepId && e.rule.kind === 'error');
-}
-
-function topologyProblem(run: Run, tail: StepRecord): string | undefined {
-  const { history } = run;
-  if (history.some((rec) => rec.from !== undefined && !(Number.isInteger(rec.from) && rec.from >= 0 && rec.from < rec.index))) {
-    return 'a step names no earlier step as its previous one';
-  }
-  const splits = history.filter((rec) => rec.kind === 'split');
-  const joins = history.filter((rec) => rec.kind === 'join');
-  if (splits.length === 0 && joins.length === 0) return undefined;
-  if (splits.length !== 1 || joins.length !== 1) return 'its parallel branches cannot be told apart';
-  const [split] = splits;
-  const [join] = joins;
-  let back: StepRecord = tail;
-  while (back.index > join.index && back.from !== undefined) back = history[back.from];
-  if (split.index > join.index || back !== join) return 'it failed in a branch whose join had not fired';
-  const incoming = run.workflow.edges.filter((e) => e.to === join.stepId);
-  const { joined } = join;
-  if (!joined || joined.length !== incoming.length || joined.some((index, i) => !finished(run, index) || history[index].stepId !== incoming[i].from)) {
-    return 'its join does not name one finished step per incoming edge';
-  }
-  const firsts: string[] = [];
-  for (const index of joined) {
-    let rec = history[index];
-    while (rec.from !== split.index) {
-      if (rec.from === undefined || rec.from < split.index) return 'a joined branch does not lead back to the split';
-      rec = history[rec.from];
-    }
-    firsts.push(rec.stepId);
-  }
-  const targets = run.workflow.edges.filter((e) => e.from === split.stepId).map((e) => e.to);
-  if (JSON.stringify(firsts.sort()) !== JSON.stringify(targets.sort())) return "its joined branches are not the split's branches";
   return undefined;
 }

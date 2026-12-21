@@ -4,14 +4,26 @@
 // Dependency direction (arrows = "uses"):
 //
 //   api ──> RunService (engine) ──> Store, BrokerClient, HarnessAdapters,
-//                                   ScriptRunner, Executor, Fsm, validateWorkflow
+//                                   ScriptRunner, WorkloadPort, Fsm, validateWorkflow
 //   api ──> Store, BrokerClient, validateWorkflow
+//   api ──> TerminalAccessService (terminal/access.ts) ──> Store (reads runs only), TerminalHost, WorkloadPort, TerminalRecords
+//   api ──> domain/standing.ts (pure): the RunView that every run route answers with, read from the attempts as the domain keeps them
+//   WorkloadPort (launch and interactive close) ──> TerminalReplacements (the same TerminalRecords instance)
 //   web ──> shared/* only (validateWorkflow for editor warnings)
 //
-// Store, BrokerClient, HarnessAdapters, ScriptRunner, Executor and Fsm
+// Store, BrokerClient, HarnessAdapters, ScriptRunner, WorkloadPort and Fsm
 // do not depend on each other. validateWorkflow (shared/validate.ts) is pure.
+// WorkloadPort (workload/) has its windows opened by a TerminalHost (terminal/), which knows nothing of attempts.
+// TerminalAccessService is what the owner sees of a run's terminal: its own record (<runDir>/terminal.json) with the run's
+// name, the session its launches were bound to and what was seen there. Each saved change of that record has a higher revision,
+// which its view carries so that the page can order views of the run. It never writes a run, and the engine never waits for it.
+// TerminalReplacements is the part of that record that launch and interactive close share (terminal/records.ts): the session that
+// the run's latest launch goes to, which the launch itself saves, and that another server took the place of a binding. Whoever
+// sees that first saves it, and neither types into nor repairs that binding again.
 
-import type { AnswerInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { AnswerInput, ConfirmEndedInput, RequestStatusFilter, RequestSummary } from '../shared/api';
+import type { LaunchAnswer, Observation } from '../shared/attempt';
+import type { CloseState } from '../shared/close';
 import type { Assignment, AttemptReport, Catalog, HarnessKind, Runner, RunnerRequest, TokenUsage } from '../shared/broker';
 import type {
   AgentFailure,
@@ -45,6 +57,8 @@ export interface Collection<T extends { id: string }> {
 export interface Store {
   contexts: Collection<Context>;
   workflows: Collection<Workflow>;
+  /** get and list require the exact stored ID before migration. A filesystem alias
+   * is a missing run, so engine and terminal decisions share the same run key. */
   runs: Collection<Run>;
   /** Absolute directory holding per-run files. Created on demand. */
   runDir(runId: string): string;
@@ -72,7 +86,7 @@ export interface AgentInvocation {
 
 /**
  * Runs a script step. Same shape as a harness adapter so the engine treats both
- * alike: build a command, run it through the executor, read the last message.
+ * alike: build a command, run it through the workload port, read the last message.
  */
 export interface ScriptRunner {
   /**
@@ -86,42 +100,202 @@ export interface ScriptRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Executor: runs step commands inside tmux and reports completion.
-// One tmux session per run, one window per step. Windows stay open after exit
-// (remain-on-exit) so the user can inspect scrollback. The executor owns
-// session naming; the domain never sees tmux.
-// ---------------------------------------------------------------------------
-
-export interface RunStepOptions {
-  runId: string;
-  /** Step index; with the step name the executor derives the window name. */
-  stepIndex: number;
-  /** Step name; the window is named `<stepIndex>-<slug(stepName)>`. */
-  stepName: string;
-  cwd: string;
-  /** Bash command line from HarnessAdapter.command or ScriptRunner.command. */
-  command: string;
-  /** Exported in run.sh before the command. Values are single-quote escaped by the executor. */
-  env?: Record<string, string>;
-  /** Directory where the executor writes run.sh and, on completion, `exit` (the numeric exit code). */
-  stepDir: string;
+// A legacy step has no supervisor or durable terminal identity. It can only be observed or stopped.
+export interface LegacyStep { stepDir: string; runId: string; index: number; startedAt: string }
+export interface LegacyWorkload {
+  observe(step: LegacyStep): Promise<Observation>;
+  /** Signal only verified work in the original run.sh tree. A path or environment match alone only blocks replay. */
+  stop(step: LegacyStep, force: boolean): Promise<Observation>;
 }
 
-export interface Executor {
-  /** Named executors can reconnect to the namespace saved by a previous instance. */
-  readonly namespace?: { name: string; bind(name: string): Executor };
-  /** Create the run's detached session if missing. Idempotent. */
-  ensureSession(runId: string, cwd: string): Promise<void>;
-  /** Start the command in a new window of the run's session and return immediately. */
-  runStep(opts: RunStepOptions): Promise<void>;
-  /** Exit code once the step finished, undefined while running or not started. */
-  stepExit(stepDir: string): Promise<number | undefined>;
-  /** False only for confirmed absence. Rejects when the session's state is unknown. */
-  isSessionAlive(runId: string): Promise<boolean>;
-  /** Idempotent. Rejects unless the session was killed or confirmed absent. */
-  killSession(runId: string): Promise<void>;
-  /** e.g. `tmux attach -t wf-abc123` */
-  attachCommand(runId: string): string;
+// ---------------------------------------------------------------------------
+// WorkloadPort: runs the work of an attempt, looks at it and stops it. It returns facts, and
+// server/domain/attempt.ts decides what they mean. It knows that work is started in a terminal, but never
+// asks the terminal whether the work runs.
+// ---------------------------------------------------------------------------
+
+export interface AttemptRef {
+  /** The WF_STEP_DIR of the step's processes, spelled the same way. */
+  stepDir: string;
+  attemptId: string;
+}
+
+export interface WorkloadSpec {
+  cwd: string;
+  /** Bash command line from HarnessAdapter.command or ScriptRunner.command. Its exit code is the attempt's. */
+  command: string;
+  /** Exported before the command. */
+  env?: Record<string, string>;
+}
+
+/** Where to show the attempt. */
+export interface TerminalPlan {
+  /** The name of the terminal server's socket, as saved on the run. */
+  socket: string;
+  runId: string;
+  label: string;
+  cwd: string;
+}
+
+/** Where an attempt was launched. `none`: it was not launched yet, or its file is gone. */
+export type TerminalLookup = { kind: 'known'; terminal: TerminalSession } | { kind: 'none' } | { kind: 'unknown'; why: string };
+
+export interface WorkloadPort {
+  /** Writes what the attempt needs. Once, before the first launch: an attempt whose files are gone must not be made anew. */
+  prepare(ref: AttemptRef, spec: WorkloadSpec): Promise<void>;
+  /**
+   * Has the attempt's supervisor started in a terminal. May be repeated: the work runs at most once, and not at all
+   * after a withdrawal. An attempt that was already claimed or withdrawn is `sent` without another window.
+   * The session is saved for the run (TerminalReplacements.bindLaunch) and with the attempt (terminalOf) before anything is sent
+   * to it. From then on the attempt is launched on that server only, until that server has ended.
+   */
+  launch(ref: AttemptRef, plan: TerminalPlan): Promise<LaunchAnswer>;
+  /** The session that the attempt was last launched in, also when that launch was never answered. */
+  terminalOf(ref: AttemptRef): Promise<TerminalLookup>;
+  /** Changes nothing. Works without any terminal. */
+  observe(ref: AttemptRef): Promise<Observation>;
+  /**
+   * Makes sure that an unclaimed attempt never starts. A claim that came first stands. Repeat it on `unknown`: without a
+   * claim, its launch may still arrive, and the reason says what the owner can do that is safe even then.
+   */
+  revoke(ref: AttemptRef, why: string): Promise<Observation>;
+  /** Asks the supervisor to stop the work, and looks. Repeating it changes nothing. */
+  stop(ref: AttemptRef): Promise<Observation>;
+  /** Kills what provably belongs to the attempt, for when its supervisor is gone or does not act. Takes some seconds at most. */
+  forceStop(ref: AttemptRef): Promise<Observation>;
+  /**
+   * For an interactive agent: types /exit for it once its turn is over, if its own terminal can be reached, and saves how that goes
+   * (closeOf). To be called often. It does nothing until there is something to do. `mayClose` is asked just before typing: whether
+   * Rails still wants this very attempt to run. That the attempt ended is for observe() to say. `runId`: the run whose terminal record
+   * says whether the attempt's binding was replaced (TerminalReplacements). Then nothing is typed, and the close is refused for good.
+   */
+  closeTurn(ref: AttemptRef, turn: { runId: string; mayClose: () => Promise<boolean> }): Promise<void>;
+  /** How far that got, or that the request of the hook cannot be read now. Undefined while no turn has ended. */
+  closeOf(ref: AttemptRef): Promise<CloseState | undefined>;
+  /**
+   * The attempt's own terminal server was found again. A close that waits for it is tried at the next closeTurn instead of at its
+   * retry time, with all the checks of closeTurn. Changes nothing else, and nothing that is saved.
+   */
+  wakeClose(ref: AttemptRef): void;
+}
+
+// ---------------------------------------------------------------------------
+// TerminalHost: the terminals in which attempts are shown. It says what can be reached and never whether
+// work runs. Every server it talks to is named by an identity that no other server can have, and a
+// command for one server is never carried out by another: the server itself checks, in the same step.
+// That a server listens on a socket does not make it the one that Rails uses there, and one that says that its socket was made
+// elsewhere never is. While the one that Rails used before
+// still runs, another one on its path is not touched: nothing is opened, marked, renamed or typed there.
+// Every method settles within the host's timeout, or soon after. What timed out can still take effect later, on that server only.
+// ---------------------------------------------------------------------------
+
+export interface TerminalServer {
+  /** Absolute path of its socket. Another server can come to listen there. */
+  path: string;
+  /** The boot session it belongs to. */
+  boot: string;
+  pid: number;
+  /** Seconds since 1970, as the server says itself. */
+  startedAt: number;
+}
+/** One run's session. `session` is an id of that server, so it stays the same when the session is renamed. */
+export interface TerminalSession { server: TerminalServer; session: string }
+/** `panePid`: the process that the pane was opened for. */
+export interface TerminalWindow extends TerminalSession { window: string; pane: string; panePid: number }
+
+/**
+ * Terminal access, launch and interactive close honor a replacement for the lifetime of the binding.
+ * The same socket or session ID on a different server does not inherit that decision.
+ */
+export interface TerminalReplacements {
+  /**
+   * Where a launch of this run goes, and what it may bring back for that (domain/terminal.ts, launchPlace). `own`: where this very
+   * attempt was launched before. Throws if the record cannot be read: then nothing may be started.
+   */
+  launchPlace(runId: string, own: TerminalSession | undefined): Promise<LaunchPlace>;
+  /**
+   * Makes `terminal` the run's current session. To be called before anything is opened there, with the place that the launch was
+   * given. False if another launch has moved the run since: then nothing changed, and nothing may be opened. Throws if it cannot be saved.
+   */
+  bindLaunch(runId: string, terminal: TerminalSession, place: LaunchPlace): Promise<boolean>;
+  /** Returns the recorded reason. Throws if the record cannot be read. */
+  replacementReason(runId: string, binding: TerminalSession): Promise<string | undefined>;
+  /** Records the first observation. Duplicate observations preserve the original reason. */
+  recordReplacement(runId: string, binding: TerminalSession, why: string): Promise<void>;
+}
+
+export interface LaunchPlace {
+  /** The session that the launch belongs to. Undefined: no launch of the run is known to have had one. */
+  binding?: TerminalSession;
+  /** The run's session at that time. */
+  current?: TerminalSession;
+  /** Why a server must not be made to listen again for this launch. Undefined: it may. */
+  repairRefusal(server: TerminalServer): string | undefined;
+}
+
+/** A different server answered at the original server's socket. */
+export interface TerminalReplacement { kind: 'replaced'; why: string }
+
+export type TerminalAccess =
+  | { kind: 'connected' }
+  /** The server runs, or may run, but cannot be reached. `repairable`: repair() may help. */
+  | { kind: 'disconnected'; why: string; repairable: boolean }
+  /** It runs, but another server listens at its path. That one must not be touched, and the old one cannot come back. Only `ended` can follow. */
+  | TerminalReplacement
+  /** Its process is gone. Final. */
+  | { kind: 'ended'; why: string };
+
+export type RenameAnswer =
+  | { kind: 'applied' }
+  /** A later name is already shown. */
+  | { kind: 'superseded' }
+  /** The session does not exist any more. */
+  | { kind: 'gone' }
+  /** Not applied now. The name can still appear, unless a later one does first. */
+  | { kind: 'failed'; why: string };
+
+type NotDone = Exclude<LaunchAnswer, { kind: 'sent' }>;
+
+export interface SessionRequest {
+  socket: string;
+  runId: string;
+  cwd: string;
+  bound?: TerminalServer;
+  /** Asked before any server is made to listen again for this run, `bound` or the one that Rails used last on the socket. */
+  repairRefusal: LaunchPlace['repairRefusal'];
+}
+
+export interface TerminalHost {
+  /**
+   * The run's session. Starts the server and makes the session if they are missing. Save what it returns before opening
+   * anything there: it is the only proof of where that went if the answer is lost.
+   * `bound`: the server that the run was shown on before. Another one is used only once that one has ended.
+   * Reuse a session only by its run ID. A matching name cannot authorize a launch.
+   * Never starts over a live server. Repairs none that `repairRefusal` excludes. Report a different
+   * listener on that binding separately from uncertain failures, including when opening a window.
+   */
+  ensureSession(run: SessionRequest): Promise<{ kind: 'ready'; terminal: TerminalSession } | TerminalReplacement | NotDone>;
+  /** Opens a window in exactly this session and runs `argv` in it, without a shell. The window stays after its process ended. */
+  open(window: { terminal: TerminalSession; label: string; cwd: string; argv: string[] }): Promise<{ kind: 'opened'; window: TerminalWindow } | TerminalReplacement | NotDone>;
+  /** For inspection only. Without `bound`, also recognizes old unmarked sessions by name. Starts nothing. */
+  find(run: { socket: string; runId: string; bound?: TerminalServer }): Promise<{ kind: 'found'; terminal: TerminalSession } | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  /**
+   * The window on this server whose pane an attempt's supervisor reported, also when the launch was never answered. `pid`
+   * is the supervisor's. `missing` only if the server says so, or has ended.
+   */
+  locate(server: TerminalServer, pane: { id: string; pid: number }): Promise<{ kind: 'found'; window: TerminalWindow } | TerminalReplacement | { kind: 'missing' } | { kind: 'unknown'; why: string }>;
+  probe(server: TerminalServer): Promise<TerminalAccess>;
+  /** Makes a server whose socket file is gone listen again. Does nothing unless probe() says `repairable`. Returns the access after that. */
+  repair(server: TerminalServer): Promise<TerminalAccess>;
+  /** `revision` grows with every new name of this run. An older one that arrives late changes nothing. */
+  rename(terminal: TerminalSession, name: { text: string; revision: number }): Promise<RenameAnswer | TerminalReplacement>;
+  /** For the user's shell. However late it is used, it attaches to this session of this server or to nothing. */
+  attachCommand(terminal: TerminalSession): string;
+  /**
+   * Types `/exit` and Enter into this pane and no other, if it still is the same pane with the same live process. It decides
+   * nothing: that a turn is over and may be closed is for the caller to know. `unknown`: the keys may still arrive there.
+   */
+  sendExit(window: TerminalWindow): Promise<{ kind: 'sent' } | { kind: 'not-sent'; why: string } | { kind: 'unknown'; why: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,16 +428,20 @@ export interface RunService {
   start(opts: StartRunOptions): Promise<Run>;
   /**
    * Sets pauseRequested: nothing more is dispatched; the run is paused once nothing runs (pending
-   * entries stay). 409 if not running ("answer the open request" when waiting).
+   * entries stay). It does not wait for the broker: an answer that comes back to a paused run is not
+   * used, the entry keeps its request, and Resume sends that again for the same answer. 409 if not running ("answer the open request" when waiting).
    */
   pause(runId: string): Promise<Run>;
   /**
    * Clears pauseRequested, status running. If a step is pending it is dispatched on the next tick. 409 when waiting.
    * A failed run is resumed in place when shared/recovery.ts resumePlan finds what to restore, its step limit is
-   * not spent and its session is gone (else 409 with the reason): its saved work, joins and the questions its
+   * not spent and every prior attempt is known to have ended (else 409 with the reason): its saved work, joins and the questions its
    * failure closed (asked again under new IDs) come back in one save, status running, or waiting when only
-   * questions remain; nothing dispatches before the next tick. An older failure of a Claude step is classified
-   * from its log first, so a usage limit asks or switches as a new one would. Done and cancelled runs: 409.
+   * questions remain. Nothing dispatches before the next tick. Runs created before supervised
+   * execution cannot resume a failure, even with a saved point. Done and cancelled runs return 409.
+   * A retry saved by older Rails waits for proof that every linked predecessor ended, including
+   * before reusing a broker reservation. Cancel also waits for them. Only the immediate source's
+   * late result can replace the retry. Older results correct history without repeating transitions.
    * A waiting step receives a failed result for a tool the run released. A resumed child keeps the
    * original failure for its caller and directs further questions to the user.
    * `expectedUpdatedAt`, when given, must equal the run's updatedAt under the lock, else 409 and nothing changes.
@@ -272,8 +450,28 @@ export interface RunService {
    */
   resume(runId: string, opts?: { expectedUpdatedAt?: string }): Promise<Run>;
   /**
-   * Kills the session, marks every running record failed ('cancelled'), cancels every open request,
-   * clears pending and joins, status cancelled. 409 if finished.
+   * The owner's word that an attempt ended. The run's view offers it (StepStanding.actions 'confirm-ended',
+   * domain/attempt.ts mayAttest) when the last look at a claimed, running attempt of a run that goes on was in
+   * doubt and found no survivor of its work. That offer is advice, not a condition: this command decides on a
+   * fresh look (domain/attempt.ts attestEnded), taken outside the lock. `input` names the attempt and the run
+   * version that the page showed; 409 when either changed, while the attempt is launching, when Rails is not in
+   * doubt about it, when the fresh look sees it alive, and when the fresh look cannot tell either (with its
+   * reason). So a fresh clear look can accept a confirmation that the page did not offer, and a fresh blind one
+   * refuses one that it did. An end that the fresh look proves decides: a real exit such as 137 keeps its code,
+   * a gone supervisor is lost by 'released'. When it finds no survivor but proves nothing more, a result read
+   * before stays, with a stop that could not be settled (EndingSoFar.stopped 'unresolved') kept open and the exit
+   * confirmed by the operator. Only an attempt without any result is lost by 'operator'. A failed run has no
+   * current attempt to confirm.
+   */
+  confirmEnded(runId: string, index: number, input: ConfirmEndedInput): Promise<Run>;
+  /**
+   * Decides and saves the end (domain/ending.ts decideEnding): every attempt gets stop intent, every open request is
+   * cancelled and every call released in that save. Only then are the attempts stopped, outside the lock. The run
+   * stays running, with `ending`, until each attempt has ended by a fact; then its running records are marked
+   * failed ('cancelled'), pending and joins are cleared and the status is cancelled, in one save. Waits at most
+   * STOP_WAIT_MS for that and returns the run as it is. A repeated Cancel returns the run. 409 if finished, or
+   * when the run is failing. It does not wait for the broker: a runner that arrives afterwards is reported as
+   * cancelled and never launched. Pause, Resume, answer and decline answer 409 while a run is ending.
    */
   cancel(runId: string): Promise<Run>;
   /**
@@ -302,11 +500,27 @@ export interface RunService {
   /**
    * One pass over all runs with status running or paused, waiting child runs, waiting runs with a
    * ready call (its child may have ended), and runs with a saved failure (see failRun), which it only
-   * finishes. Per run, in four stages:
+   * finishes. Runs advance side by side, and calls may overlap: a call resolves when all that it started
+   * is done, and does not wait for what an earlier one started. It leaves out a run on which an
+   * earlier call is not past its first decision.
    *
-   *  1. Finish every running record whose exit file exists, or whose session is confirmed absent
-   *     on its original server (exit 137), in history order. An inconclusive probe leaves the
-   *     record running until the next tick. Finishing:
+   * Each decision on a run is made under its lock: load, decide, save. The broker is asked after that,
+   * without the lock (effects.ts), and its answer goes into another decision, which loads the run again:
+   *      the catalog, read only when an agent step or a tool's run is due; the calls (below) and stage 3 then go on;
+   *      a runner, once the entry is saved with its request. The answer goes to the entry that still holds that
+   *        request's key; stage 3 then goes on. When the run is paused by then, the entry stays as it is. When no
+   *        entry holds the key (Cancel, a failure), nothing changes and the runner is reported as cancelled, unless
+   *        an attempt of the run has it. While an answer is out, the same key is not sent again and the
+   *        rest of the run goes on, except stage 3: no other entry may take the index that the key names.
+   *
+   * Per run, in four stages:
+   *
+   *  1. Look at every running attempt (WorkloadPort, side by side, outside the lock) and apply what
+   *     was seen through domain/attempt.ts observeAttempt. A record finishes only when its attempt
+   *     ended by a fact: an exit, a confirmed loss (no exit code; the error edge if there is one, else
+   *     the run fails) or never started (the run fails, no error edge). Unknown leaves it running
+   *     and backs off. startedAt is the claim's time. Legacy steps use the exit file and process evidence,
+   *     independent of the terminal. Interactive supervised agents whose turn is over are closed by closeTurn. Finishing:
    *      agent steps read through harnesses.get(record.runner.kind);
    *      output = adapter/scriptRunner.readLastMessage;
    *      write output to <artifactsDir>/<index>-<slug(stepName)>.md and register it
@@ -318,6 +532,10 @@ export interface RunService {
    *        attemptCwd is record.cwd (the step's own directory) or else record.context.vars.cwd;
    *      agent steps: record.session = adapter.readSession;
    *      nonzero agent exit: readFailure classifies terminal provider errors (capacity, usage_limit).
+   *        One reading per decision serves the retry, the record, the API and the broker report. A read
+   *        that throws is tried again (three reads, 50 ms apart); one that keeps throwing is no refusal: the
+   *        exit counts as unclassified and record.error says that the provider's failure could not be read.
+   *        A late refusal taken while the run ends is reported as cancelled when Rails had sent a stop.
    *        A classified failure keeps artifacts but does not apply partial reports. What follows is
    *        retries.ts planRetry: a capacity failure schedules up to three retries with delays of 30, 60
    *        and 120 seconds before evaluating error edges; a usage limit queues a fresh attempt when its
@@ -329,7 +547,11 @@ export interface RunService {
    *        sessionTokens minus the sessionTokens of the latest earlier record with the same session
    *        (per count, never below 0; the whole total when there is none); then, best effort and
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
-   *        exitCode, failure (the classified provider failure), tokens, finishedAt }).
+   *        exitCode, failure (the classified provider failure), tokens, finishedAt }). A report leaves only
+   *        once the decision that made it is saved (run.json, or the fallback record of a failure); a decision
+   *        that is not saved reports nothing and is made again. The call to the broker starts only after the
+   *        decision has let go of the run's lock (Lock.afterRelease). Reports for one assignment go out in the
+   *        order they were decided in (reports.ts).
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
    *      a capacity failure with retries left queues the step with its retry, record.from and any
@@ -368,7 +590,7 @@ export interface RunService {
    *
    *  3. Dispatch pending entries in order while the run goes on, !pauseRequested and fewer than
    *     config.maxParallel records run; entries queued meanwhile (a split's branches) go in the
-   *     same pass. Per entry:
+   *     same pass, and an agent step ends it until the broker has answered. Per entry:
    *      a split or join (gateway) fires at once: a succeeded record (exit 0, started = finished, no
    *        runner, prompt, process or window, from = entry.from); a join first writes its message
    *        <artifactsDir>/<index>-<slug(name)>.md: per joined record a heading `## <name> (#<index>,
@@ -388,7 +610,7 @@ export interface RunService {
    *        model and effort; fail the run when validateStep(step, catalog, run.context) reports problems
    *        ('step "X" cannot be dispatched with the current variables: ...'), where catalog is
    *        broker.catalog() for an agent step (a script step never asks the broker);
-   *        everything below uses this step;
+   *        everything below uses this step. This and the directory are checked again when the runner is there;
    *      cwd = the step's own directory when it has one, else current.vars.cwd. Own: a continuation's
    *        or retry's earlier record.cwd (it runs where that attempt ran); otherwise step.cwd when not
    *        blank, `~` expanded and a relative path resolved against current.vars.cwd. Fail if cwd is
@@ -405,7 +627,11 @@ export interface RunService {
    *        `<runId>/<index>`, with `/<uuid>` after it while any entry waits on a selection. The request
    *        is saved on the entry as selection { kind: 'asking', request, context } BEFORE it is sent; a
    *        saved one is sent again unchanged, with its model and effort, and dispatched with the run
-   *        context it was decided with (its step, directory, env, prompt and record context). A fresh attempt after a usage limit
+   *        context it was decided with (its step, directory, env, prompt and record context). An answer that
+   *        comes while the run is paused starts nothing: the entry keeps the runner's assignmentId, and Resume
+   *        sends the same request. When the run ends with that entry, or had already dropped it when the answer
+   *        came, the runner is reported as cancelled, once, after the write that saves the end, also when an
+   *        earlier write was rejected. A fresh attempt after a usage limit
    *        asks for the model and effort its chain first resolved to and blocks the logins that ran
    *        out (retries.ts, originOf and blocksFor);
    *        a refusal (BrokerRequestError) fails the run with 'broker refused step "X": <message>';
@@ -437,7 +663,9 @@ export interface RunService {
    *        write fsm.renderPrompt(prompt) to <stepDir>/prompt.md; adapter.command(inv, runner);
    *      script step: scriptRunner.command; no runner;
    *      push StepRecord(running, context = current snapshot, protocol, prompt, tools = the tools
-   *        shown with their workflow versions) BEFORE executor.runStep.
+   *        shown with their workflow versions, and a new attempt after WorkloadPort.prepare). The
+   *        launch is an effect of that save: the saved attempt is its outbox, sent again until claimed
+   *        or withdrawn.
    *
    *  - continuation (entry.answer or entry.call set) and a capacity or wait retry (entry.retry set) are pinned to the
    *      earlier attempt (the asking record, or the source): the request takes model and effort from its
@@ -472,33 +700,42 @@ export interface RunService {
    *     still waits for an incoming edge that never arrived.
    *
    *  failRun(reason), for every run failure (a transition's fail, a dispatch error, the step limit,
-   *     a decline, a stuck join, an error thrown in the tick), in this order:
-   *     1. Decide and save. error <reason>; failedStep = the index of the record whose end failed the
-   *        run (a transition's fail, a step that could not start), null otherwise; resumePoint = what
-   *        Resume may restore, or null; cancel every open request; release every open call
-   *        (calls.ts releaseCalls), so a child that holds reads the release and never an answer of
-   *        this pass; save with the status unchanged. A run
-   *        that holds a saved failure (not ended, resumePoint set) keeps it: a second failure in the
-   *        same pass does not replace the first. If two writes fail while a sibling is running,
-   *        .pending-failure.json keeps the decision for that exact run revision. The next tick
-   *        or control finishes it. If neither location is writable, warn and retry with the
-   *        session still live. A kill without a saved decision could trigger an error edge.
-   *     2. Kill the session, as cancel does. A record that wrote exit 0 since the decision did its
-   *        work: it is applied as stage 1 applies it, and the saved point queues what follows it in
-   *        place of a fresh attempt of it. With a recovery point, a late nonzero exit confirmed
-   *        as a usage limit follows the normal quota policy. Other nonzero exits stay stopped.
-   *        When that apply throws, resumePoint is null and the error
-   *        is '<reason> (<apply error>)'; steps 3 and 4 still run, so the run still ends.
-   *     3. Mark every record that still runs failed with 'run failed: <reason>' (never exit 137) and
-   *        report it to the broker as cancelled; cancel every open request.
-   *     4. End: clear pending and joins, status failed. When the session could not be killed,
-   *        resumePoint is null and the error is '<reason> (<kill error>)'. Log one line '[engine] run
-   *        <id>: run failed: <reason>[; marked <n> running step(s) failed][; <kill error>, their
-   *        processes may still run]'.
-   *     Steps 2 to 4 read only the stored run, so a restart after step 1 ends the same way. A run with
-   *     a saved failure is finished before any tick, pause, resume or cancel acts on it; pause and
-   *     cancel then answer 409 for the failed run, and resume answers 409 because the run changed since
-   *     the version it was given. Its questions are closed, so answer and decline answer 409.
+   *     a decline, a stuck join, an error thrown in the tick), and cancel share one ending
+   *     (domain/ending.ts), in this order:
+   *     1. Decide and save. run.ending; error <reason>; failedStep = the index of the record whose end
+   *        failed the run (a transition's fail, a step that could not start), null otherwise;
+   *        resumePoint = what Resume may restore, or null; stop intent on every attempt; cancel every
+   *        open request; release every open call (calls.ts releaseCalls; callerAction reads
+   *        endingOf(parent)), so a child that holds reads the release and never an answer of this
+   *        pass; status unchanged. The first decision stands. If two writes fail while a sibling is
+   *        running, .pending-failure.json keeps the decision for that exact run revision. If neither
+   *        location is writable, warn and retry: nothing is stopped that is not saved.
+   *     2. Stop the attempts as effects of that save (stop, then forceStop of verified work), and
+   *        look again with backoff. A sibling that cannot be confirmed stopped keeps the run running
+   *        with the reason. Only a failure with a recovery point takes in work that ended late
+   *        (finishLate): an exit 0 with stopped false (it did its work), and an exit whose provider
+   *        failure is confirmed as a usage limit or capacity, whoever ended it. Each goes the way
+   *        stage 1 and stage 2 send it: its report is applied, a usage limit follows the quota policy,
+   *        a capacity failure gets its delayed retry pinned to its runner, and a spent series or the
+   *        step limit takes the ordinary transition. The saved point queues what follows in place of a
+   *        fresh attempt of it; a question it opens is closed and asked again on Resume (closeLate).
+   *        When that apply throws, resumePoint is null and the error is '<reason> (<apply error>)';
+   *        the run still ends. Cancel stays final: it, and a failure without a recovery point, take
+   *        in nothing late, with no transition and no retry.
+   *     3. Every other end is processed as it is read. The record is marked failed with 'run failed:
+   *        <reason>' ('cancelled' for Cancel) and its real end time, and keeps what is known of how it
+   *        ended: the real exit code (never one it did not have, so 137 only when it was real), the
+   *        provider failure confirmed by one reading, or, when that log cannot be read, the diagnostic
+   *        added to its error. The broker status is not that record disposition. For every end taken
+   *        in while the run ends, applied late or not, an exit with stopped false reports succeeded
+   *        for code 0 and failed otherwise; every other end reports cancelled, also a verified stop
+   *        with a provider refusal. Reports leave as stage 1 says, after the save. When no record
+   *        runs, finalize in one save: release assignments, clear pending and joins, status failed
+   *        (or cancelled). A failure logs one line '[engine] run <id>: run failed: <reason>[; marked
+   *        <n> running step(s) failed]'.
+   *     Steps 2 and 3 read only the stored run, so a restart after step 1 ends the same way. While a
+   *     run is ending, pause, resume, answer and decline answer 409; cancel answers 409 while it fails
+   *     and returns the run while it is cancelled.
    *
    * Must be safe to call repeatedly and after a server restart. One bad run must
    * not stop the pass: catch per run, mark it failed with the error text. A run the pass already
@@ -511,7 +748,6 @@ export interface RunService {
   stepPrompt(runId: string, index: number): Promise<string>;
   /** Tail of an artifact file. 404 when the name is not registered on the run. */
   artifact(runId: string, name: string, tailBytes?: number): Promise<string>;
-  attachCommand(runId: string, sessionNamespace?: string): string;
 }
 
 // ---------------------------------------------------------------------------
@@ -561,7 +797,7 @@ export interface BrokerClient {
    * BrokerRequestError carrying its problems; an unreachable broker throws `broker: request for runner <key> failed: ...`.
    */
   requestRunner(request: RunnerRequest): Promise<Assignment>;
-  /** Tells the broker how the attempt ended. Never throws: a failure is logged once. */
+  /** Tells the broker how the attempt ended, in place of an earlier report. Never throws: a failure is logged once. It settles in bounded time, also without an answer. */
   report(assignmentId: string, report: AttemptReport): Promise<void>;
 }
 
@@ -581,7 +817,7 @@ export interface HarnessAdapter {
   resumeCommand(inv: AgentInvocation, runner: Runner, session: string): string | undefined;
   readSession(inv: AgentInvocation): Promise<string | undefined>;
   readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
-  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
+  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined; a log that cannot be read throws. */
   readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
   /**
    * The session's cumulative token total at the end of this attempt, from the log: Claude's `modelUsage`

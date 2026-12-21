@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { workingCalls } from '../../../shared/calls';
 import { countedByModel, priceLookup, pricedUsd, totalOf } from '../../../shared/cost';
-import { resumePlan, waitEnd } from '../../../shared/recovery';
+import type { RunView, StepStanding } from '../../../shared/api';
+import { endingOf, resumePlan, waitEnd } from '../../../shared/recovery';
 import type { PendingStep, Run } from '../../../shared/types';
 import { openRequests } from '../answer';
 import { api, errorMessage } from '../api';
@@ -10,12 +11,14 @@ import { ArtifactContent } from '../components/ArtifactContent';
 import { ReviewLink } from '../components/ReviewLink';
 import { RequestBody } from '../components/RequestBody';
 import { ResumeConfirm } from '../components/ResumeConfirm';
+import { RunName } from '../components/RunName';
+import { confirmEndedText, lossCautions, PHASE, StepStandings } from '../components/StepStandings';
 import { ArtifactModal } from '../components/ArtifactModal';
 import { ArtifactsTable } from '../components/ArtifactsTable';
-import { CopyText } from '../components/CopyText';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryItem } from '../components/HistoryItem';
 import { StatusBadge } from '../components/StatusBadge';
+import { TerminalPanel } from '../components/TerminalPanel';
 import { TokensCost } from '../components/TokensCost';
 import { VarsTable } from '../components/VarsTable';
 import { RunFlow } from '../flow/RunFlow';
@@ -23,6 +26,7 @@ import { elapsed, formatDateTime, tokensTitle } from '../format';
 import { useCatalog } from '../hooks/useCatalog';
 import { usePoll } from '../hooks/usePoll';
 import { canRerun, rerunPath } from '../rerun';
+import { reconcileTerminal } from '../terminalView';
 
 export default function RunDetailPage() {
   const { id = '' } = useParams();
@@ -32,33 +36,19 @@ export default function RunDetailPage() {
 function RunDetail({ id }: { id: string }) {
   const navigate = useNavigate();
   const poll = usePoll(() => api.getRun(id), 2000, [id]);
+  // Apart from the run, so that a terminal that cannot be read hides nothing of the run. Rename, Reconnect and the poll all give
+  // it views; each part shown is the newest that arrived (reconcileTerminal), whatever order their replies come in.
+  const terminal = usePoll(() => api.terminal(id), 3000, [id], true, reconcileTerminal);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [confirmingVersion, setConfirmingVersion] = useState<string>();
-  const [attach, setAttach] = useState<{ runId: string; command: string }>();
-  const onAttachCommand = useCallback((command: string) => setAttach({ runId: id, command }), [id]);
   const [viewing, setViewing] = useState<{ runId: string; name: string }>();
   // The list prices of the models; until it is read the tokens show without money.
   const { catalog } = useCatalog();
 
   // Ignore data left over from a previously viewed run until the new one loads.
   const run = poll.data?.id === id ? poll.data : undefined;
-  const hasSteps = (run?.history.length ?? 0) > 0;
-  const attachCommand = attach?.runId === id ? attach.command : undefined;
   const viewingName = viewing?.runId === id ? viewing.name : undefined;
-
-  // The executor owns the session name; any step log of the run reports how to attach to it.
-  useEffect(() => {
-    if (!hasSteps || attachCommand) return;
-    let cancelled = false;
-    api.stepLog(id, 0, 1).then(
-      (log) => !cancelled && log.attachCommand && setAttach({ runId: id, command: log.attachCommand }),
-      () => undefined, // informational only; opening a log retries
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [id, hasSteps, attachCommand]);
 
   const viewArtifact = useCallback((name: string) => setViewing({ runId: id, name }), [id]);
 
@@ -72,7 +62,7 @@ function RunDetail({ id }: { id: string }) {
     );
   }
 
-  const act = async (action: (runId: string) => Promise<Run>, confirmText?: string) => {
+  const act = async (action: (runId: string) => Promise<RunView>, confirmText?: string) => {
     if (confirmText && !window.confirm(confirmText)) return;
     setBusy(true);
     setActionError(undefined);
@@ -87,9 +77,13 @@ function RunDetail({ id }: { id: string }) {
   };
 
   const { status, pauseRequested } = run;
+  const standing = run.standing ?? [];
+  const standingOf = (index: number) => standing.find((s) => s.index === index);
+  // Decided, while its steps are still being stopped: nothing may be paused or resumed then.
+  const ending = endingOf(run);
   // A waiting run can only be answered (below) or cancelled.
-  const canPause = status === 'running' && !pauseRequested;
-  const canUnpause = status === 'paused' || (status === 'running' && pauseRequested);
+  const canPause = status === 'running' && !pauseRequested && !ending;
+  const canUnpause = !ending && (status === 'paused' || (status === 'running' && pauseRequested));
   const plan = status === 'failed' ? resumePlan(run) : undefined;
   const confirmOpen = plan?.ok && confirmingVersion === run.updatedAt;
   const confirmChanged = plan?.ok && confirmingVersion !== undefined && confirmingVersion !== run.updatedAt;
@@ -101,9 +95,21 @@ function RunDetail({ id }: { id: string }) {
     await act((runId) => api.resumeRun(runId, { expectedUpdatedAt: version }));
     setConfirmingVersion(undefined);
   };
-  const canCancel = status === 'running' || status === 'paused' || status === 'waiting';
+  // A failure that is being carried out cannot become a cancel. A cancel that is under way can be asked for again.
+  const canCancel = (status === 'running' || status === 'paused' || status === 'waiting') && ending?.kind !== 'failure';
+  const confirmEnded = (s: StepStanding) =>
+    act((runId) => api.confirmEnded(runId, s.index, { attemptId: s.attemptId, expectedUpdatedAt: run.updatedAt }), confirmEndedText(run, s));
+  const rerun = () => {
+    const caution = lossCautions(run);
+    if (caution.length && !window.confirm(`Re-run starts a separate run that does all of its work again.\n\n${caution.join('\n\n')}`)) return;
+    navigate(rerunPath(run.id));
+  };
   const waitingOn = openRequests(run);
-  const current = currentSteps(run);
+  const current = currentSteps(run, standing);
+  const stopping = standing.filter((s) => s.phase === 'stopping');
+  // Steps of this failure that never started, and that Resume starts again: their records are in the recovery point.
+  const restarted = new Set(plan?.ok ? plan.pending.flatMap((entry) => (entry.retry ? [entry.retry.stepIndex] : [])) : []);
+  const neverStarted = standing.filter((s) => s.phase === 'never-started' && restarted.has(s.index));
   const { artifacts } = run.current;
   const viewed = viewingName ? artifacts.find((a) => a.name === viewingName) : undefined;
   const priceOf = priceLookup(catalog?.models);
@@ -119,9 +125,10 @@ function RunDetail({ id }: { id: string }) {
             Runs
           </Link>
           <span className="muted">/</span>
-          <h1>{run.workflow.name}</h1>
+          <RunName runId={run.id} workflowName={run.workflow.name} terminal={terminal} />
           <span className="badge">v{run.workflow.version}</span>
           <StatusBadge status={status} />
+          {ending && <span className="badge warn run-stopping">stopping</span>}
           {pauseRequested && status === 'running' && <span className="badge warn">pause requested</span>}
           <span className="spacer" />
           <button type="button" disabled={busy || !canPause} onClick={() => act(api.pauseRun)}>
@@ -130,7 +137,7 @@ function RunDetail({ id }: { id: string }) {
           <button
             type="button"
             disabled={busy || !(canUnpause || plan?.ok)}
-            title={plan && !plan.ok ? `Resume is not possible: ${plan.reason}` : undefined}
+            title={ending ? 'The run is ending: its steps are being stopped' : plan && !plan.ok ? `Resume is not possible: ${plan.reason}` : undefined}
             onClick={resume}
           >
             Resume
@@ -139,6 +146,7 @@ function RunDetail({ id }: { id: string }) {
             type="button"
             className="danger"
             disabled={busy || !canCancel}
+            title={ending?.kind === 'failure' ? 'The run has failed: its steps are being stopped already' : undefined}
             onClick={() =>
               act(
                 api.cancelRun,
@@ -155,7 +163,7 @@ function RunDetail({ id }: { id: string }) {
               type="button"
               disabled={busy}
               title="Fill Start a run with this run's workflow, context, request and variables"
-              onClick={() => navigate(rerunPath(run.id))}
+              onClick={rerun}
             >
               Re-run
             </button>
@@ -202,25 +210,38 @@ function RunDetail({ id }: { id: string }) {
               -
             </dd>
           )}
-          <dt>Attach</dt>
-          <dd>
-            {attachCommand ? (
-              <CopyText text={attachCommand} />
-            ) : (
-              <span className="muted">{hasSteps ? 'Open a step log to see it.' : 'Available once a step has started.'}</span>
-            )}
-          </dd>
         </dl>
       </div>
+
+      {ending && (
+        <div className="waiting-banner card run-ending" role="status">
+          <strong>{ending.kind === 'cancel' ? 'Cancelling:' : 'Failing:'}</strong>{' '}
+          {ending.kind === 'failure' && ending.reason ? `${ending.reason}. ` : ''}
+          {stopping.length > 0
+            ? `Rails stops ${stopping.map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''}`).join(', ')}, and the run has ended once ${stopping.length > 1 ? 'they have' : 'it has'}. Nothing new starts.`
+            : 'The run has ended once Rails has seen that its steps stopped. Nothing new starts.'}
+        </div>
+      )}
+      <StepStandings run={run} standing={standing} busy={busy} onConfirmEnded={(s) => void confirmEnded(s)} />
+
+      <TerminalPanel runId={run.id} poll={terminal} />
 
       {run.error && (
         <div className="error-banner run-error" role="alert">
           <strong>Run error:</strong> {run.error}
         </div>
       )}
+      {plan?.ok && neverStarted.length > 0 && (
+        <p className="resume-hint help" role="status">
+          {neverStarted.map((s) => `#${s.index} ${run.history[s.index]?.stepName ?? ''}`).join(', ')} never started: nothing of{' '}
+          {neverStarted.length > 1 ? 'them' : 'it'} ran, and Rails does not try again by itself. Put right what the error names, then
+          Resume starts {neverStarted.length > 1 ? 'them' : 'it'} again in this run.
+        </p>
+      )}
       {plan && !plan.ok && (
         <p className="resume-refused help" role="status">
-          Resume is not possible: {plan.reason}. Re-run starts the workflow again with the same inputs.
+          Resume is not possible: {plan.reason}. Re-run starts the workflow again with the same inputs, as a separate run: it
+          repeats all the work, and its outside effects, from the start.
         </p>
       )}
       {confirmChanged && (
@@ -232,6 +253,7 @@ function RunDetail({ id }: { id: string }) {
         <ResumeConfirm
           run={run}
           plan={plan}
+          lost={lossCautions(run)}
           busy={busy}
           onConfirm={() => void confirmResume(run.updatedAt)}
           onDismiss={() => setConfirmingVersion(undefined)}
@@ -292,11 +314,11 @@ function RunDetail({ id }: { id: string }) {
                   key={record.index}
                   runId={run.id}
                   record={record}
+                  standing={standingOf(record.index)}
                   requests={run.requests}
                   calls={run.calls ?? []}
                   price={record.runner && priceOf(record.runner.model)}
                   onViewArtifact={viewArtifact}
-                  onAttachCommand={onAttachCommand}
                 />
               ))}
             </ol>
@@ -364,10 +386,10 @@ function stepNameOf(run: Run, stepId: string): string {
   return run.workflow.steps.find((s) => s.id === stepId)?.name ?? stepId;
 }
 
-/** Every running step, then every pending one, then each step whose tool works, then each step that waits for an answer. */
-function currentSteps(run: Run): string[] {
+/** Every running step with its phase, then every pending one, then each step whose tool works, then each step that waits for an answer. */
+function currentSteps(run: Run, standing: StepStanding[]): string[] {
   return [
-    ...run.history.filter((r) => r.status === 'running').map((r) => `${r.stepName} (running)`),
+    ...run.history.filter((r) => r.status === 'running').map((r) => `${r.stepName} (${PHASE[standing.find((s) => s.index === r.index)?.phase ?? 'running']})`),
     ...run.pending.map((p) => `${stepNameOf(run, p.stepId)} (pending)`),
     ...workingCalls(run).map((c) => `${run.history[c.waiter ?? c.stepIndex]?.stepName ?? c.stepName} (in tool: ${c.tool})`),
     ...openRequests(run).map((r) => `${r.stepName} (${r.to === 'caller' ? 'waiting for its caller' : 'waiting for an answer'})`),
