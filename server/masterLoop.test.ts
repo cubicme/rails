@@ -19,6 +19,7 @@ const assignments: Record<string, string[]> = {
 
 for (const [scenario, name] of [
   ['deliver', 'master loop joins isolated checks and delivers the pinned commit locally'],
+  ['resume', 'master loop resumes a failed inspection without repeating the completed focused checks'],
   ['moved', 'master loop joins isolated checks and blocks delivery after HEAD moves'],
   ['contested', 'master loop II challenges a contested plan and brings the architect back for rework'],
   ['revision', 'master loop II consults the architect on a plan adjustment without repeating the round'],
@@ -26,6 +27,7 @@ for (const [scenario, name] of [
 ] as const) {
   test(name, async t => {
     const moved = scenario === 'moved';
+    const recover = scenario === 'resume';
     const contested = scenario === 'contested';
     const revision = scenario === 'revision';
     const secondVersion = contested || revision;
@@ -88,6 +90,12 @@ for (const [scenario, name] of [
     for (let tick = 0; tick < 80; tick++) {
       await engine.tick();
       const run = (await store.runs.get(id))!;
+      if (recover && run.status === 'failed') {
+        assert.deepEqual(run.resumePoint?.pending.map(p => p.stepId), ['inspect']);
+        assert.equal(run.history.find(s => s.stepId === 'focused')?.status, 'succeeded');
+        await engine.resume(id, { expectedUpdatedAt: run.updatedAt });
+        continue;
+      }
       if (run.status === 'done' || run.status === 'failed') break;
       if (run.status === 'waiting') {
         assert.ok(handoff);
@@ -107,6 +115,10 @@ for (const [scenario, name] of [
       const step = workload.launched(id, record.index)!;
       const key = record.stepId;
       const vars = record.context.vars;
+      if (recover && key === 'inspect' && !record.retry) {
+        workload.finish(step, 7);
+        continue;
+      }
       if (record.kind === 'script') {
         const result = spawnSync('bash', ['-o', 'pipefail', '-c', step.command], {
           env: { ...step.env, ...env }, cwd: step.cwd, encoding: 'utf8',
@@ -297,8 +309,13 @@ for (const [scenario, name] of [
         assert.deepEqual([...group].sort(), expected);
         const joinStep = run.history.filter(s => s.joined).at(-1);
         assert.equal(joinStep?.joined?.length, handoff && key === 'review' ? 4 : secondVersion ? 3 : expected.length);
-        assert.deepEqual(run.history.filter(s => s.context.vars.check_key === vars.check_key && expected.includes(s.stepId))
-          .map(s => s.stepId), [...group].reverse());
+        const workers = run.history.filter(s => s.context.vars.check_key === vars.check_key && expected.includes(s.stepId));
+        if (recover && key === 'review') {
+          assert.deepEqual(workers.map(s => [s.stepId, s.exitCode]), [['inspect', 7], ['focused', 0], ['inspect', 0]]);
+          assert.equal(workers[2].retry?.of, workers[0].index);
+        } else {
+          assert.deepEqual(workers.map(s => s.stepId), [...group].reverse());
+        }
         for (const role of expected) {
           if (role === 'architecture') continue;
           const name = vars.check_key + '-' + role + (role === 'comments' ? '-report.md' : '-evidence.log');

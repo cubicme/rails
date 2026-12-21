@@ -10,6 +10,10 @@ step it picks the CLI and the login, and rails runs what it hands back.
 
 ## Run
 
+**Upgrading to supervised execution?** Finish any active, paused or waiting runs and their tools
+before switching versions. Runs that already failed will lose **Resume**. Review
+[how older runs are handled](#runs-from-before-supervised-execution) before upgrading.
+
 ```
 npm install
 npm run dev        # API on :3001, broker on :3002, UI on :5173
@@ -1059,4 +1063,6 @@ server/api.ts          Express routes
 web/                   React + React Flow UI; reads the broker through the Vite proxy /broker
 ```
 
-Tests: `npm test` (component tests, `*.test.tsx`, compile with `tsconfig.test.json`). Typecheck: `npm run typecheck`. Module plan and ownership: `PLAN.md`.
+Run `npm test` and `npm run typecheck` for Rails. Component tests (`*.test.tsx`) compile with
+`tsconfig.test.json`. The Jira dashboard has separate checks. Run `npm --prefix jira test` and
+`npm --prefix jira run typecheck` to cover it as well. See `PLAN.md` for module ownership.

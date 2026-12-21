@@ -151,4 +151,3 @@ export async function startApp(t: TestContext, options: HarnessOptions = {}): Pr
     del: (p, body, headers) => send({ method: 'DELETE', path: api(p), body, headers }),
   };
 }
-
