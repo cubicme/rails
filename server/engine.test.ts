@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Assignment, RunnerRequest, TokenUsage } from '../shared/broker';
 import type { Context, Edge, EdgeRule, PendingRetry, PendingStep, Request, Run, Step, StepRecord, VariableDef, Workflow } from '../shared/types';
+import { toRunView } from './api';
 import { BrokerRequestError } from './brokerClient';
 import { createEngine, EngineError, runnerRecordOf } from './engine';
 import { createFsm } from './fsm';
@@ -661,7 +662,7 @@ describe('engine and the broker', () => {
     });
     assert.notEqual(b.runner?.assignmentId, a.runner?.assignmentId);
 
-    // Cancelling reports the running attempt as cancelled, with what its log counted so far.
+    // Cancelling reports the running attempt as cancelled, with its real exit and what its log counted so far.
     const h2 = await harness();
     const wf2 = await h2.addWorkflow([agentStep('a')], []);
     const run2 = await h2.start(wf2);
@@ -671,7 +672,7 @@ describe('engine and the broker', () => {
     const rec = cancelled.history[0];
     assert.deepEqual(rec.tokens, { input: 50, output: 5 });
     assert.deepEqual(h2.broker.reports, [
-      { assignmentId: rec.runner?.assignmentId, report: { status: 'cancelled', tokens: { input: 50, output: 5 }, finishedAt: rec.finishedAt } },
+      { assignmentId: rec.runner?.assignmentId, report: { status: 'cancelled', exitCode: 143, tokens: { input: 50, output: 5 }, finishedAt: rec.finishedAt } },
     ]);
   });
 
@@ -729,7 +730,7 @@ describe('engine and the broker', () => {
     const cancelled = await h.engine.cancel(run.id);
     const rec = cancelled.history[1];
     assert.deepEqual([rec.status, rec.session, rec.sessionTokens, rec.tokens], ['failed', 'sess-1', { input: 1200, output: 130 }, { input: 200, output: 30 }]);
-    assert.deepEqual(h.broker.reports[1].report, { status: 'cancelled', tokens: { input: 200, output: 30 }, finishedAt: rec.finishedAt });
+    assert.deepEqual(h.broker.reports[1].report, { status: 'cancelled', exitCode: 143, tokens: { input: 200, output: 30 }, finishedAt: rec.finishedAt });
   });
 
   test('a migrated attempt is never reported to the broker', async () => {
@@ -778,7 +779,7 @@ describe('engine and the broker', () => {
    * Nothing is reported for it until a decision on it is kept, in run.json or in the fallback record of a failure, and then once,
    * whichever way the run goes on after the restart.
    */
-  for (const after of ['tick', 'retried write', 'fallback record'] as const) {
+  for (const after of ['tick', 'cancel', 'retried write', 'fallback record'] as const) {
     test(`S1-R3: an attempt is reported only once the decision on it is saved (${after})`, async () => {
       const h = await harness();
       const run = await h.start(await h.addWorkflow([gateway('split', 'split'), agentStep('a'), codexStep('b')], [edge('split', 'a'), edge('split', 'b')]));
@@ -809,6 +810,7 @@ describe('engine and the broker', () => {
         assert.deepEqual(reported().map(({ finishedAt: _f, ...x }) => x), [failed], 'once the decision is kept');
       } else assert.deepEqual(reported(), [], 'nothing was kept, so nothing is reported');
       const restarted = createEngine(h.deps);
+      if (after === 'cancel') await capture(() => restarted.cancel(run.id));
       await capture(() => restarted.tick());
       await capture(() => restarted.tick());
       const r = await h.getRun(run.id);
@@ -5972,7 +5974,8 @@ describe('engine resume after a failure (unit 4)', () => {
         assert.equal(lost.status === 'rejected' && (lost.reason as EngineError).status, 409);
         assert.deepEqual([r.status, r.resumePoint?.pending.length], ['failed', 2]);
       } else {
-        assert.deepEqual([r.status, r.resumePoint, r.history[1].status, r.history[1].exitCode], ['cancelled', undefined, 'failed', undefined]);
+        // A's real exit stays, but Cancel takes no transition for it.
+        assert.deepEqual([r.status, r.resumePoint, r.history[1].status, r.history[1].exitCode], ['cancelled', undefined, 'failed', 1]);
         await assert.rejects(h.engine.resume(run.id), /cannot resume a cancelled run/);
       }
     }
@@ -6448,7 +6451,7 @@ describe('engine resume after a failure (unit 4)', () => {
     const r = await h.getRun(run.id);
     assert.deepEqual(r.resumePoint?.pending, bothAgain, 'Resume runs A and B again, not the rollback');
     assert.deepEqual([r.status, r.error, r.failedStep], ['failed', 'step exited 1', 1]);
-    assert.deepEqual([r.history[2].status, r.history[2].exitCode, r.history[2].error], ['failed', undefined, 'run failed: step exited 1'], 'B is stopped, not given an exit code');
+    assert.deepEqual([r.history[2].status, r.history[2].exitCode, r.history[2].error], ['failed', 143, 'run failed: step exited 1'], 'B is stopped, with the exit of the stop');
   });
 
   test('R25-F3 T3: Cancel, Pause and Resume that meet a saved failure answer 409 and do not change it', async () => {
@@ -7207,11 +7210,136 @@ describe('failure cleanup with a live sibling', () => {
     assert.equal(next.history.find((r) => r.index > 2 && r.stepId === 'b')?.runner?.account, 'claude-personal');
   });
 
-  test('an unclassified late nonzero exit stays stopped and cannot take the error edge', async () => {
+  test('an unclassified late nonzero exit keeps its code, but cannot take the error edge', async () => {
     const { h, failed, next } = await lateExit(20 * 60_000, false, true);
-    assert.equal(failed.history[2].exitCode, undefined);
-    assert.deepEqual(h.broker.reports.map(({ report }) => report.status), ['cancelled']);
+    assert.deepEqual([failed.history[2].status, failed.history[2].exitCode, failed.history[2].failure], ['failed', 1, undefined]);
+    assert.deepEqual(h.broker.reports.map(({ report }) => [report.status, report.exitCode]), [['failed', 1]]);
     assert.deepEqual(next.history.slice(3).map((r) => r.stepId), ['a', 'b']);
+  });
+});
+
+/**
+ * S1-R2. In a split, A fails while B, a codex step, ends by itself with a terminal capacity failure and exit 137. However that end
+ * arrives, the record, the API and the broker keep the real exit and the provider's failure, and Resume keeps the capacity retry: its
+ * delay, its runner and its count. Cancel keeps the facts too, and stays final.
+ */
+describe('S1-R2: the end of a sibling that arrives while its run ends keeps its facts', () => {
+  const start = Date.parse('2026-12-15T09:00:00.000Z');
+  const overloaded = { kind: 'capacity', message: 'fixture overload' } as const;
+
+  async function split(maxStepsPerRun?: number) {
+    let now = start;
+    const h = await harness({ now: () => now, maxStepsPerRun });
+    const wf = await h.addWorkflow(
+      [gateway('split', 'split'), scriptStep('a', 'exit 1'), codexStep('b'), agentStep('rollback')],
+      [edge('split', 'a'), edge('split', 'b'), edge('b', 'rollback', onError)],
+    );
+    const { id } = await h.start(wf);
+    await h.engine.tick();
+    const b = (await h.getRun(id)).history.find((r) => r.stepId === 'b')!;
+    return { h, id, b, advance: (ms: number) => { now += ms; }, now: () => now };
+  }
+  const bEnds = async (h: Harness, id: string, index: number) => {
+    h.codex.failure = overloaded;
+    await h.finishAt(id, index, 137);
+  };
+  const reportsOf = (h: Harness, assignmentId: string) => h.broker.reports.filter((x) => x.assignmentId === assignmentId).map(({ report: { finishedAt: _f, ...rest } }) => rest);
+
+  for (const arrival of ['with the failure', 'after the failure', 'after the failure, unreadable until a restart'] as const) {
+    test(`S1-R2: B's capacity failure that arrives ${arrival} is kept, and Resume waits for its retry`, async () => {
+      const { h, id, b, advance, now } = await split();
+      let engine = h.engine;
+      if (arrival === 'with the failure') {
+        await h.finishAt(id, 1, 1, 'A failed.');
+        await bEnds(h, id, b.index);
+        await quiet(() => engine.tick());
+      } else {
+        const held = holdKill(h);
+        await h.finishAt(id, 1, 1, 'A failed.');
+        const tick = quiet(() => engine.tick());
+        await held.entered;
+        await bEnds(h, id, b.index);
+        if (arrival !== 'after the failure') h.workload.hidden.set(h.store.stepDir(id, b.index), 'completion.json cannot be read: EACCES');
+        held.release();
+        await tick;
+        if (arrival !== 'after the failure') {
+          await quiet(() => engine.tick());
+          const mid = await h.getRun(id);
+          assert.deepEqual([mid.status, mid.history[b.index].status, mid.history[b.index].attempt?.knowledge.kind], ['running', 'running', 'unknown'], 'an unknown end is not taken for one');
+          h.workload.hidden.clear();
+          advance(60_000);
+          engine = createEngine(h.deps);
+          await quiet(() => engine.tick());
+        }
+      }
+      // Duplicate looks change nothing.
+      await quiet(() => engine.tick());
+      await quiet(() => engine.tick());
+      const failed = await h.getRun(id);
+      const rec = failed.history[b.index];
+      assert.deepEqual([failed.status, failed.error, failed.failedStep], ['failed', 'step exited 1', 1]);
+      assert.deepEqual([rec.status, rec.exitCode, rec.failure], ['failed', 137, overloaded]);
+      const view = toRunView(failed).history[b.index];
+      assert.deepEqual([view.exitCode, view.failure], [137, overloaded], 'the API shows them');
+      assert.deepEqual(reportsOf(h, b.runner!.assignmentId), [{ status: 'failed', exitCode: 137, failure: overloaded }]);
+      const pending = failed.resumePoint?.pending ?? [];
+      assert.deepEqual(pending.map((e) => [e.stepId, e.retry && 'kind' in e.retry ? e.retry.kind : 'capacity']), [['a', 'fresh'], ['b', 'capacity']]);
+      const retry = capacity(pending[1])!;
+      assert.deepEqual([retry.stepIndex, retry.attempt, retry.maxAttempts], [b.index, 1, 3]);
+      assert.ok(Date.parse(retry.notBefore) >= now() + 30_000 - 1_000, retry.notBefore);
+
+      await engine.resume(id, { expectedUpdatedAt: failed.updatedAt });
+      await quiet(() => engine.tick());
+      let next = await h.getRun(id);
+      assert.deepEqual(next.history.slice(failed.history.length).map((r) => r.stepId), ['a'], 'B waits for its retry');
+      advance(Date.parse(retry.notBefore) - now() + 1);
+      await quiet(() => engine.tick());
+      next = await h.getRun(id);
+      const again = next.history.slice(failed.history.length).find((r) => r.stepId === 'b');
+      assert.ok(again, 'B is retried at its time');
+      assert.deepEqual([capacityLink(again.retry)?.attempt, capacityLink(again.retry)?.of, again.runner?.account], [1, b.index, b.runner?.account]);
+      assert.equal(next.history.filter((r) => r.stepId === 'rollback').length, 0, 'no error edge of a sibling');
+    });
+  }
+
+  test('S1-R2: a late capacity failure whose retries are spent follows its step\'s transition, as an ordinary end does', async () => {
+    const { h, id, b } = await split(3);
+    const held = holdKill(h);
+    await h.finishAt(id, 1, 1, 'A failed.');
+    const tick = quiet(() => h.engine.tick());
+    await held.entered;
+    await bEnds(h, id, b.index);
+    held.release();
+    await tick;
+    const r = await h.getRun(id);
+    const rec = r.history[b.index];
+    assert.deepEqual([r.status, rec.status, rec.exitCode, rec.failure], ['failed', 'failed', 137, overloaded]);
+    assert.match(rec.error ?? '', /Retry stopped: step limit reached\.$/);
+    assert.deepEqual(r.resumePoint?.pending.map((e) => [e.stepId, e.retry && 'kind' in e.retry ? e.retry.kind : e.retry ? 'capacity' : 'next']), [['a', 'fresh'], ['rollback', 'next']]);
+  });
+
+  test('S1-R2: Cancel after B ended by itself keeps its exit and failure, reports them, and retries nothing', async () => {
+    const { h, id, b } = await split();
+    await bEnds(h, id, b.index);
+    const cancelled = await quiet(() => h.engine.cancel(id));
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(id);
+    const rec = r.history[b.index];
+    assert.deepEqual([cancelled.status, r.status, r.resumePoint, r.pending], ['cancelled', 'cancelled', undefined, []]);
+    assert.deepEqual([rec.status, rec.error, rec.exitCode, rec.failure], ['failed', 'cancelled', 137, overloaded]);
+    assert.deepEqual(reportsOf(h, b.runner!.assignmentId), [{ status: 'failed', exitCode: 137, failure: overloaded }]);
+    assert.equal(r.history.filter((x) => x.stepId === 'rollback').length, 0);
+  });
+
+  test('S1-R2: a sibling that Rails stopped keeps its real exit, and is reported as cancelled', async () => {
+    const { h, id, b } = await split();
+    await h.finishAt(id, 1, 1, 'A failed.');
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(id);
+    const rec = r.history[b.index];
+    assert.deepEqual([r.status, rec.status, rec.error, rec.exitCode, rec.failure], ['failed', 'failed', 'run failed: step exited 1', 143, undefined]);
+    assert.deepEqual(reportsOf(h, b.runner!.assignmentId), [{ status: 'cancelled', exitCode: 143 }]);
+    assert.deepEqual(r.resumePoint?.pending.map((e) => [e.stepId, e.retry && 'kind' in e.retry ? e.retry.kind : 'capacity']), [['a', 'fresh'], ['b', 'fresh']]);
   });
 });
 

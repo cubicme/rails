@@ -228,6 +228,12 @@ function overOf({ lifecycle, host }: Attempt): Over | undefined {
   return { kind: 'lost', why: `lost: this step ended without a result, because ${LOST_TEXT[end.evidence]}${unseen}${unseen ? ', and' : '. Make sure'} that its work may be repeated before you ${host === 'legacy' ? 'start a new run' : 'resume'}` };
 }
 
+/** What the broker hears of work that ended while its run ended: how it ended, when it ended by itself; else that it was cancelled. */
+function endedBy(over: Over): AttemptReport['status'] {
+  if (over.kind !== 'exited' || over.stopped !== false) return 'cancelled';
+  return over.code === 0 ? 'succeeded' : 'failed';
+}
+
 /** Thrown when an ending could not be saved. What to do about that was done already. */
 class EndingNotSaved extends Error {}
 
@@ -559,13 +565,19 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       }
       closeLate(run, now());
     }
+    // The rest takes no transition and no retry. What is known of how its work ended is kept all the same: the real exit, and the
+    // provider's failure, whoever ended it.
     const stopped = known.filter(({ rec }) => rec.status === 'running');
     for (const { rec, over } of stopped) {
       rec.status = 'failed';
       rec.finishedAt = (over.kind === 'exited' ? over.at : undefined) ?? nowIso();
       rec.error = stoppedText(ending);
+      if (over.kind !== 'exited') continue;
+      rec.exitCode = over.code;
+      const failure = await unclassifiedFailure(run, rec, over.code);
+      if (failure) rec.failure = failure;
     }
-    await Promise.all(stopped.map(({ rec }) => reportAttempt(run, rec, 'cancelled')));
+    await Promise.all(stopped.map(({ rec, over }) => reportAttempt(run, rec, endedBy(over))));
     if (running(run).length > 0) return adopted || known.length > 0;
     releaseAssignments(run);
     completeEnding(run, now());
@@ -597,19 +609,24 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   /**
    * Applies the steps that did their work before the stop reached them, in place of a fresh attempt of them. An exit 0 counts unless
-   * Rails had sent a stop before it. Another exit alone may be the stop: only a provider's refusal proves that the login is spent.
+   * Rails had sent a stop before it. Another exit alone may be the stop: only a provider's refusal proves that the login is spent, or
+   * that the model was busy. Those take the path of an ordinary end (afterStep): a busy model gets its capacity retry, pinned and delayed,
+   * and only a spent series takes the step's transition.
    */
   async function finishLate(run: Run, point: ResumePoint, ended: Finished[]): Promise<void> {
     const late: StepRecord[] = [];
+    const queued = run.pending.length;
     for (const { rec, over } of ended) {
       if (over.kind !== 'exited') continue;
-      const limit = await unclassifiedLimit(run, rec, over.code);
-      if (!(over.code === 0 && over.stopped === false) && !limit) continue;
-      await finishStep(run, rec, over, limit);
+      const failure = await unclassifiedFailure(run, rec, over.code);
+      const succeeded = over.code === 0 && over.stopped === false;
+      // A provider failure takes the path it takes outside an ending: a quota question, or a capacity
+      // retry with its delay, account and series limit, queued in the resume point.
+      if (!succeeded && failure?.kind !== 'usage_limit' && failure?.kind !== 'capacity') continue;
+      await finishStep(run, rec, over, failure);
       late.push(rec);
     }
     if (late.length === 0) return;
-    const queued = run.pending.length;
     for (const rec of late) await afterStep(run, rec);
     const again = fatal.get(run)?.sources ?? [];
     fatal.delete(run);
@@ -1972,11 +1989,6 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     releaseSelection(run, entry);
     takePending(run, entry);
     await afterStep(run, rec);
-  }
-
-  async function unclassifiedLimit(run: Run, rec: StepRecord, exit = rec.exitCode): Promise<StepRecord['failure']> {
-    const failure = await unclassifiedFailure(run, rec, exit);
-    return failure?.kind === 'usage_limit' ? failure : undefined;
   }
 
   async function unclassifiedFailure(run: Run, rec: StepRecord, exit: number | undefined): Promise<StepRecord['failure']> {

@@ -364,9 +364,13 @@ The rules while steps run in parallel:
   `.pending-failure.json` for that exact run version. The next tick can finish cleanup even after a
   restart. If neither file can be written, Rails warns and retries with the session still live.
 - **Steps may finish during cleanup.** With a recovery point, Rails keeps each late success and applies
-  [Usage limits](#usage-limits) to a late refusal the provider confirms. Rails marks remaining siblings
-  failed with `run failed: <reason>` and skips their error edges. If Rails cannot confirm that the
-  session stopped, processes may still run and Resume is disabled.
+  [Usage limits](#usage-limits) to a late refusal the provider confirms. A late model-capacity failure
+  gets its [capacity retry](#model-capacity-retries) in the recovery point, so Resume starts it at its
+  deadline. Rails marks remaining siblings failed with `run failed: <reason>` and skips their error
+  edges. Each one keeps its real exit code and provider failure, in the history, the API and the
+  broker report. The broker hears `succeeded` or `failed` when the step exited by itself, and `cancelled` otherwise. After Cancel, a step
+  that ended by itself keeps the same facts, but Rails retries nothing and takes no transition. If Rails
+  cannot confirm that the session stopped, processes may still run and Resume is disabled.
 - **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
   `waiting` only while nothing runs, nothing is pending and a request is open. Answering continues the
   asking step, even while others run; declining fails the run.
@@ -411,7 +415,8 @@ exhausted; then the step fails as in [When the broker has no runner](#when-the-b
 If the failed session can resume, the retry continues that session. Otherwise, it starts a new session with the task context.
 The prompt tells the agent to inspect existing work and avoid repeated external actions. Retries cannot guarantee exactly-once external actions.
 
-The run stores the retry count and deadline, so a server restart keeps the schedule.
+The run stores the retry count and deadline, so a server restart keeps the schedule. This also applies
+to a capacity failure that arrives while the run ends after another step failed.
 Pause and Cancel work during the delay. Resume keeps the original deadline.
 Each attempt has separate logs and a history record, and is reported to the broker on its own.
 The run page shows the pending retry and its earliest start time. Retries count toward `maxStepsPerRun`.
