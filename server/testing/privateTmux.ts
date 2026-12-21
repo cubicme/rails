@@ -114,7 +114,7 @@ export async function privateTmux({ config = '/dev/null', patience = 10_000, imp
         const saved = existsSync(file) ? Object.values(JSON.parse(readFileSync(file, 'utf8')) as Record<string, TerminalServer>).map((s) => s.pid) : [];
         if (saved.length) for (const pid of await isOurs(saved)) pids.add(pid);
       } catch (err) {
-        unchecked = new Error(`the saved terminal servers could not be checked, so one that lost its socket below ${dir} may still run`, { cause: err });
+        unchecked = new Error(`the saved terminal servers could not be checked (${err instanceof Error ? err.message : String(err)}), so one that lost its socket below ${dir} may still run`, { cause: err });
       }
       try {
         for (const pid of pids) { try { process.kill(pid, 'SIGCONT'); process.kill(pid, 'SIGTERM'); } catch { /* ended */ } }
