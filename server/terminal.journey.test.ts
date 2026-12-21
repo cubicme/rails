@@ -6,9 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import type { TestContext } from 'node:test';
 import express from 'express';
 import type { RunView, TerminalView } from '../shared/api';
 import { resumePlan } from '../shared/recovery';
@@ -23,12 +21,10 @@ import { agent, assertFinished, journey, over, script, split, working, type Stag
 const terminals = { terminals: true };
 
 /** The API of the stage's current boot, also after a restart. */
-async function api(t: TestContext, s: Stage) {
+async function api(s: Stage) {
   const app = () => express().use(express.json()).use('/api', createApi({ store: s.store, broker: s.broker, runs: s.engine, terminals: s.access })).use(apiErrorHandler);
   const server = createServer((req: IncomingMessage, res: ServerResponse) => app()(req, res));
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const base = `http://127.0.0.1:${await s.listen(server)}/api`;
   return async <T = TerminalView>(method: string, route: string, body?: unknown): Promise<{ status: number; body: T }> => {
     const reply = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: reply.status, body: (await reply.json()) as T };
@@ -61,7 +57,7 @@ async function scriptRunning(s: Stage, name: string): Promise<{ id: string; pid:
 }
 
 journey('rename while the socket is gone: 200, kept across a restart, and shown once reconnect made the same server listen again; the step is untouched', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const { id, pid } = await scriptRunning(s, 'w');
   const connected = await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   assert.match(connected.attachCommand ?? '', /^tmux -N -S \S+ if-shell -F .* "attach-session -t '\\\$\d+'"/, 'the attach command names the session by its id, on that server');
@@ -95,7 +91,7 @@ journey('rename while the socket is gone: 200, kept across a restart, and shown 
 }, terminals);
 
 journey('a replacement with the same session id keeps its own name, gets no repair and no attach, and the failed run still resumes with the version it showed', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await s.start([script('bad', 3)]);
   await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running', 'the step works');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
@@ -124,7 +120,7 @@ journey('a replacement with the same session id keeps its own name, gets no repa
 }, terminals);
 
 journey('three renames while the server is frozen: the last one is shown, and the late answer for the first changes nothing', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const { id, pid } = await scriptRunning(s, 'w');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   const before = bytes(s, id);
@@ -147,7 +143,7 @@ journey('three renames while the server is frozen: the last one is shown, and th
 }, terminals);
 
 journey('a frozen terminal delays no engine pass, and reconnect answers with the reason and what helps', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const { id } = await scriptRunning(s, 'w');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   await s.tmux.freeze();
@@ -168,7 +164,7 @@ journey('a frozen terminal delays no engine pass, and reconnect answers with the
 }, terminals);
 
 journey('a name given before any terminal is kept across a restart, and only the latest one is shown on the first open', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await s.start([script('w')]);
   for (const name of ['early', 'late']) assert.equal((await call('POST', `/runs/${id}/rename`, { name })).status, 200);
   const none = (await call('GET', `/runs/${id}/terminal`)).body;
@@ -183,7 +179,7 @@ journey('a name given before any terminal is kept across a restart, and only the
 }, terminals);
 
 journey('C1: an agent that waits to be closed shows why after a restart, and a reconnect to its own server lets Rails close it at once', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await working(s, 'a');
   const server = s.tmux.serverPid();
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
@@ -208,7 +204,7 @@ journey('C1: an agent that waits to be closed shows why after a restart, and a r
 }, terminals);
 
 journey('R7: an agent whose terminal was replaced by one with the same ids: the API offers Cancel only, and the other server gets no keys and no repair', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await working(s, 'a');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   await s.tmux.replace();
@@ -231,7 +227,7 @@ journey('R7: an agent whose terminal was replaced by one with the same ids: the 
 journey('a run that is over is checked while it is viewed: an old run finds its kept session, and a lost socket turns attach into Reconnect', async (s) => {
   const id = await s.start([script('x')]);
   await s.reach(id, () => s.writers('x') === 1, 'the step works');
-  const call = await api(s.t, s);
+  const call = await api(s);
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   s.go('x');
   const done = await s.reach(id, over, 'the run ends');
@@ -271,7 +267,7 @@ journey('a run that is over is checked while it is viewed: an old run finds its 
 
 // Unit 7 check 10 (replacement-decision-split). Whoever sees first that another server took the place of the binding decides for both.
 for (const first of ['reconnect', 'rename']) journey(`a replacement seen by ${first} first: once the original listens again after a restart, the finished turn is refused and nothing is typed`, async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await working(s, 'a');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   const original = s.tmux.serverPid();
@@ -319,7 +315,7 @@ for (const first of ['reconnect', 'rename']) journey(`a replacement seen by ${fi
 }, terminals);
 
 journey('a replacement seen by the close first: once the other server moved aside, after a restart the view says replaced and Reconnect repairs nothing', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await working(s, 'a');
   await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
   const original = s.tmux.serverPid();
@@ -349,7 +345,7 @@ for (const [first, prior] of [['none'], ['access'], ['launch'], ['none', 'unread
 journey(`a later launch after socket loss, replacement seen by ${first}${prior ? `, where the step before was started is ${prior}` : ''}`, async (s) => {
   const id = await s.start([script('x'), agent('a')], [['x', 'a']]);
   await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running' && s.writers('x') === 1, 'the first writer');
-  const call = await api(s.t, s);
+  const call = await api(s);
   await viewed(call, id, (v) => !!v.attachCommand, 'the first binding');
   const { binding } = saved(s, id);
   const socket = s.tmux.socketPath;
@@ -413,7 +409,7 @@ for (const replaced of [false, true]) journey(`a step that had no session yet wh
   const ahead = s.file('left');
   mkdirSync(ahead);
   const id = await s.start([split, { ...script('left'), cwd: ahead }, script('right')], [['split', 'left'], ['split', 'right']]);
-  const call = await api(s.t, s);
+  const call = await api(s);
   const { tmux } = s, socket = tmux.socketPath, { another } = tmux;
   tmux.tmux('new-session', '-d', '-s', 'fixture', 'sleep 90');
   const original = tmux.serverPid();
@@ -509,7 +505,7 @@ for (const early of ['left', 'right']) for (const told of [true, false]) journey
   const ahead = s.file('ahead');
   mkdirSync(ahead);
   const id = await s.start([split, ...['left', 'right'].map((n) => (n === early ? { ...script(n), cwd: ahead } : script(n)))], [['split', 'left'], ['split', 'right']]);
-  const call = await api(s.t, s);
+  const call = await api(s);
   const { tmux } = s, { another } = tmux;
   tmux.tmux('new-session', '-d', '-s', 'fixture', 'sleep 90');
   // As above, only the order is arranged: the server is frozen for the one, and answers the other after that.
@@ -549,7 +545,7 @@ for (const early of ['left', 'right']) for (const told of [true, false]) journey
 
 for (const told of [true, false]) journey(`a later step opens a terminal after the one before was seen to end, ${told ? 'and the owner\'s view is told' : 'and Rails stops before anyone is told'}`, async (s) => {
   const id = await s.start([script('one'), script('two')], [['one', 'two']]);
-  const call = await api(s.t, s);
+  const call = await api(s);
   await s.reach(id, (r) => s.writers('one') === 1 && r.history[0].attempt?.lifecycle.kind === 'running', 'the first step');
   await viewed(call, id, (v) => !!v.attachCommand, 'the first terminal');
   const old = saved(s, id).binding;
@@ -573,7 +569,7 @@ for (const told of [true, false]) journey(`a later step opens a terminal after t
 }, terminals);
 
 for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked namesake on ${inspect ? 'Reconnect' : 'first launch'}`, async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await s.start([agent('retry')]);
   s.broker.answers.set(`${id}/0`, { kind: 'none', reason: 'unavailable' });
   const failed = await s.reach(id, over, 'runner refusal');
@@ -602,7 +598,7 @@ for (const inspect of [true, false]) journey(`a new run cannot adopt an unmarked
 }, terminals);
 
 for (const alias of [false, true]) journey(`Pause racing the first tick with ${alias ? 'an alias' : 'the exact run ID'} leaves one writer after Resume`, async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await s.start([script('one')]);
   await s.start([script('peer')]);
   const put = s.store.runs.put.bind(s.store.runs);
@@ -645,7 +641,7 @@ for (const alias of [false, true]) journey(`Pause racing the first tick with ${a
 }, terminals);
 
 journey('one run ID owns concurrent rename revisions, replacement and failed Resume across restart', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const id = await s.start([script('failure', 3)]);
   const alias = id.toUpperCase();
   const live = await s.reach(id, (r) => r.history[0]?.attempt?.lifecycle.kind === 'running', 'the step to start');
@@ -752,7 +748,7 @@ for (const request of ['sent', 'unreadable'] as const) {
       assert.notEqual(after, before, 'control: the stub ends on /exit');
       writeFileSync(stub, after);
     }
-    const call = await api(s.t, s);
+    const call = await api(s);
     const id = await working(s, 'a');
     await seen(s, call, id, (v) => v.state === 'connected', 'the terminal to be checked');
     s.go('a');
@@ -842,7 +838,7 @@ for (const made of ['alias', 'moved'] as const) {
 // the launch. Rails sends no sixth one: the step never starts and the run fails. Nothing on the way says that Rails tries again or offers
 // Cancel once that no longer holds; explicit Resume then launches it in Rails' own server, and the other server is as it was.
 journey('the last refused launch says that Rails sends no more: clearing the path then needs Resume, and the failure promises no retry', async (s) => {
-  const call = await api(s.t, s);
+  const call = await api(s);
   const FORMAT = '#{pid}/#{pane_pid}/#{session_name}';
   const first = await working(s, 'a');
   const original = s.tmux.serverPid();
@@ -890,7 +886,7 @@ journey('the last refused launch says that Rails sends no more: clearing the pat
 // cancelled. Nothing starts, the other server's panes are as they were, and the other run goes on.
 for (const send of [1, 5] as const) {
   journey(`Cancel after refused launch ${send} of 5 shows the withdrawal and not the old launch schedule while it is on its way`, async (s) => {
-    const call = await api(s.t, s);
+    const call = await api(s);
     const FORMAT = '#{pid}/#{pane_pid}/#{session_name}';
     // A script, so that the other run can end while the other server holds the socket path.
     const { id: first } = await scriptRunning(s, 'a');

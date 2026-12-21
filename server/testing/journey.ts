@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -69,7 +71,12 @@ export interface Between {
  */
 async function stage(t: TestContext, { terminals = false, driver = 'interactive' as 'interactive' | 'batch' } = {}) {
   const tmux = await privateTmux();
-  t.after(() => tmux.close());
+  const listeners: Server[] = [];
+  // Listeners first: when close fails, a later hook would not run, and an open listener keeps the test worker alive.
+  t.after(() => {
+    for (const server of listeners) { server.closeAllConnections(); server.close(); }
+    return tmux.close();
+  });
   const file = (name: string) => path.join(tmux.dir, name);
   const stubs = file('stubs');
   mkdirSync(stubs);
@@ -130,6 +137,12 @@ async function stage(t: TestContext, { terminals = false, driver = 'interactive'
     async delivery(id: string, index = 0) {
       const saved = await s.attemptFile(id, index, 'close-delivery.json');
       return existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')) : undefined;
+    },
+    /** Listens on loopback until the test ends. Returns the port. */
+    async listen(server: Server): Promise<number> {
+      listeners.push(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      return (server.address() as AddressInfo).port;
     },
     move: (to: 'away' | 'back') => (to === 'away' ? renameSync(tmux.socketPath, `${tmux.socketPath}.away`) : renameSync(`${tmux.socketPath}.away`, tmux.socketPath)),
   };
