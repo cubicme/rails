@@ -26,6 +26,7 @@ import { BrokerRequestError } from '../brokerClient';
 import { createFsm } from '../fsm';
 import { attachCommand } from '../terminal/attach';
 import { openWithdrawal } from '../workload/attemptFiles';
+import { workdirProblem } from '../workload/attemptProtocol.mjs';
 import type {
   AgentFailure,
   Context,
@@ -402,6 +403,12 @@ export class FakeWorkload implements WorkloadPort {
     it.terminal ??= { server: { path: `/fake/${plan.socket}`, boot: 'boot', pid: 1, startedAt: 1 }, session: '$0' };
     const start = () => {
       if (it.claimedAt !== undefined || it.withdrawn !== undefined) return;
+      // As the supervisor does once it holds the claim: work never runs outside its directory.
+      const missing = workdirProblem(it.spec.cwd);
+      if (missing !== undefined) {
+        it.withdrawn = missing;
+        return;
+      }
       it.claimedAt = this.iso();
       it.starts++;
       this.steps.push({ ...ref, ...structuredClone(it.spec), runId: plan.runId, stepIndex: Number.parseInt(plan.label, 10), label: plan.label });

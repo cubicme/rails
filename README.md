@@ -78,6 +78,10 @@ Rails runs steps on **macOS only**. The supervisor and the checks use the boot s
   When 40 s more pass without a claim, Rails withdraws it: it ends as never started, or it is found running.
   The run page says how many more launches Rails sends. A step that never started fails its run, and Rails
   does not try it again by itself: Resume of the failed run launches it again.
+- The command runs only in the step's working directory, however late its launch arrives. The supervisor
+  checks the directory once it holds the claim and starts the command in it. When it is gone, nothing runs,
+  and the step fails with `could not start step: working directory does not exist: <dir>`. Restore the
+  directory, then Resume. A window opens in the home directory when its own is gone; the command never does.
 - Work time for usage limits counts from the claim, not from the launch.
 - The run page and the Runs tab show each step that runs as **launching** (no supervisor claimed it
   yet), running or **stopping**. A step that ended without a result shows as **lost** or **never started**.

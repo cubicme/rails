@@ -34,7 +34,7 @@ export function createSupervisedWorkload({ host, replacements, files = createAtt
 
   return {
     async prepare(ref, spec) {
-      await files.prepare(ref, commandScript(spec));
+      await files.prepare(ref, { script: commandScript(spec), cwd: spec.cwd });
     },
 
     async launch(ref, { label, ...run }) {

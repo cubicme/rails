@@ -2,6 +2,9 @@
 // The fakes run these in fakes.test.ts, the real adapters next to their own tests.
 
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Attempt, EndingSoFar, Observation } from '../../shared/attempt';
@@ -267,6 +270,8 @@ export interface WorkloadStage {
   /** A port that remembers nothing, as after a restart of Rails. */
   restarted(): WorkloadPort;
   attempt(): Promise<AttemptRef>;
+  /** Like attempt(), with its work in `cwd`. */
+  attemptIn(cwd: string): Promise<AttemptRef>;
   /** Like attempt(), but nothing was ever prepared. */
   unprepared(): AttemptRef;
   plan: TerminalPlan;
@@ -319,6 +324,27 @@ export function workloadContract(name: string, stage: () => Promise<WorkloadStag
     assert.equal((await s.workload.launch(ref, s.plan)).kind, 'sent');
     for (const again of [await s.workload.observe(ref), await s.workload.revoke(ref, 'late'), await s.workload.stop(ref), await s.workload.forceStop(ref)]) assert.deepEqual(again, over);
     assert.equal(s.starts(ref), 1);
+  });
+
+  check('work never runs outside its directory: gone when the launch arrives, it does not start, and says why', async (s) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'rails-workdir-'));
+    try {
+      const gone = path.join(dir, 'gone');
+      mkdirSync(gone);
+      const ref = await s.attemptIn(gone);
+      rmSync(gone, { recursive: true });
+      await s.workload.launch(ref, s.plan);
+      let found!: Observation;
+      // `unknown` while its supervisor holds the locks and has not decided yet.
+      await until(async () => !['alive', 'unclaimed', 'unknown'].includes((found = await s.workload.observe(ref)).kind), 'the attempt to be decided');
+      assert.deepEqual(found, { kind: 'never-started', why: `working directory does not exist: ${gone}` });
+      assert.equal(s.starts(ref), 0);
+      const kept = await s.attemptIn(dir);
+      await s.workload.launch(kept, s.plan);
+      await started(s, kept);
+      await s.finish(kept, 0);
+      assert.deepEqual([endingOf(await settled(s, kept)), s.starts(kept)], [{ code: 0, stopped: false }, 1]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   check('a withdrawn attempt never starts, and the first reason stands', async (s) => {

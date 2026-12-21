@@ -39,6 +39,7 @@ import path from 'node:path';
  */
 /** @typedef {{ attempt: string, kind: 'never-ran', why: string, at: string }} NeverRan The claim was won, but the command could not be started. */
 /** @typedef {Exited | NeverRan} Completion */
+/** @typedef {{ attempt: string, cwd: string }} Workdir The directory the command runs in. Absolute. */
 /** @typedef {{ attempt: string, at: string, why?: string }} Note What keeps the supervisor from finishing. Only for the owner: it can be half written. */
 /**
  * One line of signals.log, by Rails. `sending` is on disk before the target is checked and signalled, and
@@ -52,6 +53,8 @@ import path from 'node:path';
 
 export const FILES = {
   script: 'run.sh',
+  /** Where the command must run, as Rails authorized it: a Workdir. Written with the script. */
+  workdir: 'workdir.json',
   claim: 'claim.json',
   /** Created empty before the work starts, and written once. */
   completion: 'completion.json',
@@ -272,3 +275,17 @@ export async function closeClaim(dir, claim) {
 
 /** Fills in a claim that its closer left without content. Only for an attempt that never started. @param {string} dir @param {ClosedClaim} claim */
 export const completeClosure = (dir, claim) => replaceFile(path.join(dir, FILES.claim), JSON.stringify(claim));
+
+/**
+ * Why the command cannot run in `cwd`, or undefined when it can. Its window starts elsewhere when the directory is gone, and nothing
+ * that runs elsewhere is the work Rails authorized.
+ * @param {string} cwd
+ * @returns {string | undefined}
+ */
+export function workdirProblem(cwd) {
+  try {
+    return statSync(cwd).isDirectory() ? undefined : `working directory is not a directory: ${cwd}`;
+  } catch (err) {
+    return codeOf(err) === 'ENOENT' || codeOf(err) === 'ENOTDIR' ? `working directory does not exist: ${cwd}` : `working directory ${cwd} cannot be used: ${messageOf(err)}`;
+  }
+}

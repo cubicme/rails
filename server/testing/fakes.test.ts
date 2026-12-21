@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import type { Effort } from '../../shared/broker';
 import { BrokerRequestError } from '../brokerClient';
 import type { AttemptRef } from '../interfaces';
-import { openFor, terminalHostContract, workloadContract } from './contracts';
+import { openFor, terminalHostContract, workloadContract, type WorkloadStage } from './contracts';
 import { FAKE_CATALOG, FakeBrokerClient, FakeTerminalHost, FakeWorkload } from './fakes';
 
 terminalHostContract('the fake terminal host', async () => {
@@ -37,12 +37,13 @@ terminalHostContract('the fake terminal host', async () => {
 workloadContract('the fake workload', async () => {
   const workload = new FakeWorkload();
   let n = 0;
-  return {
+  const stage: WorkloadStage = {
     workload, restarted: () => workload,
     plan: { socket: 's', runId: 'r', label: '0-x', cwd: '/' },
-    async attempt() {
+    attempt: () => stage.attemptIn('/'),
+    async attemptIn(cwd) {
       const ref: AttemptRef = { stepDir: `/steps/${n++}`, attemptId: 'a' };
-      await workload.prepare(ref, { cwd: '/', command: 'true' });
+      await workload.prepare(ref, { cwd, command: 'true' });
       return ref;
     },
     unprepared: () => ({ stepDir: `/steps/${n++}`, attemptId: 'a' }),
@@ -57,6 +58,7 @@ workloadContract('the fake workload', async () => {
     writers: (refs) => refs.map((ref) => workload.of(ref)).filter((a) => a?.claimedAt !== undefined && !a.ended && !a.lost).length,
     close: async () => {},
   };
+  return stage;
 });
 
 describe('FakeBrokerClient', () => {

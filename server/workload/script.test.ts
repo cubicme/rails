@@ -30,7 +30,7 @@ describe('command.sh', () => {
       [
         '#!/bin/bash',
         'set -o pipefail',
-        'cd "/work/repo"',
+        'cd "/work/repo" || exit 1',
         "export WF_RUN_ID='r1'",
         "export WF_STEP_INDEX='0'",
         'claude -p < "/s/prompt.md" | tee "/s/log.txt"',
@@ -41,7 +41,7 @@ describe('command.sh', () => {
 
   test('no env means no export lines', () => {
     const script = commandScript({ cwd: '/w', command: 'true' });
-    assert.equal(script, '#!/bin/bash\nset -o pipefail\ncd "/w"\ntrue\n');
+    assert.equal(script, '#!/bin/bash\nset -o pipefail\ncd "/w" || exit 1\ntrue\n');
   });
 
   test('single quotes in values are escaped as \'\\\'\'', () => {
@@ -54,7 +54,7 @@ describe('command.sh', () => {
   test('double-quoted paths escape \\ " $ and backticks', () => {
     assert.equal(escapeDoubleQuoted('/a/$(rm -rf ~)/`x`/"q"/\\'), '/a/\\$(rm -rf ~)/\\`x\\`/\\"q\\"/\\\\');
     const script = commandScript({ cwd: '/tmp/$HOME', command: 'true' });
-    assert.ok(script.includes('cd "/tmp/\\$HOME"\n'));
+    assert.ok(script.includes('cd "/tmp/\\$HOME" || exit 1\n'));
   });
 
   test('invalid environment variable names are rejected', () => {
@@ -87,5 +87,13 @@ describe('command.sh', () => {
     assert.deepEqual(out.slice(1), [values.WF_VAR_A, values.WF_VAR_B, values.WF_VAR_C, values.WF_VARS_JSON]);
     await assert.rejects(stat(path.join(root, 'pwned')));
     await assert.rejects(stat(path.join(cwd, 'pwned')));
+  });
+
+  test('without its directory the command does not run anywhere else', async () => {
+    const root = await tempDir();
+    const file = path.join(root, 'command.sh');
+    await writeFile(file, commandScript({ cwd: path.join(root, 'gone'), command: 'touch ran' }));
+    assert.equal(spawnSync('bash', [file], { cwd: root }).status, 1);
+    await assert.rejects(stat(path.join(root, 'ran')));
   });
 });

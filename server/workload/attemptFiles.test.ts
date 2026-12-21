@@ -68,7 +68,7 @@ async function attempt(script: string): Promise<Attempt> {
   const made = new Attempt();
   mkdirSync(made.stepDir);
   // What the engine exports for every step.
-  await files.prepare(made, `#!/bin/bash\nexport WF_STEP_DIR='${made.stepDir}'\n${script.replaceAll('$D', made.dir)}\n`);
+  await files.prepare(made, { script: `#!/bin/bash\nexport WF_STEP_DIR='${made.stepDir}'\n${script.replaceAll('$D', made.dir)}\n`, cwd: made.stepDir });
   return made;
 }
 

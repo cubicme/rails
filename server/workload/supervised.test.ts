@@ -24,7 +24,7 @@ const reachOf = (tmux: PrivateTmux): Pick<TerminalHost, 'probe' | 'locate' | 'se
   probe: (server) => tmux.host.probe(server), locate: (server, pane) => tmux.host.locate(server, pane), sendExit: (window) => tmux.host.sendExit(window),
 });
 
-interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(refs: AttemptRef | AttemptRef[]): number; make(command: string, env?: WorkloadSpec['env']): Promise<AttemptRef> }
+interface RealStage extends WorkloadStage { tmux: PrivateTmux; pids(ref: AttemptRef): number[]; writers(refs: AttemptRef | AttemptRef[]): number; make(command: string, env?: WorkloadSpec['env'], cwd?: string): Promise<AttemptRef>; attemptIn(cwd: string | undefined): Promise<AttemptRef> }
 
 async function realStage(): Promise<RealStage> {
   const tmux = await privateTmux();
@@ -63,13 +63,14 @@ async function realStage(): Promise<RealStage> {
       if (existsSync(away)) renameSync(away, path.join(dir, 'tree.lock'));
     },
     plan: { socket: tmux.socket, runId: 'r', label: '0-x', cwd: tmux.dir },
-    async make(command, env) {
+    async make(command, env, cwd) {
       const ref = fresh();
-      await workload.prepare(ref, { cwd: ref.stepDir, command, env: { WF_STEP_DIR: ref.stepDir, ...env } });
+      await workload.prepare(ref, { cwd: cwd ?? ref.stepDir, command, env: { WF_STEP_DIR: ref.stepDir, ...env } });
       return ref;
     },
     // Ends by itself after a minute, even if this test is killed.
-    attempt: () => stage.make('echo $$ >> starts; for ((n = 0; n < 1200; n++)); do [ -e end ] && exit "$(cat end)"; sleep .05; done; exit 98'),
+    attempt: () => stage.attemptIn(undefined),
+    attemptIn: (cwd) => stage.make('cd "$WF_STEP_DIR" || exit 99; echo $$ >> starts; for ((n = 0; n < 1200; n++)); do [ -e end ] && exit "$(cat end)"; sleep .05; done; exit 98', undefined, cwd),
     unprepared: fresh,
     async finish(ref, code) { writeFileSync(path.join(ref.stepDir, 'end.new'), String(code)); renameSync(path.join(ref.stepDir, 'end.new'), path.join(ref.stepDir, 'end')); },
     starts: (ref) => pids(ref).length,

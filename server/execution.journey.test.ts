@@ -3,7 +3,7 @@
 // asked of the work itself, by the PIDs that it wrote.
 
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -430,3 +430,46 @@ journey('C4: the list tells a launch that no supervisor claimed yet, work that r
   s.go('l');
   assert.deepEqual([(await s.reach(running, over, 'r to end')).status, (await s.reach(launched, over, 'l to end')).status], ['done', 'done']);
 });
+
+/**
+ * S1-R1. The launch waits in a frozen server, and the run's directory is moved away before it arrives: before Rails sends again, or after.
+ * The work must not run in the window's fallback directory. Moving the directory back and Resume runs the step once, there.
+ */
+for (const [kind, resent, removed] of [['script', false, true], ['script', true, true], ['agent', false, true], ['agent', true, true], ['script', true, false], ['agent', true, false]] as const) {
+  const title = removed ? 'runs nothing and fails to start, and Resume runs it once there' : 'is a control: it runs there once';
+  journey(`S1-R1: a ${kind} whose launch waits in a frozen server ${resent ? 'past the time to send again' : 'for its first answer'} while the working directory ${removed ? 'is moved away' : 'stays'} ${title}`, async (s) => {
+    const repo = s.file('repo'), real = realpathSync(repo);
+    const step = kind === 'agent' ? agent('w') : script('w');
+    // A server that is there, so that it can freeze.
+    s.tmux.tmux('start-server', ';', 'set-option', '-g', 'exit-empty', 'off');
+    await s.tmux.freeze();
+    const id = await s.start([step]);
+    await s.engine.tick();
+    assert.equal((await s.run(id)).history[0].attempt?.lifecycle.kind, 'launching');
+    if (resent) {
+      s.skip(60_000);
+      await s.engine.tick();
+      const lifecycle = (await s.run(id)).history[0].attempt?.lifecycle;
+      assert.ok(lifecycle?.kind === 'launching' && lifecycle.sends >= 2, JSON.stringify(lifecycle));
+    }
+    if (removed) renameSync(repo, `${repo}.away`);
+    await s.tmux.thaw();
+    s.engine = s.boot();
+    if (!removed) {
+      await s.reach(id, () => s.writers('w') === 1, 'the step to work');
+      s.go('w');
+      const r = await s.reach(id, over, 'the step to end');
+      assert.deepEqual([r.status, s.pids('w').length, readFileSync(s.file('pwd.w'), 'utf8').trim()], ['done', 1, real]);
+      return;
+    }
+    const r = await s.reach(id, (x) => over(x) || s.pids('w').length > 0, 'the start to fail');
+    assert.deepEqual([s.pids('w').length, existsSync(s.file('pwd.w')) && readFileSync(s.file('pwd.w'), 'utf8').trim()], [0, false], 'no work ran, anywhere');
+    const failure = `could not start step: working directory does not exist: ${repo}`;
+    assert.deepEqual([r.status, r.error, r.history[0].error, r.history[0].exitCode, r.history[0].attempt?.lifecycle.kind], ['failed', failure, failure, undefined, 'ended']);
+    renameSync(`${repo}.away`, repo);
+    s.go('w');
+    await s.engine.resume(id, { expectedUpdatedAt: r.updatedAt });
+    const after = await s.reach(id, over, 'the resumed step to end');
+    assert.deepEqual([after.status, s.pids('w').length, readFileSync(s.file('pwd.w'), 'utf8').trim()], ['done', 1, real]);
+  }, kind === 'agent' ? { driver: 'batch' } : {});
+}

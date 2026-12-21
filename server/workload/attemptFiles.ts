@@ -18,8 +18,8 @@ import { isBootSession, signal, workOf, type Process } from './processes.mjs';
 import { lookForWork, signalTarget } from './remaining.mjs';
 
 export interface AttemptFiles {
-  /** Writes the script the supervisor will run. Call it before the first launch. Returns the attempt's directory. */
-  prepare(ref: AttemptRef, script: string): Promise<string>;
+  /** Writes the script the supervisor will run, and the directory it must run in. Call it before the first launch. Returns the attempt's directory. */
+  prepare(ref: AttemptRef, work: { script: string; cwd: string }): Promise<string>;
   /** Saves where the attempt is about to be launched, on disk before this returns. Throws otherwise. */
   bindTerminal(ref: AttemptRef, terminal: TerminalSession): Promise<void>;
   /** What was saved last. Undefined if nothing was. Throws when that cannot be told. */
@@ -306,12 +306,14 @@ export function createAttemptFiles(lookups: ProcessLookups = macProcesses): Atte
   }
 
   return {
-    async prepare(ref, script) {
+    async prepare(ref, { script, cwd }) {
+      if (!path.isAbsolute(cwd)) throw new Error(`working directory is not absolute: ${cwd}`);
       const dir = attemptDir(ref);
       await mkdir(dir, { recursive: true });
       await syncDirectory(ref.stepDir);
       // So that recording a stop signal never needs a new name in the directory. Made durable with the script.
       closeSync(openSync(path.join(dir, FILES.signals), 'a', 0o600));
+      await replaceFile(path.join(dir, FILES.workdir), JSON.stringify({ attempt: ref.attemptId, cwd }));
       await replaceFile(path.join(dir, FILES.script), script, 0o755);
       return dir;
     },

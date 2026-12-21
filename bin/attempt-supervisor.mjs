@@ -3,18 +3,18 @@
 // ended: attempt-supervisor.mjs <attempt directory> <attempt id>. See server/workload/attemptProtocol.mjs.
 //
 // The order is the contract: hold both locks, publish the claim, prepare everything the result needs,
-// check the claim once more, run the work, write the result, and stay until what the work left behind
-// has ended too, or until nothing can show that any more. The command inherits the tree lock, so it still
+// check the claim once more and that the working directory is there, run the work in it, write the
+// result, and stay until what the work left behind has ended too, or until nothing can show that any more. The command inherits the tree lock, so it still
 // shows as running if this process is killed.
 
 import { spawn } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
-import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readSync, statSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync, readSync, statSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  anchorTreeLock, claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, tick, writeInto, writeWhole,
+  anchorTreeLock, claimWork, closeClaim, codeOf, fileId, FILES, hasStarted, messageOf, PROBE_LOCK, replaceFile, syncDirectory, TAKE_LOCK, tick, workdirProblem, writeInto, writeWhole,
 } from '../server/workload/attemptProtocol.mjs';
 import { bootSession, idOf, isUnchanged, listProcesses, lockHoldersOf, MARK, markOf, signal } from '../server/workload/processes.mjs';
 import { lookForWork, signalTarget } from '../server/workload/remaining.mjs';
@@ -68,6 +68,14 @@ if (process.platform !== 'darwin') await refuse('steps need exclusive file locks
 // The group is how the work is told apart from what it starts for others, and signals are passed on to all of it.
 try { process.kill(-process.pid, 0); } catch { await refuse('its supervisor does not lead a process group. Start it as the command of a terminal window'); }
 try { accessSync(at(FILES.script), constants.R_OK); } catch (err) { await refuse(`its script cannot be read: ${messageOf(err)}`); }
+/** Where the command runs. Not the window's directory: a window opens in the home directory when its own is gone. */
+const workdir = await (async () => {
+  try {
+    const { attempt: of, cwd } = JSON.parse(readFileSync(at(FILES.workdir), 'utf8'));
+    if (of === attempt && typeof cwd === 'string' && path.isAbsolute(cwd)) return /** @type {string} */ (cwd);
+    return refuse(`${at(FILES.workdir)} does not name an absolute working directory of this attempt`);
+  } catch (err) { return refuse(`its working directory cannot be read: ${messageOf(err)}`); }
+})();
 
 /** @param {string} name @returns {Promise<number>} */
 async function hold(name) {
@@ -123,7 +131,10 @@ const won = await claimWork(dir, claim)
 if (!won) leave('this attempt was already started or withdrawn');
 
 /** @param {string} why @returns {import('../server/workload/attemptProtocol.mjs').NeverRan} */
-const neverRan = (why) => ({ attempt, kind: 'never-ran', why, at: now() });
+const neverRan = (why) => {
+  say(`This step was not started: ${why}`);
+  return { attempt, kind: 'never-ran', why, at: now() };
+};
 /** @param {unknown} err */
 const cannotStart = (err) => neverRan(`its command could not be started: ${messageOf(err)}`);
 
@@ -144,9 +155,13 @@ async function runCommand() {
   // claim.json can have been moved away and taken by a withdrawal since this process won it. No reader
   // believes a withdrawal while these locks are held, so this last look decides.
   if (!isStillOurs()) return neverRan('its claim was moved or replaced before its command started');
+  // Checked once the claim is ours, so that it holds when the work starts, however late its launch arrived. The command is started
+  // in it, so that it cannot run anywhere else even if the directory goes away now.
+  const missing = workdirProblem(workdir);
+  if (missing) return neverRan(missing);
   return new Promise((resolve) => {
-    child = spawn('/bin/bash', [at(FILES.script)], { stdio: ['inherit', 'inherit', 'inherit', tree], env: { ...process.env, [MARK]: secret, WF_ATTEMPT_DIR: dir } });
-    child.once('error', (err) => { if (!child?.pid) resolve(cannotStart(err)); });
+    child = spawn('/bin/bash', [at(FILES.script)], { cwd: workdir, stdio: ['inherit', 'inherit', 'inherit', tree], env: { ...process.env, PWD: workdir, [MARK]: secret, WF_ATTEMPT_DIR: dir } });
+    child.once('error', (err) => { if (!child?.pid) resolve(neverRan(workdirProblem(workdir) ?? `its command could not be started: ${messageOf(err)}`)); });
     child.once('exit', (code, name) => {
       child = undefined;
       ended = {

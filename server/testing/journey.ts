@@ -34,6 +34,7 @@ if [ "$1" = -p ]; then
   # Batch: the prompt comes on stdin, and the result goes to stdout as stream-json.
   name=$(sed -n 's/^do //p' | head -1)
   echo $$ >> "$STAGE/starts.$name"
+  pwd -P > "$STAGE/pwd.$name"
   [ -t 0 ] && echo tty > "$STAGE/stdin.$name"
   printf '%s\0' "$@" > "$STAGE/argv.$name"
   for ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.$name" ] && break; sleep .05; done
@@ -43,6 +44,7 @@ if [ "$1" = -p ]; then
 fi
 name=$(sed -n 's/^do //p' <<< "${'$'}{@: -1}" | head -1)
 echo $$ >> "$STAGE/starts.$name"
+pwd -P > "$STAGE/pwd.$name"
 [ -t 0 ] && echo tty > "$STAGE/stdin.$name"
 printf '%s\0' "$@" > "$STAGE/argv.$name"
 [ -e "$STAGE/crash.$name" ] && exit 0
@@ -137,9 +139,9 @@ export type Stage = Awaited<ReturnType<typeof stage>>;
 
 const position = { x: 0, y: 0 };
 export const agent = (id: string): Step => ({ id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position });
-/** Works until `go.<id>` exists and then exits with what that says, or 0. Ends by itself after a minute. */
+/** Works until `go.<id>` exists and then exits with what that says, or 0. Ends by itself after a minute. Writes where it runs to `pwd.<id>`. */
 export const script = (id: string, code = 0): Step => ({ id, name: id, kind: 'script', model: '', dispatch: '', position,
-  script: `echo $$ >> "$STAGE/starts.${id}"\nfor ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.${id}" ] && exit ${code}; sleep .05; done\nexit 98` });
+  script: `echo $$ >> "$STAGE/starts.${id}"\npwd -P > "$STAGE/pwd.${id}"\nfor ((n = 0; n < 1200; n++)); do [ -e "$STAGE/go.${id}" ] && exit ${code}; sleep .05; done\nexit 98` });
 export const split: Step = { id: 'split', name: 'split', kind: 'split', model: '', dispatch: '', script: '', position };
 export const journey = (what: string, run: (s: Stage) => Promise<void>, with_: { terminals?: boolean; driver?: 'interactive' | 'batch' } = {}) => void test(what, options, async (t) => run(await stage(t, with_)));
 export const over = (run: Run) => TERMINAL.has(run.status);
