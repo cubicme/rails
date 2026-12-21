@@ -532,6 +532,10 @@ export interface RunService {
    *        attemptCwd is record.cwd (the step's own directory) or else record.context.vars.cwd;
    *      agent steps: record.session = adapter.readSession;
    *      nonzero agent exit: readFailure classifies terminal provider errors (capacity, usage_limit).
+   *        One reading per decision serves the retry, the record, the API and the broker report. A read
+   *        that throws is tried again (three reads, 50 ms apart); one that keeps throwing is no refusal: the
+   *        exit counts as unclassified and record.error says that the provider's failure could not be read.
+   *        A late refusal taken while the run ends is reported as cancelled when Rails had sent a stop.
    *        A classified failure keeps artifacts but does not apply partial reports. What follows is
    *        retries.ts planRetry: a capacity failure schedules up to three retries with delays of 30, 60
    *        and 120 seconds before evaluating error edges; a usage limit queues a fresh attempt when its
@@ -802,7 +806,7 @@ export interface HarnessAdapter {
   resumeCommand(inv: AgentInvocation, runner: Runner, session: string): string | undefined;
   readSession(inv: AgentInvocation): Promise<string | undefined>;
   readLastMessage(inv: AgentInvocation): Promise<string | undefined>;
-  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined. */
+  /** A terminal provider failure, read after a nonzero exit. Missing logs return undefined; a log that cannot be read throws. */
   readFailure?(inv: AgentInvocation): Promise<AgentFailure | undefined>;
   /**
    * The session's cumulative token total at the end of this attempt, from the log: Claude's `modelUsage`

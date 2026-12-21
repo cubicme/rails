@@ -368,7 +368,8 @@ The rules while steps run in parallel:
   gets its [capacity retry](#model-capacity-retries) in the recovery point, so Resume starts it at its
   deadline. Rails marks remaining siblings failed with `run failed: <reason>` and skips their error
   edges. Each one keeps its real exit code and provider failure, in the history, the API and the
-  broker report. The broker hears `succeeded` or `failed` when the step exited by itself, and `cancelled` otherwise. After Cancel, a step
+  broker report. The broker hears `succeeded` or `failed` when the step exited by itself, and `cancelled` otherwise,
+  also for a step whose provider refusal Rails applies after it sent the stop. After Cancel, a step
   that ended by itself keeps the same facts, but Rails retries nothing and takes no transition. If Rails
   cannot confirm that the session stopped, processes may still run and Resume is disabled.
 - **A branch that asks keeps its siblings running.** Any number of requests may be open. The run is
@@ -423,6 +424,10 @@ The run page shows the pending retry and its earliest start time. Retries count 
 
 The Codex adapter detects the terminal `turn.failed` event in the step log.
 It accepts the exact capacity message, or `server_overloaded` when the event includes that code.
+Rails reads the step log once for each decision about that exit, and uses that one reading for the
+retry, the history, the API and the broker report. When the log cannot be read, Rails tries twice more,
+50 ms apart. If it still cannot read it, it never assumes a refusal: the step counts as an exit without
+a provider failure, and its error says `could not read the provider's failure` with the reason.
 Warnings, failed tool commands, ordinary errors and lost sessions do not trigger retries.
 After the last retry fails, the engine takes the workflow's error edge. Without an error edge, the run fails with the capacity message.
 The engine preserves artifacts from capacity failures but ignores their partial `VARS`, `ASK` and `OUTCOME` reports.

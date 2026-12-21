@@ -7341,6 +7341,154 @@ describe('S1-R2: the end of a sibling that arrives while its run ends keeps its 
     assert.deepEqual(reportsOf(h, b.runner!.assignmentId), [{ status: 'cancelled', exitCode: 143 }]);
     assert.deepEqual(r.resumePoint?.pending.map((e) => [e.stepId, e.retry && 'kind' in e.retry ? e.retry.kind : 'capacity']), [['a', 'fresh'], ['b', 'fresh']]);
   });
+
+  /**
+   * Check 11. B's log is read by the real codex reader. Whatever that reading is, the retry in the resume point, the record, the API and
+   * the broker all follow the same one: a read that fails and then works is the capacity failure; one that keeps failing is no refusal,
+   * and says so; a log with no provider event is an ordinary exit.
+   */
+  const realCapacity = { kind: 'capacity', message: capacityMessage } as const;
+  for (const log of ['readable', 'denied once', 'denied while nothing is saved, readable after a restart', 'denied for the reads of one decision', 'denied', 'without a provider event'] as const) {
+    test(`S1-R2: B's provider log ${log}: one reading decides its retry and what is shown and reported`, async () => {
+      const { h, id, b, advance, now } = await split();
+      const real = createHarnessAdapters().get('codex').readFailure!;
+      const denied = log === 'denied' ? Infinity : log === 'denied once' ? 1 : log === 'denied for the reads of one decision' ? 3 : 0;
+      let reads = 0;
+      let denyAll = log === 'denied while nothing is saved, readable after a restart';
+      const errors: string[] = [];
+      h.codex.readFailure = async (inv) => {
+        const deny = ++reads <= denied || denyAll;
+        if (deny) await chmod(inv.logFile, 0);
+        try {
+          return await real(inv);
+        } catch (err) {
+          errors.push((err as NodeJS.ErrnoException).code ?? String(err));
+          throw err;
+        } finally {
+          if (deny) await chmod(inv.logFile, 0o600);
+        }
+      };
+      const held = holdKill(h);
+      await h.finishAt(id, 1, 1, 'A failed.');
+      const tick = quiet(() => h.engine.tick());
+      await held.entered;
+      const dir = await h.finishAt(id, b.index, 137);
+      await writeFile(path.join(dir, 'log.txt'), log === 'without a provider event' ? JSON.stringify({ type: 'turn.started' }) : capacityLog);
+      let engine = h.engine;
+      if (denyAll) {
+        // Nothing of the decision is kept: run.json and the fallback record are both refused.
+        const put = h.store.runs.put.bind(h.store.runs);
+        h.store.runs.put = async () => { throw new Error('disk full'); };
+        const runDir = h.store.runDir(id);
+        await chmod(runDir, 0o500);
+        held.release();
+        try { await tick; } finally { await chmod(runDir, 0o700); h.store.runs.put = put; }
+        assert.deepEqual([(await h.getRun(id)).status, h.broker.reports.length], ['running', 0], 'nothing was kept or told');
+        denyAll = false;
+        engine = createEngine(h.deps);
+        await quiet(() => engine.tick());
+      } else {
+        held.release();
+        await tick;
+      }
+      const failed = await h.getRun(id);
+      const readsAtDecision = reads;
+      // Duplicate looks and a fresh engine change nothing, and read nothing again.
+      await quiet(() => engine.tick());
+      await quiet(() => createEngine(h.deps).tick());
+      assert.deepEqual(await h.getRun(id), failed, 'later looks change nothing');
+      assert.equal(reads, readsAtDecision, 'the decision is not made again');
+
+      const rec = failed.history[b.index];
+      const view = toRunView(failed).history[b.index];
+      const reported = reportsOf(h, b.runner!.assignmentId);
+      const pending = failed.resumePoint?.pending ?? [];
+      const retryOfB = pending.find((e) => e.stepId === 'b');
+      assert.deepEqual([failed.status, rec.status, rec.exitCode, rec.attempt?.lifecycle.kind === 'ended' && rec.attempt.lifecycle.end], ['failed', 'failed', 137, { kind: 'exited', code: 137, stopped: false }]);
+      const capacityKept = log === 'readable' || log === 'denied once' || log === 'denied while nothing is saved, readable after a restart';
+      if (capacityKept) {
+        assert.deepEqual([rec.failure, view.failure], [realCapacity, realCapacity]);
+        assert.deepEqual(reported, [{ status: 'failed', exitCode: 137, failure: realCapacity }]);
+        const retry = capacity(retryOfB)!;
+        assert.deepEqual([retry.stepIndex, retry.attempt, retry.maxAttempts], [b.index, 1, 3]);
+        assert.equal(Date.parse(retry.notBefore), now() + 30_000, 'the pinned delay from the decision');
+        assert.doesNotMatch(rec.error ?? '', /could not read/);
+      } else {
+        assert.deepEqual([rec.failure, view.failure, reported], [undefined, undefined, [{ status: 'failed', exitCode: 137 }]], 'no refusal is inferred');
+        assert.equal(retryOfB?.retry && 'kind' in retryOfB.retry ? retryOfB.retry.kind : 'capacity', 'fresh');
+        if (log !== 'without a provider event') {
+          assert.match(rec.error ?? '', /could not read the provider's failure, so the step is taken as an exit without one: EACCES/);
+          assert.match(view.error ?? '', /could not read the provider's failure/);
+        } else assert.doesNotMatch(rec.error ?? '', /could not read/);
+      }
+      assert.deepEqual(errors, log === 'denied' || log === 'denied for the reads of one decision' ? ['EACCES', 'EACCES', 'EACCES'] : log === 'denied once' ? ['EACCES'] : log === 'readable' || log === 'without a provider event' ? [] : errors, 'a read that fails is tried again, a bounded number of times');
+      if (log === 'denied while nothing is saved, readable after a restart') assert.ok(errors.length >= 3 && errors.every((e) => e === 'EACCES'), String(errors));
+
+      // Resume on both sides of the retry's time: B waits for it when it is a capacity retry, and starts at once when it is not.
+      await engine.resume(id, { expectedUpdatedAt: failed.updatedAt });
+      await quiet(() => engine.tick());
+      const resumed = await h.getRun(id);
+      const started = () => h.workload.steps.filter((x) => x.runId === id).length;
+      const bAgain = (r: Run) => r.history.slice(failed.history.length).filter((x) => x.stepId === 'b');
+      assert.equal(bAgain(resumed).length, capacityKept ? 0 : 1, capacityKept ? 'B waits for its retry' : 'a fresh B starts at once');
+      if (capacityKept) {
+        const before = started();
+        advance(Date.parse(capacity(retryOfB)!.notBefore) - now() - 1);
+        await quiet(() => engine.tick());
+        assert.equal(started(), before, 'not before its time');
+        advance(2);
+        await quiet(() => engine.tick());
+        const again = bAgain(await h.getRun(id));
+        assert.equal(again.length, 1, 'B is retried at its time');
+        assert.deepEqual([capacityLink(again[0].retry)?.attempt, capacityLink(again[0].retry)?.of, again[0].runner?.account], [1, b.index, b.runner?.account]);
+      }
+      assert.equal((await h.getRun(id)).history.filter((x) => x.stepId === 'rollback').length, 0, 'no error edge of a sibling');
+    });
+  }
+
+  for (const denied of [1, Infinity]) {
+    test(`S1-R2: an ordinary end whose provider log is denied ${denied === 1 ? 'once gets its capacity retry' : 'every time is an exit without a provider failure, and says why'}`, async () => {
+      let now = start;
+      const h = await harness({ now: () => now });
+      const { id } = await h.start(await h.addWorkflow([codexStep('b')], []));
+      await h.engine.tick();
+      const real = createHarnessAdapters().get('codex').readFailure!;
+      let reads = 0;
+      h.codex.readFailure = async (inv) => {
+        const deny = ++reads <= denied;
+        if (deny) await chmod(inv.logFile, 0);
+        try { return await real(inv); } finally { if (deny) await chmod(inv.logFile, 0o600); }
+      };
+      const dir = await h.finishCurrent(id, 137);
+      await writeFile(path.join(dir, 'log.txt'), capacityLog);
+      await quiet(() => h.engine.tick());
+      const r = await h.getRun(id);
+      const rec = r.history[0];
+      const reported = h.broker.reports.map(({ report: { finishedAt: _f, ...rest } }) => rest);
+      if (denied === 1) {
+        assert.deepEqual([r.status, rec.exitCode, rec.failure, reported], ['running', 137, realCapacity, [{ status: 'failed', exitCode: 137, failure: realCapacity }]]);
+        assert.equal(Date.parse(capacity(r.pending[0])!.notBefore), now + 30_000);
+      } else {
+        assert.deepEqual([r.status, rec.exitCode, rec.failure, r.pending, reported], ['failed', 137, undefined, [], [{ status: 'failed', exitCode: 137 }]]);
+        assert.match(rec.error ?? '', /could not read the provider's failure, so the step is taken as an exit without one: EACCES/);
+        assert.equal(reads, 3);
+      }
+    });
+  }
+
+  test('S1-R2: a sibling Rails stopped whose provider was busy keeps both facts and its capacity retry, and the broker hears it was cancelled', async () => {
+    const { h, id, b } = await split();
+    h.codex.readFailure = createHarnessAdapters().get('codex').readFailure!;
+    await writeFile(path.join(h.store.stepDir(id, b.index), 'log.txt'), capacityLog);
+    await h.finishAt(id, 1, 1, 'A failed.');
+    await quiet(() => h.engine.tick());
+    const r = await h.getRun(id);
+    const rec = r.history[b.index];
+    assert.deepEqual(rec.attempt?.lifecycle.kind === 'ended' && rec.attempt.lifecycle.end, { kind: 'exited', code: 143, signal: 'SIGTERM', stopped: true });
+    assert.deepEqual([r.status, rec.status, rec.exitCode, rec.failure], ['failed', 'failed', 143, realCapacity]);
+    assert.deepEqual(reportsOf(h, b.runner!.assignmentId), [{ status: 'cancelled', exitCode: 143, failure: realCapacity }]);
+    assert.equal(capacity(r.resumePoint?.pending.find((e) => e.stepId === 'b'))?.attempt, 1, 'the provider proved the model busy: its retry stays');
+  });
 });
 
 describe('a supervised step and a crash of Rails (unit 5)', () => {

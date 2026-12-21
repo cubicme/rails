@@ -20,6 +20,7 @@ import { activeCaller, callableTools, findTool, lineage, openCalls, openCallView
 import { attemptCwd, dispatchContext, endingOf, isQuotaStop, resumeMayAsk, resumePlan, unansweredLimit } from '../shared/recovery';
 import { RESERVED_VARS } from '../shared/types';
 import type {
+  AgentFailure,
   Artifact,
   Ask,
   Call,
@@ -122,6 +123,9 @@ export const DEFAULT_ARTIFACT_TAIL_BYTES = 1_000_000;
 /** How long Cancel, and an answer that ends a run, wait for its steps to stop before they return the run as it is. */
 export const STOP_WAIT_MS = 2_500;
 const STOP_POLL_MS = 100;
+/** How often a provider log that cannot be read is read in one decision, and how long Rails waits between those reads. */
+const PROVIDER_READS = 3;
+const PROVIDER_READ_GAP_MS = 50;
 
 /** What a script step, or a workflow of script steps, is validated against: it names no model, so it never asks the broker. */
 export const NO_CATALOG: Catalog = { models: [], harnesses: [], accounts: [] };
@@ -144,6 +148,11 @@ export function varEnvName(key: string): string {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** The diagnostic of a provider log that could not be read: the step is taken as an exit without a provider failure. */
+function unreadableText({ why }: { why: string }): string {
+  return `could not read the provider's failure, so the step is taken as an exit without one: ${why}`;
 }
 
 /** The runner's identity as a record keeps it: never its env, command templates or model args. */
@@ -213,6 +222,14 @@ type Over =
   | { kind: 'never-started'; why: string };
 
 interface Finished { rec: StepRecord; over: Over }
+
+/**
+ * What the provider's log says of an attempt that exited nonzero: the failure it classified, or none (`failure` undefined). A log that
+ * cannot be read is not a log without a failure: `unreadable` says why, and proves no refusal.
+ */
+type ProviderEvidence = { kind: 'read'; failure: AgentFailure | undefined } | { kind: 'unreadable'; why: string };
+
+const NO_PROVIDER_FAILURE: ProviderEvidence = { kind: 'read', failure: undefined };
 
 const LOST_TEXT: Record<'reboot' | 'released' | 'no-process' | 'operator', string> = {
   reboot: 'the Mac was restarted while it ran',
@@ -584,15 +601,16 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       rec.error = stoppedText(ending);
       if (over.kind !== 'exited') continue;
       rec.exitCode = over.code;
-      const failure = await unclassifiedFailure(run, rec, over.code);
-      if (failure) rec.failure = failure;
+      const evidence = await providerEvidence(run, rec, over.code);
+      if (evidence.kind === 'unreadable') rec.error += `; ${unreadableText(evidence)}`;
+      else if (evidence.failure) rec.failure = evidence.failure;
     }
     await Promise.all(stopped.map(({ rec, over }) => reportAttempt(run, rec, endedBy(over))));
     if (running(run).length > 0) return adopted || known.length > 0;
     releaseAssignments(run);
     completeEnding(run, now());
     if (run.status === 'failed') {
-      const marked = run.history.filter((rec) => rec.error === stoppedText(ending)).length;
+      const marked = run.history.filter((rec) => rec.error?.startsWith(stoppedText(ending))).length;
       console.error(`[engine] run ${run.id}: run failed: ${run.error}${marked > 0 ? `; marked ${marked} running step(s) failed` : ''}`);
     }
     return true;
@@ -628,12 +646,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     const queued = run.pending.length;
     for (const { rec, over } of ended) {
       if (over.kind !== 'exited') continue;
-      const failure = await unclassifiedFailure(run, rec, over.code);
+      const evidence = await providerEvidence(run, rec, over.code);
+      const failure = evidence.kind === 'read' ? evidence.failure : undefined;
       const succeeded = over.code === 0 && over.stopped === false;
       // A provider failure takes the path it takes outside an ending: a quota question, or a capacity
-      // retry with its delay, account and series limit, queued in the resume point.
+      // retry with its delay, account and series limit, queued in the resume point. The broker hears who ended it, as for the rest.
       if (!succeeded && failure?.kind !== 'usage_limit' && failure?.kind !== 'capacity') continue;
-      await finishStep(run, rec, over, failure);
+      await finishStep(run, rec, over, endedBy(over));
       late.push(rec);
     }
     if (late.length === 0) return;
@@ -711,7 +730,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   // ---- step completion -------------------------------------------------------
 
   /** Takes the end of a step's work into its record and the run. Only this and continueEnding end a record whose work ran. */
-  async function finishStep(run: Run, rec: StepRecord, over: Exclude<Over, { kind: 'never-started' }>, knownFailure?: StepRecord['failure']): Promise<void> {
+  async function finishStep(run: Run, rec: StepRecord, over: Exclude<Over, { kind: 'never-started' }>, reportAs?: AttemptReport['status']): Promise<void> {
     // An older Rails may already have reported a failure inferred from the session.
     const alreadyReported = rec.status !== 'running';
     const exitCode = over.kind === 'exited' ? over.code : undefined;
@@ -741,15 +760,12 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     known.add(messageName);
     const produced = await newArtifacts(artifactsDir, known, producedBy);
 
-    if (adapter !== undefined && exitCode !== 0 && over.kind === 'exited') {
-      try {
-        const failure = knownFailure ?? await adapter.readFailure?.(inv);
-        if (failure) {
-          rec.failure = failure;
-          errors.push(failure.message);
-        }
-      } catch (err) {
-        errors.push(`could not read failure: ${errorText(err)}`);
+    if (over.kind === 'exited') {
+      const evidence = await providerEvidence(run, rec, over.code);
+      if (evidence.kind === 'unreadable') errors.push(unreadableText(evidence));
+      else if (evidence.failure) {
+        rec.failure = evidence.failure;
+        errors.push(evidence.failure.message);
       }
     }
 
@@ -766,7 +782,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (message) rec.messageArtifact = messageName;
     rec.artifactsOut = produced.map((a) => a.name);
     if (errors.length) rec.error = errors.join('; ');
-    if (!alreadyReported) await reportAttempt(run, rec, exitCode === 0 ? 'succeeded' : 'failed');
+    if (!alreadyReported) await reportAttempt(run, rec, reportAs ?? (exitCode === 0 ? 'succeeded' : 'failed'));
   }
 
   /**
@@ -1991,23 +2007,48 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       delete rec.failure;
       await finishStep(run, rec, over);
     } else {
-      const failure = await unclassifiedFailure(run, rec, over.code);
-      if (!failure) return;
-      rec.failure = failure;
-      rec.error = failure.message;
+      const evidence = await providerEvidence(run, rec, over.code);
+      if (evidence.kind !== 'read' || !evidence.failure) return;
+      rec.failure = evidence.failure;
+      rec.error = evidence.failure.message;
     }
     releaseSelection(run, entry);
     takePending(run, entry);
     await afterStep(run, rec);
   }
 
-  async function unclassifiedFailure(run: Run, rec: StepRecord, exit: number | undefined): Promise<StepRecord['failure']> {
-    if (rec.failure !== undefined || exit === undefined || exit === 0) return undefined;
-    try {
-      return await adapterOf(rec)?.readFailure?.(invocationOf(run, rec));
-    } catch {
-      return undefined;
+  /**
+   * The one reading of the provider's log that every decision on this exit uses, for its policy (a retry, a quota question, an edge) and
+   * for what the record, the API and the broker show. A failure kept on the record before (an older Rails) stands. A read that fails is
+   * tried again a few times; if it keeps failing, the evidence is unreadable, which is no refusal.
+   */
+  function providerEvidence(run: Run, rec: StepRecord, exit: number): Promise<ProviderEvidence> {
+    if (exit === 0) return Promise.resolve(NO_PROVIDER_FAILURE);
+    if (rec.failure !== undefined) return Promise.resolve({ kind: 'read', failure: rec.failure });
+    let read = providerReads.get(rec);
+    if (!read) {
+      read = readProvider(run, rec);
+      providerReads.set(rec, read);
     }
+    return read;
+  }
+
+  /** Read once per loaded record: a decision does not see one reading for its policy and another for its report. */
+  const providerReads = new WeakMap<StepRecord, Promise<ProviderEvidence>>();
+
+  async function readProvider(run: Run, rec: StepRecord): Promise<ProviderEvidence> {
+    const adapter = adapterOf(rec);
+    if (adapter?.readFailure === undefined) return NO_PROVIDER_FAILURE;
+    let why = '';
+    for (let i = 0; i < PROVIDER_READS; i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, PROVIDER_READ_GAP_MS));
+      try {
+        return { kind: 'read', failure: await adapter.readFailure(invocationOf(run, rec)) };
+      } catch (err) {
+        why = errorText(err);
+      }
+    }
+    return { kind: 'unreadable', why };
   }
 
   async function reissue(run: Run, id: string): Promise<void> {
