@@ -67,8 +67,8 @@ import { EngineError } from './errors';
 import { messageBody, resolveCwd } from './fsm';
 import { snapshotReview, syncReview, type ReviewInbox } from './plannotator';
 import { runDetached } from './hooks';
-import { createLocks } from './locks';
-import { createReports } from './reports';
+import { createLocks, type Lock } from './locks';
+import { createReports, type Departure } from './reports';
 import { terminationRecords } from './termination';
 import { callResultName, messageArtifactName, stepLabel } from './names';
 import type {
@@ -111,6 +111,8 @@ export interface EngineDeps {
   notify?: (command: string, env: Record<string, string>) => void;
   /** The clock for every time the engine writes or compares: attempt times and deadlines. Tests advance it without sleeping. */
   now?: () => number;
+  /** The per-run serialization of decisions. Defaults to createLocks(); tests pass one that shows who holds it. */
+  locks?: Lock;
 }
 
 export { EngineError };
@@ -326,7 +328,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   // ---- per-run serialization ------------------------------------------------
 
-  const withLock = createLocks();
+  const withLock = deps.locks ?? createLocks();
   const effects = createEffects(withLock);
   const records = terminationRecords(store);
   const reports = createReports(broker);
@@ -346,10 +348,18 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
    */
   const outbox = new WeakMap<Run, { assignmentId: string; report: AttemptReport; about: string }[]>();
 
-  /** Sends what the decisions kept so far told, without waiting for it. Only after they are on disk. */
+  /**
+   * Sends what the decisions kept so far told, without waiting for it. Only after they are on disk, and only once the decision has let
+   * go of the run: a broker that is slow to take a connection holds up nothing. Each report takes its place among its assignment's now.
+   */
   function sendKept(run: Run): void {
-    for (const { assignmentId, report, about } of outbox.get(run) ?? []) reports.send(assignmentId, report, about);
+    for (const { assignmentId, report, about } of outbox.get(run) ?? []) reports.send(assignmentId, report, about, outsideLockOf(run.id));
     outbox.delete(run);
+  }
+
+  /** Lets a report leave once the decision on run `runId` that is under way, if any, is done. */
+  function outsideLockOf(runId: string): Departure {
+    return (go) => withLock.afterRelease(runId, go);
   }
 
   /** Saves a decision on a run, then makes known outside what it settled: after the write that succeeds, also when an earlier one was rejected. */
@@ -507,9 +517,9 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     outbox.set(run, [...(outbox.get(run) ?? []), { assignmentId, report, about: `run ${run.id}: report for step ${index}` }]);
   }
 
-  /** Hands back a runner that no kept decision uses. Sent at once: the saved run is what showed that. */
+  /** Hands back a runner that no kept decision uses. Not staged: the saved run is what showed that. */
   function handBack(runId: string, index: number, assignmentId: string): void {
-    reports.send(assignmentId, { status: 'cancelled', finishedAt: nowIso() }, `run ${runId}: report for step ${index}`);
+    reports.send(assignmentId, { status: 'cancelled', finishedAt: nowIso() }, `run ${runId}: report for step ${index}`, outsideLockOf(runId));
   }
 
   /**

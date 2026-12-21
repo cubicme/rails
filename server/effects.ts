@@ -3,7 +3,7 @@
 // the result goes into another decision, which loads the run again. There is no policy here, and nothing to restore: what is due is
 // always worked out from the saved run, so after a restart it is simply asked for again.
 
-import type { Lock } from './locks';
+import type { WithLock } from './locks';
 
 /** Made under the run's lock. It loads the run, decides and saves, and returns what is due now. */
 export type Decision = () => Promise<Effect[]>;
@@ -27,7 +27,7 @@ export interface Effects {
   underWay(key: string): boolean;
 }
 
-export function createEffects(withLock: Lock): Effects {
+export function createEffects(withLock: WithLock): Effects {
   const keys = new Set<string>();
   const deciding = new Set<string>();
 

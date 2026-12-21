@@ -810,7 +810,8 @@ pick a runner, and its HTTP routes.
 3. The broker answers with a **runner**, or with **none**.
 4. Rails renders the runner's command and runs it in the step's tmux window.
 5. When the step ends, rails reads the token counts from the log and reports the attempt to the broker.
-   The report leaves once Rails has saved what it decided about that end. When the save fails, nothing is
+   The report leaves once Rails has saved what it decided about that end, and that decision has let go of
+   the run, so a broker that is slow to answer holds up no decision. When the save fails, nothing is
    reported, and the decision and its report are made again from what was saved.
 
 The runner carries the harness, the account, the model (and the name the harness CLI wants for it), the

@@ -5,9 +5,17 @@
 import type { AttemptReport } from '../shared/broker';
 import type { BrokerClient } from './interfaces';
 
+/** Calls `go` when a report may leave: at once, or once the decision that made it has let go of its run (Lock.afterRelease). */
+export type Departure = (go: () => void) => void;
+
+const atOnce: Departure = (go) => go();
+
 export interface Reports {
-  /** Sends `report` once the earlier ones for the same assignment are done. `about` names it in the log. */
-  send(assignmentId: string, report: AttemptReport, about: string): void;
+  /**
+   * Sends `report` once the earlier ones for the same assignment are done, and not before `departure` lets it go. Its place among the
+   * assignment's reports is taken now. `about` names it in the log.
+   */
+  send(assignmentId: string, report: AttemptReport, about: string, departure?: Departure): void;
 }
 
 /**
@@ -24,14 +32,25 @@ export function createReports(broker: Pick<BrokerClient, 'report'>): Reports {
   const latest = new Map<string, Promise<void>>();
 
   return {
-    send(assignmentId, report, about) {
+    send(assignmentId, report, about, departure = atOnce) {
       if (!isReportable(assignmentId)) return;
       // The client never throws; a rejection is logged all the same, and the next report goes out.
-      const deliver = () => broker.report(assignmentId, report).catch((err: unknown) => {
-        console.error(`[engine] ${about} failed:`, err);
-      });
+      const deliver = () => {
+        let call: Promise<void>;
+        try {
+          call = broker.report(assignmentId, report);
+        } catch (err) {
+          call = Promise.reject(err);
+        }
+        return call.catch((err: unknown) => {
+          console.error(`[engine] ${about} failed:`, err);
+        });
+      };
       const earlier = latest.get(assignmentId);
-      const sent = earlier ? earlier.then(deliver) : deliver();
+      // The first of an assignment starts in `go` itself, so with nothing else in between.
+      const sent = new Promise<void>((done) => {
+        departure(() => void (earlier ? earlier.then(deliver) : deliver()).then(done));
+      });
       latest.set(assignmentId, sent);
       void sent.then(() => {
         if (latest.get(assignmentId) === sent) latest.delete(assignmentId);

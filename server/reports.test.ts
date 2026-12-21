@@ -84,6 +84,24 @@ test('reports for one assignment stay in order when a third comes while the seco
   assert.deepEqual(sent, ['cancelled', 'failed', 'succeeded']);
 });
 
+test('a report takes its place among its assignment\'s when it is sent, and goes out in the same instant its departure lets it go', async () => {
+  const sent: string[] = [];
+  const answers: (() => void)[] = [];
+  const reports = createReports({ report: (_id, { status }) => { sent.push(status); return new Promise((resolve) => answers.push(resolve)); } });
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  let go!: () => void;
+  reports.send('a', report('failed'), 'report 1', (let_go) => { go = let_go; });
+  reports.send('a', report('cancelled'), 'report 2');
+  reports.send('b', report('succeeded'), 'report 3');
+  await turn();
+  assert.deepEqual(sent, ['succeeded'], 'the second report of a waits behind the first; b does not');
+  go();
+  assert.deepEqual(sent, ['succeeded', 'failed'], 'called in go itself, before anything else can run');
+  answers[1]();
+  await turn();
+  assert.deepEqual(sent, ['succeeded', 'failed', 'cancelled']);
+});
+
 test('a report that gets no answer is given up, and then the next one goes out', async (t) => {
   const h = await realBroker(t, { holdFirst: new Promise(() => {}), timeoutMs: 500 });
   const [one] = h.ids;

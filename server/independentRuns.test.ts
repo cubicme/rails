@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test';
 import type { Assignment, RunnerRequest } from '../shared/broker';
 import type { Context, Edge, Run, Step, Workflow } from '../shared/types';
 import { createEngine } from './engine';
+import { createLocks, type Lock } from './locks';
 import { FakeBrokerClient, FakeFsm, FakeHarnessAdapters, FakeScriptRunner, FakeWorkload, MemoryStore } from './testing/fakes';
 
 const agent = (id: string, extra: Partial<Step> = {}): Step => ({ id, name: id, kind: 'agent', model: 'opus', dispatch: `do ${id}`, script: '', position: { x: 0, y: 0 }, ...extra });
@@ -32,15 +33,48 @@ function holdCalls<A extends unknown[], R>(call: (...args: A) => Promise<R>, mat
   return { through, held, release() { open = true; for (const go of waiting.splice(0)) go(); } };
 }
 
+/** The engine's locks, and which runs are inside a decision at this instant. */
+function watchedLocks() {
+  const locks = createLocks();
+  const inside = new Set<string>();
+  const watched: Lock = Object.assign(
+    <T>(key: string, fn: () => Promise<T>) => locks(key, async () => {
+      inside.add(key);
+      try { return await fn(); } finally { inside.delete(key); }
+    }),
+    { afterRelease: locks.afterRelease },
+  );
+  return { locks: watched, inside };
+}
+
 async function setup(t: TestContext) {
   const store = new MemoryStore();
   t.after(() => store.dispose());
   const broker = new FakeBrokerClient();
   const workload = new FakeWorkload();
+  const { locks, inside } = watchedLocks();
   const deps = {
     store, broker, workload, terminalSocket: 'rails-test', legacy: createLegacyWorkload(), fsm: new FakeFsm(), harnesses: new FakeHarnessAdapters(), scripts: new FakeScriptRunner(),
     config: { port: 0, broker: { url: 'http://127.0.0.1:3002/broker' }, tickMs: 1000, maxStepsPerRun: 30, maxParallel: 4, quotaAskAfterMs: 600_000 },
+    locks,
   };
+  // Every report and hand-back, in every test here: whether the decision on its run still held the run when the broker was called.
+  const runOf = new Map<string, string>();
+  const requestRunner = broker.requestRunner.bind(broker);
+  broker.requestRunner = async (request) => {
+    const assignment = await requestRunner(request);
+    if (assignment.kind === 'runner') runOf.set(assignment.runner.assignmentId, request.key.split('/')[0]);
+    return assignment;
+  };
+  const report = broker.report.bind(broker);
+  const calls: { assignmentId: string; status: string; inside: boolean }[] = [];
+  broker.report = (assignmentId, given) => {
+    calls.push({ assignmentId, status: given.status, inside: inside.has(runOf.get(assignmentId) ?? '') });
+    return report(assignmentId, given);
+  };
+  t.after(() => {
+    assert.deepEqual(calls.filter((call) => call.inside), [], 'the broker is called only once the decision has let go of the run');
+  });
   const engine = createEngine(deps);
   const at = new Date().toISOString();
   const context: Context = { id: 'ctx', name: 'ctx', cwd: store.root, text: '', createdAt: at, updatedAt: at };
@@ -75,7 +109,7 @@ async function setup(t: TestContext) {
     return hold;
   }
   const launched = (id: string) => workload.steps.filter((s) => s.runId === id).map((s) => s.stepIndex);
-  return { store, broker, workload, deps, engine, start, run, finish, holdLookups, holdCatalog, launched };
+  return { store, broker, workload, deps, engine, start, run, finish, holdLookups, holdCatalog, launched, reportCalls: calls };
 }
 
 /** Fails instead of waiting for ever. */
@@ -519,3 +553,43 @@ test('a hand-back that is slow on its way does not replace what the resumed atte
   const last = h.broker.reports.filter((r) => r.assignmentId === 'asg-1').at(-1)!.report;
   assert.deepEqual([last.status, last.exitCode], ['succeeded', 0]);
 });
+
+/**
+ * S1-R3. A decision keeps the run's lock while it saves; what it tells the broker starts only once it lets go, also the first report
+ * of an assignment. Watched at the instant the broker is called (setup), for an attempt that ends, a Cancel, a command that cannot be
+ * rendered, and an assignment that the end of a run lets go.
+ */
+for (const how of ['an attempt that ends', 'Cancel', 'a command that cannot be rendered', 'a runner that the end of a run lets go'] as const) {
+  test(`S1-R3: the report of ${how} is sent after the decision lets go of the run`, async (t) => {
+    const h = await setup(t);
+    let id: string;
+    let expected: string[];
+    if (how === 'a runner that the end of a run lets go') {
+      id = await h.start([split, script('one'), agent('two')], [edge('split', 'one'), edge('split', 'two')]);
+      const lookup = h.holdLookups(id);
+      const asking = h.engine.tick();
+      await soon('the lookup', lookup.held);
+      await h.engine.pause(id);
+      lookup.release();
+      await asking;
+      await h.finish(id, 1, 3);
+      await quiet(() => h.engine.tick());
+      expected = ['cancelled'];
+    } else {
+      if (how === 'a command that cannot be rendered') h.deps.harnesses.get('claude').commandError = 'no {model_args} placeholder';
+      id = await h.start([agent('a')]);
+      await quiet(() => h.engine.tick());
+      if (how === 'an attempt that ends') {
+        await h.finish(id, 0);
+        await h.engine.tick();
+        expected = ['succeeded'];
+      } else if (how === 'Cancel') {
+        await h.engine.cancel(id);
+        expected = ['cancelled'];
+      } else expected = ['failed'];
+    }
+    await until('the report', () => h.reportCalls.length === expected.length);
+    assert.deepEqual(h.reportCalls, expected.map((status) => ({ assignmentId: 'asg-1', status, inside: false })));
+    assert.deepEqual(h.broker.reports.map((r) => r.report.status), expected);
+  });
+}

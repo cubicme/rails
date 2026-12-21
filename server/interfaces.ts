@@ -545,7 +545,8 @@ export interface RunService {
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
    *        exitCode, failure (the classified provider failure), tokens, finishedAt }). A report leaves only
    *        once the decision that made it is saved (run.json, or the fallback record of a failure); a decision
-   *        that is not saved reports nothing and is made again. Reports for one assignment go out in the
+   *        that is not saved reports nothing and is made again. The call to the broker starts only after the
+   *        decision has let go of the run's lock (Lock.afterRelease). Reports for one assignment go out in the
    *        order they were decided in (reports.ts).
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
