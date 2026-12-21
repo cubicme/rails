@@ -712,16 +712,27 @@ export interface RunService {
    *        location is writable, warn and retry: nothing is stopped that is not saved.
    *     2. Stop the attempts as effects of that save (stop, then forceStop of verified work), and
    *        look again with backoff. A sibling that cannot be confirmed stopped keeps the run running
-   *        with the reason. A record whose attempt exited 0 with stopped false did its work: it is
-   *        applied as stage 1 applies it, and the saved point queues what follows it in place of a
-   *        fresh attempt of it. With a recovery point, a late nonzero exit confirmed as a usage limit
-   *        follows the normal quota policy. Other ends stay stopped. When that apply throws,
-   *        resumePoint is null and the error is '<reason> (<apply error>)'; the run still ends.
-   *     3. Once no record runs, in one
-   *        save: mark every record that was stopped failed with 'run failed: <reason>' (never an
-   *        exit code it did not have) and report it to the broker as cancelled; clear pending and
-   *        joins, status failed. Log one line '[engine] run <id>: run failed: <reason>[; marked <n>
-   *        running step(s) failed]'.
+   *        with the reason. Only a failure with a recovery point takes in work that ended late
+   *        (finishLate): an exit 0 with stopped false (it did its work), and an exit whose provider
+   *        failure is confirmed as a usage limit or capacity, whoever ended it. Each goes the way
+   *        stage 1 and stage 2 send it: its report is applied, a usage limit follows the quota policy,
+   *        a capacity failure gets its delayed retry pinned to its runner, and a spent series or the
+   *        step limit takes the ordinary transition. The saved point queues what follows in place of a
+   *        fresh attempt of it; a question it opens is closed and asked again on Resume (closeLate).
+   *        When that apply throws, resumePoint is null and the error is '<reason> (<apply error>)';
+   *        the run still ends. Cancel stays final: it, and a failure without a recovery point, take
+   *        in nothing late, with no transition and no retry.
+   *     3. Every other end is processed as it is read. The record is marked failed with 'run failed:
+   *        <reason>' ('cancelled' for Cancel) and its real end time, and keeps what is known of how it
+   *        ended: the real exit code (never one it did not have, so 137 only when it was real), the
+   *        provider failure confirmed by one reading, or, when that log cannot be read, the diagnostic
+   *        added to its error. The broker status is not that record disposition. For every end taken
+   *        in while the run ends, applied late or not, an exit with stopped false reports succeeded
+   *        for code 0 and failed otherwise; every other end reports cancelled, also a verified stop
+   *        with a provider refusal. Reports leave as stage 1 says, after the save. When no record
+   *        runs, finalize in one save: release assignments, clear pending and joins, status failed
+   *        (or cancelled). A failure logs one line '[engine] run <id>: run failed: <reason>[; marked
+   *        <n> running step(s) failed]'.
    *     Steps 2 and 3 read only the stored run, so a restart after step 1 ends the same way. While a
    *     run is ending, pause, resume, answer and decline answer 409; cancel answers 409 while it fails
    *     and returns the run while it is cancelled.
