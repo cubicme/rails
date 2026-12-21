@@ -2,6 +2,7 @@
 // Count the writer by the PID it writes, independently of Rails' process listings.
 import express from 'express';
 import { once } from 'node:events';
+import type { Server } from 'node:http';
 import { apiErrorHandler, createApi, toRunView } from './api';
 import { createLegacyWorkload } from './workload/legacy';
 import assert from 'node:assert/strict';
@@ -33,10 +34,25 @@ async function fixture(t: TestContext, moved = false, code = 137) {
   const root = stage.dir;
   const starts = path.join(root, 'starts');
   const writers = () => linesOf(starts).map(Number).filter(alive);
+  const listeners: Server[] = [];
+  // Each part runs even when an earlier one failed. A listener left open would keep the test worker alive.
   t.after(async () => {
+    const failed: unknown[] = [];
+    for (const server of listeners) { server.closeAllConnections(); server.close(); }
     writeFileSync(path.join(root, 'end'), '');
-    try { await until(() => !writers().length, 'writer cleanup'); } finally { await stage.close(); }
+    await until(() => !writers().length, 'writer cleanup').catch((err) => failed.push(err));
+    await stage.close().catch((err) => failed.push(err));
+    if (failed.length) throw failed.length === 1 ? failed[0] : new AggregateError(failed, 'the fixture did not clean up');
   });
+  /** Serves the API on loopback until the test ends. */
+  async function serve(app: express.Express): Promise<string> {
+    const server = app.listen(0, '127.0.0.1');
+    listeners.push(server);
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    return `http://127.0.0.1:${address.port}`;
+  }
   let store = createStore(path.join(root, moved ? 'before' : 'data'));
   const scripts = createScriptRunner();
   let skew = 0;
@@ -80,7 +96,7 @@ async function fixture(t: TestContext, moved = false, code = 137) {
     const runs = createEngine({ ...deps, store, workload, terminalOpened: terminals.opened });
     return { runs, terminals };
   }
-  return { old, id, store, restart, legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage,
+  return { old, id, store, restart, legacy: deps.legacy, exit, pid, writers, get, tick, upgraded, stage, serve,
     finish: async () => { writeFileSync(path.join(root, 'end'), ''); await until(() => existsSync(exit), 'legacy exit'); },
     orphan: async () => {
       // The root, pipeline shells and tee die. Only WF_STEP_DIR still links the task to this step.
@@ -186,12 +202,8 @@ test('confirmed legacy loss is reported without a code and cannot be replayed', 
 test('confirm-ended checks the displayed version, current identity and fresh evidence through HTTP', smoke, async (t) => {
   const h = await fixture(t);
   const app = express().use(express.json()).use(createApi({ store: h.store, broker: new FakeBrokerClient(), runs: h.upgraded })).use(apiErrorHandler);
-  const server = app.listen(0, '127.0.0.1');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const post = (input: object) => fetch(`http://127.0.0.1:${address.port}/runs/${h.id}/steps/0/confirm-ended`, {
+  const base = await h.serve(app);
+  const post = (input: object) => fetch(`${base}/runs/${h.id}/steps/0/confirm-ended`, {
     method: 'POST', body: JSON.stringify(input), headers: { 'content-type': 'application/json' },
   });
   await h.orphan();
@@ -294,12 +306,7 @@ for (const replaced of [false, true]) test(`a pre-upgrade failure stays closed a
   } else await stage.lose();
   const { runs, terminals } = h.restart();
   const app = express().use(express.json()).use(createApi({ store, broker: new FakeBrokerClient(), runs, terminals })).use(apiErrorHandler);
-  const server = app.listen(0, '127.0.0.1');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const url = `http://127.0.0.1:${address.port}/runs/${h.id}`;
+  const url = `${await h.serve(app)}/runs/${h.id}`;
   const post = (path: string, input: object) => fetch(url + path, {
     method: 'POST', body: JSON.stringify(input), headers: { 'content-type': 'application/json' },
   });
