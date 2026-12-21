@@ -543,8 +543,10 @@ export interface RunService {
    *        sessionTokens minus the sessionTokens of the latest earlier record with the same session
    *        (per count, never below 0; the whole total when there is none); then, best effort and
    *        not awaited, broker.report(runner.assignmentId, { status succeeded | failed | cancelled,
-   *        exitCode, failure (the classified provider failure), tokens, finishedAt }). Reports for one
-   *        assignment go out in the order they were decided in (reports.ts).
+   *        exitCode, failure (the classified provider failure), tokens, finishedAt }). A report leaves only
+   *        once the decision that made it is saved (run.json, or the fallback record of a failure); a decision
+   *        that is not saved reports nothing and is made again. Reports for one assignment go out in the
+   *        order they were decided in (reports.ts).
    *
    *  2. Act on each finished record, in history order, while the run has not ended:
    *      a capacity failure with retries left queues the step with its retry, record.from and any

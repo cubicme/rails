@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -772,6 +772,50 @@ describe('engine and the broker', () => {
     assert.equal(r.history[0].error, undefined);
     assert.deepEqual(h.broker.reports.map((x) => x.report.status), ['succeeded']);
   });
+
+  /**
+   * S1-R3. Of two branches, a codex attempt ends with a capacity failure while the other works, and the decision on it cannot be saved.
+   * Nothing is reported for it until a decision on it is kept, in run.json or in the fallback record of a failure, and then once,
+   * whichever way the run goes on after the restart.
+   */
+  for (const after of ['tick', 'retried write', 'fallback record'] as const) {
+    test(`S1-R3: an attempt is reported only once the decision on it is saved (${after})`, async () => {
+      const h = await harness();
+      const run = await h.start(await h.addWorkflow([gateway('split', 'split'), agentStep('a'), codexStep('b')], [edge('split', 'a'), edge('split', 'b')]));
+      await h.engine.tick();
+      const b = (await h.getRun(run.id)).history.find((x) => x.stepId === 'b')!;
+      const assignmentId = b.runner!.assignmentId;
+      h.codex.failure = { kind: 'capacity', message: 'Selected model is at capacity.' };
+      await h.finishAt(run.id, b.index, 1);
+      const put = h.store.runs.put.bind(h.store.runs);
+      const sentAtWrites: number[] = [];
+      let rejected = after === 'retried write' ? 1 : Infinity;
+      h.store.runs.put = async (saved) => {
+        sentAtWrites.push(h.broker.reports.length);
+        if (rejected-- > 0) throw new Error('disk full');
+        await put(saved);
+      };
+      // The fallback record goes next to run.json. Without it nothing of the decision is kept.
+      const runDir = h.store.runDir(run.id);
+      if (after !== 'fallback record') await chmod(runDir, 0o500);
+      try {
+        await capture(() => h.engine.tick());
+      } finally { await chmod(runDir, 0o700); }
+      h.store.runs.put = put;
+      assert.ok(sentAtWrites.length > 0 && sentAtWrites.every((n) => n === 0), `no report before a write was accepted: ${sentAtWrites}`);
+      const reported = () => h.broker.reports.filter((x) => x.assignmentId === assignmentId).map((x) => x.report);
+      const failed = { status: 'failed', exitCode: 1, failure: { kind: 'capacity', message: 'Selected model is at capacity.' } };
+      if (after === 'retried write' || after === 'fallback record') {
+        assert.deepEqual(reported().map(({ finishedAt: _f, ...x }) => x), [failed], 'once the decision is kept');
+      } else assert.deepEqual(reported(), [], 'nothing was kept, so nothing is reported');
+      const restarted = createEngine(h.deps);
+      await capture(() => restarted.tick());
+      await capture(() => restarted.tick());
+      const r = await h.getRun(run.id);
+      assert.deepEqual(reported().map(({ finishedAt: _f, ...x }) => x), [failed], `${after}: one report of how the attempt ended`);
+      assert.equal(reported()[0].finishedAt, r.history[b.index].finishedAt);
+    });
+  }
 
   test("fails the run with the adapter's error when the runner's command cannot be rendered, and closes the assignment", async () => {
     const h = await harness();

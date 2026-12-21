@@ -334,15 +334,23 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
   }
 
   const announcedUpTo = new WeakMap<Run, number>();
-  /** The assignments that the end of a run leaves unused, until that end is saved. */
-  const unused = new WeakMap<Run, string[]>();
+  /**
+   * What the decisions on a run tell the broker, in the order they were decided, until one of them is kept: a report of how an attempt
+   * ended, or an assignment handed back. A decision that is not kept tells nothing. It is made again from what was kept, with its reports.
+   */
+  const outbox = new WeakMap<Run, { assignmentId: string; report: AttemptReport; about: string }[]>();
+
+  /** Sends what the decisions kept so far told, without waiting for it. Only after they are on disk. */
+  function sendKept(run: Run): void {
+    for (const { assignmentId, report, about } of outbox.get(run) ?? []) reports.send(assignmentId, report, about);
+    outbox.delete(run);
+  }
 
   /** Saves a decision on a run, then makes known outside what it settled: after the write that succeeds, also when an earlier one was rejected. */
   async function save(run: Run): Promise<void> {
     const before = Date.parse(run.updatedAt);
     await records.put(run, now() > before ? nowIso() : new Date(before + 1).toISOString());
-    for (const assignmentId of unused.get(run) ?? []) handBack(run.id, run.history.length, assignmentId);
-    unused.delete(run);
+    sendKept(run);
     const from = announcedUpTo.get(run);
     if (from === undefined) return;
     for (const request of run.requests.slice(from)) announce(run, request);
@@ -479,7 +487,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     } catch {
       // Token counts are optional: a log that cannot be read only means none are reported.
     }
-    sendReport(run.id, rec.index, runner.assignmentId, {
+    stageReport(run, rec.index, runner.assignmentId, {
       status,
       ...(rec.exitCode !== undefined ? { exitCode: rec.exitCode } : {}),
       ...(rec.failure !== undefined ? { failure: { kind: rec.failure.kind, message: rec.failure.message } } : {}),
@@ -488,13 +496,14 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  /** Sends one report without waiting for it. */
-  function sendReport(runId: string, index: number, assignmentId: string, report: AttemptReport): void {
-    reports.send(assignmentId, report, `run ${runId}: report for step ${index}`);
+  /** Tells the broker `report` once the decision that makes it is kept (save). */
+  function stageReport(run: Run, index: number, assignmentId: string, report: AttemptReport): void {
+    outbox.set(run, [...(outbox.get(run) ?? []), { assignmentId, report, about: `run ${run.id}: report for step ${index}` }]);
   }
 
+  /** Hands back a runner that no kept decision uses. Sent at once: the saved run is what showed that. */
   function handBack(runId: string, index: number, assignmentId: string): void {
-    sendReport(runId, index, assignmentId, { status: 'cancelled', finishedAt: nowIso() });
+    reports.send(assignmentId, { status: 'cancelled', finishedAt: nowIso() }, `run ${runId}: report for step ${index}`);
   }
 
   /**
@@ -508,7 +517,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
 
   function releaseSelection(run: Run, { selection }: PendingStep): void {
     if (selection?.kind === 'asking' && selection.assignmentId !== undefined) {
-      unused.set(run, [...(unused.get(run) ?? []), selection.assignmentId]);
+      stageReport(run, run.history.length, selection.assignmentId, { status: 'cancelled', finishedAt: nowIso() });
     }
   }
 
@@ -580,6 +589,8 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     } catch (err) {
       if (endingOf(run)?.kind !== 'failure') throw new EndingNotSaved(errorText(err));
       await records.defer(run);
+      // The next decision goes on from this record, so it does not tell again what this one told.
+      sendKept(run);
       throw new EndingNotSaved(`saved a fallback failure record after two rejected writes (${errorText(err)}). Cleanup will retry`);
     }
   }
@@ -1224,7 +1235,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     if (answer.kind === 'failed') throw answer.error;
     if (answer.kind === 'runner') {
       if (answer.problems.length === 0) return launch(run, entry, await prepareDispatch(run, entry, catalog), answer.runner);
-      sendReport(run.id, index, answer.runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
+      stageReport(run, index, answer.runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       const misfit = `broker gave step "${stepName}" a runner that does not fit its request: ${answer.problems.join('; ')}`;
       if (!answer.blockedOnly) {
         takePending(run, entry);
@@ -1302,7 +1313,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     } catch (err) {
       if (runner === undefined) throw err;
       takePending(run, entry);
-      sendReport(run.id, index, runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
+      stageReport(run, index, runner.assignmentId, { status: 'failed', finishedAt: nowIso() });
       await failRun(run, errorText(err));
       return;
     }
