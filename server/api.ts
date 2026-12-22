@@ -20,7 +20,6 @@ import type {
   PromptText,
   RequestStatusFilter,
   ResumeInput,
-  RunSummary,
   RunView,
   StartRunInput,
   StepLog,
@@ -28,8 +27,6 @@ import type {
   WorkflowInput,
 } from '../shared/api';
 import type { Catalog } from '../shared/broker';
-import { workingCalls } from '../shared/calls';
-import { countedByModel } from '../shared/cost';
 import type {
   Capability,
   Context,
@@ -50,12 +47,14 @@ import type {
 import { toolProblems, validateContextInput, validateWorkflow } from '../shared/validate';
 import { gatewayStep, isGateway } from '../shared/variables';
 import { goesOn } from './domain/ending';
-import { phaseOf, standingsOf } from './domain/standing';
+import { standingsOf } from './domain/standing';
 import type { ReviewInbox } from './plannotator';
 import type { TerminalAccessService } from './terminal/access';
 import { needsCatalog, NO_CATALOG } from './engine';
 import type { BrokerClient, Collection, RunService, Store } from './interfaces';
 import { createLocks } from './locks';
+import { listRunIndex } from './runIndex';
+export { toRunSummary } from './runIndex';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -603,44 +602,10 @@ function byName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name);
 }
 
-/**
- * The running steps in history order, each with its phase unless it simply runs, then the pending ones, then `in tool: <name>` per
- * working call; an unknown pending step id shows as the id.
- */
-function currentStepNames(run: Run): string[] {
-  const running = run.history.flatMap((r) => {
-    const phase = phaseOf(r);
-    return phase === undefined ? [] : [phase === 'running' ? r.stepName : `${r.stepName} (${phase})`];
-  });
-  const pending = run.pending.map((p) => run.workflow.steps.find((s) => s.id === p.stepId)?.name ?? p.stepId);
-  const tools = workingCalls(run).map((c) => `in tool: ${c.tool}`);
-  return [...running, ...pending, ...tools];
-}
-
 /** The run with what the owner must know of its steps (shared/api.ts RunView). */
 export function toRunView(run: Run): RunView {
   const standing = standingsOf(run, goesOn(run));
   return standing.length ? { ...run, standing } : run;
-}
-
-export function toRunSummary(run: Run): RunSummary {
-  const open = run.requests.find((r) => r.status === 'open');
-  const counted = countedByModel(run.history, (r) => r.runner?.model);
-  return {
-    id: run.id,
-    workflowId: run.workflowId,
-    workflowName: run.workflow.name,
-    workflowVersion: run.workflow.version,
-    contextName: run.context.name,
-    status: run.status,
-    currentStepNames: currentStepNames(run),
-    stepsCompleted: run.history.filter((r) => r.status !== 'running').length,
-    ...(open && { openRequest: { id: open.id, title: open.title } }),
-    ...(run.parent && { parentRunId: run.parent.runId }),
-    ...(counted.length > 0 && { counted }),
-    createdAt: run.createdAt,
-    updatedAt: run.updatedAt,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -781,10 +746,9 @@ export function createApi(deps: { store: Store; broker: BrokerClient; runs: RunS
   // Runs --------------------------------------------------------------------
 
   router.get('/runs', wrap(async (_req, res) => {
-    const all = await store.runs.list();
-    const summaries = await Promise.all(all.map(async (run) => {
-      const summary = toRunSummary(run);
-      const name = await terminals?.nameOf(run.id);
+    const all = await listRunIndex(store.runs);
+    const summaries = await Promise.all(all.map(async ({ summary }) => {
+      const name = await terminals?.nameOf(summary.id);
       return name === undefined ? summary : { ...summary, name };
     }));
     summaries.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));

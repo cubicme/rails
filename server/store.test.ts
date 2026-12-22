@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Context, Run, Workflow } from '../shared/types';
 import { createStore } from './store';
+import { listRunIndex } from './runIndex';
 
 let dataDir: string;
 
@@ -63,6 +64,44 @@ function run(id: string, createdAt = '2026-10-14T09:00:00.000Z'): Run {
 }
 
 describe('store collections', () => {
+  it('concurrent polls decode each file once and notice a replacement even with the same updatedAt', async () => {
+    const store = createStore(dataDir);
+    const a = run('a');
+    const b = run('b');
+    await store.runs.put(b);
+    await store.runs.put(a);
+    const reads: string[] = [];
+    const get = store.runs.get;
+    store.runs.get = async id => { reads.push(id); return get(id); };
+    const poll = () => listRunIndex(store.runs);
+    for (const rows of await Promise.all([poll(), poll(), poll()])) {
+      assert.deepEqual(rows.map(r => [r.id, r.advances]), [['a', true], ['b', true]]);
+    }
+    await poll();
+    assert.deepEqual(reads.sort(), ['a', 'b']);
+    const external = createStore(dataDir);
+    await external.runs.put({ ...a, status: 'done', pending: [] });
+    await external.runs.remove('b');
+    const [row] = await poll();
+    assert.deepEqual([row.id, row.advances, row.summary.status], ['a', false, 'done']);
+    assert.deepEqual((await poll()).map(r => r.id), ['a']);
+    assert.deepEqual(reads, ['a', 'b', 'a']);
+  });
+
+  it('polling skips unreadable and mismatched records, then retries after repair', async () => {
+    const store = createStore(dataDir);
+    const file = path.join(store.runDir('a'), 'run.json');
+    const poll = () => listRunIndex(store.runs);
+    await store.runs.put(run('a'));
+    assert.equal((await poll()).length, 1);
+    await writeFile(file, '{');
+    assert.deepEqual(await poll(), []);
+    await writeFile(file, JSON.stringify(run('b')));
+    assert.deepEqual(await poll(), []);
+    await writeFile(file, JSON.stringify(run('a')));
+    assert.equal((await poll())[0].id, 'a');
+  });
+
   it('list() returns [] when the data directory does not exist', async () => {
     const store = createStore(dataDir);
     assert.deepEqual(await store.contexts.list(), []);

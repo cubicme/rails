@@ -71,6 +71,7 @@ import { runDetached } from './hooks';
 import { createLocks, type Lock } from './locks';
 import { createReports, type Departure } from './reports';
 import { terminationRecords } from './termination';
+import type { RunIndex } from './runIndex';
 import { callResultName, messageArtifactName, stepLabel } from './names';
 import type {
   AgentInvocation,
@@ -1758,11 +1759,11 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     }
   }
 
-  let listing: Promise<Run[]> | undefined;
+  let listing: Promise<RunIndex[]> | undefined;
 
   /** Every run advances on its own. Resolves when all that this call started is done; what an earlier tick started is not waited for. */
   async function tick(): Promise<void> {
-    let runs: Run[];
+    let runs: RunIndex[];
     try {
       listing ??= records.list().finally(() => { listing = undefined; });
       runs = await listing;
@@ -1770,7 +1771,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
       console.error('[engine] tick: could not list runs:', err);
       return;
     }
-    await Promise.all(runs.filter(ticks).map(async ({ id }) => {
+    await Promise.all(runs.filter(run => run.advances).map(async ({ id }) => {
       try {
         const pass = newPass();
         await effects.advance(id, () => decideOn(id, pass, (run) => advance(run, pass)));
@@ -2117,10 +2118,13 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     return waitForEnd(holder.id);
   }
 
+  function needsReview(request: Request): boolean {
+    return request.to === 'user' && !request.review?.settled && (request.status === 'open' || !!request.review);
+  }
+
   async function syncRunReviews(run: Run, inbox: ReviewInbox): Promise<void> {
     for (const request of run.requests) {
-      if (request.to !== 'user' || request.review?.settled ||
-          (request.status !== 'open' && !request.review)) continue;
+      if (!needsReview(request)) continue;
       let input: AnswerInput | undefined;
       const before = JSON.stringify(request.review);
       try {
@@ -2155,7 +2159,7 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     reviewPass ??= records.list().then(async (runs) => {
       for (const run of runs) {
         try {
-          await syncRunReviews(run, inbox);
+          if (run.requests.some(needsReview)) await syncRunReviews(await loadRun(run.id), inbox);
         } catch (err) {
           console.error(`[plannotator] could not sync run ${run.id}:`, err);
         }
@@ -2176,25 +2180,25 @@ export function createEngine(deps: EngineDeps): RunService & { syncReviews(): Pr
     });
   }
 
-  function summaryOf(run: Run, request: Request, top: Run | undefined): RequestSummary {
-    const messageArtifact = run.history[request.stepIndex]?.messageArtifact;
+  function summaryOf(run: RunIndex, request: Request, top: RunIndex | undefined): RequestSummary {
+    const messageArtifact = run.messages.get(request.stepIndex);
     return {
-      request,
-      workflowName: run.workflow.name,
-      contextName: run.context.name,
+      request: structuredClone(request),
+      workflowName: run.summary.workflowName,
+      contextName: run.summary.contextName,
       runStatus: run.status,
       ...(messageArtifact !== undefined ? { messageArtifact } : {}),
-      ...(top ? { topRun: { id: top.id, workflowName: top.workflow.name } } : {}),
+      ...(top ? { topRun: { id: top.id, workflowName: top.summary.workflowName } } : {}),
     };
   }
 
-  function topRunOf(run: Run, byId: Map<string, Run>): Run | undefined {
+  function topRunOf(run: RunIndex, byId: Map<string, RunIndex>): RunIndex | undefined {
     let top = run;
     const seen = new Set([run.id]);
-    for (let ref = activeCaller(top); ref && !seen.has(ref.runId); ref = activeCaller(top)) {
-      const parent = byId.get(ref.runId);
+    while (top.callerId && !seen.has(top.callerId)) {
+      const parent = byId.get(top.callerId);
       if (!parent) break;
-      seen.add(ref.runId);
+      seen.add(parent.id);
       top = parent;
     }
     return top === run ? undefined : top;

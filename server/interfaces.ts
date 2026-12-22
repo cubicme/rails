@@ -59,7 +59,10 @@ export interface Store {
   workflows: Collection<Workflow>;
   /** get and list require the exact stored ID before migration. A filesystem alias
    * is a missing run, so engine and terminal decisions share the same run key. */
-  runs: Collection<Run>;
+  runs: Collection<Run> & {
+    /** Opaque revision of each readable run file. Stores without revisions use list(). */
+    versions?(): Promise<Map<string, string>>;
+  };
   /** Absolute directory holding per-run files. Created on demand. */
   runDir(runId: string): string;
   /** Absolute directory for one step of a run: <runDir>/steps/<index>. Created on demand. */

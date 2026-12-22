@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { Run } from '../shared/types';
 import { endingOf, running, TERMINAL } from './domain/ending';
 import type { Store } from './interfaces';
+import { indexRun, listRunIndex, type RunIndex } from './runIndex';
 import { readJson, writeJsonAtomic } from './store';
 
 /** If run.json cannot be replaced, journal the decision against its exact prior revision.
@@ -12,10 +13,9 @@ export function terminationRecords(store: Store) {
   const file = (id: string) => path.join(store.runDir(id), '.pending-failure.json');
   const restored = new WeakSet<Run>();
 
-  async function restore(run: Run): Promise<Run> {
-    if (TERMINAL.has(run.status) || running(run).length === 0) return run;
+  async function restore(run: Pick<Run, 'id' | 'updatedAt'>): Promise<Run | undefined> {
     const pending = await readJson<Run>(file(run.id));
-    if (!pending || pending.updatedAt !== run.updatedAt) return run;
+    if (!pending || pending.updatedAt !== run.updatedAt) return undefined;
     if (pending.id !== run.id || endingOf(pending)?.kind !== 'failure') {
       throw new Error(`invalid failure record for run ${run.id}`);
     }
@@ -26,15 +26,23 @@ export function terminationRecords(store: Store) {
   return {
     async get(id: string) {
       const run = await store.runs.get(id);
-      return run && restore(run);
+      if (!run || TERMINAL.has(run.status) || running(run).length === 0) return run;
+      return (await restore(run)) ?? run;
     },
     async list() {
-      const runs = await store.runs.list();
-      const items = await Promise.all(runs.map((run) => restore(run).catch((err) => {
-        console.error(`[engine] skipping run ${run.id} with unreadable failure record:`, err);
-        return undefined;
-      })));
-      return items.filter((run): run is Run => run !== undefined);
+      const runs = await listRunIndex(store.runs);
+      // The failure journal can change without a write to run.json.
+      const items = await Promise.all(runs.map(async (run) => {
+        if (TERMINAL.has(run.status) || !run.hasRunning) return run;
+        try {
+          const pending = await restore(run);
+          return pending ? indexRun(pending) : run;
+        } catch (err) {
+          console.error(`[engine] skipping run ${run.id} with unreadable failure record:`, err);
+          return undefined;
+        }
+      }));
+      return items.filter((run): run is RunIndex => run !== undefined);
     },
     async put(run: Run, updatedAt: string) {
       await store.runs.put({ ...run, updatedAt });

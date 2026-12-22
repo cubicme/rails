@@ -17,6 +17,7 @@ import {
   validName, waitingClose, type TerminalRecord,
 } from '../domain/terminal';
 import { EngineError } from '../errors';
+import { listRunIndex } from '../runIndex';
 import type { AttemptRef, Store, TerminalHost, TerminalSession, WorkloadPort } from '../interfaces';
 import type { TerminalRecords } from './records';
 
@@ -172,7 +173,7 @@ export function createTerminalAccess({ store, records, host, workload, terminalS
   }
 
   async function syncAll(): Promise<void> {
-    const runs = await store.runs.list();
+    const runs = await listRunIndex(store.runs);
     const at = now();
     await Promise.all(runs.map(async (run) => {
       // A check that waits for a slow terminal is left to the pass that started it.

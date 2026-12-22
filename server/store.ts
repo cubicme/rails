@@ -12,7 +12,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { Context, Run, Workflow } from '../shared/types';
 import type { Collection, Store } from './interfaces';
@@ -208,6 +208,21 @@ function dirLayout(dir: string, fileName: string): Layout {
 export function createStore(dataDir: string): Store {
   const root = path.resolve(dataDir);
   const runsDir = path.join(root, 'runs');
+  const layout = dirLayout(runsDir, 'run.json');
+
+  async function versions(): Promise<Map<string, string>> {
+    const versions = new Map<string, string>();
+    await Promise.all((await layout.listIds()).map(async (id) => {
+      try {
+        // An atomic replacement can keep both updatedAt and file size. Also notice edits in place.
+        const s = await stat(layout.file(id), { bigint: true });
+        versions.set(id, `${s.dev}:${s.ino}:${s.ctimeNs}:${s.mtimeNs}:${s.size}`);
+      } catch (err) {
+        if (!hasCode(err, 'ENOENT')) console.warn(`[store] cannot stat run ${id}:`, err);
+      }
+    }));
+    return versions;
+  }
 
   function runDir(runId: string): string {
     assertSafeId(runId);
@@ -238,9 +253,10 @@ export function createStore(dataDir: string): Store {
     ),
     // Not artifactsDir(): reading must not create directories; migrateRun creates it only
     // when it writes a message artifact.
-    runs: createCollection<Run>('run', dirLayout(runsDir, 'run.json'), (raw, id) =>
-      migrateRun(raw, path.join(runsDir, id, 'artifacts')),
-    ),
+    runs: {
+      ...createCollection<Run>('run', layout, (raw, id) => migrateRun(raw, path.join(runsDir, id, 'artifacts'))),
+      versions,
+    },
     runDir,
     stepDir,
     artifactsDir,
